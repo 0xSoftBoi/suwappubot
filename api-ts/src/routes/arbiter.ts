@@ -15,6 +15,8 @@
 import { Hono } from 'hono'
 import { createHash } from 'node:crypto'
 import { arbiterStatus } from '../hackathon/near2026'
+import { hackathonEnv } from '../hackathon/env'
+import { PINNED_HTTP_WASM_SHA256, runArbiterPreview, type PreviewRequest } from '../hackathon/near2026/arbiterPreview'
 import { ARBITER_FIXTURES, type ArbiterScenarioKey } from '../hackathon/near2026/fixtures'
 
 export const arbiterRoutes = new Hono()
@@ -62,6 +64,30 @@ arbiterRoutes.post('/verify-preview', async (c) => {
 		}
 	}
 	return c.json({ verdict: 'unknown_evidence', source: 'recorded_replay' }, 404)
+})
+
+/**
+ * POST /preview — live, UNATTESTED evaluation of an `http_json_v1` claim.
+ * Suwappu's server fetches the URL, then the same evaluator source as the pinned arbiter judges it.
+ * The response body is never returned. See hackathon/near2026/arbiterPreview.ts for the threat notes.
+ */
+arbiterRoutes.post('/preview', async (c) => {
+	let body: PreviewRequest
+	try {
+		body = await c.req.json()
+	} catch {
+		return c.json({ error: 'bad_json' }, 400)
+	}
+	const r = await runArbiterPreview(body, hackathonEnv().ARBITER_PREVIEW_BIN || undefined)
+	if (!r.ok) return c.json({ error: r.error }, r.httpStatus as 400 | 502 | 503)
+	return c.json({
+		mode: 'preview',
+		attested: false,
+		note: 'Fetched by Suwappu, judged by the same evaluator source as the pinned arbiter. Not an enclave run; nothing was settled.',
+		pinned_wasm_sha256: PINNED_HTTP_WASM_SHA256,
+		http_status: r.status,
+		...r.output,
+	})
 })
 
 export const arbiterEvidenceHash = (payloadUtf8: string): string =>

@@ -371,3 +371,17 @@
   .checkFound { grid-column: 2; }
   .meta { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Live preview playground */
+.play { margin-top: 56px; box-sizing: border-box; }
+.form { display: grid; gap: 10px; margin-top: 18px; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.grow { flex: 1 1 200px; min-width: 0; }
+.input {
+  font: inherit; font-size: 0.95rem; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--line); border-radius: var(--r-ctl); padding: 10px 12px; box-sizing: border-box;
+}
+.input:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+textarea.input { width: 100%; font-family: ui-monospace, monospace; font-size: 0.85rem; resize: vertical; }
+.playErr { margin-top: 14px; color: var(--accent); font-weight: 600; }
+@media (max-width: 640px) { .play { margin-top: 40px; } }

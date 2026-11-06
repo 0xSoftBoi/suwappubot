@@ -208,6 +208,8 @@ export function createApp(config: AppConfig) {
 	if (config.hackathonArbiter) {
 		app.use('/hackathon/arbiter/*', bodyLimit({ maxSize: 64 * 1024 }))
 		app.use('/hackathon/arbiter/*', ipRateLimit(120))
+		// Preview makes outbound fetches for anonymous visitors: much tighter cap.
+		app.use('/hackathon/arbiter/preview', ipRateLimit(12))
 		app.route('/hackathon/arbiter', arbiterRoutes)
 	}
 

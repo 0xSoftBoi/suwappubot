@@ -2,6 +2,8 @@
 
 Method: two standard-mode web-research passes (competitive landscape; pivot options). Secondary sources only, no primary-source fetches. Items marked UNVERIFIED need a primary check before any public claim.
 
+> **Update 2026-11-06:** x402 now ships native escrow/refund (`auth-capture` scheme), so the "Arbiter Pay" kill risk below has materialised and it is deprioritised. See `docs/research/arbiter-depth-2026-11-06.md`: reposition as an attested evaluator for ERC-8183 / x402 auth-capture `custom` operators, and build a public playground + verdict feed first.
+
 ## Verdict
 
 The tech is real; demand is unproven. Nobody found does "TEE fetches the evidence, contract releases on pass", so the combination is unclaimed. But agent-commerce volume is thin and partly artificial (x402: about half of reported transactions reportedly artificial, about $28k/day real; Virtuals ACP concentrated in <0.3% of agents and slowing). Every GitHub-PR-escrow competitor is hackathon-stage. Algora covers "pay when merged" with a free maintainer click.

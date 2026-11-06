@@ -4,6 +4,7 @@ import SummerFooter from '@/components/SummerFooter';
 import CopyButton from './CopyButton';
 
 import Ledger from './Ledger';
+import Playground from './Playground';
 import {
   ARBITER_WASM_HASH,
   ATTESTATION_LOG,
@@ -123,6 +124,8 @@ export default function ArbiterPage() {
           </div>
           <Ledger />
         </section>
+
+        <Playground />
 
         <section className={styles.trail} aria-labelledby="trail-h">
           <h2 id="trail-h" className={styles.h2}>The result is a log line</h2>
