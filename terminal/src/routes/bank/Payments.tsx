@@ -95,7 +95,7 @@ interface Draft { d: string; q: string; u: string }
 const blankItem = (): Draft => ({ d: '', q: '1', u: '' })
 
 /** Highest-balance active account, so pickers open on a sensible choice instead of a dead end. */
-const bestAccount = (list: BankAccount[]): BankAccount | undefined => [...list].filter((a) => a.status === 'active').sort((x, y) => cmpMinor(y.balanceMinor, x.balanceMinor))[0] ?? list[0]
+const bestAccount = (list: BankAccount[]): BankAccount | undefined => [...list].filter((a) => a.status === 'active').sort((x, y) => Number(x.kind === 'savings') - Number(y.kind === 'savings') || cmpMinor(y.balanceMinor, x.balanceMinor))[0] ?? [...list].sort((x, y) => cmpMinor(y.balanceMinor, x.balanceMinor))[0] ?? list[0]
 
 const ISSUER_KEY = 'suwappu.bank.issuerName'
 const readIssuer = () => { try { return localStorage.getItem(ISSUER_KEY) ?? '' } catch { return '' } }

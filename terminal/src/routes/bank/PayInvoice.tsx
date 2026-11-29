@@ -46,7 +46,7 @@ function PayFromAccount({ inv, due, onPaid }: { inv: PublicInvoice; due: string;
   const [open, setOpen] = useState(false)
   const eligible = (accounts.data ?? []).filter((a) => a.asset === inv.asset && a.chain === inv.chain && a.status === 'active')
   // Preselect the sensible default: the eligible account holding the most, so the button is ready without a picker detour.
-  const best = [...eligible].sort((x, y) => cmpMinor(y.balanceMinor, x.balanceMinor))[0]
+  const best = [...eligible].sort((x, y) => Number(x.kind === 'savings') - Number(y.kind === 'savings') || cmpMinor(y.balanceMinor, x.balanceMinor))[0]
   const sel = eligible.some((a) => a.id === from) ? from : best?.id ?? ''
   const acct = eligible.find((a) => a.id === sel)
   const label = `Pay ${exactMoneyText(due, inv.decimals, inv.asset)}`

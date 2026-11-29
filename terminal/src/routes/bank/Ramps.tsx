@@ -218,7 +218,7 @@ function AddMoney({ go }: { go: (v: View) => void }) {
         (va.data ?? []).map((v) => {
           const rows = v.instructions ? Object.entries(v.instructions).filter(([, x]) => typeof x === 'string' || typeof x === 'number') : []
           return (
-            <Section key={v.id} title={`${currencyName(v.sourceCurrency)} bank details`} action={<StatusPill status={v.status} />}>
+            <Section key={v.id} title={`${currencyName(v.sourceCurrency)} details for ${acctLabel(v.destAccountId)}`} action={<StatusPill status={v.status} />}>
               {rows.map(([k, x]) => <CopyRow key={k} label={fieldLabel(k)} value={fieldValue(String(x))} />)}
               <p className="px-4 pt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Transfers to these details arrive in {acctLabel(v.destAccountId)}.</p>
             </Section>
