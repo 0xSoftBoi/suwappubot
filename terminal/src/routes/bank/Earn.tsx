@@ -15,6 +15,8 @@ import { AmountDisplay, Avatar, Button, DateHeader, EmptyState, Icon, ListRow, R
 import { a11yToast } from '@/lib/a11yToast'
 
 const pct = (n: number | null | undefined) => (n === null || n === undefined ? '--' : `${n.toFixed(2)}%`)
+/** Vault names lead with the curator ("Steakhouse USDC"), which is what tells vaults apart. */
+const curatorOf = (name: string) => name.split(/\s+/)[0] ?? name
 const trimNum = (minor: string, dec: number) => formatMinor(minor, dec, { minFrac: 0, maxFrac: dec }).replace(/,/g, '')
 
 type Mode = 'deposit' | 'withdraw'
@@ -30,7 +32,7 @@ function MoveFlow({ mode, vault, accountId, position, onClose }: { mode: Mode; v
   const minor = parseToMinor(amount, vault.decimals)
   const label = mode === 'deposit' ? 'Deposit' : 'Withdraw'
   const shownMinor = all ? position?.valueMinor ?? null : minor
-  const where = acct ? `${accountName(acct)} (${acct.asset} on ${chainName(acct.chain)})` : accountId
+  const where = acct ? `${accountName(acct)} · ${acct.asset} on ${chainName(acct.chain)}` : accountId
 
   if (!review) {
     return (
@@ -82,7 +84,7 @@ function VaultSheet({ vault, position, onMove, onClose }: { vault: Vault; positi
       footer={<div className="grid grid-cols-2 gap-2"><Button block onClick={() => onMove('deposit')}>Deposit</Button><Button block variant="secondary" onClick={() => onMove('withdraw')}>Withdraw</Button></div>}
     >
       <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{vault.asset} on {chainName(vault.chain)}</p>
-      <p className="mt-4 bk-num text-[44px] leading-[48px] font-medium tracking-[-0.03em] text-[var(--bk-in)]">{pct(vault.netApy)}</p>
+      <p className="mt-4 bk-num text-[44px] leading-[48px] font-medium tracking-[-0.03em]">{pct(vault.netApy)}</p>
       <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-1">a year, after the vault takes {vault.feePct}%. Paid by borrowers, so it can go down. Not guaranteed.</p>
       <div className="mt-4">
         {position && <ReviewRow label="Your balance" value={<AmountDisplay minor={position.valueMinor} decimals={d} asset={vault.asset} />} strong />}
@@ -100,7 +102,7 @@ function VaultPicker({ vaults, value, onPick, onClose }: { vaults: Vault[]; valu
   return (
     <Sheet title="Choose a vault" onClose={onClose}>
       <div className="-mx-5">
-        {vaults.map((v) => <ListRow key={v.address} onClick={() => { onPick(v.address); onClose() }} leading={<Avatar icon="earn" />} title={v.name} meta={`${chainName(v.chain)} · ${v.asset}`} trailing={<><span className="bk-num text-[15px] font-semibold">{pct(v.netApy)}</span>{v.address === value && <Icon name="check" size={16} className="text-[var(--bk-accent)]" />}</>} />)}
+        {vaults.map((v) => <ListRow key={v.address} onClick={() => { onPick(v.address); onClose() }} leading={<Avatar text={curatorOf(v.name)} />} title={v.name} meta={`${curatorOf(v.name)} · ${chainName(v.chain)}`} trailing={<><span className="bk-num text-[15px] font-semibold">{pct(v.netApy)}</span>{v.address === value && <Icon name="check" size={16} className="text-[var(--bk-accent)]" />}</>} />)}
       </div>
     </Sheet>
   )
@@ -179,7 +181,7 @@ export function Earn() {
         {positions.isSuccess && totals.length === 0 && (
           <div className="pt-2 pb-3">
             <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">{best !== null ? 'Best rate right now' : 'Earn on idle money'}</p>
-            {best !== null ? <p className="bk-num text-[44px] leading-[48px] font-medium tracking-[-0.03em] text-[var(--bk-in)]">{pct(best)}<span className="text-[15px] ml-2 text-[var(--bk-ink-2)] tracking-normal">a year</span></p> : <p className="text-[15px] leading-5 text-[var(--bk-ink-2)] mt-1">Pick an account to see the rates on offer.</p>}
+            {best !== null ? <p className="bk-num text-[44px] leading-[48px] font-medium tracking-[-0.03em]">{pct(best)}<span className="text-[15px] ml-2 text-[var(--bk-ink-2)] tracking-normal">a year</span></p> : <p className="text-[15px] leading-5 text-[var(--bk-ink-2)] mt-1">Pick an account to see the rates on offer.</p>}
           </div>
         )}
       </div>
@@ -200,8 +202,8 @@ export function Earn() {
           ) : !acct ? null : (
             <QState query={vaults} what="Couldn't load vaults." rows={4} isEmpty={(d) => d.length === 0} empty={<EmptyState icon="earn" title={`No vaults for ${acct.asset} on ${chainName(acct.chain)}`} body="Try an account in another currency or network." />}>
               {(l) => <>{l.map((v) => (
-                <ListRow key={v.address} onClick={() => setSel({ vault: v, position: posOf(v) })} leading={<Avatar icon="earn" />} title={v.name} meta={`${chainName(v.chain)} · ${v.asset} · ${v.feePct}% fee`}
-                  trailing={<><span className="bk-num text-[17px] leading-5 font-semibold text-[var(--bk-in)]">{pct(v.netApy)}</span><span className="text-[12px] leading-4 text-[var(--bk-ink-2)]">net a year</span></>} />
+                <ListRow key={v.address} onClick={() => setSel({ vault: v, position: posOf(v) })} leading={<Avatar text={curatorOf(v.name)} />} title={v.name} meta={`${curatorOf(v.name)} · ${chainName(v.chain)}`}
+                  trailing={<><span className="bk-num text-[17px] leading-5 font-semibold">{pct(v.netApy)}</span><span className="text-[12px] leading-4 text-[var(--bk-ink-2)]">net of {v.feePct}% fee</span></>} />
               ))}</>}
             </QState>
           )}

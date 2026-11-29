@@ -30,7 +30,7 @@ const rateTitle = (sv: StreamView, d: number | null) => {
 function InputSheet({ title, hint, ready, onReview, onClose, children }: { title: string; hint?: string; ready: boolean; onReview: () => void; onClose: () => void; children: ReactNode }) {
   const native = useMainButton({ text: 'Review', enabled: ready, onClick: onReview })
   return (
-    <Sheet title={title} onClose={onClose} footer={!native ? <Button block disabled={!ready} onClick={onReview}>Review</Button> : undefined}>
+    <Sheet title={title} onClose={onClose} footer={!native ? <Button block disabled={!ready} onClick={onReview}>Review</Button> : <div aria-hidden className="h-14" />}>
       {hint && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mb-3">{hint}</p>}
       {children}
     </Sheet>
@@ -132,7 +132,7 @@ function Advance({ sv, decimals, onClose }: { sv: StreamView; decimals: number |
   }
   return (
     <InputSheet title="Take wages early" hint="Get part of what you have earned before it is paid out." ready={ok} onReview={() => setReview(true)} onClose={onClose}>
-      {decimals !== null && <div className="-mx-5"><AmountInput value={amt} onChange={setAmt} asset={sv.stream.asset} decimals={decimals} availableMinor={sv.advanceAvailableMinor} error={amt && m && cmpMinor(m, sv.advanceAvailableMinor) > 0 ? `More than the ${txt(sv.advanceAvailableMinor, decimals, sv.stream.asset)} available` : null} /></div>}
+      {decimals !== null && <div className="-mx-5"><AmountInput value={amt} onChange={setAmt} asset={sv.stream.asset} decimals={decimals} availableMinor={sv.advanceAvailableMinor} compact error={amt && m && cmpMinor(m, sv.advanceAvailableMinor) > 0 ? `More than the ${txt(sv.advanceAvailableMinor, decimals, sv.stream.asset)} available` : null} /></div>}
     </InputSheet>
   )
 }

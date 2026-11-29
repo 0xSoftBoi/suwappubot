@@ -5,7 +5,7 @@ import { useBankAccounts } from '../../hooks/bank/useBankCore'
 import { useOrgs } from '../../hooks/bank/useBankDomains'
 import { BankPage, ErrorBox, Field, Input, Sheet } from '../../components/bank/BankUI'
 import { humanizeKey } from '../../components/bank/humanError'
-import { Avatar, EmptyState, ErrorState, ListRow, Section, Segmented, SkeletonList } from '../../components/bank/ui'
+import { Avatar, Button, EmptyState, ErrorState, ListRow, Section, Segmented, SkeletonList } from '../../components/bank/ui'
 import { a11yToast } from '@/lib/a11yToast'
 import { accountMeta, accountName } from '../../components/bank/format'
 import { CheckRow, CopyRow, PagePrimary, SecretRow, ToggleRow } from '../../components/bank/ui'
@@ -18,12 +18,23 @@ function PaymentAddress() {
   const accounts = useBankAccounts()
   const [handle, setHandle] = useState(''); const [inst, setInst] = useState(''); const [domain, setDomain] = useState('')
   const [picked, setPicked] = useState<string[]>([])
+  const [editing, setEditing] = useState(false); const [done, setDone] = useState('')
   const [kyc, setKyc] = useState<'none' | 'basic' | 'full'>('basic')
   const [tr, setTr] = useState(false); const [sanc, setSanc] = useState(false); const [jur, setJur] = useState('')
   const jurList = jur.split(',').map((x) => x.trim().toUpperCase()).filter(Boolean)
   const jurOk = jurList.every((j) => /^[A-Z]{2}$/.test(j))
   const ok = handle.trim().length >= 2 && !!inst.trim() && picked.length > 0 && jurOk
-  const m = useMutation({ mutationFn: () => bank.setNetworkAddress({ handle: handle.trim(), institutionName: inst.trim(), ...(domain.trim() ? { domain: domain.trim() } : {}), accountIds: picked, compliance: { kycLevel: kyc, travelRuleSupported: tr, sanctionsScreened: sanc, jurisdictions: jurList } }), onSuccess: () => a11yToast.success('Payment address published') })
+  const m = useMutation({ mutationFn: () => bank.setNetworkAddress({ handle: handle.trim(), institutionName: inst.trim(), ...(domain.trim() ? { domain: domain.trim() } : {}), accountIds: picked, compliance: { kycLevel: kyc, travelRuleSupported: tr, sanctionsScreened: sanc, jurisdictions: jurList } }), onSuccess: () => { setDone(handle.trim()); setEditing(false); a11yToast.success('Payment address published') } })
+  if (!editing) return (
+    <Section title="Payment address">
+      {done ? (
+        <>
+          <CopyRow label="Your payment address" value={done} />
+          <div className="px-2"><Button variant="text" onClick={() => setEditing(true)}>Change address</Button></div>
+        </>
+      ) : <EmptyState icon="bank" title="No payment address yet" body="Pick a handle so other banks and apps can pay you, like pay@yourname." action={<Button variant="text" onClick={() => setEditing(true)}>Choose a handle</Button>} />}
+    </Section>
+  )
   return (
     <>
       <Section title="Payment address">

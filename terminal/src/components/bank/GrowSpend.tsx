@@ -13,14 +13,14 @@ export function AmountSheet({ title, asset, decimals, value, onChange, available
 }) {
   const native = useMainButton({ text: reviewLabel, onClick: onReview, enabled: canReview })
   return (
-    <Sheet title={title} onClose={onClose} footer={native ? undefined : <Button block disabled={!canReview} onClick={onReview}>{reviewLabel}</Button>}>
+    <Sheet title={title} onClose={onClose} footer={native ? <div aria-hidden className="h-14" /> : <Button block disabled={!canReview} onClick={onReview}>{reviewLabel}</Button>}>
       <div className="-mx-5">
         {context && <div className="px-4 pb-3 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{context}</div>}
         {decimals === null ? (
           <p className="px-4 py-6 text-[15px] leading-5 text-[var(--bk-ink-2)]">We can&apos;t show amounts for this asset yet. Try again in a moment.</p>
         ) : (
           <AmountInput
-            value={value} onChange={onChange} asset={asset} decimals={decimals} availableMinor={availableMinor}
+            value={value} onChange={onChange} asset={asset} decimals={decimals} availableMinor={availableMinor} compact
             helper={onAll && allLabel ? <button type="button" onClick={onAll} className="bk-focus min-h-[44px] -my-3.5 text-left text-[var(--bk-accent)] font-semibold">{allLabel}</button> : undefined}
           />
         )}

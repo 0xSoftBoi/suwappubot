@@ -1251,6 +1251,8 @@ export interface BankInvoiceCreateArgs {
   /** ISO date. */
   dueAt?: string;
   memo?: string;
+  /** Optional payer-facing issuer name: trimmed, 1-80 chars, plain text (no URLs / control chars). */
+  issuerName?: string;
   metadata?: Record<string, unknown>;
   idempotencyKey?: string;
   publish?: boolean;

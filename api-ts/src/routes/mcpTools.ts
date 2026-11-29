@@ -250,7 +250,7 @@ export const BANK_TOOL_SPECS: BankToolSpec[] = [
 		description: 'Create an invoice payable into one of your accounts (payee_account_id). Give amount_minor or line_items (camelCase: description, quantity, unitAmountMinor). publish=true makes it payable immediately. Moves no funds itself.',
 		properties: { idempotency_key: IDEM_PROP, payee_account_id: ACCT('Your account that receives payment.'), amount_minor: MINOR_PROP,
 			line_items: { type: 'array', maxItems: 100, items: { type: 'object', properties: { description: { type: 'string' }, quantity: { type: 'integer', minimum: 1 }, unitAmountMinor: { type: 'string' } }, required: ['description', 'quantity', 'unitAmountMinor'] }, description: 'Invoice lines.' },
-			due_at: { type: 'string', description: 'ISO date.' }, memo: { type: 'string', description: 'Max 280 chars.' }, publish: { type: 'boolean', description: 'Publish immediately.' } },
+			due_at: { type: 'string', description: 'ISO date.' }, memo: { type: 'string', description: 'Max 280 chars.' }, issuer_name: { type: 'string', minLength: 1, maxLength: 80, description: 'Optional name shown to the payer as who is requesting payment. Plain text, no URLs.' }, publish: { type: 'boolean', description: 'Publish immediately.' } },
 		required: ['idempotency_key', 'payee_account_id'] },
 	{ name: 'bank_pay_invoice', title: 'Pay Invoice', method: 'POST', path: '/payments/invoices/pay', keyed: true, readOnly: false,
 		description: 'MONEY-MOVING. Pay an invoice from one of your accounts, by invoice_id or slug. Confirm with the user before calling.',

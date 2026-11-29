@@ -19,7 +19,9 @@ export function TransferTracker({ transferId, onDone, bare = false }: { transfer
   return (
     <div className="space-y-3" aria-live="polite">
       {q.isLoading && <p className="text-[13px] text-[var(--bk-ink-2)] animate-pulse">Checking status</p>}
-      {q.isError && <ErrorBox error={q.error} onRetry={() => void q.refetch()} />}
+      {q.isError && !q.data && (bare
+        ? <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Still checking. We'll update this when it lands.</p>
+        : <ErrorBox error={q.error} onRetry={() => void q.refetch()} />)}
       {q.data && (
         <div className="space-y-1">
           <p className="flex items-center gap-2 text-[15px] leading-5 font-medium">

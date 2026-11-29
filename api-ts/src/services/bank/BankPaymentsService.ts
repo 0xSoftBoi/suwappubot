@@ -16,6 +16,7 @@ import {
 	bankInvoicePayments,
 	bankInvoiceAcceptances,
 	bankInvoices,
+	bankOrgs,
 	type InvoiceLineItem,
 	type InvoiceStatus,
 } from '../../db'
@@ -43,6 +44,8 @@ export interface CreateInvoiceInput {
 	lineItems?: InvoiceLineItem[] | undefined
 	dueAt?: Date | undefined
 	memo?: string | undefined
+	/** Payer-facing issuer display name; stored in metadata.issuerName (no column). */
+	issuerName?: string | undefined
 	metadata?: Record<string, unknown> | undefined
 	idempotencyKey?: string | undefined
 	/** Default true: invoice is created `open`. false creates a `draft`. */
@@ -68,6 +71,8 @@ export interface InvoiceView {
 	payments: BankInvoicePayment[]
 	/** Payer acceptance (receivables financing). required = the invoice names a payer. */
 	acceptance: InvoiceAcceptance
+	/** Explicit issuerName, else the org name for org-owned invoices, else null (never a handle/user id). */
+	issuerName: string | null
 }
 
 export interface InvoiceAcceptance {
@@ -98,6 +103,7 @@ export interface PublicInvoiceView {
 	acceptance: InvoiceAcceptance
 	lineItems: InvoiceLineItem[]
 	memo: string | null
+	issuerName: string | null
 	dueAt: string | null
 	/** null once partially paid: the scanner only matches the ORIGINAL tagged total (see walletCheckout). */
 	paymentRequest: PaymentRequest | null
@@ -195,12 +201,21 @@ const acceptanceOf = (inv: BankInvoice): PayFx<InvoiceAcceptance> =>
 		return { required: inv.payerOwnerType != null, acceptedAt: a ? a.at.toISOString() : null }
 	})
 
+const issuerNameOf = (inv: BankInvoice): PayFx<string | null> =>
+	Effect.gen(function* () {
+		const explicit = (inv.metadata as Record<string, unknown> | null)?.issuerName
+		if (typeof explicit === 'string' && explicit.trim()) return explicit
+		if (inv.payeeOwnerType !== 'org') return null
+		const rows = yield* bankDb((db) => db.select({ name: bankOrgs.name }).from(bankOrgs).where(eq(bankOrgs.id, inv.payeeOwnerId)).limit(1))
+		return rows[0]?.name ?? null
+	})
+
 const view = (inv: BankInvoice): PayFx<InvoiceView> =>
 	Effect.gen(function* () {
 		const payTo = yield* payToOf(inv)
 		const payments = yield* bankDb((db) => db.select().from(bankInvoicePayments).where(eq(bankInvoicePayments.invoiceId, inv.id)).orderBy(desc(bankInvoicePayments.createdAt)))
 		const paymentRequest = yield* guard(() => buildPaymentRequest(inv, payTo))
-		return { invoice: inv, paymentRequest, payments, acceptance: yield* acceptanceOf(inv) }
+		return { invoice: inv, paymentRequest, payments, acceptance: yield* acceptanceOf(inv), issuerName: yield* issuerNameOf(inv) }
 	})
 
 const ownedAsPayee = (owner: BankOwner, id: string): PayFx<BankInvoice> =>
@@ -349,7 +364,8 @@ export const BankPaymentsServiceLive = Layer.succeed(BankPaymentsService, {
 							.where(and(eq(bankInvoices.payeeOwnerType, owner.ownerType), eq(bankInvoices.payeeOwnerId, owner.ownerId), eq(bankInvoices.idempotencyKey, input.idempotencyKey)))
 							.limit(1)
 						if (ex) {
-							if (ex.payeeAccountId !== acct.id || BigInt(ex.amountMinor) !== total) throw bankErr('CONFLICT', 'idempotencyKey was already used with different invoice terms')
+							const exIssuer = (ex.metadata as Record<string, unknown> | null)?.issuerName ?? null
+							if (ex.payeeAccountId !== acct.id || BigInt(ex.amountMinor) !== total || exIssuer !== (input.issuerName ?? null)) throw bankErr('CONFLICT', 'idempotencyKey was already used with different invoice terms')
 							return ex
 						}
 					}
@@ -403,7 +419,11 @@ export const BankPaymentsServiceLive = Layer.succeed(BankPaymentsService, {
 							dueAt: input.dueAt ?? null,
 							status: input.publish === false ? 'draft' : 'open',
 							memo: input.memo ?? null,
-							metadata: input.metadata ?? {},
+							metadata: (() => {
+								// issuerName only comes from the validated field; a client-supplied metadata.issuerName is dropped.
+								const { issuerName: _drop, ...rest } = input.metadata ?? {}
+								return input.issuerName ? { ...rest, issuerName: input.issuerName } : rest
+							})(),
 							scanCursor: head != null ? (head + 1n).toString() : null,
 							idempotencyKey: input.idempotencyKey ?? null,
 						})
@@ -491,6 +511,7 @@ export const BankPaymentsServiceLive = Layer.succeed(BankPaymentsService, {
 				acceptance: yield* acceptanceOf(inv),
 				lineItems: inv.lineItems,
 				memo: inv.memo,
+				issuerName: yield* issuerNameOf(inv),
 				dueAt: inv.dueAt ? inv.dueAt.toISOString() : null,
 				paymentRequest,
 				amountDueMinor: !payable || remaining < 0n ? '0' : remaining.toString(),

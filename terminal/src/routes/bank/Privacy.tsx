@@ -68,11 +68,11 @@ export function Privacy() {
   const primary = usePrimary(keysSheet ? { text: 'I saved these', enabled: ackKeys, onClick: () => { setSaved(keyEntries.filter(([k]) => !isSecret(k)).map(([k, v]) => [k, show(v)])); meta.reset(); setAckKeys(false) } } : null)
   return (
     <BankPage title="Privacy" flush>
-      <p className="px-4 pb-5 text-[15px] leading-[22px] text-[var(--bk-ink-2)]">Get paid without anyone being able to link payments to you. Each sender pays a fresh address that only you can find and spend from.</p>
+      <p className="px-4 pb-2 text-[15px] leading-5 text-[var(--bk-ink-2)]">Get paid without anyone linking payments to you.</p>
 
       <Section title="Receive privately">
         <div className="px-4 space-y-3">
-          <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Create your private address and share it. You get two keys: a view key that finds your payments and a spend key that moves them. They are shown once and we never keep them.</p>
+          <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Share one private address. You get two keys, shown once and never kept by us.</p>
           {meta.isError && <ErrorBox error={meta.error} />}
           {saved ? (
             <div className="-mx-4">{saved.map(([k, v]) => <CopyRow key={k} label={nameOf(k)} value={v} />)}<p className="px-4 pt-1 text-[12px] leading-4 text-[var(--bk-ink-2)]">Your keys are saved by you, not by us. If you lose them, payments to this address cannot be found.</p></div>
@@ -86,13 +86,13 @@ export function Privacy() {
           <Field label="Reference for this payout" hint="Your own label, so you can match it to a payment later."><Input value={ref} maxLength={128} onChange={(e) => setRef(e.target.value)} /></Field>
           {payout.isError && <ErrorBox error={payout.error} />}
           {payout.data && <div className="-mx-4">{Object.entries(payout.data.payout).map(([k, v]) => <CopyRow key={k} label={nameOf(k)} value={show(v)} />)}</div>}
-          <Button block variant="secondary" disabled={meta2.trim().length < 60 || !ref.trim()} loading={payout.isPending} onClick={() => payout.mutate()}>Get a one-time address</Button>
+          {meta2.trim() ? <Button block variant="secondary" disabled={meta2.trim().length < 60 || !ref.trim()} loading={payout.isPending} onClick={() => payout.mutate()}>Get a one-time address</Button> : <Button variant="text" className="!-ml-2" onClick={() => void navigator.clipboard?.readText().then((t) => setMeta2(t.trim())).catch(() => undefined)}>Paste address</Button>}
         </div>
       </Section>
 
       <Section title="Find your private payments">
         <div className="px-4 space-y-4">
-          <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">We scan right here on your device. Your view key stays in memory, never leaves this device and is cleared when you leave this page or tap Clear.</p>
+          <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Scanning happens on this device. Your view key never leaves it.</p>
           <div className="grid grid-cols-2 gap-3"><Field label="Network"><Input value={chain} onChange={(e) => setChain(e.target.value)} /></Field><Field label="Start from block" hint="Decimal or 0x."><Input inputMode="numeric" value={from} onChange={(e) => setFrom(e.target.value)} /></Field></div>
           <Field label="Your view key"><Input type="password" className="bk-mono" autoComplete="off" placeholder="0x…" value={vk} onChange={(e) => setVk(e.target.value)} /></Field>
           <Field label="Your spend key (public part)"><Input className="bk-mono" placeholder="0x…" value={sk} onChange={(e) => setSk(e.target.value)} /></Field>

@@ -7,7 +7,7 @@ import { isDecimalInput } from '../../../lib/bankValidate'
 const KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', 'del'] as const
 
 /** In-app keypad so the OS keyboard never covers Telegram's MainButton. */
-export function Keypad({ onKey, decimalsAllowed = true }: { onKey: (k: string) => void; decimalsAllowed?: boolean }) {
+export function Keypad({ onKey, decimalsAllowed = true, compact = false }: { onKey: (k: string) => void; decimalsAllowed?: boolean; compact?: boolean }) {
   const timer = useRef<number | null>(null)
   return (
     <div className="grid grid-cols-3 gap-2 px-4" role="group" aria-label="Keypad">
@@ -21,7 +21,7 @@ export function Keypad({ onKey, decimalsAllowed = true }: { onKey: (k: string) =
           onPointerDown={() => { if (k === 'del') timer.current = window.setTimeout(() => onKey('clear'), 550) }}
           onPointerUp={() => { if (timer.current) window.clearTimeout(timer.current) }}
           onPointerLeave={() => { if (timer.current) window.clearTimeout(timer.current) }}
-          className="bk-press bk-focus h-14 rounded-[var(--bk-r-control)] bg-[var(--bk-sunk)] text-[24px] font-medium bk-num text-[var(--bk-ink)] grid place-items-center disabled:text-[var(--bk-ink-3)] active:bg-[var(--bk-raised)]"
+          className={`bk-press bk-focus ${compact ? 'h-12' : 'h-14'} rounded-[var(--bk-r-control)] bg-[var(--bk-sunk)] text-[24px] font-medium bk-num text-[var(--bk-ink)] grid place-items-center disabled:text-[var(--bk-ink-3)] active:bg-[var(--bk-raised)]`}
         >
           {k === 'del' ? <Icon name="backspace" /> : k}
         </button>
@@ -43,9 +43,11 @@ export function applyKey(value: string, k: string, decimals: number): string {
 }
 
 /** Amount-first entry: account chip, big value, helper line, keypad. Pass `availableMinor` to get the over-balance state. */
-export function AmountInput({ value, onChange, asset, decimals, account, availableMinor, helper, error }: {
+export function AmountInput({ value, onChange, asset, decimals, account, availableMinor, helper, error, compact = false }: {
   value: string; onChange: (v: string) => void; asset: string; decimals: number
   account?: { label: string; onPick: () => void }; availableMinor?: string | null; helper?: React.ReactNode; error?: string | null
+  /** 48px keys and tighter gaps, for sheets and short viewports. */
+  compact?: boolean
 }) {
   const sym = fiatSymbol(asset)
   const display = Math.min(decimals, sym ? 2 : decimals)
@@ -53,11 +55,11 @@ export function AmountInput({ value, onChange, asset, decimals, account, availab
   const avail = availableMinor != null ? amountParts(availableMinor, decimals, asset) : null
   const msg = error ?? (over ? `More than you have${account ? ` in ${account.label}` : ''}` : null)
   return (
-    <div className="flex flex-col gap-4">
+    <div className={`flex flex-col ${compact ? 'gap-3' : 'gap-4'}`}>
       {account && (
-        <button type="button" onClick={account.onPick} className="bk-focus self-start mx-4 inline-flex items-center gap-2 h-9 pl-3 pr-2 rounded-full bg-[var(--bk-raised)] border border-[var(--bk-line-strong)] text-[13px] font-medium">
-          <span className="text-[var(--bk-ink-2)]">From</span><span>{account.label}</span>
-          {avail && <span className="bk-num text-[var(--bk-ink-2)]">{avail.symbol}{avail.whole}{avail.frac && '.' + avail.frac}</span>}
+        <button type="button" onClick={account.onPick} className="bk-focus self-start mx-4 max-w-[calc(100%-2rem)] inline-flex items-center gap-2 h-9 pl-3 pr-2 rounded-[12px] bg-[var(--bk-raised)] border border-[var(--bk-line-strong)] text-[13px] font-medium">
+          <span className="shrink-0 text-[var(--bk-ink-2)]">From</span><span className="min-w-0 truncate">{account.label}</span>
+          {avail && <span className="shrink-0 bk-num text-[var(--bk-ink-2)]">{avail.symbol}{avail.whole}{avail.frac && '.' + avail.frac}</span>}
           <Icon name="chevron" size={16} className="rotate-90 text-[var(--bk-ink-3)]" />
         </button>
       )}
@@ -69,7 +71,7 @@ export function AmountInput({ value, onChange, asset, decimals, account, availab
           {msg ?? helper ?? (avail ? <button type="button" className="text-[var(--bk-accent)] font-semibold" onClick={() => onChange(trimMax(availableMinor!, decimals, display))}>Max {avail.symbol}{avail.whole}{avail.frac && '.' + avail.frac}</button> : null)}
         </p>
       </div>
-      <Keypad decimalsAllowed={decimals > 0} onKey={(k) => onChange(applyKey(value, k, decimals))} />
+      <Keypad compact={compact} decimalsAllowed={decimals > 0} onKey={(k) => onChange(applyKey(value, k, decimals))} />
     </div>
   )
 }
