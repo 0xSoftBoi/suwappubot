@@ -36,7 +36,8 @@ export function EmptyState({ icon = 'inbox', title, body, action }: { icon?: Ico
 
 /** Maps any bank error to a person-readable cause. The raw message never renders. */
 export function errorCause(error: unknown): string {
-  if (isNotAvailable(error)) return "This isn't switched on for your account yet."
+  const down = error instanceof BankApiError && error.status === 503 && !/NOT_[A-Z]|[A-Z]_UNAVAILABLE|CONFIGURED/.test(error.code)
+  if (isNotAvailable(error) && !down) return "This isn't switched on for your account yet."
   if (error instanceof BankApiError) {
     if (error.status === 401 || error.status === 403) return 'This needs Telegram. Open it from the Suwappu bot.'
     if (error.status === 404) return "We couldn't find it. It may have been removed."

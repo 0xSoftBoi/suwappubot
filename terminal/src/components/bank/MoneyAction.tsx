@@ -1,17 +1,36 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import { str } from '../../lib/bankApi'
 import { useIdempotencyKey } from '../../hooks/bank/useIdempotencyKey'
-import { Btn, Row } from './BankUI'
+import { useTransferPoll, isTerminalTransfer } from '../../hooks/bank/useTransferPoll'
+import { telegramErrorHaptic } from '../../lib/telegramHaptics'
 import { ConfirmSheet, type ConfirmRow } from './ConfirmSheet'
 import { TransferTracker } from './TransferTracker'
+import { ResultView, moneyState } from './ui'
+import { SAFE_TOP } from './BankShell'
+
+type Outcome = 'done' | 'pending' | 'failed'
+
+function Overlay({ children }: { children: ReactNode }) {
+  return createPortal(<div className="bk fixed inset-0 z-[65] overflow-y-auto max-w-xl mx-auto" style={{ paddingTop: SAFE_TOP }}>{children}</div>, document.body)
+}
+
+/** Result of a submitted action that returned a transfer id: outcome follows the live transfer, not the submit response. */
+function LiveResult({ tid, amount, sentence, secondary, onClose }: { tid: string; amount?: ReactNode; sentence?: string; secondary?: ReactNode; onClose: () => void }) {
+  const s = useTransferPoll(tid).data?.status
+  const outcome: Outcome = s === 'failed' || s === 'reversed' ? 'failed' : isTerminalTransfer(s) ? 'done' : 'pending'
+  const text = outcome === 'failed' ? "This didn't go through. Check your balance before trying again." : outcome === 'done' ? sentence ?? 'Done. Your balance is updated.' : 'On its way. This can take a minute. You can close this and it keeps going.'
+  return <Overlay><ResultView outcome={outcome} amount={amount} sentence={text} tracker={<TransferTracker transferId={tid} onDone={onClose} bare />} onDone={onClose} secondary={secondary} /></Overlay>
+}
 
 /**
- * Generic confirm-then-submit sheet for money-moving actions. The idempotency key is keyed on the intent shown in the sheet and
+ * Review (ConfirmSheet) then submit then ResultView. The idempotency key is keyed on the intent shown in the sheet and
  * survives closing/reopening it; it is replaced only after success or a definitive server rejection.
+ * Optional `amount` / `lead` show the hero line; `successText` is the done sentence; `secondary` adds result actions.
  */
-export function MoneyAction({ title, rows, confirmLabel, note, run, onClose, trackId, renderResult }: {
+export function MoneyAction({ title, rows, confirmLabel, note, run, onClose, trackId, renderResult, amount, lead, recipient, warning, destructive, successText, secondary }: {
   title: string
   rows: ConfirmRow[]
   confirmLabel: string
@@ -22,21 +41,35 @@ export function MoneyAction({ title, rows, confirmLabel, note, run, onClose, tra
   trackId?: (res: any) => string | null // eslint-disable-line @typescript-eslint/no-explicit-any
   /** Extra result detail derived from the real response. */
   renderResult?: (res: any) => ReactNode // eslint-disable-line @typescript-eslint/no-explicit-any
+  amount?: ReactNode
+  lead?: string
+  recipient?: ReactNode
+  warning?: ReactNode
+  destructive?: boolean
+  successText?: string
+  secondary?: ReactNode
 }) {
   const qc = useQueryClient()
   // Fingerprint of what the sheet shows = what is submitted; reopening the same sheet re-sends the same key.
   const key = useIdempotencyKey(JSON.stringify([title, confirmLabel, rows.map((r) => [r.label, typeof r.value === 'string' || typeof r.value === 'number' ? r.value : null])]))
   const [done, setDone] = useState(false)
   const m = useMutation({ mutationFn: () => run(key.current()), onSuccess: () => { key.reset(); setDone(true); void qc.invalidateQueries({ queryKey: ['bank'] }) }, onError: (e) => key.settle(e) })
+  useEffect(() => { if (m.isError) telegramErrorHaptic() }, [m.isError])
   const tid = m.data && trackId ? trackId(m.data) : null
   const rec = (m.data ?? {}) as Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
   const status = m.data ? str(rec.status) ?? str(rec.transferStatus) ?? str((rec.run ?? rec.escrow ?? rec.stream ?? rec.invoice ?? rec.operation ?? {}).status) : undefined
+  if (done && tid) return <LiveResult tid={tid} amount={amount} sentence={successText} secondary={secondary} onClose={onClose} />
+  if (done) {
+    const st = moneyState(status)
+    const outcome: Outcome = st === 'failed' ? 'failed' : st === 'done' ? 'done' : 'pending'
+    const text = outcome === 'failed' ? "This didn't go through." : outcome === 'done' ? successText ?? 'Done.' : 'On its way. It will update here when it settles.'
+    return <Overlay><ResultView outcome={outcome} amount={amount} sentence={text} tracker={renderResult ? renderResult(m.data) : undefined} onDone={onClose} secondary={secondary} /></Overlay>
+  }
   return (
     <ConfirmSheet
-      title={title} rows={rows} confirmLabel={confirmLabel} note={note}
+      title={title} rows={rows} confirmLabel={confirmLabel} note={note} amount={amount} lead={lead} recipient={recipient} warning={warning} destructive={destructive}
       pending={m.isPending} error={m.error}
       onConfirm={() => m.mutate()} onClose={onClose}
-      result={done ? (tid ? <TransferTracker transferId={tid} onDone={onClose} /> : <div className="space-y-2">{status && <Row label="Status" value={status} />}{renderResult && renderResult(m.data)}<Btn className="w-full" onClick={onClose}>Done</Btn></div>) : undefined}
     />
   )
 }

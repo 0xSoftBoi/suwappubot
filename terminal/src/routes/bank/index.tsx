@@ -5,6 +5,10 @@ import { BankHome } from './BankHome'
 import { AccountDetail } from './AccountDetail'
 import { Send, Claim } from './Send'
 import { Convert } from './Convert'
+import { More } from './More'
+import { Activity } from './Activity'
+import { ReceivePlaceholder } from './ReceivePlaceholder'
+import { Skeleton } from '../../components/bank/ui'
 
 const lz = <K extends string>(f: () => Promise<Record<K, React.ComponentType>>, k: K) => lazy(() => f().then((m) => ({ default: m[k] })))
 const Earn = lz(() => import('./Earn'), 'Earn')
@@ -30,10 +34,13 @@ function ClaimGate() {
 
 export function BankRoutes() {
   return (
-    <Suspense fallback={<div className="p-6 text-center text-sm text-terminal-text-secondary animate-pulse">Loading…</div>}>
+    <Suspense fallback={<div className="bk min-h-[100dvh] p-4 space-y-3" role="status" aria-label="Loading"><Skeleton className="h-6 w-1/3" /><Skeleton className="h-28 w-full !rounded-[20px]" /><Skeleton className="h-4 w-1/2" /></div>}>
       <Routes>
         <Route index element={<BankHome />} />
         <Route path="accounts/:id" element={<AccountDetail />} />
+        <Route path="more" element={<More />} />
+        <Route path="activity" element={<Activity />} />
+        <Route path="receive" element={<ReceivePlaceholder />} />
         <Route path="send" element={<Send />} />
         <Route path="claim/:token" element={<ClaimGate />} />
         <Route path="convert" element={<Convert />} />

@@ -1,29 +1,37 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect } from 'react'
 import { useTransferPoll, isTerminalTransfer } from '../../hooks/bank/useTransferPoll'
-import { Btn, Chip, ErrorBox, Row } from './BankUI'
+import { Button, Icon, shortAddress, statusLabel } from './ui'
+import { ErrorBox } from './BankUI'
 
-/** Polls the transfer until confirmed/failed and shows the real status. */
-export function TransferTracker({ transferId, onDone }: { transferId: string; onDone: () => void }) {
+const TECHNICAL = /_|minor|upstream|undefined|\[|\{/i
+
+/** Live state of one transfer in words (polls until confirmed/failed). `bare` omits the Done button (when inside a ResultView). */
+export function TransferTracker({ transferId, onDone, bare = false }: { transferId: string; onDone: () => void; bare?: boolean }) {
   const q = useTransferPoll(transferId)
   const qc = useQueryClient()
   const status = q.data?.status
   useEffect(() => {
     if (isTerminalTransfer(status)) void qc.invalidateQueries({ queryKey: ['bank'] })
   }, [status, qc])
+  const done = isTerminalTransfer(status)
+  const failed = status === 'failed' || status === 'reversed'
   return (
-    <div className="space-y-2" aria-live="polite">
-      {q.isLoading && <p className="text-sm text-terminal-text-secondary animate-pulse">Checking status…</p>}
+    <div className="space-y-3" aria-live="polite">
+      {q.isLoading && <p className="text-[13px] text-[var(--bk-ink-2)] animate-pulse">Checking status</p>}
       {q.isError && <ErrorBox error={q.error} onRetry={() => void q.refetch()} />}
       {q.data && (
-        <>
-          <Row label="Status" value={<Chip status={q.data.status} />} />
-          {q.data.txHash && <Row label="Transaction" value={q.data.txHash} mono />}
-          {q.data.failureReason && <Row label="Reason" value={q.data.failureReason} />}
-          {!isTerminalTransfer(q.data.status) && <p className="text-xs text-terminal-text-secondary">Waiting for confirmation. You can close this; the transfer continues.</p>}
-        </>
+        <div className="space-y-1">
+          <p className="flex items-center gap-2 text-[15px] leading-5 font-medium">
+            <Icon name={failed ? 'cross' : done ? 'check' : 'clock'} size={18} className={failed ? 'text-[var(--bk-fail)]' : done ? 'text-[var(--bk-in)]' : 'text-[var(--bk-pending)]'} />
+            {failed ? (statusLabel(status) ?? 'Failed') : done ? 'Confirmed' : 'Waiting for confirmation'}
+          </p>
+          {q.data.txHash && <p className="bk-mono text-[13px] text-[var(--bk-ink-2)] pl-[26px]">{shortAddress(q.data.txHash)}</p>}
+          {failed && q.data.failureReason && !TECHNICAL.test(q.data.failureReason) && <p className="text-[13px] text-[var(--bk-ink-2)] pl-[26px]">{q.data.failureReason}</p>}
+          {!done && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] pl-[26px]">You can close this. The transfer keeps going.</p>}
+        </div>
       )}
-      <Btn className="w-full" onClick={onDone}>{isTerminalTransfer(status) ? 'Done' : 'Close'}</Btn>
+      {!bare && <Button block onClick={onDone}>{done ? 'Done' : 'Close'}</Button>}
     </div>
   )
 }
