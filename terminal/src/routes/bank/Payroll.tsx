@@ -9,7 +9,7 @@ import { Money } from '../../components/bank/Amount'
 import { MoneyAction } from '../../components/bank/MoneyAction'
 import { ConfirmSheet } from '../../components/bank/ConfirmSheet'
 import { humanizeKey } from '../../components/bank/humanError'
-import { AmountDisplay, Avatar, Button, EmptyState, ErrorState, ListRow, Section, Segmented, SkeletonList, Stepper, StatusPill, TabBar, chainName } from '../../components/bank/ui'
+import { AmountDisplay, Avatar, Button, EmptyState, ListRow, Section, Segmented, SkeletonList, Stepper, StatusPill, TabBar, chainName } from '../../components/bank/ui'
 import { CreateSchedule, MyPayouts, cadence } from './PayrollExtra'
 import { a11yToast } from '@/lib/a11yToast'
 import { AccountPicker, Band, CheckRow, CopyRow, Line, PagePrimary, accountName, shortDate, usePrimary } from './wp6Shared'
@@ -295,4 +295,3 @@ export function Payroll() {
   )
 }
 
-export { ErrorState }

@@ -6,8 +6,8 @@ import { usePayees } from '../../hooks/bank/useBankDomains'
 import { ErrorBox, Field, Input, QueryState, Select, Sheet } from '../../components/bank/BankUI'
 import { AmountInput } from '../../components/bank/Amount'
 import { MoneyAction } from '../../components/bank/MoneyAction'
-import { AmountDisplay, Avatar, Button, EmptyState, ListRow, Section, Segmented, SkeletonList, TransactionRow, chainName } from '../../components/bank/ui'
-import { AccountPicker, Band, Line, PagePrimary, ToggleRow, accountName, cap, usePrimary } from './wp6Shared'
+import { AmountDisplay, Button, EmptyState, Section, Segmented, SkeletonList, TransactionRow, chainName } from '../../components/bank/ui'
+import { AccountPicker, Band, Line, PagePrimary, ToggleRow, accountName, usePrimary } from './wp6Shared'
 
 const FREQ = ['weekly', 'biweekly', 'monthly'] as const
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
@@ -21,7 +21,7 @@ export function cadence(s: Pick<PayrollSchedule, 'frequency' | 'dayOfMonth' | 'd
   return `${base}${s.localTime ? ` at ${s.localTime}` : ''}`
 }
 
-type Line = { payeeId: string; amount: string; ewa: string }
+type PayLine = { payeeId: string; amount: string; ewa: string }
 
 export function CreateSchedule({ onClose }: { onClose: () => void }) {
   const accounts = useBankAccounts()
@@ -34,7 +34,7 @@ export function CreateSchedule({ onClose }: { onClose: () => void }) {
   const [dom, setDom] = useState('1')
   const [time, setTime] = useState('09:00')
   const [auto, setAuto] = useState(false)
-  const [lines, setLines] = useState<Line[]>([{ payeeId: '', amount: '', ewa: '' }])
+  const [lines, setLines] = useState<PayLine[]>([{ payeeId: '', amount: '', ewa: '' }])
   const [review, setReview] = useState(false)
   const a = accounts.data?.find((x) => x.id === funding)
   const d = typeof a?.decimals === 'number' && Number.isInteger(a.decimals) ? a.decimals : null
@@ -42,7 +42,7 @@ export function CreateSchedule({ onClose }: { onClose: () => void }) {
   const domN = Number(dom)
   const ok = !!a && !!name.trim() && /^([01]\d|2[0-3]):[0-5]\d$/.test(time) && items.length > 0 && items.every((i) => i.l.payeeId && i.m && (i.ewaN === undefined || (Number.isInteger(i.ewaN) && i.ewaN >= 1 && i.ewaN <= 10000))) && (freq === 'monthly' ? Number.isInteger(domN) && domN >= 1 && domN <= 31 : true)
   const total = items.reduce((t, i) => t + (i.m ? BigInt(i.m) : 0n), 0n).toString()
-  const setLine = (i: number, p: Partial<Line>) => setLines(lines.map((l, k) => (k === i ? { ...l, ...p } : l)))
+  const setLine = (i: number, p: Partial<PayLine>) => setLines(lines.map((l, k) => (k === i ? { ...l, ...p } : l)))
   const primary = usePrimary(!review ? { text: 'Review', onClick: () => setReview(true), enabled: ok } : null)
   const when = `${cadence({ frequency: freq, dayOfMonth: freq === 'monthly' ? domN : null, dayOfWeek: freq === 'monthly' ? null : dow, localTime: time })} (${tz})`
   if (review && a) {
@@ -159,4 +159,3 @@ export function MyPayouts() {
   )
 }
 
-export { Avatar, ListRow, cap }
