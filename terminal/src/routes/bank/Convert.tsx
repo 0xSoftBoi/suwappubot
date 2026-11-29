@@ -53,15 +53,15 @@ export function Convert() {
             <div className="px-4">
               <p className="text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">From</p>
               <AccountSelect accounts={list} value={from} onChange={(v) => { setFromSel(v); if (v === to) setTo(''); quote.reset() }} exclude={to} title="Convert from" />
-              <div className="flex justify-center -my-1.5 relative z-[1]">
-                <button type="button" aria-label="Swap accounts" disabled={!b} onClick={swap} className="bk-press bk-focus w-11 h-11 grid place-items-center rounded-full bg-[var(--bk-raised)] border border-[var(--bk-line-strong)] text-[var(--bk-ink-2)] disabled:text-[var(--bk-disabled-ink)]">
-                  <Icon name="convert" size={20} />
+              <div className="mt-3 flex items-center justify-between">
+                <p className="text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)]">To</p>
+                <button type="button" aria-label="Swap accounts" disabled={!b} onClick={swap} className="bk-press bk-focus -my-1 -mr-1.5 w-11 h-11 grid place-items-center text-[var(--bk-ink-2)] disabled:text-[var(--bk-disabled-ink)]">
+                  <span className="w-9 h-9 grid place-items-center rounded-full bg-[var(--bk-raised)] border border-[var(--bk-line-strong)]"><Icon name="convert" size={18} /></span>
                 </button>
               </div>
-              <p className="text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">To</p>
               <AccountSelect accounts={list} value={to} onChange={(v) => { setTo(v); quote.reset() }} exclude={from} placeholder="Choose where it goes" title="Convert to" />
               <p className="mt-2 min-h-[18px] text-[13px] leading-[18px] text-[var(--bk-ink-2)]" aria-live="polite">
-                {qd && b ? <>You get about <span className="bk-num font-medium text-[var(--bk-ink)]">{moneyText(qd.expectedToMinor, b.decimals, qd.toAsset)}</span> · 1 {qd.fromAsset} = {qd.rate} {qd.toAsset}</> : b ? 'The exact rate is shown when you review.' : null}
+                {qd && b ? <>You get about <span className="bk-num font-medium text-[var(--bk-ink)]">{moneyText(qd.expectedToMinor, b.decimals, qd.toAsset)}</span> · 1 {qd.fromAsset} = {qd.rate} {qd.toAsset}</> : b ? (amountMinor ? 'The exact rate is shown when you review.' : 'Enter an amount to review.') : 'Choose where the money goes.'}
               </p>
             </div>
             <div className="mt-4">
@@ -89,7 +89,7 @@ export function Convert() {
             { label: 'At least', value: moneyText(qd.minToMinor, b.decimals, qd.toAsset) },
             { label: 'Rate', value: `1 ${qd.fromAsset} = ${qd.rate} ${qd.toAsset}` },
             ...(gas(qd.estimatedGasUsd) ? [{ label: 'Network fee', value: gas(qd.estimatedGasUsd) as string }] : []),
-            ...(qd.route ? [{ label: 'Route', value: qd.route.includes('_') ? humanizeKey(qd.route) : qd.route }] : []),
+            { label: 'From', value: `${a.label || humanizeKey(a.kind)} · ${a.asset} on ${chainName(a.chain)}` },
             { label: 'Into', value: `${b.label || humanizeKey(b.kind)} · ${b.asset} on ${chainName(b.chain)}` },
           ]}
           confirmLabel={`Convert ${exactMoneyText(qd.fromAmountMinor, a.decimals, qd.fromAsset)}`}

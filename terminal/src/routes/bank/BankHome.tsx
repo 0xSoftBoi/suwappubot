@@ -3,9 +3,11 @@ import { useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { bank, type BankAccount } from '../../lib/bankApi'
 import { useBankAccounts, useBankAssets, useBankTransfers } from '../../hooks/bank/useBankCore'
+import { useEarnPositions } from '../../hooks/bank/useBankDomains'
+import { shortDate } from '../../components/bank/format'
 import { BankShell } from '../../components/bank/BankShell'
 import { ErrorBox } from '../../components/bank/BankUI'
-import { TransferDetail, TransferRow, decimalsFor } from '../../components/bank/activity'
+import { TransferDetail, TransferRow, balanceText, decimalsFor } from '../../components/bank/activity'
 import {
   ActionRow, AmountDisplay, Avatar, BalanceHero, Button, DateHeader, EmptyState, ErrorState, Field, Icon, ListRow, Section, Sheet, SkeletonList, StatusPill, chainName, groupByDate, inputClass, useHideBalances, useMainButton,
 } from '../../components/bank/ui'
@@ -22,13 +24,17 @@ function totals(list: BankAccount[]) {
     const known = accts.filter((a) => a.decimals !== null && /^\d+$/.test(a.balanceMinor))
     const dec = known.length ? Math.max(...known.map((a) => a.decimals as number)) : null
     const total = dec === null ? null : known.reduce((s, a) => s + BigInt(a.balanceMinor) * 10n ** BigInt(dec - (a.decimals as number)), 0n).toString()
-    return { currency, accts, dec, total }
+    return { currency, accts, dec, total, excluded: accts.length - known.length }
   })
+}
+
+function firstName(): string | undefined {
+  return (window.Telegram?.WebApp as unknown as { initDataUnsafe?: { user?: { first_name?: string } } } | undefined)?.initDataUnsafe?.user?.first_name
 }
 
 function greeting(): string {
   const h = new Date().getHours()
-  const name = (window.Telegram?.WebApp as unknown as { initDataUnsafe?: { user?: { first_name?: string } } } | undefined)?.initDataUnsafe?.user?.first_name
+  const name = firstName()
   const g = h < 5 ? 'Good evening' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening'
   return name ? `${g}, ${name}` : g
 }
@@ -72,7 +78,7 @@ function OpenAccount({ onClose }: { onClose: () => void }) {
 const ALERT_TITLE: Record<string, string> = { transfer: 'Transfer is delayed', earn_op: 'Savings move is delayed', credit_op: 'Credit change is delayed', ramp_transfer: 'Bank transfer is delayed' }
 const age = (m: number) => (m >= 1440 ? `${Math.round(m / 1440)} d` : m >= 120 ? `${Math.round(m / 60)} h` : `${m} min`)
 
-interface Need { key: string; icon: 'clock' | 'invoice' | 'alert' | 'receive' | 'business'; title: string; meta: string; to?: string; pill?: 'pending' | 'failed' }
+interface Need { key: string; icon: 'clock' | 'invoice' | 'alert' | 'receive' | 'business'; title: string; meta: string; to?: string; pill?: 'pending' | 'failed'; amount?: { minor: string; decimals: number | null; asset: string } }
 const quiet = { retry: 0, staleTime: 60_000 } as const
 
 /** What is waiting on the user: delayed operations, approvals, invoices to pay, loans at risk, unclaimed transfers. Advisory: each source fails quietly. */
@@ -89,9 +95,18 @@ function NeedsYou() {
     queryFn: async () => (await Promise.all((orgs.data ?? []).slice(0, 3).map(async (o) => ({ org: o, list: (await bank.approvals(o.id, 'pending')).requests ?? [] })))),
     ...quiet,
   })
+  const accts = useBankAccounts()
+  const assets = useBankAssets()
   const [all, setAll] = useState(false)
   const list: Need[] = []
-  for (const a of approvals.data ?? []) if (a.list.length > 0) list.push({ key: `ap${a.org.id}`, icon: 'business', title: a.list.length === 1 ? 'An approval is waiting for you' : `${a.list.length} approvals are waiting for you`, meta: a.org.name, to: '/bank/business' })
+  for (const a of approvals.data ?? []) {
+    if (a.list.length === 0) continue
+    const one = a.list.length === 1 ? a.list[0] : null
+    const p = (one?.payload ?? {}) as Record<string, unknown>
+    const from = accts.data?.find((x) => x.id === p.from)
+    const amount = one && from && typeof p.amountMinor === 'string' ? { minor: p.amountMinor, decimals: from.decimals, asset: from.asset } : undefined
+    list.push({ key: `ap${a.org.id}`, icon: 'business', title: one ? (one.action === 'payroll_run' ? 'Payroll run to approve' : 'Payment to approve') : `${a.list.length} approvals to review`, meta: a.org.name, to: '/bank/business', amount, pill: 'pending' })
+  }
   for (const l of lines.data ?? []) {
     const lvl = l.health?.level
     if (lvl === 'warn' || lvl === 'critical') list.push({ key: `cl${l.line.id}`, icon: 'alert', title: lvl === 'critical' ? 'Your loan is at risk' : 'Watch your loan', meta: `${l.line.loanAsset} loan on ${chainName(l.line.chain)}. Add collateral or repay some.`, to: '/bank/credit' })
@@ -99,8 +114,20 @@ function NeedsYou() {
   const now = Date.now()
   const due = (owed.data ?? []).filter((i) => ['open', 'partially_paid', 'overdue'].includes(i.status))
   const late = due.filter((i) => i.status === 'overdue' || (i.dueAt && new Date(i.dueAt).getTime() < now))
-  if (late.length > 0) list.push({ key: 'inv-late', icon: 'invoice', title: late.length === 1 ? 'An invoice is overdue' : `${late.length} invoices are overdue`, meta: 'Pay it to stay in good standing.', to: '/bank/payments?tab=invoices' })
-  else if (due.length > 0) list.push({ key: 'inv-open', icon: 'invoice', title: due.length === 1 ? 'You have an invoice to pay' : `${due.length} invoices to pay`, meta: 'Open invoices addressed to you.', to: '/bank/payments?tab=invoices' })
+  const invAmount = (i: (typeof due)[number]) => {
+    if (!/^\d+$/.test(i.amountMinor ?? '')) return undefined
+    const left = BigInt(i.amountMinor as string) - BigInt(/^\d+$/.test(i.paidMinor ?? '') ? (i.paidMinor as string) : '0')
+    return { minor: (left > 0n ? left : 0n).toString(), decimals: decimalsFor(i.asset, i.chain, accts.data, assets.data), asset: i.asset }
+  }
+  const invTitle = (i: (typeof due)[number]) => i.memo?.trim() || i.reference?.trim() || 'Invoice'
+  const days = (iso?: string | null) => (iso ? Math.floor((now - new Date(iso).getTime()) / 86_400_000) : 0)
+  if (late.length > 0) {
+    const one = late.length === 1 ? late[0] : null
+    list.push({ key: 'inv-late', icon: 'invoice', title: one ? invTitle(one) : `${late.length} invoices are overdue`, meta: one ? `${one.dueAt ? `Due ${shortDate(one.dueAt)}` : 'Overdue'}${days(one.dueAt) >= 1 ? ` · ${days(one.dueAt)} ${days(one.dueAt) === 1 ? 'day' : 'days'} late` : ''}` : 'Past their due date', to: '/bank/payments?tab=invoices', amount: one ? invAmount(one) : undefined })
+  } else if (due.length > 0) {
+    const one = due.length === 1 ? due[0] : null
+    list.push({ key: 'inv-open', icon: 'invoice', title: one ? invTitle(one) : `${due.length} invoices to pay`, meta: one?.dueAt ? `Due ${shortDate(one.dueAt)}` : 'Waiting for you to pay', to: '/bank/payments?tab=invoices', amount: one ? invAmount(one) : undefined })
+  }
   const unclaimed = (sent.data ?? []).filter((r) => r.status === 'awaiting_claim')
   if (unclaimed.length > 0) list.push({ key: 'claims', icon: 'receive', title: unclaimed.length === 1 ? 'A transfer you sent is unclaimed' : `${unclaimed.length} transfers you sent are unclaimed`, meta: 'The money comes back to you if nobody claims it in time.', to: '/bank/activity' })
   for (const a of ops.data ?? []) list.push({ key: `${a.kind}${a.id}`, icon: 'clock', title: ALERT_TITLE[a.kind] ?? 'Something is delayed', meta: `Waiting ${age(a.ageMinutes)}. Flagged for review.`, pill: 'pending' })
@@ -108,7 +135,7 @@ function NeedsYou() {
   return (
     <Section title="Needs you" action={list.length > 3 ? <Button variant="text" onClick={() => setAll((x) => !x)}>{all ? 'Show less' : `See all ${list.length}`}</Button> : undefined}>
       {(all ? list : list.slice(0, 3)).map((n) => (
-        <ListRow key={n.key} onClick={n.to ? () => nav(n.to as string) : undefined} chevron={!!n.to} leading={<Avatar icon={n.icon} />} title={n.title} meta={n.meta} trailing={n.pill ? <StatusPill status={n.pill} /> : undefined} />
+        <ListRow key={n.key} onClick={n.to ? () => nav(n.to as string) : undefined} chevron={!!n.to} leading={<Avatar icon={n.icon} />} title={n.title} meta={n.meta} trailing={n.amount || n.pill ? <>{n.amount && <AmountDisplay minor={n.amount.minor} decimals={n.amount.decimals} asset={n.amount.asset} />}{n.pill && <StatusPill status={n.pill} />}</> : undefined} />
       ))}
     </Section>
   )
@@ -141,21 +168,37 @@ export function BankHome() {
   const mine = new Set(list.map((a) => a.id))
   const none = accounts.isSuccess && list.length === 0
   const has = list.length > 0
+  const positions = useEarnPositions()
+  const initial = firstName()?.charAt(0).toUpperCase()
+  const heroMeta = (g: (typeof groups)[number]) => {
+    const ids = new Set(g.accts.map((a) => a.id))
+    let yld = 0n
+    if (g.dec !== null) for (const p of positions.data ?? []) {
+      const ac = g.accts.find((a) => a.id === p.savingsAccountId || a.id === p.checkingAccountId)
+      if (ac && ac.decimals !== null && ids.has(ac.id) && /^\d+$/.test(p.yieldMinor)) yld += BigInt(p.yieldMinor) * 10n ** BigInt(g.dec - ac.decimals)
+    }
+    const others = groups.filter((x) => x.currency !== g.currency).map((x) => CURRENCY[x.currency] ?? x.currency)
+    const first = yld > 0n && g.dec !== null
+      ? <span className="text-[var(--bk-in)] font-medium">+{balanceText(yld.toString(), g.dec, g.currency)} earned so far</span>
+      : <span>{g.accts.length === 1 ? `${g.accts[0].asset} on ${chainName(g.accts[0].chain)}` : `Across ${g.accts.length} accounts`}</span>
+    const note = g.excluded > 0 ? `${g.excluded} ${g.excluded === 1 ? 'account is' : 'accounts are'} not counted in this total.` : others.length ? `${others.join(' and ')} shown separately.` : null
+    return <>{first}{note && <span className="block text-[var(--bk-ink-3)]">{note}</span>}</>
+  }
   const shown = showAll ? list : list.slice(0, 4)
   return (
     <BankShell home>
       <div className="pb-24 max-w-xl mx-auto w-full">
         <div className="flex items-center justify-between px-4 pt-5 pb-4">
           <h1 className="bk-display text-[22px] leading-7 min-w-0 truncate">{greeting()}</h1>
-          <button type="button" aria-label="Settings" onClick={() => nav('/bank/settings')} className="bk-press bk-focus -mr-1 grid place-items-center w-11 h-11"><Avatar icon="user" /></button>
+          <button type="button" aria-label="Settings" onClick={() => nav('/bank/settings')} className="bk-press bk-focus -mr-1 grid place-items-center w-11 h-11"><Avatar text={initial} icon={initial ? undefined : 'user'} /></button>
         </div>
 
         {accounts.isLoading && <BalanceHero label="Total" loading />}
         {accounts.isError && <BalanceHero label="Total in US dollars" error={<span aria-hidden> </span>} />}
         {has && (groups.length > 1 ? (
-          <Pager>{groups.map((g) => <BalanceHero key={g.currency} label={`Total in ${CURRENCY[g.currency] ?? g.currency}`} minor={g.total} decimals={g.dec} asset={g.currency} meta={`${g.accts.length} ${g.accts.length === 1 ? 'account' : 'accounts'} · not added to other currencies`} />)}</Pager>
+          <Pager>{groups.map((g) => <BalanceHero key={g.currency} label={`Total in ${CURRENCY[g.currency] ?? g.currency}`} minor={g.total} decimals={g.dec} asset={g.currency} meta={heroMeta(g)} />)}</Pager>
         ) : (
-          <BalanceHero label={`Total in ${CURRENCY[groups[0].currency] ?? groups[0].currency}`} minor={groups[0].total} decimals={groups[0].dec} asset={groups[0].currency} meta={`${list.length} ${list.length === 1 ? 'account' : 'accounts'}`} />
+          <BalanceHero label={`Total in ${CURRENCY[groups[0].currency] ?? groups[0].currency}`} minor={groups[0].total} decimals={groups[0].dec} asset={groups[0].currency} meta={heroMeta(groups[0])} />
         ))}
         {none && (
           <>
@@ -174,7 +217,7 @@ export function BankHome() {
           ]} />
         </div>
 
-        <div className="mt-8"><NeedsYou /></div>
+        <NeedsYou />
 
         {has && (
           <Section title="Accounts" action={<Button variant="text" onClick={() => setOpening(true)}>Open account</Button>}>

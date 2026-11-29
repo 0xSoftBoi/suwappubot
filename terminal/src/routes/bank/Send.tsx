@@ -174,7 +174,7 @@ export function Send() {
     const gets = q && str(q.receiveAmountMinor) ? moneyText(str(q.receiveAmountMinor), dec, acct.asset) : null
     const eta = str(q?.eta)
     return [
-      { label: 'From', value: accountName(acct) },
+      { label: 'From', value: `${accountName(acct)} · ${acct.asset} on ${chainName(acct.chain)}` },
       ...(fee ? [{ label: 'Fee', value: fee }] : []),
       ...(gets ? [{ label: kind === 'claim' ? 'Claimer gets' : 'They get', value: gets }] : []),
       ...(eta && !/_/.test(eta) ? [{ label: 'Arrives', value: eta }] : []),
@@ -221,6 +221,7 @@ export function Send() {
             </>
           )}
           <div className="mt-4 border-t border-[var(--bk-line)]">
+            {list.length > 1 && kindOfQuery === 'empty' && <ListRow onClick={() => nav('/bank/convert')} leading={<Avatar icon="convert" />} title="Between your accounts" meta={`${list.length} accounts. Move or convert money.`} chevron />}
             <ListRow onClick={() => startClaim()} leading={<Avatar icon="link" />} title="Send as a claim link" meta="Share it in any chat. Bind it to a username for safety." chevron />
           </div>
         </div>
@@ -255,7 +256,7 @@ export function Send() {
             <span className="block text-[13px] leading-[18px] text-[var(--bk-ink-2)]">To</span>
             <span className="block truncate text-[15px] leading-5 font-medium">{target?.kind === 'user' ? `@${target.username}` : target?.kind === 'address' ? <span className="bk-mono text-[14px]">{shortAddress(target.address)}</span> : `Claim link · ${claimLabel}`}</span>
           </span>
-          <Button variant="text" onClick={goBack}>Change</Button>
+          <button type="button" onClick={goBack} className="bk-focus min-h-11 px-3 -mr-3 text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)]">Change</button>
         </div>
         {notFound && (
           <div role="alert" className="mx-4 mt-2 rounded-[var(--bk-r-control)] bg-[var(--bk-pending-wash)] px-3 py-2.5 text-[13px] leading-[18px] text-[var(--bk-pending)]">
@@ -267,7 +268,7 @@ export function Send() {
           {noteOpen || memo ? (
             <input aria-label="Note" className={`${inputClass} !h-11 mt-1`} value={memo} maxLength={280} placeholder="Add a note (optional)" onChange={(e) => setMemo(e.target.value)} autoFocus={noteOpen && !memo} />
           ) : (
-            <Button variant="text" className="-ml-2" onClick={() => setNoteOpen(true)}>Add a note</Button>
+            <button type="button" onClick={() => setNoteOpen(true)} className="bk-focus min-h-11 -ml-1 px-1 inline-flex items-center gap-1.5 text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)]"><Icon name="plus" size={16} />Add a note</button>
           )}
         </div>
         <div className="mt-2">
@@ -281,14 +282,14 @@ export function Send() {
             error={quote.isError ? humanError(quote.error) : null}
           />
         </div>
-        <div className="mt-4"><CheapestChainHint acct={acct} amountMinor={amountMinor} /></div>
+        <div className="mt-4"><CheapestChainHint acct={acct} accounts={list} amountMinor={amountMinor} onSwitch={(id) => { setFromSel(id); quote.reset() }} /></div>
         {!native && <StickyAction><Button block disabled={!canReview} loading={quote.isPending} onClick={doReview}>Review</Button></StickyAction>}
       </div>
     )
   })()
 
   return (
-    <BankShell title={step === 'who' ? 'Send' : step === 'claim' ? 'Claim link' : 'Amount'} onBack={goBack}>
+    <BankShell title="Send" onBack={goBack}>
       <div className="pt-3 pb-28 max-w-xl mx-auto w-full">{body}</div>
       {picking && <AccountPickerSheet title="Send from" accounts={list} value={from} onPick={(id) => { setFromSel(id); quote.reset() }} onClose={() => setPicking(false)} />}
       {review && acct && target && (
@@ -342,7 +343,7 @@ function ClaimNotice({ icon, tone = 'neutral', title, body, children }: { icon: 
       <span className={`w-14 h-14 rounded-[18px] grid place-items-center ${c}`}><Icon name={icon} size={28} /></span>
       <h2 className="mt-6 text-[22px] leading-7 font-medium tracking-[-0.01em]">{title}</h2>
       <p className="mt-2 text-[15px] leading-[22px] text-[var(--bk-ink-2)] max-w-[34ch]">{body}</p>
-      {children && <div className="mt-6 flex flex-col items-start gap-1">{children}</div>}
+      {children && <div className="mt-6 flex flex-col items-start gap-1 -ml-2">{children}</div>}
     </div>
   )
 }

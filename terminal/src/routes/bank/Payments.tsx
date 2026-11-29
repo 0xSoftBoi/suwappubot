@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { bank, invoicePayLink, transferIdOf, isMinor, parseToMinor, type Escrow, type Invoice } from '../../lib/bankApi'
+import { bank, cmpMinor, invoicePayLink, transferIdOf, isMinor, parseToMinor, type BankAccount, type CreateInvoiceBody, type Escrow, type Invoice } from '../../lib/bankApi'
 import { useBankAccounts } from '../../hooks/bank/useBankCore'
 import { useEscrows, useInvoices } from '../../hooks/bank/useBankDomains'
 import { clearIntentKey, intentKey } from '../../hooks/bank/intentKey'
@@ -94,15 +94,24 @@ function Outstanding({ list, role, dec }: { list: Invoice[]; role: Role; dec: (a
 interface Draft { d: string; q: string; u: string }
 const blankItem = (): Draft => ({ d: '', q: '1', u: '' })
 
+/** Highest-balance active account, so pickers open on a sensible choice instead of a dead end. */
+const bestAccount = (list: BankAccount[]): BankAccount | undefined => [...list].filter((a) => a.status === 'active').sort((x, y) => cmpMinor(y.balanceMinor, x.balanceMinor))[0] ?? list[0]
+
+const ISSUER_KEY = 'suwappu.bank.issuerName'
+const readIssuer = () => { try { return localStorage.getItem(ISSUER_KEY) ?? '' } catch { return '' } }
+const saveIssuer = (v: string) => { try { if (v) localStorage.setItem(ISSUER_KEY, v); else localStorage.removeItem(ISSUER_KEY) } catch { /* private mode */ } }
+
 function CreateInvoice({ onClose }: { onClose: () => void }) {
   const qc = useQueryClient()
   const accounts = useBankAccounts()
   const [step, setStep] = useState(1)
-  const [acct, setAcct] = useState('')
+  const [acctSel, setAcctSel] = useState('')
+  const [issuer, setIssuer] = useState(readIssuer)
   const [memo, setMemo] = useState('')
   const [mode, setMode] = useState<'single' | 'items'>('single')
   const [amount, setAmount] = useState('')
   const [items, setItems] = useState<Draft[]>([blankItem()])
+  const acct = acctSel || bestAccount(accounts.data ?? [])?.id || ''
   const a = accounts.data?.find((x) => x.id === acct)
   const d = a?.decimals ?? null
 
@@ -118,10 +127,11 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
   const minor = mode === 'single' ? single : itemsTotal !== null && itemsTotal > 0n ? itemsTotal.toString() : null
   const lineItems = mode === 'items' && itemsOk ? parsed.map((x) => ({ description: x.description, quantity: x.quantity as number, unitAmountMinor: x.unit as string })) : undefined
 
-  const fp = `newinv:${acct}:${minor}:${memo.trim()}:${JSON.stringify(lineItems ?? [])}`
+  const issuerName = issuer.trim().slice(0, 80)
+  const fp = `newinv:${acct}:${minor}:${memo.trim()}:${JSON.stringify(lineItems ?? [])}:${issuerName}`
   const m = useMutation({
-    mutationFn: () => bank.createInvoice({ payeeAccountId: acct, amountMinor: minor, memo: memo.trim() || undefined, ...(lineItems ? { lineItems } : {}), publish: true }, intentKey(fp)),
-    onSuccess: () => { clearIntentKey(fp); void qc.invalidateQueries({ queryKey: ['bank', 'invoices'] }) },
+    mutationFn: () => bank.createInvoice({ payeeAccountId: acct, amountMinor: minor, memo: memo.trim() || undefined, ...(lineItems ? { lineItems } : {}), ...(issuerName ? { issuerName } : {}), publish: true } satisfies CreateInvoiceBody, intentKey(fp)),
+    onSuccess: () => { saveIssuer(issuerName); clearIntentKey(fp); void qc.invalidateQueries({ queryKey: ['bank', 'invoices'] }) },
   })
   const slug = m.data?.invoice?.slug ?? null
 
@@ -148,7 +158,12 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
     <FlowScreen step={step} total={3} stepTitle={stepTitle} heading={step === 1 ? 'Request a payment' : step === 2 ? 'How much?' : 'Check and create'} onBack={back} action={action}>
       {step === 1 && (
         <div className="space-y-5">
-          <AccountSelect className="px-4" label="Get paid into" accounts={accounts.data ?? []} value={acct} onChange={setAcct} />
+          <AccountSelect className="px-4" label="Get paid into" accounts={accounts.data ?? []} value={acct} onChange={setAcctSel} />
+          <label className="block px-4">
+            <span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Your name or business (shown to the payer)</span>
+            <input className={inputClass} value={issuer} maxLength={80} placeholder="Mika Tanaka" onChange={(e) => setIssuer(e.target.value)} autoComplete="organization" />
+            <span className="block text-[12px] leading-4 mt-1.5 text-[var(--bk-ink-2)]">So they know who is asking. Optional. We remember it for next time.</span>
+          </label>
           <label className="block px-4">
             <span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">What is it for?</span>
             <input className={inputClass} value={memo} maxLength={280} placeholder="Logo design, invoice 114" onChange={(e) => setMemo(e.target.value)} autoComplete="off" />
@@ -190,6 +205,7 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
           <div className="mt-1"><AmountDisplay size="lg" minor={minor} decimals={d} asset={a.asset} /></div>
           <div className="mt-4">
             <ReviewRow label="For" value={memo.trim() || 'No description'} />
+            {issuerName && <ReviewRow label="Shown as" value={issuerName} />}
             <ReviewRow label="Paid into" value={`${accountName(a)}, ${networkLine(a.asset, a.chain)}`} />
             {lineItems && <ReviewRow label="Items" value={`${lineItems.length} ${lineItems.length === 1 ? 'line' : 'lines'}`} />}
             <ReviewRow label="Fee" value="None for you" />
@@ -385,7 +401,7 @@ function Invoices() {
           rows={[
             { label: 'For', value: titleOf(paying) },
             { label: 'From', value: `${accountName(fromAcct)}, ${networkLine(fromAcct.asset, fromAcct.chain)}` },
-            { label: 'Fee', value: 'None shown by the API' },
+            { label: 'Fee', value: 'None' },
           ]}
           confirmLabel={payDueStr ? 'Pay' : 'Nothing due'}
           successText="Paid. The issuer sees it right away."
@@ -445,11 +461,12 @@ function Escrows() {
 function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<typeof useBankAccounts>['data']>; onClose: () => void }) {
   const [step, setStep] = useState(1)
   const [review, setReview] = useState(false)
-  const [payer, setPayer] = useState('')
+  const [payerSel, setPayer] = useState('')
   const [payeeAcct, setPayeeAcct] = useState('')
   const [payeeId, setPayeeId] = useState('')
   const [amount, setAmount] = useState('')
   const [desc, setDesc] = useState('')
+  const payer = payerSel || bestAccount(accounts)?.id || ''
   const a = accounts.find((x) => x.id === payer)
   const d = a?.decimals ?? null
   const minor = d !== null ? parseToMinor(amount, d) : null
@@ -494,7 +511,7 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
           title="Confirm escrow funding"
           lead="You put in escrow"
           amount={<AmountDisplay size="lg" minor={minor} decimals={d} asset={a.asset} />}
-          rows={[{ label: 'Seller', value: `User ${payeeId}` }, { label: 'For', value: desc || 'No description' }, { label: 'From', value: `${accountName(a)}, ${networkLine(a.asset, a.chain)}` }, { label: 'Fee', value: 'None shown by the API' }]}
+          rows={[{ label: 'Seller', value: `User ${payeeId}` }, { label: 'For', value: desc || 'No description' }, { label: 'From', value: `${accountName(a)}, ${networkLine(a.asset, a.chain)}` }, { label: 'Fee', value: 'None' }]}
           confirmLabel="Fund escrow"
           successText="Funded. The money is held until you release it."
           trackId={transferIdOf.escrowFunding}

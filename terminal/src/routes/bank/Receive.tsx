@@ -36,9 +36,9 @@ export function Receive() {
         {a && (
           <>
             <div className="flex justify-center">
-              <button type="button" onClick={() => setPicking(true)} disabled={list.length < 2} className="bk-focus inline-flex items-center gap-2 h-11 pl-4 pr-3 rounded-full bg-[var(--bk-raised)] border border-[var(--bk-line-strong)] text-[13px] font-medium disabled:pr-4">
-                <span className="text-[var(--bk-ink-2)]">Into</span><span className="truncate max-w-[180px]">{accountName(a)}</span>
-                {list.length > 1 && <Icon name="chevron" size={16} className="rotate-90 text-[var(--bk-ink-3)]" />}
+              <button type="button" onClick={() => setPicking(true)} disabled={list.length < 2} className="bk-focus inline-flex max-w-full items-center gap-2 h-11 pl-4 pr-3 rounded-[12px] bg-[var(--bk-raised)] border border-[var(--bk-line-strong)] text-[13px] font-medium disabled:pr-4">
+                <span className="shrink-0 text-[var(--bk-ink-2)]">Into</span><span className="min-w-0 truncate">{accountName(a)}</span>
+                {list.length > 1 && <Icon name="chevron" size={16} className="shrink-0 rotate-90 text-[var(--bk-ink-3)]" />}
               </button>
             </div>
             <div className="mt-5">

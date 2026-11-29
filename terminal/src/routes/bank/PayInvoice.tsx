@@ -1,12 +1,13 @@
 import { useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { bank, BankApiError, fetchPublicInvoice, formatMinor, isMinor, transferIdOf, type PaymentRequest, type PublicInvoice } from '../../lib/bankApi'
+import { bank, BankApiError, cmpMinor, fetchPublicInvoice, formatMinor, isMinor, transferIdOf, type PaymentRequest, type PublicInvoice } from '../../lib/bankApi'
 import { telegramInitData } from '../../lib/bankAuth'
 import { TELEGRAM_BOT_URL } from '../../lib/botLink'
 import { BankShell } from '../../components/bank/BankShell'
 import { PersimmonMark } from '../../components/brand/PersimmonLogo'
 import { useBankAccounts } from '../../hooks/bank/useBankCore'
+import { exactMoneyText } from '../../components/bank/format'
 import { AccountSelect } from '../../components/bank/AccountSelect'
 import { MoneyAction } from '../../components/bank/MoneyAction'
 import { ErrorBox } from '../../components/bank/BankUI'
@@ -25,6 +26,8 @@ const solanaDecimalAmount = (uri: string): string | null => {
 const plainDecimal = (minor: string, decimals: number) => formatMinor(minor, decimals, { maxFrac: decimals }).replace(/,/g, '')
 
 const fmtDate = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
+/** "15 Dec", with the year only when it is not this year. */
+const fmtDay = (iso: string) => { const d = new Date(iso); return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', ...(d.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' as const } : {}) }) }
 
 function Brand() {
   return (
@@ -42,15 +45,18 @@ function PayFromAccount({ inv, due, onPaid }: { inv: PublicInvoice; due: string;
   const [from, setFrom] = useState('')
   const [open, setOpen] = useState(false)
   const eligible = (accounts.data ?? []).filter((a) => a.asset === inv.asset && a.chain === inv.chain && a.status === 'active')
-  const acct = eligible.find((a) => a.id === from)
-  const label = `Pay ${formatMinor(due, inv.decimals)} ${inv.symbol}`
+  // Preselect the sensible default: the eligible account holding the most, so the button is ready without a picker detour.
+  const best = [...eligible].sort((x, y) => cmpMinor(y.balanceMinor, x.balanceMinor))[0]
+  const sel = eligible.some((a) => a.id === from) ? from : best?.id ?? ''
+  const acct = eligible.find((a) => a.id === sel)
+  const label = `Pay ${exactMoneyText(due, inv.decimals, inv.asset)}`
   const native = useMainButton(accounts.data && eligible.length > 0 ? { text: label, enabled: !!acct && !open, onClick: () => setOpen(true) } : null)
   if (accounts.isLoading) return <Skeleton className="h-12 w-full rounded-[12px]" />
   if (accounts.isError) return <ErrorBox error={accounts.error} onRetry={() => void accounts.refetch()} />
   if (eligible.length === 0) return <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">You have no active {inv.symbol} account on {chainName(inv.chain)}. Pay from a wallet instead.</p>
   return (
     <div className="space-y-3">
-      <AccountSelect accounts={eligible} value={from} onChange={setFrom} />
+      <AccountSelect label="Pay from" accounts={eligible} value={sel} onChange={setFrom} />
       {!native && <Button block disabled={!acct} onClick={() => setOpen(true)}>{label}</Button>}
       {open && acct && (
         <MoneyAction
@@ -60,8 +66,8 @@ function PayFromAccount({ inv, due, onPaid }: { inv: PublicInvoice; due: string;
           amount={<AmountDisplay size="lg" minor={due} decimals={inv.decimals} asset={inv.asset} />}
           rows={[
             { label: 'Invoice', value: inv.memo || 'Payment request' },
-            { label: 'From', value: acct.label || `${acct.asset} on ${chainName(acct.chain)}` },
-            { label: 'Fee', value: 'None shown by the API' },
+            { label: 'From', value: `${acct.label || 'Account'} · ${acct.asset} on ${chainName(acct.chain)}` },
+            { label: 'Fee', value: 'None' },
           ]}
           confirmLabel={label}
           successText="Paid. The issuer has been notified."
@@ -100,6 +106,14 @@ function AcceptBanner({ slug, amount }: { slug: string; amount: string }) {
 }
 
 /** The "send exactly" block: amount first, then the QR, then copy actions. */
+/** Highlights the last six decimals (the unique payment tag) without changing a single digit. */
+function tagSplit(text: string, tagged: boolean) {
+  const dot = text.indexOf('.')
+  if (!tagged || dot < 0 || text.length - dot - 1 < 6) return text
+  const cut = text.length - 6
+  return <>{text.slice(0, cut)}<span className="rounded-[4px] bg-[var(--bk-accent-wash)] px-px">{text.slice(cut)}</span></>
+}
+
 function WalletPay({ inv, req }: { inv: PublicInvoice; req: PaymentRequest }) {
   const sol = req.family === 'solana' ? solanaDecimalAmount(req.uri) : null
   const exact = sol ?? plainDecimal(req.payAmountMinor, inv.decimals)
@@ -108,9 +122,9 @@ function WalletPay({ inv, req }: { inv: PublicInvoice; req: PaymentRequest }) {
     <div>
       <div className="px-4">
         <p className="text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)]">Send exactly</p>
-        <p className="mt-1 bk-num text-[28px] leading-9 font-medium tracking-[-0.02em] break-all">{sol ?? formatMinor(req.payAmountMinor, inv.decimals, { maxFrac: inv.decimals })} <span className="text-[17px] text-[var(--bk-ink-2)]">{inv.symbol}</span></p>
+        <p className="mt-1 bk-num text-[17px] leading-6 font-medium break-all">{tagSplit(sol ?? formatMinor(req.payAmountMinor, inv.decimals, { maxFrac: inv.decimals }), req.family === 'evm')} <span className="text-[var(--bk-ink-2)]">{inv.symbol}</span></p>
         <p className="mt-1 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">
-          {req.family === 'evm' ? 'The last digits are a unique tag that lets us match your payment. Send this exact amount, not a rounded one.' : 'Send this exact amount.'}
+          {req.family === 'evm' ? 'Send this exact amount. The last digits identify your payment.' : 'Send this exact amount.'}
         </p>
         <Button block variant="secondary" className="mt-3" icon={<Icon name="copy" size={18} />} onClick={() => void copy(exact, 'Amount copied')}>Copy amount</Button>
       </div>
@@ -147,7 +161,7 @@ function Hero({ inv, due, overdue, partial }: { inv: PublicInvoice; due: string;
   const got = isMinor(inv.paidMinor) ? BigInt(inv.paidMinor) : 0n
   const pct = total > 0n ? Number((got * 100n) / total) : 0
   return (
-    <div className="px-4 pt-6">
+    <div className="px-4 pt-4">
       {paid ? (
         <>
           <span className="grid place-items-center w-12 h-12 rounded-[16px] bg-[var(--bk-in-wash)] text-[var(--bk-in)]"><Icon name="check" size={26} /></span>
@@ -185,7 +199,7 @@ function Hero({ inv, due, overdue, partial }: { inv: PublicInvoice; due: string;
               </div>
             </>
           )}
-          {inv.dueAt && <p className={`mt-3 text-[13px] leading-[18px] ${overdue ? 'text-[var(--bk-pending)]' : 'text-[var(--bk-ink-2)]'}`}>{overdue ? 'Was due' : 'Due'} {fmtDate(inv.dueAt)}</p>}
+          <p className={`mt-3 text-[13px] leading-[18px] ${overdue ? 'text-[var(--bk-pending)]' : 'text-[var(--bk-ink-2)]'}`}>{inv.dueAt ? `${overdue ? 'Was due' : 'Due'} ${fmtDay(inv.dueAt)} · ` : ''}{inv.chainName || chainName(inv.chain)}</p>
         </>
       )}
     </div>
@@ -210,7 +224,10 @@ function Details({ inv }: { inv: PublicInvoice }) {
           ))}
         </ul>
       )}
-      {items.length > 3 && <div className="px-2"><Button variant="text" onClick={() => setAll((v) => !v)}>{all ? 'Show fewer items' : `+${items.length - 3} more items`}</Button></div>}
+      {items.length > 0 && (
+        <div className="mx-4 mt-1 flex justify-between gap-3 pt-2.5 border-t border-[var(--bk-line-strong)] text-[15px] leading-5 font-semibold"><span>Total</span><AmountDisplay size="row" minor={items.reduce((t, l) => t + BigInt(mk(l.quantity, l.unitAmountMinor)), 0n).toString()} decimals={inv.decimals} asset={inv.asset} /></div>
+      )}
+      {items.length > 3 && <div className="px-2"><Button variant="text" onClick={() => setAll((v) => !v)}>{all ? 'Show fewer items' : `${items.length - 3} more ${items.length - 3 === 1 ? 'item' : 'items'}`}</Button></div>}
       <dl className="mt-4 px-4 text-[13px] leading-[18px]">
         <div className="flex justify-between gap-3 py-2 border-t border-[var(--bk-line)]"><dt className="text-[var(--bk-ink-2)]">Network</dt><dd className="font-medium">{inv.chainName || chainName(inv.chain)}</dd></div>
         <div className="flex justify-between gap-3 py-2 border-t border-[var(--bk-line)]"><dt className="text-[var(--bk-ink-2)]">Paid in</dt><dd className="font-medium">{inv.symbol}</dd></div>
@@ -266,10 +283,10 @@ export function PayInvoice() {
         <WalletPay inv={inv} req={req} />
       ) : (
         <div className="mx-4 rounded-[var(--bk-r-control)] bg-[var(--bk-pending-wash)] p-4">
-          <p className="text-[15px] leading-5 font-semibold">Wallet payment is paused</p>
+          <p className="text-[15px] leading-5 font-semibold">Wallet payment is paused.</p>
           <p className="mt-1 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">
-            {partial ? 'This invoice was partly paid. A wallet code would ask for the full amount again, so you could overpay. ' : 'A wallet code is not available for this invoice right now. '}
-            Pay the rest from Suwappu{isAuthenticated ? ' above' : ''}, or ask the issuer for a new link.
+            {partial ? 'A wallet code would ask for the full amount again. ' : 'A wallet code is not available right now. '}
+            Pay {partial ? 'the rest ' : ''}from Suwappu{isAuthenticated ? ' above' : ''} instead.
           </p>
         </div>
       )}
@@ -281,7 +298,7 @@ export function PayInvoice() {
       <div className="max-w-xl mx-auto w-full" style={{ paddingTop: 'max(16px, env(safe-area-inset-top))', paddingBottom: 'max(72px, calc(env(safe-area-inset-bottom) + 72px))' }}>
         <header className="px-4 flex items-center justify-between">
           <Brand />
-          <span className="bk-display text-[17px] leading-6 text-[var(--bk-ink-2)]">Payment request</span>
+          {!inv?.issuerName && <span className="bk-display text-[17px] leading-6 text-[var(--bk-ink-2)]">Payment request</span>}
         </header>
 
         {q.isLoading && <Loading />}
@@ -298,8 +315,11 @@ export function PayInvoice() {
 
         {inv && (
           <>
+            {(inv.issuerName || inv.memo) && <div className="px-4 pt-8">
+              {inv.issuerName && <p className="bk-display text-[22px] leading-7 text-[var(--bk-ink-2)] break-words">Request from {inv.issuerName}</p>}
+              {inv.memo && <h1 className={`${inv.issuerName ? 'mt-1' : ''} text-[17px] leading-6 font-semibold break-words`}>{inv.memo}</h1>}
+            </div>}
             <Hero inv={inv} due={due} overdue={overdue} partial={partial} />
-            {inv.memo && <p className="px-4 mt-4 text-[15px] leading-[22px] break-words">{inv.memo}</p>}
             {needsAccept && <AcceptBanner slug={inv.slug} amount={`${formatMinor(inv.amountMinor, inv.decimals)} ${inv.symbol}`} />}
             {!payable && <Details inv={inv} />}
             {isAuthenticated || partial ? <>{suwappu}{wallet}</> : <>{wallet}{suwappu}</>}

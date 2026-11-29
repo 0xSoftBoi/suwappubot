@@ -80,7 +80,7 @@ function People() {
 /* -------------------------------------------------------------------------------------------- Run detail */
 
 const runPill = (s: string): { status: string; label?: string } | null =>
-  s === 'draft' ? { status: 'draft' } : s === 'approved' ? { status: 'needs_approval', label: 'Ready to pay' } : s === 'partial' ? { status: 'partial' } : s === 'executing' ? { status: 'executing' } : s === 'failed' ? { status: 'failed' } : s === 'scheduled' ? { status: 'scheduled' } : null
+  s === 'draft' ? { status: 'draft' } : s === 'pending_approval' || s === 'awaiting_approval' ? { status: 'needs_approval', label: 'Needs approval' } : s === 'approved' ? { status: 'needs_approval', label: 'Ready to pay' } : s === 'partial' ? { status: 'partial' } : s === 'executing' ? { status: 'executing' } : s === 'failed' ? { status: 'failed' } : s === 'scheduled' ? { status: 'scheduled' } : null
 
 function RunDetail({ id, onClose }: { id: string; onClose: () => void }) {
   const q = usePayrollRun(id)
@@ -241,7 +241,7 @@ function Runs() {
           {(l) => <>{l.map((r) => {
             const t = (r as PayrollRunExt).totalMinor
             const p = runPill(r.status)
-            return <ListRow key={r.id} onClick={() => setOpen(r.id)} leading={<Avatar icon="people" />} title={r.label || 'Payroll run'} meta={`${shortDate(r.createdAt)}${r.createdAt ? ' · ' : ''}${r.asset} on ${chainName(r.chain)}`} trailing={<>{isMinor(t) && <AmountDisplay minor={t} decimals={dec(r)} asset={r.asset} />}{p && <StatusPill status={p.status} label={p.label} />}</>} chevron={!isMinor(t)} />
+            return <ListRow key={r.id} onClick={() => setOpen(r.id)} leading={<Avatar icon="people" />} title={r.label || 'Payroll run'} meta={r.executedAt ? `Paid ${shortDate(r.executedAt)}` : r.createdAt ? `Created ${shortDate(r.createdAt)}` : `${r.asset} on ${chainName(r.chain)}`} trailing={<>{isMinor(t) && <AmountDisplay minor={t} decimals={dec(r)} asset={r.asset} />}{p && <StatusPill status={p.status} label={p.label} />}</>} chevron={!isMinor(t)} />
           })}</>}
         </QueryState>
       </Section>

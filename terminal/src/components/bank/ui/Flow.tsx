@@ -92,11 +92,14 @@ export function QRTile({ value, label, size = 232, logo = false }: { value: stri
 }
 
 export function QRBlock({ value, address, network, onCopy, onShare }: { value: string; address: string; network: string; onCopy?: () => void; onShare?: () => void }) {
-  const grouped = address.replace(/(.{4})/g, '$1 ').trim()
+  // Even lines (two, or three for long addresses) so no line hangs with a couple of characters.
+  const n = address.length > 48 ? 3 : 2
+  const per = Math.ceil(address.length / n)
+  const lines = Array.from({ length: n }, (_, i) => address.slice(i * per, (i + 1) * per)).filter(Boolean)
   return (
     <div className="mx-4 flex flex-col items-center">
       <QRTile value={value} label={`QR code for ${address}`} logo />
-      <p className="mt-4 bk-mono text-[13px] leading-5 text-center text-[var(--bk-ink)] [word-spacing:0.1em] max-w-[260px]">{grouped}</p>
+      <p className="mt-4 bk-mono text-[13px] leading-5 text-center text-[var(--bk-ink)]" aria-label={address}>{lines.map((l, i) => <span key={i} aria-hidden className="block">{l}</span>)}</p>
       <p className="mt-1 text-[13px] leading-[18px] text-[var(--bk-ink-2)] text-center">{network}</p>
       <div className="mt-3 flex gap-2">
         {onCopy && <Button variant="secondary" icon={<Icon name="copy" size={18} />} onClick={onCopy} className="!h-11">Copy</Button>}

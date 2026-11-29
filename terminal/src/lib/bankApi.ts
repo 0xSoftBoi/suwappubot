@@ -512,9 +512,12 @@ export interface InvoicePayResult { invoice: Invoice; payment: InvoicePayment; t
 export interface InvoiceLineItem { description: string; quantity: number; unitAmountMinor: string }
 /** payment request the API builds for an invoice (BankPaymentsService PaymentRequest). */
 export interface PaymentRequest { family: 'evm' | 'solana'; uri: string; qrPayload: string; payTo: string; payAmountMinor: string; /** Set by the server only when this request was built for the remaining balance of a partly paid invoice. */ remainingMinor?: string; asset: string; chain: string; reference: string | null }
+/** POST /payments/invoices body. `issuerName` (max 80 chars) is shown to the payer; omit when empty. */
+export interface CreateInvoiceBody { payeeAccountId: string; amountMinor: string | null; memo?: string; lineItems?: InvoiceLineItem[]; publish?: boolean; issuerName?: string }
+
 /** GET /public/bank/invoices/:slug (PublicInvoiceView), unauthenticated. */
 export interface InvoiceAcceptance { required: boolean; acceptedAt: string | null }
-export interface PublicInvoice { slug: string; status: string; amountMinor: string; paidMinor: string; asset: string; symbol: string; decimals: number; chainName: string; chain: string; acceptance?: InvoiceAcceptance; lineItems: InvoiceLineItem[]; memo: string | null; dueAt: string | null; paymentRequest: PaymentRequest | null; amountDueMinor: string; walletCheckout?: 'available' | 'unavailable' | 'unavailable_after_partial' }
+export interface PublicInvoice { slug: string; status: string; amountMinor: string; paidMinor: string; asset: string; symbol: string; decimals: number; chainName: string; chain: string; acceptance?: InvoiceAcceptance; lineItems: InvoiceLineItem[]; memo: string | null; /** Who is asking (display name the issuer chose); null when not set. */ issuerName: string | null; dueAt: string | null; paymentRequest: PaymentRequest | null; amountDueMinor: string; walletCheckout?: 'available' | 'unavailable' | 'unavailable_after_partial' }
 export interface InvoiceView { invoice: Invoice; paymentRequest: PaymentRequest; payments: InvoicePayment[] }
 export interface Vendor { id: string; orgId?: string; name: string; email?: string | null; payAddress?: string | null; payChain?: string | null }
 /** bank_org_bills. Bills carry their own asset/chain, so decimals come from /assets, not the org reporting currency. */
