@@ -101,7 +101,9 @@ export interface PublicInvoiceView {
 	dueAt: string | null
 	/** null once partially paid: the scanner only matches the ORIGINAL tagged total (see walletCheckout). */
 	paymentRequest: PaymentRequest | null
-	walletCheckout?: 'available' | 'unavailable_after_partial'
+	/** Remaining balance; "0" when the invoice is not payable (void/paid). amountMinor stays the invoice total. */
+	amountDueMinor: string
+	walletCheckout?: 'available' | 'unavailable_after_partial' | 'unavailable'
 }
 
 export interface BankPaymentsServiceInterface {
@@ -471,7 +473,11 @@ export const BankPaymentsServiceLive = Layer.succeed(BankPaymentsService, {
 			// MONEY-PATH: the EVM scanner matches the original amount+tag total only, so after a partial payment a
 			// wallet payer following this request would overpay. Withhold the wallet request until it can match a remaining balance.
 			const partial = BigInt(inv.paidMinor) > 0n
-			const paymentRequest = partial ? null : yield* guard(() => buildPaymentRequest(inv, payTo))
+			// MONEY-PATH: non-payable invoices (void/paid) never expose a payable URI/QR.
+			const payable = (LIVE as string[]).includes(inv.status)
+			const paymentRequest = !payable || partial ? null : yield* guard(() => buildPaymentRequest(inv, payTo))
+			const remaining = BigInt(inv.amountMinor) - BigInt(inv.paidMinor)
+			const walletCheckout = !payable ? ('unavailable' as const) : partial ? ('unavailable_after_partial' as const) : ('available' as const)
 			return {
 				slug: inv.slug,
 				status: inv.status,
@@ -487,7 +493,8 @@ export const BankPaymentsServiceLive = Layer.succeed(BankPaymentsService, {
 				memo: inv.memo,
 				dueAt: inv.dueAt ? inv.dueAt.toISOString() : null,
 				paymentRequest,
-				walletCheckout: partial ? ('unavailable_after_partial' as const) : ('available' as const),
+				amountDueMinor: !payable || remaining < 0n ? '0' : remaining.toString(),
+				walletCheckout,
 			}
 		}),
 
