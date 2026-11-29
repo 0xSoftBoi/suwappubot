@@ -279,7 +279,7 @@ export function Send() {
             asset={acct?.asset ?? 'USDC'}
             decimals={acct?.decimals ?? 6}
             availableMinor={acct?.balanceMinor ?? null}
-            account={acct ? { label: accountName(acct), onPick: () => setPicking(true) } : undefined}
+            account={acct ? { label: accountName(acct).length > 16 ? accountName(acct).slice(0, 15) + '…' : accountName(acct), onPick: () => setPicking(true) } : undefined}
             error={quote.isError ? humanError(quote.error) : null}
           />
         </div>

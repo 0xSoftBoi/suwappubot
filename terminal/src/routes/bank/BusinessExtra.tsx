@@ -20,7 +20,7 @@ const list = (xs: string[]) => (xs.length <= 1 ? xs[0] ?? '' : `${xs.slice(0, -1
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`
 
 /** A wrapping row for readable rules: title plus a sentence that may take two lines. */
-function RuleRow({ title, children, onClick, trailing, leading }: { title: React.ReactNode; children?: React.ReactNode; onClick?: () => void; trailing?: React.ReactNode; leading?: React.ReactNode }) {
+export function RuleRow({ title, children, onClick, trailing, leading }: { title: React.ReactNode; children?: React.ReactNode; onClick?: () => void; trailing?: React.ReactNode; leading?: React.ReactNode }) {
   const Tag = onClick ? 'button' : 'div'
   return (
     <Tag type={onClick ? 'button' : undefined} onClick={onClick} className={`bk-focus w-full text-left flex items-center gap-3 min-h-[60px] px-4 ${onClick ? 'active:bg-[var(--bk-accent-wash)]' : ''}`}>
