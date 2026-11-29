@@ -5,7 +5,7 @@ import { useBankAccounts } from '../../hooks/bank/useBankCore'
 import { useOrgs } from '../../hooks/bank/useBankDomains'
 import { BankPage, ErrorBox, Field, Input, Sheet } from '../../components/bank/BankUI'
 import { humanizeKey } from '../../components/bank/humanError'
-import { Avatar, Button, EmptyState, ErrorState, ListRow, Section, Segmented, SkeletonList } from '../../components/bank/ui'
+import { Avatar, EmptyState, ErrorState, ListRow, Section, Segmented, SkeletonList } from '../../components/bank/ui'
 import { a11yToast } from '@/lib/a11yToast'
 import { CheckRow, CopyRow, PagePrimary, SecretRow, ToggleRow, accountMeta, accountName } from './wp6Shared'
 

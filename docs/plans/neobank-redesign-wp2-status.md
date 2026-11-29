@@ -23,3 +23,10 @@ Files: `terminal/src/routes/bank/{Send,Convert,Receive,ReceivePlaceholder}.tsx`,
 ## Requests
 - `routes/bank/index.tsx` (WP1): import `Receive` from `./Receive` instead of `ReceivePlaceholder` (the placeholder file now re-exports it, so nothing breaks meanwhile).
 - `bankApi.ts`: expose `/remittance/identity` if a verified handle is wanted on Receive.
+
+## Verification
+`cd terminal && bun run build` passes. `tsc --noEmit` shows no errors in WP2 files. Rendered at 390x844 and 360x640 (fixtures, stubbed MainButton): Send (handle, address, phone, claim setup, open link, amount, review, result, claim result, user-not-found, empty, loading, error), Claim (valid, claimed, expired, cancelled, processing, invalid, wrong account, too late, cash-out picker, loading, error, review, result), Receive (data, picker, empty, loading, error), Convert (picker, keyed, review, result, empty, loading, error). Shots: scratchpad/design/wp2/.
+
+## Remaining
+- Not exercised on a real Telegram device (MainButton, share sheet, openTelegramLink).
+- Claim "cash out" result and `cashout.error` note only checked with fixtures.

@@ -200,6 +200,12 @@ function Banks() {
   )
 }
 
+const ACRONYMS = new Set(['iban', 'bic', 'aba', 'swift', 'ach', 'sepa', 'clabe', 'pix'])
+const fieldLabel = (k: string) => humanizeKey(k).split(' ').map((w) => (ACRONYMS.has(w.toLowerCase()) ? w.toUpperCase() : w)).join(' ')
+/** Snake_case codes from the bank partner (ach_push) read as words. */
+const fieldValue = (v: string) => (/^[a-z]+(_[a-z]+)+$/.test(v) ? humanizeKey(v).split(' ').map((w) => (ACRONYMS.has(w) ? w.toUpperCase() : w)).join(' ') : v)
+const shorten = (t: string, n = 20) => (t.length > n ? `${t.slice(0, n - 1)}…` : t)
+
 function CopyRow({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-center gap-2 pl-4 pr-2 min-h-[60px] border-b border-[var(--bk-line)] last:border-b-0">
@@ -246,7 +252,7 @@ function AddMoney({ go }: { go: (v: View) => void }) {
           const rows = v.instructions ? Object.entries(v.instructions).filter(([, x]) => typeof x === 'string' || typeof x === 'number') : []
           return (
             <Section key={v.id} title={`${currencyName(v.sourceCurrency)} bank details`} action={<StatusPill status={v.status} />}>
-              {rows.map(([k, x]) => <CopyRow key={k} label={humanizeKey(k)} value={String(x)} />)}
+              {rows.map(([k, x]) => <CopyRow key={k} label={fieldLabel(k)} value={fieldValue(String(x))} />)}
               <p className="px-4 pt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Transfers to these details arrive in {acctLabel(v.destAccountId)}.</p>
             </Section>
           )
@@ -363,7 +369,7 @@ function CashOut({ go }: { go: (v: View) => void }) {
             asset={a?.asset ?? 'USDC'}
             decimals={a?.decimals ?? 6}
             availableMinor={a?.balanceMinor}
-            account={{ label: a?.label || `${a?.asset ?? ''} account`, onPick: () => setPickOpen(true) }}
+            account={{ label: shorten(a?.label || `${a?.asset ?? ''} account`), onPick: () => setPickOpen(true) }}
           />
           {pickOpen && (
             <Sheet title="Cash out from" onClose={() => setPickOpen(false)}>
