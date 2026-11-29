@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
-import { str } from '../../lib/bankApi'
+import { BankApiError, str } from '../../lib/bankApi'
 import { useIdempotencyKey } from '../../hooks/bank/useIdempotencyKey'
 import { useTransferPoll, isTerminalTransfer } from '../../hooks/bank/useTransferPoll'
 import { telegramErrorHaptic } from '../../lib/telegramHaptics'
@@ -26,11 +26,19 @@ function LiveResult({ tid, amount, sentence, secondary, onClose }: { tid: string
 }
 
 /**
- * Review (ConfirmSheet) then submit then ResultView. The idempotency key is keyed on the intent shown in the sheet and
+ * Review (ConfirmSheet) then submit then ResultView. The idempotency key is keyed on the explicit `intent` fingerprint and
  * survives closing/reopening it; it is replaced only after success or a definitive server rejection.
  * Optional `amount` / `lead` show the hero line; `successText` is the done sentence; `secondary` adds result actions.
  */
-export function MoneyAction({ title, rows, confirmLabel, note, run, onClose, trackId, renderResult, amount, lead, recipient, warning, destructive, successText, secondary }: {
+export function MoneyAction({ intent, conflictIsDefinitive, title, rows, confirmLabel, note, run, onClose, trackId, renderResult, amount, lead, recipient, warning, destructive, successText, secondary }: {
+  /**
+   * REQUIRED stable fingerprint of the money intent, built by the caller from ids and exact base-unit amount strings only
+   * (action, account ids, line id, vault/recipient address, asset, chain, amountMinor, ...). Never put live or display-only
+   * values in it (rates, LTV, fees, quotes, labels, timestamps): the idempotency key is derived from it.
+   */
+  intent: readonly unknown[]
+  /** Only for endpoints whose 409 means "this key was used with different terms" (nothing executed for this body): treat as a definitive rejection. */
+  conflictIsDefinitive?: boolean
   title: string
   rows: ConfirmRow[]
   confirmLabel: string
@@ -50,10 +58,10 @@ export function MoneyAction({ title, rows, confirmLabel, note, run, onClose, tra
   secondary?: ReactNode
 }) {
   const qc = useQueryClient()
-  // Fingerprint of what the sheet shows = what is submitted; reopening the same sheet re-sends the same key.
-  const key = useIdempotencyKey(JSON.stringify([title, confirmLabel, rows.map((r) => [r.label, typeof r.value === 'string' || typeof r.value === 'number' ? r.value : null])]))
+  // Same intent (explicit, caller-supplied) => same key across re-render, sheet close/reopen and ambiguous failures.
+  const key = useIdempotencyKey(JSON.stringify(intent))
   const [done, setDone] = useState(false)
-  const m = useMutation({ mutationFn: () => run(key.current()), onSuccess: () => { key.reset(); setDone(true); void qc.invalidateQueries({ queryKey: ['bank'] }) }, onError: (e) => key.settle(e) })
+  const m = useMutation({ mutationFn: () => run(key.current()), onSuccess: () => { key.reset(); setDone(true); void qc.invalidateQueries({ queryKey: ['bank'] }) }, onError: (e) => { if (conflictIsDefinitive && e instanceof BankApiError && e.status === 409) key.reset(); else key.settle(e) } })
   useEffect(() => { if (m.isError) telegramErrorHaptic() }, [m.isError])
   const tid = m.data && trackId ? trackId(m.data) : null
   const rec = (m.data ?? {}) as Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
