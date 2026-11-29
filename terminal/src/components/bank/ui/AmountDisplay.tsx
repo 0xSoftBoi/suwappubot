@@ -9,11 +9,12 @@ const SIZE: Record<Size, { box: string; frac: string }> = {
 }
 
 /** The only way a bank screen renders money. Display precision, sign, symbol and state colour are decided here. */
-export function AmountDisplay({ minor, decimals, asset, chain, size = 'row', direction, state = 'done', full = false, hidden = false, className = '' }: {
+export function AmountDisplay({ minor, decimals, asset, chain, size = 'row', direction, state = 'done', full, hidden = false, className = '' }: {
   minor: string | null | undefined; decimals: number | null | undefined; asset?: string | null; chain?: string | null
   size?: Size; direction?: Direction; state?: MoneyState; full?: boolean; hidden?: boolean; className?: string
 }) {
-  const p = amountParts(minor, decimals, asset, full)
+  // Large amounts are the ones being moved on review/result screens: never truncate them. Rows/hero balances stay at display precision.
+  const p = amountParts(minor, decimals, asset, full ?? size === 'lg')
   const s = SIZE[size]
   if (!p) return <span className={`bk-num ${s.box} text-[var(--bk-ink-3)] ${className}`}>--</span>
   const sign = size === 'row' && direction ? (direction === 'in' ? '+' : '−') : ''

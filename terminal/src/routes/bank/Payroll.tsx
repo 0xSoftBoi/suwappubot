@@ -19,7 +19,7 @@ import { AccountSelect } from '../../components/bank/AccountSelect'
 const METHOD: Record<string, string> = { wallet: 'Crypto wallet' }
 const KIND: Record<string, string> = { worker: 'Worker', contractor: 'Contractor' }
 const money = (minor: string, decimals: number | null, asset: string) => {
-  const t = formatMinor(minor, decimals, { maxFrac: 2, minFrac: 2 })
+  const t = formatMinor(minor, decimals, { maxFrac: decimals ?? 2, minFrac: 2 })
   return /^(USD|USDC|USDT|DAI)$/.test(asset) ? `$${t}` : `${t} ${asset}`
 }
 

@@ -8,7 +8,7 @@ import { BankPage, ErrorBox, Field, Input } from '../../components/bank/BankUI'
 import { MoneyAction } from '../../components/bank/MoneyAction'
 import { humanizeKey } from '../../components/bank/humanError'
 import { AmountSheet, QState } from '../../components/bank/GrowSpend'
-import { accountName, moneyText } from '../../components/bank/format'
+import { accountName, moneyText, exactMoneyText } from '../../components/bank/format'
 import { Switch } from '../../components/bank/ui'
 import { AccountSelect } from '../../components/bank/AccountSelect'
 import { AmountDisplay, Avatar, Button, DateHeader, EmptyState, Icon, ListRow, ReviewRow, Section, Segmented, Sheet, Skeleton, StatusPill, chainName, groupByDate, rowTime, shortAddress, useHideBalances } from '../../components/bank/ui'
@@ -59,7 +59,7 @@ function MoveFlow({ mode, vault, accountId, position, onClose }: { mode: Mode; v
         { label: mode === 'deposit' ? 'From' : 'To', value: where },
       ]}
       note={mode === 'deposit' ? 'The rate is paid by borrowers and changes over time. It is not guaranteed.' : undefined}
-      confirmLabel={`${label} ${moneyText(shownMinor, vault.decimals, vault.asset)}`}
+      confirmLabel={`${label} ${exactMoneyText(shownMinor, vault.decimals, vault.asset)}`}
       run={(k) => {
         const p = mode === 'deposit'
           ? bank.earnDeposit({ accountId, vault: vault.address, amountMinor: minor as string }, k)

@@ -385,7 +385,7 @@ function CashOut({ go, onResult }: { go: (v: View) => void; onResult: (shown: bo
             { label: 'Via', value: providerName(best.provider) },
           ]}
           warning={best.indicative ? 'This rate is a guide. The final rate is set when your bank partner processes it.' : undefined}
-          confirmLabel={`Cash out ${formatMinor(best.sendAmountMinor, a.decimals, { maxFrac: 2 })} ${a.asset}`}
+          confirmLabel={`Cash out ${formatMinor(best.sendAmountMinor, a.decimals, { maxFrac: a.decimals ?? 2, minFrac: 2 })} ${a.asset}`}
           pending={goOut.isPending}
           error={goOut.error}
           onConfirm={() => goOut.mutate()}

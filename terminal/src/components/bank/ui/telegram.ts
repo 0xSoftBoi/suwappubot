@@ -32,6 +32,7 @@ function syncBack() {
   if (backStack.length) b.show(); else b.hide()
 }
 
+/** `null` means this owner does not want the button (it then belongs to whoever is below). Pass a no-op to block Back instead. */
 export function useBackButton(onBack: (() => void) | null) {
   const ref = useRef(onBack)
   ref.current = onBack

@@ -8,7 +8,7 @@ import { BankPage, Field, Input } from '../../components/bank/BankUI'
 import { MoneyAction } from '../../components/bank/MoneyAction'
 import { humanizeKey } from '../../components/bank/humanError'
 import { AmountSheet, QState } from '../../components/bank/GrowSpend'
-import { accountName, longDate, moneyText } from '../../components/bank/format'
+import { accountName, longDate, moneyText, exactMoneyText } from '../../components/bank/format'
 import { Meter } from '../../components/bank/ui'
 import { AccountSelect } from '../../components/bank/AccountSelect'
 import { AmountDisplay, Avatar, Button, DateHeader, EmptyState, Icon, ListRow, ReviewRow, Section, Sheet, StatusPill, TabBar, chainName, groupByDate, rowTime, useMainButton } from '../../components/bank/ui'
@@ -60,7 +60,7 @@ function LineBlock({ v, markets, onAct }: { v: CreditLineView; markets: CreditMa
         <div className="flex items-center justify-between mb-2"><span className="text-[15px] leading-5 font-semibold">{LEVEL_WORD[level]}</span><span className="bk-num text-[13px] text-[var(--bk-ink-2)]">Loan is {bpsPct(ltv)}{max !== null && ` of ${bpsPct(max)} allowed`}</span></div>
         <Meter ratio={ratio} tone={LEVEL_TONE[level]} label="Loan compared to the liquidation limit" />
         <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-2.5">{lead} {max !== null ? `If your loan reaches ${bpsPct(max)} of what ${tok} is worth, ` : 'If you reach the limit, '}some of your collateral is sold automatically to repay it.{price && ` With ${tok} that would happen near $${price}.`}</p>
-        {room && <p className="text-[13px] leading-[18px] text-[var(--bk-ink)] mt-2">Room before that limit: about {moneyText(room, dec, v.line.loanAsset)}. Borrow less to stay safe.</p>}
+        {room && <p className="text-[13px] leading-[18px] text-[var(--bk-ink)] mt-2">Until liquidation risk: about {moneyText(room, dec, v.line.loanAsset)} more. Borrowing that much would put your collateral at risk, so borrow well below it. A price drop shrinks this room.</p>}
       </div>
 
       <div className="mt-4 -mb-1">
@@ -123,7 +123,7 @@ function LineAction({ v, mode, onClose }: { v: CreditLineView; mode: Act; onClos
         { label: 'Interest', value: v.line.aprBps != null ? `${bpsPct(v.line.aprBps)} a year` : 'Market rate' },
       ]}
       note={mode === 'draw' ? 'Borrowing raises your loan-to-value and moves your liquidation price closer.' : mode === 'withdraw' ? 'Taking collateral out raises your loan-to-value.' : undefined}
-      confirmLabel={all && !knownAll ? 'Withdraw all collateral' : `${mode === 'draw' ? 'Borrow' : mode === 'repay' ? 'Repay' : 'Withdraw'} ${moneyText(shown, dec, sym)}`}
+      confirmLabel={all && !knownAll ? 'Withdraw all collateral' : `${mode === 'draw' ? 'Borrow' : mode === 'repay' ? 'Repay' : 'Withdraw'} ${exactMoneyText(shown, dec, sym)}`}
       run={(k): Promise<unknown> => {
         const b = { lineId: v.line.id, ...(all ? { all: true } : { amountMinor: minor as string }) }
         const p = mode === 'draw' ? bank.draw({ lineId: v.line.id, amountMinor: minor as string }, k) : mode === 'repay' ? bank.repay(b, k) : bank.withdrawCollateral(b, k)

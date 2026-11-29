@@ -11,6 +11,13 @@ export function moneyText(minor: string | null | undefined, decimals: number | n
   return `${p.symbol ?? ''}${p.whole}${frac ? '.' + frac : ''}${p.code ? ' ' + p.code : ''}`
 }
 
+/** Exact amount text for review/confirm labels: every entered digit, trailing zeros trimmed (min 2 decimals for fiat). Never truncates. */
+export function exactMoneyText(minor: string | null | undefined, decimals: number | null | undefined, asset?: string | null): string {
+  const p = amountParts(minor, decimals, asset, true)
+  if (!p) return '--'
+  return `${p.symbol ?? ''}${p.whole}${p.frac ? '.' + p.frac : ''}${p.code ? ' ' + p.code : ''}`
+}
+
 /** "28 Nov", with the year only when it is not this year. */
 export function shortDate(iso: string | null | undefined): string {
   if (!iso) return ''

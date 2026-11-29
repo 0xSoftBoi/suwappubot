@@ -8,7 +8,7 @@ import { BankShell } from '../../components/bank/BankShell'
 import { AccountSelect } from '../../components/bank/AccountSelect'
 import { MoneyAction } from '../../components/bank/MoneyAction'
 import { humanError, humanizeKey } from '../../components/bank/humanError'
-import { moneyText } from '../../components/bank/format'
+import { exactMoneyText, moneyText } from '../../components/bank/format'
 import { AmountDisplay, AmountInput, Button, EmptyState, ErrorState, Icon, Skeleton, StickyAction, chainName, useClosingConfirmation, useMainButton } from '../../components/bank/ui'
 
 const gas = (usd: string) => { const n = Number(usd); return !Number.isFinite(n) ? null : n < 0.01 ? 'under $0.01' : `about $${n.toFixed(2)}` }
@@ -92,7 +92,7 @@ export function Convert() {
             ...(qd.route ? [{ label: 'Route', value: qd.route.includes('_') ? humanizeKey(qd.route) : qd.route }] : []),
             { label: 'Into', value: `${b.label || humanizeKey(b.kind)} · ${b.asset} on ${chainName(b.chain)}` },
           ]}
-          confirmLabel={`Convert ${moneyText(qd.fromAmountMinor, a.decimals, qd.fromAsset)}`}
+          confirmLabel={`Convert ${exactMoneyText(qd.fromAmountMinor, a.decimals, qd.fromAsset)}`}
           run={async (k) => {
             // MONEY-PATH: same fingerprint as before (identical JSON, so the same stored key); MoneyAction resets it on success and settles on definitive failure.
             const r = await bank.fxExecute({ fromAccountId: from, toAccountId: to, amountMinor: amountMinor as string, minToMinor: qd.minToMinor }, k)

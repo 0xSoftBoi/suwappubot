@@ -216,7 +216,7 @@ export function ApprovalsInbox({ orgId }: { orgId: string }) {
 }
 
 const amountText = (a: { minor: string; decimals: number | null; asset: string }) => {
-  const t = formatMinor(a.minor, a.decimals, { maxFrac: 2, minFrac: 2 })
+  const t = formatMinor(a.minor, a.decimals, { maxFrac: a.decimals ?? 2, minFrac: 2 })
   return /^(USD|USDC|USDT|DAI)$/.test(a.asset) ? `$${t}` : `${t} ${a.asset}`
 }
 

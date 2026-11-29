@@ -153,7 +153,7 @@ export function MyPayouts() {
           lead="You take"
           amount={<AmountDisplay size="lg" minor={m} decimals={ad.decimals} asset={ad.symbol} />}
           rows={[...(avail.data?.chain ? [{ label: 'Network', value: chainName(avail.data.chain) }] : []), { label: 'Payroll', value: check.name }, { label: 'Fee', value: 'None listed' }]}
-          confirmLabel={`Take ${/^(USD|USDC|USDT|DAI)$/.test(ad.symbol) ? '$' : ''}${formatMinor(m, ad.decimals, { maxFrac: 2, minFrac: 2 })}${/^(USD|USDC|USDT|DAI)$/.test(ad.symbol) ? '' : ` ${ad.symbol}`}`}
+          confirmLabel={`Take ${/^(USD|USDC|USDT|DAI)$/.test(ad.symbol) ? '$' : ''}${formatMinor(m, ad.decimals, { maxFrac: ad.decimals, minFrac: 2 })}${/^(USD|USDC|USDT|DAI)$/.test(ad.symbol) ? '' : ` ${ad.symbol}`}`}
           trackId={transferIdOf.ewa}
           successText="Your early pay has arrived."
           run={(k) => bank.scheduleAdvance(check.sid, check.pid, m, k)}

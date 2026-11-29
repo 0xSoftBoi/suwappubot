@@ -3,10 +3,13 @@ import { createPortal } from 'react-dom'
 import { Button } from './Button'
 import { useBackButton, useMainButton, warningHaptic } from './telegram'
 
+const swallowBack = () => {}
+
 /** Bottom sheet: grabber, left title, no close glyph. Scrim tap, Escape or Telegram BackButton close it unless not dismissible. */
 export function Sheet({ title, onClose, children, dismissible = true, footer }: { title: string; onClose: () => void; children: ReactNode; dismissible?: boolean; footer?: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null)
-  useBackButton(dismissible ? onClose : null)
+  // While not dismissible (confirm pending) keep this sheet's BackButton entry with a no-op, so Back never falls through to the page underneath.
+  useBackButton(dismissible ? onClose : swallowBack)
   useEffect(() => {
     const opener = document.activeElement as HTMLElement | null
     ref.current?.focus()

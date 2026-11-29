@@ -11,7 +11,8 @@ import { AccountPickerSheet, AccountSelect, accountName } from '../../components
 import { CheapestChainHint } from '../../components/bank/CheapestChainHint'
 import { MoneyAction } from '../../components/bank/MoneyAction'
 import { humanError, humanizeKey } from '../../components/bank/humanError'
-import { moneyText } from '../../components/bank/format'
+import { hash } from '../../hooks/bank/useIdempotencyKey'
+import { exactMoneyText, moneyText } from '../../components/bank/format'
 import { copyText, shareToTelegram } from '../../components/bank/share'
 import {
   AmountDisplay, AmountInput, Avatar, Button, EmptyState, ErrorState, Field, Icon, ListRow, Segmented, Sheet, Skeleton, StickyAction,
@@ -164,7 +165,7 @@ export function Send() {
       : null
   const native = useMainButton(list.length > 0 && !review ? primary : null)
 
-  const amountText = moneyText(amountMinor, acct?.decimals, acct?.asset)
+  const amountText = exactMoneyText(amountMinor, acct?.decimals, acct?.asset)
   const claimLabel = claimBound ? `Only ${who} can claim` : 'Anyone with the link can claim'
   const rows = useMemo(() => {
     if (!acct) return []
@@ -393,7 +394,7 @@ export function Claim({ token }: { token?: string }) {
   const toId = to || matching[0]?.id || ''
   const target = matching.find((a) => a.id === toId)
   const bank_ = extList.find((x) => x.id === ext)
-  const amountText = moneyText(str(p?.amountMinor), dec, asset)
+  const amountText = exactMoneyText(str(p?.amountMinor), dec, asset)
   const canClaim = status === 'awaiting_claim' && block === null && (choice === 'keep' ? true : !!ext)
   const label = dec !== null ? `Claim ${amountText}` : 'Claim'
   const open = () => setReview(true)
@@ -484,6 +485,7 @@ export function Claim({ token }: { token?: string }) {
       <div className="pb-28 max-w-xl mx-auto w-full">{content}</div>
       {review && (
         <MoneyAction
+          intent={['claim', hash(token ?? ''), choice, choice === 'cashout' ? ext : toId]}
           title="Review"
           lead="You receive"
           amount={<AmountDisplay size="lg" minor={str(p?.amountMinor)} decimals={dec} asset={asset} />}
