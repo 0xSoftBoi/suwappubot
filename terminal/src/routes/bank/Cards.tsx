@@ -122,7 +122,7 @@ function plainReason(x: unknown): string | null {
 
 function Stem() {
   return (
-    <svg aria-hidden viewBox="0 0 64 64" className="absolute right-4 bottom-4 w-16 h-16 opacity-10 text-[var(--bk-accent)]" fill="currentColor">
+    <svg aria-hidden viewBox="0 0 64 64" className="absolute right-5 top-[38%] w-14 h-14 opacity-10 text-[var(--bk-accent)]" fill="currentColor">
       <circle cx="32" cy="38" r="20" /><path d="M32 18c0-6 3-10 8-12-1 6-3 9-8 12z" /><path d="M32 18c-4-1-8-4-10-8 5 0 9 3 10 8z" />
     </svg>
   )

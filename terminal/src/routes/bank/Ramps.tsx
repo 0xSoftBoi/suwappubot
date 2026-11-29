@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { QRCodeSVG } from '../../lib/QRCodeSVG'
@@ -300,7 +300,7 @@ function CashOutResult({ tid, stage, status, bankName, send, onDone }: { tid: st
   )
 }
 
-function CashOut({ go }: { go: (v: View) => void }) {
+function CashOut({ go, onResult }: { go: (v: View) => void; onResult: (shown: boolean) => void }) {
   const nav = useNavigate()
   const accounts = useBankAccounts()
   const assets = useBankAssets()
@@ -336,6 +336,7 @@ function CashOut({ go }: { go: (v: View) => void }) {
   const ready = !!a && !!e && !!minor && !quote.isPending
   const off = providers.data && !providers.data.some((p) => p.configured)
   const showResult = !!goOut.data && !!best && !!a && !!e
+  useEffect(() => { onResult(showResult); return () => onResult(false) }, [showResult, onResult])
   const native = useMainButton(!showResult && !off && (ext.data?.length ?? 0) > 0 ? { text: 'Review', enabled: ready && !open, loading: quote.isPending, onClick: () => quote.mutate() } : null)
   const decOf = (cur: string, hint?: number) => hint ?? currencyDecimals(cur, assets.data)
   const recvText = best ? `${formatMinor(best.receiveAmountMinor, decOf(best.destCurrency, best.decimals))} ${best.destCurrency}` : ''
@@ -507,6 +508,7 @@ export function Ramps() {
   const loc = useLocation()
   const [mode, setMode] = useState<Mode>(loc.pathname.endsWith('cashout') ? 'out' : 'add')
   const [view, setView] = useState<View>('main')
+  const [result, setResult] = useState(false)
   const kyc = useKyc('bridge')
   const ext = useExternalAccounts()
   const kycText = kyc.data ? (moneyState(kyc.data.kycStatus) === 'done' ? 'Verified' : 'In progress') : 'Not started'
@@ -521,11 +523,11 @@ export function Ramps() {
       <div className="pt-2 pb-24 max-w-xl mx-auto w-full">
         {view === 'main' && (
           <>
-            <div className="px-4 mb-6"><Segmented label="Direction" options={[{ id: 'add' as const, label: 'Add money' }, { id: 'out' as const, label: 'Cash out' }]} value={mode} onChange={setMode} /></div>
-            {mode === 'add' ? <AddMoney go={setView} /> : <CashOut go={setView} />}
-            <Section title="Bank settings">
+            {!result && <div className="px-4 mb-6"><Segmented label="Direction" options={[{ id: 'add' as const, label: 'Add money' }, { id: 'out' as const, label: 'Cash out' }]} value={mode} onChange={setMode} /></div>}
+            {mode === 'add' ? <AddMoney go={setView} /> : <CashOut go={setView} onResult={setResult} />}
+            {!result && <Section title="Bank settings">
               {nav.map((n) => <ListRow key={n.v} onClick={() => setView(n.v)} leading={<Avatar icon={n.icon} />} title={n.title} meta={n.meta} chevron />)}
-            </Section>
+            </Section>}
           </>
         )}
         {view === 'kyc' && <Kyc onBack={() => setView('main')} />}

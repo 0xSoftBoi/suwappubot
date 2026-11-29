@@ -11,10 +11,11 @@ Files under `terminal/src`: `routes/bank/{Earn,Credit,Cards}.tsx`, `components/b
 - RevealCard.tsx: done (sheet, designed unavailable state).
 
 ## Verified
+- Shots in scratchpad/design/wp4 (390x844 and 360x640: data, empty, loading, error, vault sheet, deposit keypad, where-it-works sheet, issue step 1) reviewed; harness script design/harness/wp4.cjs.
 - `bun run build` passes; `bun x tsc --noEmit` shows no errors in these files.
 
 ## Remaining
-- Playwright renders at 390x844 and 360x640 (data, empty, loading, error, each flow step) and visual fixes. Not yet done.
+- Nothing blocking. Not exercised: Telegram MainButton on a device, Stripe reveal frames (harness has no Stripe), real card-provider-off response.
 
 ## Requests
 - None.
