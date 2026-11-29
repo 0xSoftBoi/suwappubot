@@ -94,12 +94,12 @@ function NeedsYou() {
   for (const a of approvals.data ?? []) if (a.list.length > 0) list.push({ key: `ap${a.org.id}`, icon: 'business', title: a.list.length === 1 ? 'An approval is waiting for you' : `${a.list.length} approvals are waiting for you`, meta: a.org.name, to: '/bank/business' })
   for (const l of lines.data ?? []) {
     const lvl = l.health?.level
-    if (lvl === 'warn' || lvl === 'critical') list.push({ key: `cl${l.line.id}`, icon: 'alert', title: lvl === 'critical' ? 'Your loan is at risk' : 'Watch your loan', meta: `${l.line.loanAsset} loan on ${chainName(l.line.chain)}. Add collateral or repay some.`, to: '/bank/credit', pill: lvl === 'critical' ? 'failed' : 'pending' })
+    if (lvl === 'warn' || lvl === 'critical') list.push({ key: `cl${l.line.id}`, icon: 'alert', title: lvl === 'critical' ? 'Your loan is at risk' : 'Watch your loan', meta: `${l.line.loanAsset} loan on ${chainName(l.line.chain)}. Add collateral or repay some.`, to: '/bank/credit' })
   }
   const now = Date.now()
   const due = (owed.data ?? []).filter((i) => ['open', 'partially_paid', 'overdue'].includes(i.status))
   const late = due.filter((i) => i.status === 'overdue' || (i.dueAt && new Date(i.dueAt).getTime() < now))
-  if (late.length > 0) list.push({ key: 'inv-late', icon: 'invoice', title: late.length === 1 ? 'An invoice is overdue' : `${late.length} invoices are overdue`, meta: 'Pay it to stay in good standing.', to: '/bank/payments?tab=invoices', pill: 'failed' })
+  if (late.length > 0) list.push({ key: 'inv-late', icon: 'invoice', title: late.length === 1 ? 'An invoice is overdue' : `${late.length} invoices are overdue`, meta: 'Pay it to stay in good standing.', to: '/bank/payments?tab=invoices' })
   else if (due.length > 0) list.push({ key: 'inv-open', icon: 'invoice', title: due.length === 1 ? 'You have an invoice to pay' : `${due.length} invoices to pay`, meta: 'Open invoices addressed to you.', to: '/bank/payments?tab=invoices' })
   const unclaimed = (sent.data ?? []).filter((r) => r.status === 'awaiting_claim')
   if (unclaimed.length > 0) list.push({ key: 'claims', icon: 'receive', title: unclaimed.length === 1 ? 'A transfer you sent is unclaimed' : `${unclaimed.length} transfers you sent are unclaimed`, meta: 'The money comes back to you if nobody claims it in time.', to: '/bank/activity' })
