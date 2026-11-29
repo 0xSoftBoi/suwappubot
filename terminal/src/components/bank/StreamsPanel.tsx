@@ -1,17 +1,42 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { bank, cmpMinor, formatMinor, parseToMinor, transferIdOf, type StreamView } from '../../lib/bankApi'
-import { useBankAccounts, useBankAssets } from '../../hooks/bank/useBankCore'
+import { bank, cmpMinor, parseToMinor, transferIdOf, type StreamView } from '../../lib/bankApi'
+import { useBankAccounts } from '../../hooks/bank/useBankCore'
 import { useStreams } from '../../hooks/bank/useBankDomains'
-import { Btn, Card, Chip, Empty, ErrorBox, Field, Input, QueryState, Row, Select, Sheet } from './BankUI'
-import { AccountSelect } from './AccountSelect'
-import { AmountInput } from './Amount'
 import { MoneyAction } from './MoneyAction'
+import { humanError } from './humanError'
+import { AccountPicker, FlowScreen, Progress, accountName, networkLine, useDecimals } from './getPaidKit'
+import {
+  AmountDisplay, AmountInput, Avatar, Button, EmptyState, ErrorState, ListRow, ReviewRow, Section, Segmented, Sheet, SkeletonList, StatusPill, StickyAction,
+  amountParts, hasTelegramChrome, inputClass, shortAddress, useMainButton,
+} from './ui'
 
-const PERIODS: Array<[string, number]> = [['per minute', 60], ['per hour', 3600], ['per day', 86400], ['per week', 604800]]
+const PERIODS: Array<[string, string, number]> = [['Minute', 'per minute', 60], ['Hour', 'per hour', 3600], ['Day', 'per day', 86400], ['Week', 'per week', 604800]]
+const periodText = (s?: number | null) => PERIODS.find((p) => p[2] === s)?.[1] ?? (s ? `every ${s} seconds` : 'per period')
+const txt = (minor: string | null | undefined, decimals: number | null, asset: string): string => {
+  const p = amountParts(minor, decimals, asset)
+  return p ? `${p.symbol ?? ''}${p.whole}${p.frac ? '.' + p.frac : ''}${p.code ? ' ' + p.code : ''}` : '--'
+}
+const running = (sv: StreamView) => sv.stream.status === 'active' || sv.stream.status === 'paused'
+const rateTitle = (sv: StreamView, d: number | null) => {
+  const s = sv.stream
+  return s.kind === 'rate' && s.rateMinor ? `${txt(s.rateMinor, d, s.asset)} ${periodText(s.periodSeconds)}` : s.kind === 'metered' && s.unitPriceMinor ? `${txt(s.unitPriceMinor, d, s.asset)} per use` : s.kind === 'metered' ? 'Pay per use' : 'Pay over time'
+}
+
+/** A small input sheet whose Review action is Telegram's MainButton (in-sheet button outside Telegram). */
+function InputSheet({ title, hint, ready, onReview, onClose, children }: { title: string; hint?: string; ready: boolean; onReview: () => void; onClose: () => void; children: ReactNode }) {
+  const native = useMainButton({ text: 'Review', enabled: ready, onClick: onReview })
+  return (
+    <Sheet title={title} onClose={onClose} footer={!native ? <Button block disabled={!ready} onClick={onReview}>Review</Button> : undefined}>
+      {hint && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mb-3">{hint}</p>}
+      {children}
+    </Sheet>
+  )
+}
 
 function CreateStream({ onClose }: { onClose: () => void }) {
   const accounts = useBankAccounts()
+  const [step, setStep] = useState(1)
   const [kind, setKind] = useState<'rate' | 'metered'>('rate')
   const [payer, setPayer] = useState('')
   const [payee, setPayee] = useState('')
@@ -25,41 +50,55 @@ function CreateStream({ onClose }: { onClose: () => void }) {
   const rateM = d !== null ? parseToMinor(rate, d) : null
   const unitM = d !== null ? parseToMinor(unit, d) : null
   const capM = d !== null ? parseToMinor(cap, d) : null
-  const ok = !!a && !!payee.trim() && !!capM && (kind === 'rate' ? !!rateM : !!unitM)
-  if (review && a && capM) {
-    return (
-      <MoneyAction
-        title="Confirm stream"
-        rows={[
-          { label: 'From', value: a.label || `${a.asset} on ${a.chain}` },
-          { label: 'To account', value: payee.trim(), mono: true },
-          kind === 'rate' ? { label: 'Rate', value: `${formatMinor(rateM, d)} ${a.asset} ${PERIODS.find((p) => p[1] === period)?.[0]}` } : { label: 'Price per unit', value: `${formatMinor(unitM, d)} ${a.asset}` },
-          { label: 'Total cap', value: `${formatMinor(capM, d)} ${a.asset}` },
-          { label: 'Fee', value: 'None shown by the API' },
-        ]}
-        confirmLabel="Start stream"
-        note="The stream pays out as it accrues, up to the cap. You can pause or cancel it any time."
-        run={(k) => bank.createStream({ payerAccountId: payer, payeeAccountId: payee.trim(), kind, capMinor: capM, ...(kind === 'rate' ? { rateMinor: rateM, periodSeconds: period } : { unitPriceMinor: unitM }) }, k)}
-        onClose={onClose}
-      />
-    )
-  }
+  const amountM = kind === 'rate' ? rateM : unitM
+  const ok = !!a && !!payee.trim() && !!capM && !!amountM
+  const back = () => (step > 1 ? setStep(step - 1) : onClose())
+  const action = step === 1 ? { label: 'Continue', enabled: !!a && !!payee.trim(), onClick: () => setStep(2) }
+    : step === 2 ? { label: 'Continue', enabled: !!amountM, onClick: () => setStep(3) }
+      : { label: 'Review', enabled: ok, onClick: () => setReview(true) }
   return (
-    <Sheet title="New stream" onClose={onClose}>
-      <div className="space-y-3">
-        <Select aria-label="Kind" value={kind} onChange={(e) => setKind(e.target.value as typeof kind)}><option value="rate">Pay over time</option><option value="metered">Pay per use</option></Select>
-        <Field label="Pay from"><AccountSelect accounts={accounts.data ?? []} value={payer} onChange={setPayer} /></Field>
-        <Field label="Payee account id" hint="The receiving bank account id, in the same asset and network."><Input value={payee} maxLength={64} onChange={(e) => setPayee(e.target.value)} /></Field>
-        {kind === 'rate' ? (
-          <>
-            <Field label="Amount"><AmountInput value={rate} onChange={setRate} symbol={a?.asset} decimals={d} /></Field>
-            <Select aria-label="Period" value={period} onChange={(e) => setPeriod(Number(e.target.value))}>{PERIODS.map(([l, s]) => <option key={s} value={s}>{l}</option>)}</Select>
-          </>
-        ) : <Field label="Price per unit"><AmountInput value={unit} onChange={setUnit} symbol={a?.asset} decimals={d} /></Field>}
-        <Field label="Total cap"><AmountInput value={cap} onChange={setCap} symbol={a?.asset} decimals={d} /></Field>
-        <Btn className="w-full" disabled={!ok} onClick={() => setReview(true)}>Review</Btn>
-      </div>
-    </Sheet>
+    <>
+      <FlowScreen step={step} total={3} stepTitle={['Who and how', kind === 'rate' ? 'Rate' : 'Price', 'Limit'][step - 1]} heading={step === 1 ? 'Start a stream' : step === 2 ? (kind === 'rate' ? 'How much, how often?' : 'Price per use') : 'Set a limit'} onBack={back} action={review ? null : action}>
+        {step === 1 && (
+          <div className="space-y-5">
+            <div className="px-4"><Segmented label="Stream type" value={kind} onChange={setKind} options={[{ id: 'rate', label: 'Pay over time' }, { id: 'metered', label: 'Pay per use' }]} /></div>
+            <p className="px-4 -mt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{kind === 'rate' ? 'Money moves to them continuously, like a salary by the second.' : 'You are charged for each unit the receiver reports, like an API call.'}</p>
+            <AccountPicker label="Pay from" accounts={accounts.data ?? []} value={payer} onChange={(id) => { setPayer(id); setRate(''); setUnit(''); setCap('') }} />
+            <label className="block px-4"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Their account ID</span><input className={`${inputClass} bk-mono`} value={payee} maxLength={64} onChange={(e) => setPayee(e.target.value)} autoComplete="off" spellCheck={false} /><span className="block text-[12px] leading-4 mt-1.5 text-[var(--bk-ink-2)]">The receiving account, in the same asset and network.</span></label>
+          </div>
+        )}
+        {step === 2 && a && d !== null && (
+          <div className="space-y-5">
+            {kind === 'rate' && <div className="px-4"><Segmented label="How often" value={String(period)} onChange={(v) => setPeriod(Number(v))} options={PERIODS.map(([l, , s]) => ({ id: String(s), label: l }))} /></div>}
+            <AmountInput value={kind === 'rate' ? rate : unit} onChange={kind === 'rate' ? setRate : setUnit} asset={a.asset} decimals={d} helper={kind === 'rate' ? periodText(period) : 'for each unit used'} />
+          </div>
+        )}
+        {step === 3 && a && d !== null && (
+          <div className="space-y-5">
+            <p className="px-4 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">The stream stops paying once it reaches this total. You can pause or stop it any time.</p>
+            <AmountInput value={cap} onChange={setCap} asset={a.asset} decimals={d} availableMinor={a.balanceMinor} helper="Total limit" />
+          </div>
+        )}
+      </FlowScreen>
+      {review && a && capM && amountM && (
+        <MoneyAction
+          title="Confirm stream"
+          lead={kind === 'rate' ? 'You will pay' : 'You will be charged'}
+          amount={<><AmountDisplay size="lg" minor={amountM} decimals={d} asset={a.asset} /><p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-1">{kind === 'rate' ? periodText(period) : 'per use'}</p></>}
+          rows={[
+            { label: 'From', value: `${accountName(a)}, ${networkLine(a.asset, a.chain)}` },
+            { label: 'To account', value: shortAddress(payee.trim()), mono: true },
+            { label: 'Stops at', value: txt(capM, d, a.asset) },
+            { label: 'Fee', value: 'None shown by the API' },
+          ]}
+          confirmLabel="Start stream"
+          note="The stream pays out as it accrues, up to the limit. You can pause or stop it any time."
+          successText="Stream started."
+          run={(k) => bank.createStream({ payerAccountId: payer, payeeAccountId: payee.trim(), kind, capMinor: capM, ...(kind === 'rate' ? { rateMinor: rateM, periodSeconds: period } : { unitPriceMinor: unitM }) }, k)}
+          onClose={() => { setReview(false); onClose() }}
+        />
+      )}
+    </>
   )
 }
 
@@ -68,13 +107,14 @@ function Usage({ sv, decimals, onClose }: { sv: StreamView; decimals: number | n
   const [units, setUnits] = useState('')
   const [review, setReview] = useState(false)
   const ok = /^[1-9]\d{0,17}$/.test(units)
+  const done = () => { void qc.invalidateQueries({ queryKey: ['bank', 'streams'] }); onClose() }
   if (review) {
-    return <MoneyAction title="Report usage" rows={[{ label: 'Units used', value: units }, { label: 'Price per unit', value: sv.stream.unitPriceMinor ? `${formatMinor(sv.stream.unitPriceMinor, decimals)} ${sv.stream.asset}` : '—' }, { label: 'Stream', value: sv.stream.id, mono: true }]} confirmLabel="Report" note="Only the payee can report usage. The payer is charged for these units." run={(k) => bank.streamUsage(sv.stream.id, units, k)} onClose={() => { void qc.invalidateQueries({ queryKey: ['bank', 'streams'] }); onClose() }} />
+    return <MoneyAction title="Report usage" lead="Units used" amount={<span className="bk-num text-[36px] leading-[40px] font-medium">{units}</span>} rows={[{ label: 'Price per unit', value: sv.stream.unitPriceMinor ? txt(sv.stream.unitPriceMinor, decimals, sv.stream.asset) : '--' }]} confirmLabel="Report usage" note="Only the receiver can report usage. The payer is charged for these units." successText="Usage reported." run={(k) => bank.streamUsage(sv.stream.id, units, k)} onClose={done} />
   }
   return (
-    <Sheet title="Report usage" onClose={onClose}>
-      <div className="space-y-3"><Field label="Units used"><Input inputMode="numeric" value={units} onChange={(e) => setUnits(e.target.value)} /></Field><Btn className="w-full" disabled={!ok} onClick={() => setReview(true)}>Review</Btn></div>
-    </Sheet>
+    <InputSheet title="Report usage" hint="How many units were used since the last report?" ready={ok} onReview={() => setReview(true)} onClose={onClose}>
+      <input aria-label="Units used" inputMode="numeric" className={`${inputClass} bk-num`} value={units} onChange={(e) => setUnits(e.target.value.replace(/\D/g, ''))} autoComplete="off" />
+    </InputSheet>
   )
 }
 
@@ -84,11 +124,50 @@ function Advance({ sv, decimals, onClose }: { sv: StreamView; decimals: number |
   const m = decimals !== null ? parseToMinor(amt, decimals) : null
   const ok = !!m && cmpMinor(m, sv.advanceAvailableMinor) <= 0
   if (review && m) {
-    return <MoneyAction title="Take earned wages early" rows={[{ label: 'Advance', value: `${formatMinor(m, decimals)} ${sv.stream.asset}` }, { label: 'Available now', value: `${formatMinor(sv.advanceAvailableMinor, decimals)} ${sv.stream.asset}` }, { label: 'Fee', value: 'None shown by the API' }]} confirmLabel="Take advance" trackId={transferIdOf.ewa} run={(k) => bank.streamAdvance(sv.stream.id, m, k)} onClose={onClose} />
+    return <MoneyAction title="Take earned wages early" lead="You receive now" amount={<AmountDisplay size="lg" minor={m} decimals={decimals} asset={sv.stream.asset} />} rows={[{ label: 'Available now', value: txt(sv.advanceAvailableMinor, decimals, sv.stream.asset) }, { label: 'Fee', value: 'None shown by the API' }]} confirmLabel="Take advance" successText="Advance received." trackId={transferIdOf.ewa} run={(k) => bank.streamAdvance(sv.stream.id, m, k)} onClose={onClose} />
   }
   return (
-    <Sheet title="Earned wage access" onClose={onClose}>
-      <div className="space-y-3"><p className="text-sm">Available now: <b className="tabular-nums">{formatMinor(sv.advanceAvailableMinor, decimals)} {sv.stream.asset}</b></p><Field label="Amount"><AmountInput value={amt} onChange={setAmt} symbol={sv.stream.asset} decimals={decimals} /></Field><Btn className="w-full" disabled={!ok} onClick={() => setReview(true)}>Review</Btn></div>
+    <InputSheet title="Take wages early" hint="Get part of what you have earned before it is paid out." ready={ok} onReview={() => setReview(true)} onClose={onClose}>
+      {decimals !== null && <div className="-mx-5"><AmountInput value={amt} onChange={setAmt} asset={sv.stream.asset} decimals={decimals} availableMinor={sv.advanceAvailableMinor} error={amt && m && cmpMinor(m, sv.advanceAvailableMinor) > 0 ? `More than the ${txt(sv.advanceAvailableMinor, decimals, sv.stream.asset)} available` : null} /></div>}
+    </InputSheet>
+  )
+}
+
+function StreamDetail({ sv, decimals, onClose, onResume, onPause, onStop, onSettle, onUsage, onAdvance, busy, error }: {
+  sv: StreamView; decimals: number | null; onClose: () => void; onResume: () => void; onPause: () => void; onStop: () => void; onSettle: () => void; onUsage: () => void; onAdvance: () => void; busy: boolean; error: unknown
+}) {
+  const s = sv.stream
+  const cap = BigInt(s.capMinor || '0')
+  const accrued = BigInt(sv.accruedMinor || '0')
+  const pct = cap > 0n ? Number((accrued * 10000n) / cap) / 100 : 0
+  const primary = s.status === 'paused' ? { text: 'Resume stream', fn: onResume } : s.status === 'active' ? { text: 'Pause stream', fn: onPause } : null
+  const native = useMainButton(primary ? { text: primary.text, onClick: primary.fn, loading: busy } : null)
+  const canAdvance = BigInt(sv.advanceAvailableMinor || '0') > 0n
+  return (
+    <Sheet title={rateTitle(sv, decimals)} onClose={onClose} dismissible={!busy} footer={primary && !native ? <Button block loading={busy} onClick={primary.fn}>{primary.text}</Button> : undefined}>
+      <div>
+        <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)] flex items-center gap-2">{s.status === 'active' ? 'Streamed so far' : s.status === 'paused' ? 'Paused at' : 'Streamed in total'}<StatusPill status={s.status === 'active' ? undefined : s.status} /></p>
+        <div className="mt-1"><AmountDisplay size="lg" minor={sv.accruedMinor} decimals={decimals} asset={s.asset} /></div>
+        <div className="mt-3">
+          <Progress tone="accent" pct={pct} label="Share of the limit streamed" />
+          <p className="mt-1.5 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Stops at {txt(s.capMinor, decimals, s.asset)}</p>
+        </div>
+        <div className="mt-4">
+          <ReviewRow label="Type" value={s.kind === 'rate' ? 'Pay over time' : 'Pay per use'} />
+          {s.kind === 'metered' && s.units !== undefined && <ReviewRow label="Units used" value={s.units} />}
+          <ReviewRow label="Waiting to be paid out" value={txt(sv.unsettledMinor, decimals, s.asset)} />
+          <ReviewRow label="Paid out so far" value={txt(s.settledMinor, decimals, s.asset)} />
+          <ReviewRow label="To account" value={<span className="bk-mono text-[13px]">{shortAddress(s.payeeAccountId)}</span>} />
+        </div>
+        {s.lastError && <div role="alert" className="mt-3 rounded-[var(--bk-r-control)] bg-[var(--bk-pending-wash)] text-[var(--bk-pending)] text-[13px] leading-[18px] px-3 py-2.5">The last payout did not go through. It will try again.</div>}
+        {error != null && <p role="alert" className="mt-3 text-[13px] leading-[18px] text-[var(--bk-fail)]">{humanError(error)}</p>}
+        <div className="mt-3 flex flex-col items-start -ml-2">
+          <Button variant="text" disabled={busy} onClick={onSettle}>Pay out what is owed now</Button>
+          {s.kind === 'metered' && <Button variant="text" onClick={onUsage}>Report usage</Button>}
+          {canAdvance && <Button variant="text" onClick={onAdvance}>Take wages early</Button>}
+          {s.status !== 'cancelled' && <Button variant="destructive" disabled={busy} onClick={onStop}>Stop this stream</Button>}
+        </div>
+      </div>
     </Sheet>
   )
 }
@@ -96,51 +175,72 @@ function Advance({ sv, decimals, onClose }: { sv: StreamView; decimals: number |
 export function StreamsPanel() {
   const qc = useQueryClient()
   const streams = useStreams()
-  const assets = useBankAssets()
+  const dec = useDecimals()
   const [creating, setCreating] = useState(false)
+  const [openId, setOpenId] = useState<string | null>(null)
   const [usage, setUsage] = useState<StreamView | null>(null)
   const [adv, setAdv] = useState<StreamView | null>(null)
   const [settling, setSettling] = useState<StreamView | null>(null)
   const [stopping, setStopping] = useState<{ sv: StreamView; a: 'pause' | 'cancel' } | null>(null)
   const act = useMutation({ mutationFn: ({ id, a }: { id: string; a: 'pause' | 'resume' | 'cancel' }) => bank.streamAction(id, a), onSuccess: () => void qc.invalidateQueries({ queryKey: ['bank', 'streams'] }) })
-  const dec = (s: { asset: string; chain: string }) => assets.data?.find((a) => a.symbol === s.asset && a.chain === s.chain)?.decimals ?? null
+  const d = (s: { asset: string; chain: string }) => dec(s.asset, s.chain)
+  const native = useMainButton(!creating ? { text: 'New stream', onClick: () => setCreating(true), visible: !openId && !usage && !adv && !settling && !stopping } : null)
+  const list = streams.data ?? []
+  const open = openId ? list.find((x) => x.stream.id === openId) ?? null : null
+  const row = (sv: StreamView) => (
+    <ListRow
+      key={sv.stream.id}
+      onClick={() => { act.reset(); setOpenId(sv.stream.id) }}
+      leading={<Avatar icon="convert" />}
+      title={rateTitle(sv, d(sv.stream))}
+      meta={`${sv.stream.kind === 'rate' ? 'Pay over time' : 'Pay per use'} · stops at ${txt(sv.stream.capMinor, d(sv.stream), sv.stream.asset)}`}
+      trailing={<><AmountDisplay minor={sv.accruedMinor} decimals={d(sv.stream)} asset={sv.stream.asset} /><StatusPill status={sv.stream.status === 'paused' ? 'paused' : running(sv) ? undefined : sv.stream.status === 'cancelled' ? 'cancelled' : undefined} /></>}
+    />
+  )
+  const refresh = () => void qc.invalidateQueries({ queryKey: ['bank', 'streams'] })
   return (
-    <div className="space-y-3">
-      <Btn className="w-full" onClick={() => setCreating(true)}>New stream</Btn>
-      {act.isError && <ErrorBox error={act.error} />}
-      <QueryState query={streams} isEmpty={(d) => d.length === 0} empty={<Empty title="No streams" hint="Streams pay by the second or by usage." />}>
-        {(list) => <div className="space-y-2">{list.map((sv) => { const s = sv.stream; const d = dec(s); return (
-          <Card key={s.id}>
-            <div className="flex justify-between gap-2"><p className="text-sm font-semibold capitalize">{s.kind} stream</p><Chip status={s.status} /></div>
-            {s.lastError && <p className="text-xs text-bear break-words">{s.lastError}</p>}
-            <div className="divide-y divide-terminal-border">
-              {s.kind === 'rate' && s.rateMinor && <Row label="Rate" value={`${formatMinor(s.rateMinor, d)} ${s.asset} / ${s.periodSeconds ?? '?'} s`} />}
-              {s.kind === 'metered' && s.unitPriceMinor && <Row label="Per unit" value={`${formatMinor(s.unitPriceMinor, d)} ${s.asset}`} />}
-              {s.kind === 'metered' && s.units !== undefined && <Row label="Units used" value={s.units} />}
-              <Row label="Accrued" value={`${formatMinor(sv.accruedMinor, d)} ${s.asset}`} />
-              <Row label="Not yet settled" value={`${formatMinor(sv.unsettledMinor, d)} ${s.asset}`} />
-              <Row label="Settled" value={`${formatMinor(s.settledMinor, d)} ${s.asset}`} />
-              <Row label="Cap" value={`${formatMinor(s.capMinor, d)} ${s.asset}`} />
-            </div>
-            <div className="grid grid-cols-3 gap-2 mt-2">
-              {s.status === 'paused' ? <Btn disabled={act.isPending} onClick={() => act.mutate({ id: s.id, a: 'resume' })}>Resume</Btn> : <Btn variant="ghost" disabled={act.isPending || s.status !== 'active'} onClick={() => setStopping({ sv, a: 'pause' })}>Pause</Btn>}
-              <Btn variant="ghost" disabled={act.isPending} onClick={() => setSettling(sv)}>Settle</Btn>
-              <Btn variant="danger" disabled={act.isPending || s.status === 'cancelled'} onClick={() => setStopping({ sv, a: 'cancel' })}>Cancel</Btn>
-            </div>
-            {(s.kind === 'metered' || BigInt(sv.advanceAvailableMinor) > 0n) && (
-              <div className="grid grid-cols-2 gap-2 mt-2">
-                {s.kind === 'metered' && <Btn variant="ghost" onClick={() => setUsage(sv)}>Report usage</Btn>}
-                {BigInt(sv.advanceAvailableMinor) > 0n && <Btn variant="ghost" onClick={() => setAdv(sv)}>Take wages early</Btn>}
-              </div>
-            )}
-          </Card>
-        )})}</div>}
-      </QueryState>
-      {creating && <CreateStream onClose={() => { setCreating(false); void qc.invalidateQueries({ queryKey: ['bank', 'streams'] }) }} />}
-      {settling && <MoneyAction title="Settle stream now" rows={[{ label: 'Amount to settle', value: `${formatMinor(settling.unsettledMinor, dec(settling.stream))} ${settling.stream.asset}` }, { label: 'From payer account', value: settling.stream.payerAccountId, mono: true }, { label: 'To payee account', value: settling.stream.payeeAccountId, mono: true }, { label: 'Fee', value: 'None shown by the API' }]} confirmLabel="Settle" note="The amount actually settled is whatever has accrued when the request runs." trackId={transferIdOf.stream} run={() => bank.streamAction(settling.stream.id, 'settle')} onClose={() => { setSettling(null); void qc.invalidateQueries({ queryKey: ['bank', 'streams'] }) }} />}
-      {stopping && <MoneyAction title={stopping.a === 'pause' ? 'Pause stream' : 'Cancel stream'} rows={[{ label: 'Paid out to the payee now', value: `${formatMinor(stopping.sv.unsettledMinor, dec(stopping.sv.stream))} ${stopping.sv.stream.asset}` }, { label: 'To payee account', value: stopping.sv.stream.payeeAccountId, mono: true }, { label: 'Fee', value: 'None shown by the API' }]} confirmLabel={stopping.a === 'pause' ? 'Pause stream' : 'Cancel stream'} note={`${stopping.a === 'pause' ? 'Pausing' : 'Cancelling'} first pays out what has accrued so far.`} trackId={transferIdOf.stream} run={() => bank.streamAction(stopping.sv.stream.id, stopping.a)} onClose={() => { setStopping(null); void qc.invalidateQueries({ queryKey: ['bank'] }) }} />}
-      {usage && <Usage sv={usage} decimals={dec(usage.stream)} onClose={() => setUsage(null)} />}
-      {adv && <Advance sv={adv} decimals={dec(adv.stream)} onClose={() => { setAdv(null); void qc.invalidateQueries({ queryKey: ['bank', 'streams'] }) }} />}
+    <div>
+      {streams.isLoading && <div className="pt-4"><SkeletonList rows={4} /></div>}
+      {streams.isError && <ErrorState what="Couldn't load your streams." error={streams.error} onRetry={() => void streams.refetch()} />}
+      {streams.isSuccess && list.length === 0 && <EmptyState icon="convert" title="No streams yet" body="A stream pays by the second or by use, up to a limit you set. Good for salaries and services." action={<Button variant="text" onClick={() => setCreating(true)}>New stream</Button>} />}
+      {streams.isSuccess && list.length > 0 && (
+        <>
+          <Section title="Running">{list.filter(running).map(row)}</Section>
+          <Section title="Ended">{list.filter((x) => !running(x)).map(row)}</Section>
+        </>
+      )}
+      {!native && !hasTelegramChrome() && !creating && <StickyAction><Button block onClick={() => setCreating(true)}>New stream</Button></StickyAction>}
+
+      {creating && <CreateStream onClose={() => { setCreating(false); refresh() }} />}
+      {open && (
+        <StreamDetail
+          sv={open} decimals={d(open.stream)} busy={act.isPending} error={act.isError ? act.error : null} onClose={() => setOpenId(null)}
+          onResume={() => act.mutate({ id: open.stream.id, a: 'resume' })}
+          onPause={() => setStopping({ sv: open, a: 'pause' })}
+          onStop={() => setStopping({ sv: open, a: 'cancel' })}
+          onSettle={() => setSettling(open)}
+          onUsage={() => setUsage(open)}
+          onAdvance={() => setAdv(open)}
+        />
+      )}
+      {settling && <MoneyAction title="Pay out now" lead="Paid out now" amount={<AmountDisplay size="lg" minor={settling.unsettledMinor} decimals={d(settling.stream)} asset={settling.stream.asset} />} rows={[{ label: 'From', value: shortAddress(settling.stream.payerAccountId), mono: true }, { label: 'To', value: shortAddress(settling.stream.payeeAccountId), mono: true }, { label: 'Fee', value: 'None shown by the API' }]} confirmLabel="Pay out" note="The amount actually paid is whatever has accrued when the request runs." successText="Paid out." trackId={transferIdOf.stream} run={() => bank.streamAction(settling.stream.id, 'settle')} onClose={() => { setSettling(null); refresh() }} />}
+      {stopping && (
+        <MoneyAction
+          title={stopping.a === 'pause' ? 'Pause this stream?' : 'Stop this stream?'}
+          lead="Paid out to them now"
+          amount={<AmountDisplay size="lg" minor={stopping.sv.unsettledMinor} decimals={d(stopping.sv.stream)} asset={stopping.sv.stream.asset} />}
+          rows={[{ label: 'To account', value: shortAddress(stopping.sv.stream.payeeAccountId), mono: true }, { label: 'Fee', value: 'None shown by the API' }]}
+          confirmLabel={stopping.a === 'pause' ? 'Pause stream' : 'Stop stream'}
+          destructive={stopping.a === 'cancel'}
+          note={stopping.a === 'pause' ? 'Pausing first pays out what has accrued so far. You can resume it later.' : 'Stopping first pays out what has accrued so far, then ends the stream for good.'}
+          successText={stopping.a === 'pause' ? 'Paused.' : 'Stopped.'}
+          trackId={transferIdOf.stream}
+          run={() => bank.streamAction(stopping.sv.stream.id, stopping.a)}
+          onClose={() => { setStopping(null); void qc.invalidateQueries({ queryKey: ['bank'] }) }}
+        />
+      )}
+      {usage && <Usage sv={usage} decimals={d(usage.stream)} onClose={() => setUsage(null)} />}
+      {adv && <Advance sv={adv} decimals={d(adv.stream)} onClose={() => { setAdv(null); refresh() }} />}
     </div>
   )
 }

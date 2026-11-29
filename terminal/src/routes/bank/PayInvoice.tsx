@@ -1,18 +1,27 @@
 import { useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { QRCodeSVG } from '../../lib/QRCodeSVG'
-import { bank, fetchPublicInvoice, formatMinor, isMinor, transferIdOf, type PublicInvoice } from '../../lib/bankApi'
+import { bank, BankApiError, fetchPublicInvoice, formatMinor, isMinor, transferIdOf, type PaymentRequest, type PublicInvoice } from '../../lib/bankApi'
 import { telegramInitData } from '../../lib/bankAuth'
+import { TELEGRAM_BOT_URL } from '../../lib/botLink'
 import { BankShell } from '../../components/bank/BankShell'
+import { PersimmonMark } from '../../components/brand/PersimmonLogo'
 import { useBankAccounts } from '../../hooks/bank/useBankCore'
-import { Btn, Card, Chip, ErrorBox, Loading, Row } from '../../components/bank/BankUI'
 import { AccountSelect } from '../../components/bank/AccountSelect'
 import { clearIntentKey, intentKey } from '../../hooks/bank/intentKey'
 import { MoneyAction } from '../../components/bank/MoneyAction'
+import { ErrorBox } from '../../components/bank/BankUI'
+import { AmountDisplay, Button, EmptyState, ErrorState, Icon, QRBlock, Skeleton, StatusPill, chainName, useMainButton } from '../../components/bank/ui'
 import { a11yToast } from '@/lib/a11yToast'
 
-const copy = (t: string) => navigator.clipboard.writeText(t).then(() => a11yToast.success('Copied'), () => a11yToast.error('Could not copy'))
+const copy = (t: string, what = 'Copied') => navigator.clipboard.writeText(t).then(() => a11yToast.success(what), () => a11yToast.error('Could not copy'))
+
+/** The public endpoint now also returns the amount still due and the wallet checkout state (api-ts PublicInvoiceView). */
+type PublicInvoiceView = Omit<PublicInvoice, 'paymentRequest'> & {
+  paymentRequest: PaymentRequest | null
+  amountDueMinor?: string
+  walletCheckout?: 'available' | 'unavailable_after_partial' | 'unavailable'
+}
 
 /** Solana Pay carries the amount in decimal user units on the wire (`amount=`). */
 const solanaDecimalAmount = (uri: string): string | null => {
@@ -20,30 +29,50 @@ const solanaDecimalAmount = (uri: string): string | null => {
   return m ? m[1]! : null
 }
 
-function PayFromAccount({ inv, due, decimals, onPaid }: { inv: PublicInvoice; due: string; decimals: number | null; onPaid: () => void }) {
+/** Full-precision plain decimal (no separators) so a wallet can paste the exact amount. */
+const plainDecimal = (minor: string, decimals: number) => formatMinor(minor, decimals, { maxFrac: decimals }).replace(/,/g, '')
+
+const fmtDate = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
+
+function Brand() {
+  return (
+    <div className="flex items-center gap-2.5">
+      <span className="grid place-items-center w-9 h-9 rounded-[12px] bg-[var(--bk-raised)] border border-[var(--bk-line-strong)]">
+        <PersimmonMark size={22} palette="sunrise" variant="slice" shell="coin" cutoutMode="none" withGlow={false} leafCount={4} />
+      </span>
+      <span className="text-[15px] leading-5 font-semibold">Suwappu</span>
+    </div>
+  )
+}
+
+function PayFromAccount({ inv, due, onPaid }: { inv: PublicInvoiceView; due: string; onPaid: () => void }) {
   const accounts = useBankAccounts()
   const [from, setFrom] = useState('')
   const [open, setOpen] = useState(false)
   const eligible = (accounts.data ?? []).filter((a) => a.asset === inv.asset && a.chain === inv.chain && a.status === 'active')
   const acct = eligible.find((a) => a.id === from)
   const fp = `payinv:${inv.slug}:${acct?.id ?? ''}:${due}`
-  if (accounts.isLoading) return <Loading rows={1} />
+  const label = `Pay ${formatMinor(due, inv.decimals)} ${inv.symbol}`
+  const native = useMainButton(accounts.data && eligible.length > 0 ? { text: label, enabled: !!acct && !open, onClick: () => setOpen(true) } : null)
+  if (accounts.isLoading) return <Skeleton className="h-12 w-full rounded-[12px]" />
   if (accounts.isError) return <ErrorBox error={accounts.error} onRetry={() => void accounts.refetch()} />
-  if (eligible.length === 0) return <p className="text-sm text-terminal-text-secondary">You have no active {inv.asset} account on {inv.chain}. Pay with the address below instead.</p>
+  if (eligible.length === 0) return <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">You have no active {inv.symbol} account on {chainName(inv.chain)}. Pay from a wallet instead.</p>
   return (
-    <div className="space-y-2">
+    <div className="space-y-3">
       <AccountSelect accounts={eligible} value={from} onChange={setFrom} />
-      <Btn className="w-full" disabled={!acct} onClick={() => setOpen(true)}>Pay from my bank account</Btn>
+      {!native && <Button block disabled={!acct} onClick={() => setOpen(true)}>{label}</Button>}
       {open && acct && (
         <MoneyAction
           title="Confirm payment"
+          lead="You pay"
+          amount={<AmountDisplay size="lg" minor={due} decimals={inv.decimals} asset={inv.asset} />}
           rows={[
-            { label: 'Pay', value: `${formatMinor(due, decimals)} ${inv.asset}` },
-            { label: 'To invoice', value: inv.slug, mono: true },
-            { label: 'From', value: acct.label || `${acct.asset} on ${acct.chain}` },
+            { label: 'Invoice', value: inv.memo || 'Payment request' },
+            { label: 'From', value: acct.label || `${acct.asset} on ${chainName(acct.chain)}` },
             { label: 'Fee', value: 'None shown by the API' },
           ]}
-          confirmLabel="Pay"
+          confirmLabel={label}
+          successText="Paid. The issuer has been notified."
           trackId={transferIdOf.invoicePay}
           run={async () => { const r = await bank.payInvoice({ slug: inv.slug, fromAccountId: acct.id, amountMinor: due }, intentKey(fp)); clearIntentKey(fp); return r }}
           onClose={() => { setOpen(false); onPaid() }}
@@ -60,20 +89,143 @@ function AcceptBanner({ slug, amount }: { slug: string; amount: string }) {
   const target = mine.data?.find((i) => i.slug === slug)
   if (!target) return null
   return (
-    <Card className="space-y-2">
-      <p className="text-sm font-semibold">This invoice needs your acceptance</p>
-      <p className="text-xs text-terminal-text-secondary">The issuer may finance it once you accept. You still pay it as usual.</p>
-      <Btn className="w-full" onClick={() => setOpen(true)}>Accept invoice</Btn>
+    <div className="mx-4 mt-6 rounded-[var(--bk-r-control)] bg-[var(--bk-pending-wash)] p-4">
+      <p className="text-[15px] leading-5 font-semibold">This invoice needs your acceptance</p>
+      <p className="mt-1 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">The issuer may finance it once you accept. You still pay it as usual.</p>
+      <Button block variant="secondary" className="mt-3" onClick={() => setOpen(true)}>Accept invoice</Button>
       {open && (
         <MoneyAction
           title="Accept invoice"
-          rows={[{ label: 'Invoice', value: target.reference || target.memo || slug }, { label: 'Amount', value: amount }, { label: 'Asset', value: `${target.asset} on ${target.chain}` }, { label: 'Fee', value: 'None' }]}
+          rows={[{ label: 'Invoice', value: target.reference || target.memo || 'Payment request' }, { label: 'Amount', value: amount }, { label: 'Network', value: `${target.asset} on ${chainName(target.chain)}` }, { label: 'Fee', value: 'None' }]}
           confirmLabel="Accept"
           run={() => bank.acceptInvoice(target.id)}
           onClose={() => { setOpen(false); void mine.refetch() }}
         />
       )}
-    </Card>
+    </div>
+  )
+}
+
+/** The "send exactly" block: amount first, then the QR, then copy actions. */
+function WalletPay({ inv, req }: { inv: PublicInvoiceView; req: PaymentRequest }) {
+  const sol = req.family === 'solana' ? solanaDecimalAmount(req.uri) : null
+  const exact = sol ?? plainDecimal(req.payAmountMinor, inv.decimals)
+  const net = inv.chainName || chainName(req.chain)
+  return (
+    <div>
+      <div className="px-4">
+        <p className="text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)]">Send exactly</p>
+        <p className="mt-1 bk-num text-[28px] leading-9 font-medium tracking-[-0.02em] break-all">{sol ?? formatMinor(req.payAmountMinor, inv.decimals, { maxFrac: inv.decimals })} <span className="text-[17px] text-[var(--bk-ink-2)]">{inv.symbol}</span></p>
+        <p className="mt-1 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">
+          {req.family === 'evm' ? 'The last digits are a unique tag that lets us match your payment. Send this exact amount, not a rounded one.' : 'Send this exact amount.'}
+        </p>
+        <Button block variant="secondary" className="mt-3" icon={<Icon name="copy" size={18} />} onClick={() => void copy(exact, 'Amount copied')}>Copy amount</Button>
+      </div>
+      <div className="mt-6">
+        <QRBlock value={req.qrPayload} address={req.payTo} network={`Only send ${inv.symbol} on ${net} to this address`} onCopy={() => void copy(req.payTo, 'Address copied')} />
+      </div>
+      <div className="px-4 mt-1 flex justify-center">
+        <Button variant="text" onClick={() => void copy(req.uri, 'Payment link copied')}>Copy payment link</Button>
+      </div>
+      {req.reference && <p className="px-4 mt-2 text-center text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Reference <span className="bk-mono">{req.reference}</span></p>}
+    </div>
+  )
+}
+
+function Loading() {
+  return (
+    <div role="status" aria-label="Loading invoice" className="px-4 pt-8">
+      <Skeleton className="h-3.5 w-24" />
+      <Skeleton className="mt-3 h-10 w-56" />
+      <Skeleton className="mt-3 h-3.5 w-40" />
+      <Skeleton className="mt-8 h-3.5 w-full" />
+      <Skeleton className="mt-4 h-3.5 w-full" />
+      <Skeleton className="mt-4 h-3.5 w-3/4" />
+      <Skeleton className="mt-8 h-[264px] w-[264px] mx-auto !rounded-[20px]" />
+    </div>
+  )
+}
+
+function Hero({ inv, due, overdue, partial }: { inv: PublicInvoiceView; due: string; overdue: boolean; partial: boolean }) {
+  const paid = inv.status === 'paid'
+  const voided = inv.status === 'void'
+  const closed = !paid && !voided && due === '0'
+  const total = isMinor(inv.amountMinor) ? BigInt(inv.amountMinor) : 0n
+  const got = isMinor(inv.paidMinor) ? BigInt(inv.paidMinor) : 0n
+  const pct = total > 0n ? Number((got * 100n) / total) : 0
+  return (
+    <div className="px-4 pt-6">
+      {paid ? (
+        <>
+          <span className="grid place-items-center w-12 h-12 rounded-[16px] bg-[var(--bk-in-wash)] text-[var(--bk-in)]"><Icon name="check" size={26} /></span>
+          <p className="mt-4 text-[13px] leading-[18px] font-medium text-[var(--bk-in)]">Paid in full</p>
+          <AmountDisplay size="lg" minor={inv.amountMinor} decimals={inv.decimals} asset={inv.asset} direction="in" className="mt-1" />
+          <p className="mt-2 text-[15px] leading-[22px] text-[var(--bk-ink-2)]">Thank you. This payment request is settled and nothing more is due.</p>
+        </>
+      ) : voided ? (
+        <>
+          <span className="grid place-items-center w-12 h-12 rounded-[16px] bg-[var(--bk-sunk)] text-[var(--bk-ink-2)]"><Icon name="cross" size={26} /></span>
+          <p className="mt-4 text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)]">Cancelled</p>
+          <AmountDisplay size="lg" minor={inv.amountMinor} decimals={inv.decimals} asset={inv.asset} state="failed" className="mt-1" />
+          <p className="mt-2 text-[15px] leading-[22px] text-[var(--bk-ink-2)]">This link was cancelled by the issuer. Nothing is due, and it can no longer be paid.</p>
+        </>
+      ) : closed ? (
+        <>
+          <p className="text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)]">Not payable</p>
+          <AmountDisplay size="lg" minor={inv.amountMinor} decimals={inv.decimals} asset={inv.asset} className="mt-1" />
+          <p className="mt-2 text-[15px] leading-[22px] text-[var(--bk-ink-2)]">This invoice can't be paid right now. Ask the issuer for a new link.</p>
+        </>
+      ) : (
+        <>
+          <div className="flex items-center gap-2">
+            <p className="text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)]">{partial ? 'Still due' : 'Amount due'}</p>
+            {overdue ? <StatusPill status="overdue" /> : partial ? <StatusPill status="partial" /> : null}
+          </div>
+          <AmountDisplay size="lg" minor={due} decimals={inv.decimals} asset={inv.asset} className="mt-1" />
+          {partial && (
+            <>
+              <p className="mt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">
+                of <span className="bk-num">{formatMinor(inv.amountMinor, inv.decimals)} {inv.symbol}</span> · <span className="bk-num text-[var(--bk-in)]">{formatMinor(inv.paidMinor, inv.decimals)} {inv.symbol}</span> paid
+              </p>
+              <div role="progressbar" aria-label="Paid so far" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} className="mt-3 h-1.5 rounded-full bg-[var(--bk-sunk)] overflow-hidden">
+                <div className="h-full rounded-full bg-[var(--bk-in)]" style={{ width: `${Math.max(2, pct)}%` }} />
+              </div>
+            </>
+          )}
+          {inv.dueAt && <p className={`mt-3 text-[13px] leading-[18px] ${overdue ? 'text-[var(--bk-pending)]' : 'text-[var(--bk-ink-2)]'}`}>{overdue ? 'Was due' : 'Due'} {fmtDate(inv.dueAt)}</p>}
+        </>
+      )}
+    </div>
+  )
+}
+
+function Details({ inv }: { inv: PublicInvoiceView }) {
+  const [all, setAll] = useState(false)
+  const items = inv.lineItems ?? []
+  const shown = all ? items : items.slice(0, 3)
+  const mk = (n: number, unit: string) => (BigInt(unit) * BigInt(n)).toString()
+  return (
+    <div className="mt-8">
+      {items.length > 0 && <h2 className="px-4 mb-1 text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">Items</h2>}
+      {items.length > 0 && (
+        <ul className="px-4">
+          {shown.map((l, i) => (
+            <li key={i} className="flex justify-between gap-3 py-2.5 border-b border-[var(--bk-line)] last:border-b-0 text-[15px] leading-5">
+              <span className="min-w-0 break-words">{l.quantity > 1 && <span className="text-[var(--bk-ink-2)]">{l.quantity} × </span>}{l.description}</span>
+              <AmountDisplay size="row" minor={mk(l.quantity, l.unitAmountMinor)} decimals={inv.decimals} asset={inv.asset} className="shrink-0" />
+            </li>
+          ))}
+        </ul>
+      )}
+      {items.length > 3 && <div className="px-2"><Button variant="text" onClick={() => setAll((v) => !v)}>{all ? 'Show fewer items' : `+${items.length - 3} more items`}</Button></div>}
+      <dl className="mt-4 px-4 text-[13px] leading-[18px]">
+        <div className="flex justify-between gap-3 py-2 border-t border-[var(--bk-line)]"><dt className="text-[var(--bk-ink-2)]">Network</dt><dd className="font-medium">{inv.chainName || chainName(inv.chain)}</dd></div>
+        <div className="flex justify-between gap-3 py-2 border-t border-[var(--bk-line)]"><dt className="text-[var(--bk-ink-2)]">Paid in</dt><dd className="font-medium">{inv.symbol}</dd></div>
+        {inv.acceptance?.required && (
+          <div className="flex justify-between gap-3 py-2 border-t border-[var(--bk-line)]"><dt className="text-[var(--bk-ink-2)]">Acceptance</dt><dd className="font-medium text-right">{inv.acceptance.acceptedAt ? `Accepted ${fmtDate(inv.acceptance.acceptedAt)}` : 'Waiting for the payer'}</dd></div>
+        )}
+      </dl>
+    </div>
   )
 }
 
@@ -82,76 +234,87 @@ export function PayInvoice() {
   const { slug = '' } = useParams()
   // Bank APIs only accept Telegram initData (see lib/bankApi.ts), so "signed in" means opened inside Telegram.
   const isAuthenticated = telegramInitData().length > 0
-  const q = useQuery({ queryKey: ['public-invoice', slug], queryFn: () => fetchPublicInvoice(slug), retry: 1, refetchInterval: (s) => (s.state.data && ['paid', 'void'].includes(s.state.data.status) ? false : 15_000) })
+  const q = useQuery({ queryKey: ['public-invoice', slug], queryFn: () => fetchPublicInvoice(slug) as Promise<PublicInvoiceView>, retry: 1, refetchInterval: (s) => (s.state.data && ['paid', 'void'].includes(s.state.data.status) ? false : 15_000) })
   const inv = q.data
-  // The public endpoint carries symbol/decimals/chainName (api-ts PublicInvoiceView), so signed-out payers always see human amounts.
-  const decimals = inv ? inv.decimals : null
-  const sym = inv?.symbol ?? ''
-  const due = inv && isMinor(inv.amountMinor) && isMinor(inv.paidMinor) && BigInt(inv.amountMinor) > BigInt(inv.paidMinor) ? (BigInt(inv.amountMinor) - BigInt(inv.paidMinor)).toString() : '0'
-  const req = inv?.paymentRequest
-  const sol = req?.family === 'solana' ? solanaDecimalAmount(req.uri) : null
-  const amountText = (minor: string) => (decimals !== null ? `${formatMinor(minor, decimals)} ${sym}` : '')
+  const notFound = q.isError && q.error instanceof BankApiError && (q.error.status === 404 || q.error.code === 'NOT_FOUND')
+
+  // Remaining balance: the server's amountDueMinor, else derived. Void and paid are 0.
+  const derived = inv && isMinor(inv.amountMinor) && isMinor(inv.paidMinor) && BigInt(inv.amountMinor) > BigInt(inv.paidMinor) ? (BigInt(inv.amountMinor) - BigInt(inv.paidMinor)).toString() : '0'
+  const due = inv ? (isMinor(inv.amountDueMinor) ? inv.amountDueMinor : derived) : '0'
+  const req = inv?.paymentRequest ?? null
+  const paidSoFar = !!inv && isMinor(inv.paidMinor) && BigInt(inv.paidMinor) > 0n
+  const payable = !!inv && inv.walletCheckout !== 'unavailable' && !['paid', 'void', 'draft', 'cancelled'].includes(inv.status) && due !== '0'
   // The server builds the wallet request from the FULL amount + tag. After a partial payment only offer it if the server says it covers the remaining balance.
-  const walletOk = !!inv && !!req && (BigInt(isMinor(inv.paidMinor) ? inv.paidMinor : '0') === 0n || req.remainingMinor === due)
-  const payable = !!inv && !['paid', 'void', 'draft', 'cancelled'].includes(inv.status) && due !== '0'
+  const walletOk = payable && !!req && (!paidSoFar || req.remainingMinor === due)
+  const partial = payable && paidSoFar
+  const overdue = payable && (inv?.status === 'overdue' || (!!inv?.dueAt && new Date(inv.dueAt).getTime() < Date.now()))
+  const needsAccept = isAuthenticated && !!inv?.acceptance?.required && !inv.acceptance.acceptedAt
+
+  const suwappu = inv && payable && (
+    <section className="mt-10">
+      <h2 className="px-4 text-[17px] leading-6 font-semibold">{partial ? 'Pay the rest with Suwappu' : 'Pay with Suwappu'}</h2>
+      <div className="px-4 mt-3">
+        {isAuthenticated ? (
+          <PayFromAccount inv={inv} due={due} onPaid={() => void q.refetch()} />
+        ) : (
+          <>
+            <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mb-3">{partial ? 'The rest can be paid from a Suwappu account. Open this link in Telegram to pay it.' : 'Already on Suwappu? Open this link in Telegram to pay from your bank account.'}</p>
+            <a href={TELEGRAM_BOT_URL} className="bk-press bk-focus flex h-[52px] w-full items-center justify-center rounded-[var(--bk-r-control)] border border-[var(--bk-line-strong)] bg-[var(--bk-raised)] text-[15px] font-semibold">Open in Telegram</a>
+          </>
+        )}
+      </div>
+    </section>
+  )
+
+  const wallet = inv && payable && (
+    <section className="mt-10">
+      <h2 className="px-4 mb-4 text-[17px] leading-6 font-semibold">Pay from any wallet</h2>
+      {walletOk && req ? (
+        <WalletPay inv={inv} req={req} />
+      ) : (
+        <div className="mx-4 rounded-[var(--bk-r-control)] bg-[var(--bk-pending-wash)] p-4">
+          <p className="text-[15px] leading-5 font-semibold">Wallet payment is paused</p>
+          <p className="mt-1 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">
+            {partial ? 'This invoice was partly paid. A wallet code would ask for the full amount again, so you could overpay. ' : 'A wallet code is not available for this invoice right now. '}
+            Pay the rest from Suwappu{isAuthenticated ? ' above' : ''}, or ask the issuer for a new link.
+          </p>
+        </div>
+      )}
+    </section>
+  )
+
   return (
     <BankShell bare>
-      <div className="p-3 pb-16 space-y-3 max-w-xl mx-auto w-full">
-        <h1 className="font-display font-bold text-lg text-terminal-text px-1 pt-2">Invoice</h1>
-        {q.isLoading && <Loading rows={3} />}
-        {q.isError && <ErrorBox error={q.error} onRetry={() => void q.refetch()} />}
-        {inv && req && (
+      <div className="max-w-xl mx-auto w-full" style={{ paddingTop: 'max(16px, env(safe-area-inset-top))', paddingBottom: 'max(72px, calc(env(safe-area-inset-bottom) + 72px))' }}>
+        <header className="px-4 flex items-center justify-between">
+          <Brand />
+          <span className="bk-display text-[17px] leading-6 text-[var(--bk-ink-2)]">Payment request</span>
+        </header>
+
+        {q.isLoading && <Loading />}
+        {notFound && (
+          <div className="mt-10">
+            <EmptyState icon="search" title="We can't find this invoice" body="The link may be mistyped, or the issuer removed it. Check it with whoever sent it to you." />
+          </div>
+        )}
+        {q.isError && !notFound && (
+          <div className="mt-8">
+            <ErrorState what="Couldn't load this invoice." error={q.error} onRetry={() => void q.refetch()} />
+          </div>
+        )}
+
+        {inv && (
           <>
-            <Card>
-              <div className="flex items-start justify-between gap-2">
-                <p className={`${decimals === null ? 'text-base' : 'text-2xl'} font-display font-bold tabular-nums break-all min-w-0`}>{amountText(inv.amountMinor)}</p>
-                <Chip status={inv.status} />
-              </div>
-              {inv.memo && <p className="text-sm mt-1 break-words">{inv.memo}</p>}
-              <div className="mt-2 divide-y divide-terminal-border">
-                {BigInt(inv.paidMinor) > 0n && <Row label="Already paid" value={amountText(inv.paidMinor)} />}
-                <Row label="Still due" value={amountText(due)} />
-                <Row label="Network" value={inv.chainName ?? inv.chain} />
-                {inv.acceptance?.required && <Row label="Acceptance" value={inv.acceptance.acceptedAt ? `Accepted ${new Date(inv.acceptance.acceptedAt).toLocaleDateString()}` : 'Waiting for the payer to accept'} />}
-                {inv.dueAt && <Row label="Due" value={new Date(inv.dueAt).toLocaleDateString()} />}
-              </div>
-              {inv.lineItems.length > 0 && (
-                <ul className="mt-2 text-sm space-y-1">
-                  {inv.lineItems.map((l, i) => (
-                    <li key={i} className="flex justify-between gap-2"><span className="min-w-0 break-words">{l.quantity} × {l.description}</span><span className="tabular-nums shrink-0">{amountText((BigInt(l.unitAmountMinor) * BigInt(l.quantity)).toString())}</span></li>
-                  ))}
-                </ul>
-              )}
-            </Card>
-            {isAuthenticated && inv.acceptance?.required && !inv.acceptance.acceptedAt && <AcceptBanner slug={inv.slug} amount={amountText(inv.amountMinor)} />}
-            {payable ? (
-              <>
-                <Card className="space-y-2">
-                  <h2 className="font-display font-bold text-sm text-terminal-text">Pay from your bank account</h2>
-                  {isAuthenticated ? <PayFromAccount inv={inv} due={due} decimals={decimals} onPaid={() => void q.refetch()} /> : <p className="text-sm text-terminal-text-secondary">Open this page inside Suwappu on Telegram to pay from your bank account, or pay from any wallet below.</p>}
-                </Card>
-                {walletOk ? (
-                <Card className="space-y-2 text-center">
-                  <h2 className="font-display font-bold text-sm text-terminal-text text-left">Pay from any wallet</h2>
-                  <div className="mx-auto w-48 h-48 p-2 bg-terminal-panel rounded-terminal-control"><QRCodeSVG value={req.qrPayload} size={176} /></div>
-                  <div className="text-left">
-                    <Row label="Send exactly" value={sol ? `${sol} ${sym}` : amountText(req.payAmountMinor)} />
-                    <Row label="Pay to" value={req.payTo} mono />
-                    <Row label="Network" value={inv.chainName ?? req.chain} />
-                    {req.reference && <Row label="Reference" value={req.reference} mono />}
-                  </div>
-                  <p className="text-xs text-terminal-text-secondary text-left">{req.family === 'evm' ? 'The amount includes a unique tag so we can match your payment. Send exactly this amount on the network shown.' : 'Send exactly this amount on the network shown.'}</p>
-                  <p className="font-mono text-[11px] break-all text-left">{req.uri}</p>
-                  <Btn variant="ghost" className="w-full" onClick={() => void copy(req.uri)}>Copy payment link</Btn>
-                  <Btn variant="ghost" className="w-full" onClick={() => void copy(req.payTo)}>Copy address</Btn>
-                </Card>
-                ) : (
-                  <Card><p className="text-sm text-terminal-text-secondary">This invoice was partly paid. Paying from a wallet is unavailable for the remaining balance, because the wallet code would ask for the full amount. Pay from your bank account instead, or ask the issuer for a new link.</p></Card>
-                )}
-              </>
-            ) : (
-              <Card><p className="text-sm">{inv.status === 'paid' ? 'This invoice has been paid.' : `This invoice is ${inv.status} and cannot be paid.`}</p></Card>
-            )}
+            <Hero inv={inv} due={due} overdue={overdue} partial={partial} />
+            {inv.memo && <p className="px-4 mt-4 text-[15px] leading-[22px] break-words">{inv.memo}</p>}
+            {needsAccept && <AcceptBanner slug={inv.slug} amount={`${formatMinor(inv.amountMinor, inv.decimals)} ${inv.symbol}`} />}
+            {!payable && <Details inv={inv} />}
+            {isAuthenticated || partial ? <>{suwappu}{wallet}</> : <>{wallet}{suwappu}</>}
+            {payable && <Details inv={inv} />}
+            <footer className="mt-12 px-4 flex items-center gap-2 text-[12px] leading-4 text-[var(--bk-ink-2)]">
+              <Icon name="lock" size={14} />
+              <span>Payment page by Suwappu Bank</span>
+            </footer>
           </>
         )}
       </div>

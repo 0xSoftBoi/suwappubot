@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import { bank, bankErrorText, isNotAvailable } from '../../lib/bankApi'
-import { Btn, Card } from './BankUI'
+import { bank, BankApiError, isNotAvailable } from '../../lib/bankApi'
+import { humanError } from './humanError'
+import { Button, Icon, Sheet, useMainButton } from './ui'
 
 /* Minimal typing for the slice of Stripe.js we use (loaded from js.stripe.com at runtime, never bundled). */
 interface StripeEl { mount: (el: HTMLElement) => void; destroy: () => void }
@@ -25,12 +26,20 @@ function loadStripeJs(): Promise<void> {
   })
 }
 
+/** Our own thrown sentences are plain; anything technical (provider codes, ids) falls back to a generic line. */
+function plainMessage(e: unknown): string {
+  if (e instanceof Error && !(e instanceof BankApiError) && e.message && !/[_[\]{}]|\bundefined\b|\bnull\b/.test(e.message)) return e.message
+  return e instanceof BankApiError ? humanError(e) : 'Could not start a secure session. Try again.'
+}
+
+const FIELD = 'rounded-[var(--bk-r-control)] bg-[var(--bk-sunk)] border border-[var(--bk-line)] px-3.5 py-2.5'
+
 /**
  * Card reveal via Stripe Issuing Elements (ephemeral-key flow). The card number, expiry and CVC render inside
  * Stripe-hosted iframes: they never pass through our JS state, props or logs. Stripe.js is fetched only when the
- * user taps reveal and the server confirms a publishable key exists.
+ * user taps reveal and the server confirms a publishable key exists. Closing the sheet destroys the frames.
  */
-export function RevealCard({ cardId, providerCardId, provider }: { cardId: string; providerCardId?: string; provider: string }) {
+export function RevealCard({ cardId, providerCardId, provider, onClose }: { cardId: string; providerCardId?: string; provider: string; onClose: () => void }) {
   const [state, setState] = useState<'idle' | 'loading' | 'shown' | 'unavailable' | 'error'>('idle')
   const [msg, setMsg] = useState('')
   const numRef = useRef<HTMLDivElement>(null)
@@ -51,7 +60,7 @@ export function RevealCard({ cardId, providerCardId, provider }: { cardId: strin
     setState('loading'); setMsg('')
     try {
       if (provider !== 'stripe') { setState('unavailable'); return }
-      if (!providerCardId) { setMsg('This card cannot be revealed here yet.'); setState('unavailable'); return }
+      if (!providerCardId) { setMsg('This card cannot show its details here yet.'); setState('unavailable'); return }
       const cfg = await bank.revealConfig()
       await loadStripeJs()
       if (!window.Stripe) throw new Error('Secure card display did not load.')
@@ -61,7 +70,7 @@ export function RevealCard({ cardId, providerCardId, provider }: { cardId: strin
       const k = await bank.revealKey(cardId, n.nonce)
       const els = stripe.elements()
       if (k.providerCardId !== providerCardId) throw new Error('Could not start a secure session.')
-      const common = { issuingCard: k.providerCardId, nonce: n.nonce, ephemeralKeySecret: k.ephemeralKeySecret, style: { base: { fontSize: '16px', fontFamily: 'monospace' } } }
+      const common = { issuingCard: k.providerCardId, nonce: n.nonce, ephemeralKeySecret: k.ephemeralKeySecret, style: { base: { fontSize: '17px', fontFamily: 'ui-monospace, monospace', color: '#ECEDEF' } } }
       setState('shown')
       // Wait a tick so the mount targets are rendered.
       await new Promise((r) => setTimeout(r, 0))
@@ -70,33 +79,47 @@ export function RevealCard({ cardId, providerCardId, provider }: { cardId: strin
       timer.current = window.setTimeout(hide, 60_000)
     } catch (e) {
       if (isNotAvailable(e)) { setState('unavailable'); return }
-      setMsg(bankErrorText(e)); setState('error')
+      setMsg(plainMessage(e)); setState('error')
     }
   }
 
-  if (state === 'unavailable') return <Card><p className="text-sm font-semibold">Card details</p><p className="text-xs text-terminal-text-secondary mt-1">{msg || 'Showing card details is not available yet.'}</p></Card>
+  const showing = state === 'shown'
+  const native = useMainButton(state === 'idle' || state === 'error' || state === 'loading' ? { text: 'Show card details', onClick: () => void reveal(), loading: state === 'loading' } : null)
+
   return (
-    <Card className="space-y-2">
-      <p className="text-sm font-semibold">Card details</p>
-      {state === 'shown' ? (
-        <>
-          <div className="space-y-2" aria-label="Card details shown securely by the card provider">
-            <div className="rounded-terminal-control bg-terminal-bg-tertiary px-3 py-2"><p className="text-[11px] text-terminal-text-secondary">Card number</p><div ref={numRef} className="h-6" /></div>
-            <div className="grid grid-cols-2 gap-2">
-              <div className="rounded-terminal-control bg-terminal-bg-tertiary px-3 py-2"><p className="text-[11px] text-terminal-text-secondary">Expiry</p><div ref={expRef} className="h-6" /></div>
-              <div className="rounded-terminal-control bg-terminal-bg-tertiary px-3 py-2"><p className="text-[11px] text-terminal-text-secondary">CVC</p><div ref={cvcRef} className="h-6" /></div>
-            </div>
+    <Sheet
+      title="Card details" onClose={onClose}
+      footer={state === 'unavailable' ? undefined : showing
+        ? <Button block variant="secondary" onClick={hide}>Hide details</Button>
+        : native ? undefined : <Button block loading={state === 'loading'} onClick={() => void reveal()}>Show card details</Button>}
+    >
+      {state === 'unavailable' ? (
+        <div className="flex gap-3 py-2">
+          <Icon name="lock" size={20} className="shrink-0 mt-0.5 text-[var(--bk-ink-3)]" />
+          <div>
+            <p className="text-[15px] leading-5 font-semibold">Card details aren&apos;t available yet</p>
+            <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-1">{msg || 'We can\'t show the number here yet. Your card still works for payments.'}</p>
           </div>
-          <p className="text-xs text-terminal-text-secondary">Hidden automatically after 60 seconds.</p>
-          <Btn variant="ghost" className="w-full" onClick={hide}>Hide details</Btn>
-        </>
+        </div>
+      ) : showing ? (
+        <div aria-label="Card details shown securely by the card provider" className="space-y-2">
+          <div className={FIELD}><p className="text-[12px] leading-4 text-[var(--bk-ink-2)]">Card number</p><div ref={numRef} className="h-7" /></div>
+          <div className="grid grid-cols-2 gap-2">
+            <div className={FIELD}><p className="text-[12px] leading-4 text-[var(--bk-ink-2)]">Expires</p><div ref={expRef} className="h-7" /></div>
+            <div className={FIELD}><p className="text-[12px] leading-4 text-[var(--bk-ink-2)]">Security code</p><div ref={cvcRef} className="h-7" /></div>
+          </div>
+          <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] pt-1">These hide again after 60 seconds.</p>
+        </div>
       ) : (
-        <>
-          <p className="text-xs text-terminal-text-secondary">Details are shown by the card provider in a secure frame. We never see or store the number.</p>
-          {state === 'error' && <p className="text-xs text-bear break-words" role="alert">{msg}</p>}
-          <Btn className="w-full" disabled={state === 'loading'} onClick={() => void reveal()}>{state === 'loading' ? 'Loading…' : 'Show card details'}</Btn>
-        </>
+        <div className="flex gap-3 py-2">
+          <Icon name="lock" size={20} className="shrink-0 mt-0.5 text-[var(--bk-ink-3)]" />
+          <div>
+            <p className="text-[15px] leading-5 font-semibold">Shown only by the card provider</p>
+            <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-1">Your number, expiry and security code appear in a secure frame. We never see or store them.</p>
+            {state === 'error' && <p role="alert" className="text-[13px] leading-[18px] text-[var(--bk-fail)] mt-2 break-words">{msg}</p>}
+          </div>
+        </div>
       )}
-    </Card>
+    </Sheet>
   )
 }

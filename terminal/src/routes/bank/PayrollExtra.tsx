@@ -1,15 +1,25 @@
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { bank, formatMinor, isMinor, parseToMinor, transferIdOf } from '../../lib/bankApi'
+import { bank, formatMinor, isMinor, parseToMinor, transferIdOf, type PayrollSchedule } from '../../lib/bankApi'
 import { useBankAccounts, useBankAssets } from '../../hooks/bank/useBankCore'
 import { usePayees } from '../../hooks/bank/useBankDomains'
-import { Btn, Card, Chip, Empty, ErrorBox, Field, Input, QueryState, Row, SectionTitle, Select, Sheet } from '../../components/bank/BankUI'
-import { AccountSelect } from '../../components/bank/AccountSelect'
+import { ErrorBox, Field, Input, QueryState, Select, Sheet } from '../../components/bank/BankUI'
 import { AmountInput } from '../../components/bank/Amount'
 import { MoneyAction } from '../../components/bank/MoneyAction'
+import { AmountDisplay, Avatar, Button, EmptyState, ListRow, Section, Segmented, SkeletonList, TransactionRow, chainName } from '../../components/bank/ui'
+import { AccountPicker, Band, Line, PagePrimary, ToggleRow, accountName, cap, usePrimary } from './wp6Shared'
 
 const FREQ = ['weekly', 'biweekly', 'monthly'] as const
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+const FREQ_LABEL: Record<(typeof FREQ)[number], string> = { weekly: 'Weekly', biweekly: 'Every 2 weeks', monthly: 'Monthly' }
+const ord = (n: number) => `${n}${n % 10 === 1 && n !== 11 ? 'st' : n % 10 === 2 && n !== 12 ? 'nd' : n % 10 === 3 && n !== 13 ? 'rd' : 'th'}`
+
+/** "Monthly on the 1st at 09:00". */
+export function cadence(s: Pick<PayrollSchedule, 'frequency' | 'dayOfMonth' | 'dayOfWeek' | 'localTime'>): string {
+  const f = s.frequency as (typeof FREQ)[number]
+  const base = f === 'monthly' ? `Monthly${s.dayOfMonth ? ` on the ${ord(s.dayOfMonth)}` : ''}` : `${f === 'biweekly' ? 'Every 2 weeks' : 'Weekly'}${typeof s.dayOfWeek === 'number' ? ` on ${DAYS[s.dayOfWeek]}` : ''}`
+  return `${base}${s.localTime ? ` at ${s.localTime}` : ''}`
+}
 
 type Line = { payeeId: string; amount: string; ewa: string }
 
@@ -33,43 +43,51 @@ export function CreateSchedule({ onClose }: { onClose: () => void }) {
   const ok = !!a && !!name.trim() && /^([01]\d|2[0-3]):[0-5]\d$/.test(time) && items.length > 0 && items.every((i) => i.l.payeeId && i.m && (i.ewaN === undefined || (Number.isInteger(i.ewaN) && i.ewaN >= 1 && i.ewaN <= 10000))) && (freq === 'monthly' ? Number.isInteger(domN) && domN >= 1 && domN <= 31 : true)
   const total = items.reduce((t, i) => t + (i.m ? BigInt(i.m) : 0n), 0n).toString()
   const setLine = (i: number, p: Partial<Line>) => setLines(lines.map((l, k) => (k === i ? { ...l, ...p } : l)))
+  const primary = usePrimary(!review ? { text: 'Review', onClick: () => setReview(true), enabled: ok } : null)
+  const when = `${cadence({ frequency: freq, dayOfMonth: freq === 'monthly' ? domN : null, dayOfWeek: freq === 'monthly' ? null : dow, localTime: time })} (${tz})`
   if (review && a) {
     return (
       <MoneyAction
-        title="Confirm payroll schedule"
+        title="Review payroll schedule"
+        lead="Each run pays"
+        amount={<AmountDisplay size="lg" minor={total} decimals={d} asset={a.asset} />}
         rows={[
-          { label: 'Name', value: name.trim() }, { label: 'Funded from', value: a.label || `${a.asset} on ${a.chain}` },
-          { label: 'Runs', value: `${freq}${freq === 'monthly' ? ` on day ${domN}` : freq === 'weekly' || freq === 'biweekly' ? ` on ${DAYS[dow]}` : ''} at ${time} (${tz})` },
-          { label: 'Payees', value: String(items.length) }, { label: 'Total each run', value: `${formatMinor(total, d)} ${a.asset}` },
-          { label: 'Approval', value: auto ? 'Runs automatically' : 'Each run waits for approval' }, { label: 'Fee', value: 'None shown by the API' },
+          { label: 'Name', value: name.trim() }, { label: 'Paid from', value: accountName(a) },
+          { label: 'When', value: when },
+          { label: 'People', value: String(items.length) },
+          { label: 'Each run', value: auto ? 'Pays on its own' : 'Waits for your approval' }, { label: 'Fee', value: 'None listed' },
         ]}
         confirmLabel="Create schedule"
         note={auto ? 'Automatic runs send real money on schedule.' : undefined}
+        successText="Schedule created."
         run={(k) => bank.createSchedule({ fundingAccountId: funding, name: name.trim(), frequency: freq, timezone: tz, localTime: time, ...(freq === 'monthly' ? { dayOfMonth: domN } : { dayOfWeek: dow }), autoApprove: auto, items: items.map((i) => ({ payeeId: i.l.payeeId, amountMinor: i.m, ...(i.ewaN ? { ewaBps: i.ewaN } : {}) })) }, k)}
         onClose={onClose}
       />
     )
   }
   return (
-    <Sheet title="New payroll schedule" onClose={onClose}>
-      <div className="space-y-3">
-        <Field label="Name"><Input value={name} maxLength={120} onChange={(e) => setName(e.target.value)} /></Field>
-        <Field label="Funded from"><AccountSelect accounts={accounts.data ?? []} value={funding} onChange={setFunding} /></Field>
-        <Select aria-label="Frequency" value={freq} onChange={(e) => setFreq(e.target.value as typeof freq)}>{FREQ.map((f) => <option key={f} value={f}>{f}</option>)}</Select>
-        {freq === 'monthly' ? <Field label="Day of month (1-31)"><Input inputMode="numeric" value={dom} onChange={(e) => setDom(e.target.value)} /></Field> : <Select aria-label="Weekday" value={dow} onChange={(e) => setDow(Number(e.target.value))}>{DAYS.map((x, i) => <option key={x} value={i}>{x}</option>)}</Select>}
-        <div className="grid grid-cols-2 gap-2"><Field label="Time (24h)"><Input value={time} maxLength={5} onChange={(e) => setTime(e.target.value)} /></Field><Field label="Time zone"><Input value={tz} onChange={(e) => setTz(e.target.value)} /></Field></div>
-        <p className="text-xs font-semibold text-terminal-text">Who gets paid</p>
-        {lines.map((l, i) => (
-          <Card key={i} className="!p-3 space-y-2">
-            <Select aria-label="Payee" value={l.payeeId} onChange={(e) => setLine(i, { payeeId: e.target.value })}><option value="">Choose a payee</option>{(payees.data ?? []).filter((p) => p.status !== 'archived').map((p) => <option key={p.id} value={p.id}>{p.name} · {p.currency}</option>)}</Select>
-            <AmountInput value={l.amount} onChange={(v) => setLine(i, { amount: v })} symbol={a?.asset} decimals={d} />
-            <Field label="Earned wage access share (basis points, optional)" hint="Up to this share of accrued pay can be taken early. 5000 = 50%."><Input inputMode="numeric" value={l.ewa} onChange={(e) => setLine(i, { ewa: e.target.value })} /></Field>
-            {lines.length > 1 && <Btn variant="ghost" onClick={() => setLines(lines.filter((_, k) => k !== i))}>Remove</Btn>}
-          </Card>
-        ))}
-        <Btn variant="ghost" className="w-full" onClick={() => setLines([...lines, { payeeId: '', amount: '', ewa: '' }])}>Add another payee</Btn>
-        <label className="flex items-start gap-2 text-xs min-h-[44px]"><input type="checkbox" className="mt-1" checked={auto} onChange={(e) => setAuto(e.target.checked)} /><span>Run automatically without waiting for approval.</span></label>
-        <Btn className="w-full" disabled={!ok} onClick={() => setReview(true)}>Review</Btn>
+    <Sheet title="New payroll schedule" onClose={onClose} footer={primary ?? undefined}>
+      <div className="space-y-4">
+        <Field label="Name"><Input value={name} maxLength={120} placeholder="Monthly payroll" onChange={(e) => setName(e.target.value)} /></Field>
+        <Field label="Paid from"><AccountPicker accounts={accounts.data ?? []} value={funding} onChange={setFunding} title="Paid from" /></Field>
+        <Segmented label="How often" options={FREQ.map((f) => ({ id: f, label: FREQ_LABEL[f] }))} value={freq} onChange={setFreq} />
+        {freq === 'monthly' ? <Field label="Day of the month (1 to 31)"><Input inputMode="numeric" value={dom} onChange={(e) => setDom(e.target.value)} /></Field> : <Field label="Day of the week"><Select aria-label="Weekday" value={dow} onChange={(e) => setDow(Number(e.target.value))}>{DAYS.map((x, i) => <option key={x} value={i}>{x}</option>)}</Select></Field>}
+        <div className="grid grid-cols-2 gap-3"><Field label="Time (24 hour)"><Input value={time} maxLength={5} onChange={(e) => setTime(e.target.value)} /></Field><Field label="Time zone"><Input value={tz} onChange={(e) => setTz(e.target.value)} /></Field></div>
+        <div>
+          <p className="text-[13px] font-medium text-[var(--bk-ink-2)] mb-1">Who gets paid</p>
+          <div className="space-y-4">
+            {lines.map((l, i) => (
+              <div key={i} className="space-y-2 pb-3 border-b border-[var(--bk-line)] last:border-b-0">
+                <Select aria-label="Person" value={l.payeeId} onChange={(e) => setLine(i, { payeeId: e.target.value })}><option value="">Choose a person</option>{(payees.data ?? []).filter((p) => p.status !== 'archived').map((p) => <option key={p.id} value={p.id}>{p.name} · {p.currency}</option>)}</Select>
+                <AmountInput value={l.amount} onChange={(v) => setLine(i, { amount: v })} symbol={a?.asset} decimals={d} ariaLabel="Amount" />
+                <Field label="Early pay limit (optional)" hint="How much of their accrued pay they can take early, in basis points. 5000 is 50%."><Input inputMode="numeric" value={l.ewa} onChange={(e) => setLine(i, { ewa: e.target.value })} /></Field>
+                {lines.length > 1 && <Button variant="destructive" onClick={() => setLines(lines.filter((_, k) => k !== i))}>Remove this person</Button>}
+              </div>
+            ))}
+          </div>
+          <Button variant="text" onClick={() => setLines([...lines, { payeeId: '', amount: '', ewa: '' }])}>Add another person</Button>
+        </div>
+        <div className="-mx-5"><ToggleRow title="Pay without waiting for approval" meta="Each run goes out on its own at the set time." checked={auto} onChange={setAuto} /></div>
       </div>
     </Sheet>
   )
@@ -88,45 +106,57 @@ export function MyPayouts() {
   const avail = useQuery({ queryKey: ['bank', 'ewa', check?.sid, check?.pid], queryFn: () => bank.scheduleAdvanceAvailable(check!.sid, check!.pid), enabled: !!check, retry: 0 })
   const ad = avail.data && typeof avail.data.decimals === 'number' && Number.isInteger(avail.data.decimals) && avail.data.asset ? { symbol: avail.data.asset, decimals: avail.data.decimals } : null
   const m = ad ? parseToMinor(amt, ad.decimals) : null
-  const cap = avail.data && isMinor(avail.data.availableMinor) ? BigInt(avail.data.availableMinor) : null
+  const cappedAt = avail.data && isMinor(avail.data.availableMinor) ? BigInt(avail.data.availableMinor) : null
+  const valid = !!m && cappedAt !== null && BigInt(m) <= cappedAt
+  const showAdvance = !!ad && !!avail.data
   return (
-    <div className="space-y-3">
-      <SectionTitle>Paid to me</SectionTitle>
-      <QueryState query={q} isEmpty={(d) => d.length === 0} empty={<Empty title="No payouts yet" />}>
-        {(list) => <Card className="divide-y divide-terminal-border !py-1">{list.map((r) => { const dd = assets.data?.find((x) => x.symbol === (r.paidAsset ?? r.asset))?.decimals ?? null; return (
-          <div key={r.itemId} className="py-2.5 flex justify-between gap-2"><div className="min-w-0"><p className="text-sm break-words">{r.payee}</p><Chip status={r.status} /></div><p className="text-sm tabular-nums text-right shrink-0">{formatMinor(r.paidAmountMinor ?? r.amountMinor, dd)} {r.paidAsset ?? r.asset}</p></div>
-        )})}</Card>}
-      </QueryState>
-      <SectionTitle>Earned wage access</SectionTitle>
-      <Card className="space-y-2">
-        {q.isSuccess && !check && <p className="text-xs text-terminal-text-secondary">Earned wage access appears here once your employer pays you through a payroll schedule.</p>}
-        {check && <p className="text-xs text-terminal-text-secondary">Check how much of your accrued pay you can take early.</p>}
-        {pairs.length > 1 && <Select aria-label="Payroll schedule" value={`${check?.sid}|${check?.pid}`} onChange={(e) => setPairKey(e.target.value)}>{pairs.map((p) => <option key={`${p.sid}|${p.pid}`} value={`${p.sid}|${p.pid}`}>{p.name}</option>)}</Select>}
-        {avail.isError && <ErrorBox error={avail.error} />}
-        {check && avail.isLoading && <p className="text-sm animate-pulse">Checking what you can take…</p>}
-        {avail.data && (
-          <>
-            {!ad && <p className="text-xs text-terminal-warn">Advances are unavailable right now because the schedule's pay-out asset could not be determined. Nothing was sent.</p>}
-            {ad && (
+    <>
+      <Section title="Paid to me">
+        <QueryState query={q} rows={3} isEmpty={(d) => d.length === 0} empty={<EmptyState icon="inbox" title="No payouts yet" body="When an employer pays you through payroll, each payment shows up here." />}>
+          {(list) => <>{list.map((r) => { const dd = assets.data?.find((x) => x.symbol === (r.paidAsset ?? r.asset))?.decimals ?? null; return (
+            <TransactionRow key={r.itemId} title="Payroll payout" meta={r.payee} minor={r.paidAmountMinor ?? r.amountMinor} decimals={dd} asset={r.paidAsset ?? r.asset} direction="in" status={r.status} icon="people" />
+          )})}</>}
+        </QueryState>
+      </Section>
+      <Section title="Get paid early">
+        {q.isLoading && <SkeletonList rows={1} />}
+        {q.isSuccess && !check && <EmptyState icon="clock" title="Early pay is not set up" body="If your employer allows it, you can take part of your accrued pay before payday. It appears here once you are on a payroll schedule." />}
+        {check && (
+          <div className="px-4 space-y-3">
+            <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Take part of the pay you have already earned before payday.</p>
+            {pairs.length > 1 && <Field label="Payroll"><Select aria-label="Payroll schedule" value={`${check.sid}|${check.pid}`} onChange={(e) => setPairKey(e.target.value)}>{pairs.map((p) => <option key={`${p.sid}|${p.pid}`} value={`${p.sid}|${p.pid}`}>{p.name}</option>)}</Select></Field>}
+            {avail.isLoading && <SkeletonList rows={2} />}
+            {avail.isError && <ErrorBox error={avail.error} onRetry={() => void avail.refetch()} />}
+            {avail.data && !ad && <Band>Early pay is unavailable right now because the pay-out currency could not be determined. Nothing was sent.</Band>}
+            {avail.data && ad && (
               <>
-                <Row label="Accrued" value={`${formatMinor(avail.data.accruedMinor, ad.decimals)} ${ad.symbol}`} /><Row label="Already advanced" value={`${formatMinor(avail.data.advancedMinor, ad.decimals)} ${ad.symbol}`} /><Row label="Available" value={`${formatMinor(avail.data.availableMinor, ad.decimals)} ${ad.symbol}`} />
-                <AmountInput value={amt} onChange={setAmt} symbol={ad.symbol} decimals={ad.decimals} />
-                <Btn className="w-full" disabled={!m || cap === null || BigInt(m) > cap} onClick={() => setReview(true)}>Review</Btn>
+                <div className="-mx-4">
+                  <div className="px-4 pb-1"><p className="text-[13px] text-[var(--bk-ink-2)]">You can take</p><AmountDisplay size="lg" minor={avail.data.availableMinor} decimals={ad.decimals} asset={ad.symbol} /></div>
+                  <div className="px-4"><Line label="Earned so far" value={formatMinor(avail.data.accruedMinor, ad.decimals, { maxFrac: 2, minFrac: 2 })} /><Line label="Already taken" value={formatMinor(avail.data.advancedMinor, ad.decimals, { maxFrac: 2, minFrac: 2 })} /></div>
+                </div>
+                <Field label="How much"><AmountInput value={amt} onChange={setAmt} symbol={ad.symbol} decimals={ad.decimals} ariaLabel="Amount to take" /></Field>
+                {m && !valid && <p className="text-[12px] leading-4 text-[var(--bk-fail)]">That is more than you can take right now.</p>}
               </>
             )}
-          </>
+          </div>
         )}
-      </Card>
+      </Section>
+      {showAdvance && <PagePrimary spec={review ? null : { text: 'Review', onClick: () => setReview(true), enabled: valid }} />}
       {review && check && ad && m && (
         <MoneyAction
-          title="Take earned wages early"
-          rows={[{ label: 'Advance', value: `${formatMinor(m, ad.decimals)} ${ad.symbol}` }, ...(avail.data?.chain ? [{ label: 'Network', value: avail.data.chain }] : []), { label: 'Schedule', value: check.sid, mono: true }, { label: 'Fee', value: 'None shown by the API' }]}
-          confirmLabel="Take advance"
+          title="Review early pay"
+          lead="You take"
+          amount={<AmountDisplay size="lg" minor={m} decimals={ad.decimals} asset={ad.symbol} />}
+          rows={[...(avail.data?.chain ? [{ label: 'Network', value: chainName(avail.data.chain) }] : []), { label: 'Payroll', value: check.name }, { label: 'Fee', value: 'None listed' }]}
+          confirmLabel={`Take ${/^(USD|USDC|USDT|DAI)$/.test(ad.symbol) ? '$' : ''}${formatMinor(m, ad.decimals, { maxFrac: 2, minFrac: 2 })}${/^(USD|USDC|USDT|DAI)$/.test(ad.symbol) ? '' : ` ${ad.symbol}`}`}
           trackId={transferIdOf.ewa}
+          successText="Your early pay has arrived."
           run={(k) => bank.scheduleAdvance(check.sid, check.pid, m, k)}
           onClose={() => { setReview(false); setAmt(''); void avail.refetch(); void qc.invalidateQueries({ queryKey: ['bank'] }) }}
         />
       )}
-    </div>
+    </>
   )
 }
+
+export { Avatar, ListRow, cap }
