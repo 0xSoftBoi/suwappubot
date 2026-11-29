@@ -1,9 +1,8 @@
-import { lazy, Suspense } from 'react'
-import { useLayoutEffect } from 'react'
-import { Navigate, Route, Routes } from 'react-router-dom'
+import { lazy, Suspense, useLayoutEffect, useState } from 'react'
+import { Navigate, Route, Routes, useParams } from 'react-router-dom'
 import { BankHome } from './BankHome'
 import { AccountDetail } from './AccountDetail'
-import { Send, Claim } from './Send'
+import { Send, Claim, heldClaimToken } from './Send'
 import { Convert } from './Convert'
 import { More } from './More'
 import { Activity } from './Activity'
@@ -24,12 +23,18 @@ const Developers = lz(() => import('./Developers'), 'Developers')
 const BankSettings = lz(() => import('./BankSettings'), 'BankSettings')
 
 /**
- * The claim token is a bearer secret. Once the page has read it (router state keeps it for this view), swap
- * the address bar to /bank/claim so it is not left in history, screenshots, shared URLs, or later Referers.
+ * The claim token is a bearer secret. It is copied into memory on first render and the address bar is swapped to
+ * /bank/claim before paint, so it is not left in history, screenshots, shared URLs, or later Referers. Reloading or
+ * going back to /bank/claim finds no token and shows the "open your link again" state (or reuses the in-memory one).
  */
 function ClaimGate() {
-  useLayoutEffect(() => { window.history.replaceState(window.history.state, '', '/bank/claim') }, [])
-  return <Claim />
+  const { token: urlToken } = useParams()
+  const [token] = useState(() => urlToken ?? heldClaimToken.value)
+  useLayoutEffect(() => {
+    if (urlToken) heldClaimToken.value = urlToken
+    window.history.replaceState(window.history.state, '', '/bank/claim')
+  }, [urlToken])
+  return <Claim token={token} />
 }
 
 export function BankRoutes() {
@@ -43,6 +48,7 @@ export function BankRoutes() {
         <Route path="receive" element={<Receive />} />
         <Route path="send" element={<Send />} />
         <Route path="claim/:token" element={<ClaimGate />} />
+        <Route path="claim" element={<ClaimGate />} />
         <Route path="convert" element={<Convert />} />
         <Route path="earn" element={<Earn />} />
         <Route path="credit" element={<Credit />} />

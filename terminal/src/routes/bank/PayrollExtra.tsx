@@ -51,6 +51,7 @@ export function CreateSchedule({ onClose }: { onClose: () => void }) {
   if (review && a) {
     return (
       <MoneyAction
+        intent={['payroll-schedule', funding, name.trim(), freq, tz, time, freq === 'monthly' ? domN : dow, auto, items.map((i) => [i.l.payeeId, i.m, i.ewaN ?? null])]}
         title="Review payroll schedule"
         lead="Each run pays"
         amount={<AmountDisplay size="lg" minor={total} decimals={d} asset={a.asset} />}
@@ -147,6 +148,7 @@ export function MyPayouts() {
       {showAdvance && <PagePrimary spec={review ? null : { text: 'Review', onClick: () => setReview(true), enabled: valid }} />}
       {review && check && ad && m && (
         <MoneyAction
+          intent={['payroll-advance', check.sid, check.pid, m]}
           title="Review early pay"
           lead="You take"
           amount={<AmountDisplay size="lg" minor={m} decimals={ad.decimals} asset={ad.symbol} />}

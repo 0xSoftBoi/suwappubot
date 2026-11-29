@@ -8,7 +8,6 @@ import { BankShell } from '../../components/bank/BankShell'
 import { PersimmonMark } from '../../components/brand/PersimmonLogo'
 import { useBankAccounts } from '../../hooks/bank/useBankCore'
 import { AccountSelect } from '../../components/bank/AccountSelect'
-import { clearIntentKey, intentKey } from '../../hooks/bank/intentKey'
 import { MoneyAction } from '../../components/bank/MoneyAction'
 import { ErrorBox } from '../../components/bank/BankUI'
 import { AmountDisplay, Button, EmptyState, ErrorState, Icon, QRBlock, Skeleton, StatusPill, chainName, useMainButton } from '../../components/bank/ui'
@@ -44,7 +43,6 @@ function PayFromAccount({ inv, due, onPaid }: { inv: PublicInvoice; due: string;
   const [open, setOpen] = useState(false)
   const eligible = (accounts.data ?? []).filter((a) => a.asset === inv.asset && a.chain === inv.chain && a.status === 'active')
   const acct = eligible.find((a) => a.id === from)
-  const fp = `payinv:${inv.slug}:${acct?.id ?? ''}:${due}`
   const label = `Pay ${formatMinor(due, inv.decimals)} ${inv.symbol}`
   const native = useMainButton(accounts.data && eligible.length > 0 ? { text: label, enabled: !!acct && !open, onClick: () => setOpen(true) } : null)
   if (accounts.isLoading) return <Skeleton className="h-12 w-full rounded-[12px]" />
@@ -56,6 +54,7 @@ function PayFromAccount({ inv, due, onPaid }: { inv: PublicInvoice; due: string;
       {!native && <Button block disabled={!acct} onClick={() => setOpen(true)}>{label}</Button>}
       {open && acct && (
         <MoneyAction
+          intent={['payinv', inv.slug, acct.id, due]}
           title="Confirm payment"
           lead="You pay"
           amount={<AmountDisplay size="lg" minor={due} decimals={inv.decimals} asset={inv.asset} />}
@@ -67,7 +66,7 @@ function PayFromAccount({ inv, due, onPaid }: { inv: PublicInvoice; due: string;
           confirmLabel={label}
           successText="Paid. The issuer has been notified."
           trackId={transferIdOf.invoicePay}
-          run={async () => { const r = await bank.payInvoice({ slug: inv.slug, fromAccountId: acct.id, amountMinor: due }, intentKey(fp)); clearIntentKey(fp); return r }}
+          run={(k) => bank.payInvoice({ slug: inv.slug, fromAccountId: acct.id, amountMinor: due }, k)}
           onClose={() => { setOpen(false); onPaid() }}
         />
       )}
@@ -88,6 +87,7 @@ function AcceptBanner({ slug, amount }: { slug: string; amount: string }) {
       <Button block variant="secondary" className="mt-3" onClick={() => setOpen(true)}>Accept invoice</Button>
       {open && (
         <MoneyAction
+          intent={['invoice-accept', target.id]}
           title="Accept invoice"
           rows={[{ label: 'Invoice', value: target.reference || target.memo || 'Payment request' }, { label: 'Amount', value: amount }, { label: 'Network', value: `${target.asset} on ${chainName(target.chain)}` }, { label: 'Fee', value: 'None' }]}
           confirmLabel="Accept"

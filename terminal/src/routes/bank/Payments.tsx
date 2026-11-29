@@ -208,6 +208,7 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
 function AcceptInvoice({ invoice, onClose }: { invoice: Invoice; onClose: () => void }) {
   return (
     <MoneyAction
+      intent={['receivable-accept', invoice.id]}
       title="Accept invoice"
       rows={[{ label: 'Invoice', value: titleOf(invoice) }, { label: 'Asset', value: networkLine(invoice.asset, invoice.chain) }, { label: 'Effect', value: 'The issuer may finance this invoice. You still pay it as usual.' }]}
       confirmLabel="Accept"
@@ -377,6 +378,7 @@ function Invoices() {
       )}
       {paying && fromAcct && (
         <MoneyAction
+          intent={['payinv', paying.id, fromAcct.id, payDueStr]}
           title="Confirm payment"
           lead="You pay"
           amount={<AmountDisplay size="lg" minor={payDueStr} decimals={fromAcct.decimals} asset={paying.asset} />}
@@ -388,12 +390,9 @@ function Invoices() {
           confirmLabel={payDueStr ? 'Pay' : 'Nothing due'}
           successText="Paid. The issuer sees it right away."
           trackId={transferIdOf.invoicePay}
-          run={async () => {
+          run={async (k) => {
             if (!payDueStr) throw new Error('This invoice has no outstanding balance.')
-            const fp = `payinv:${paying.id}:${fromAcct.id}:${payDueStr}`
-            const r = await bank.payInvoice({ invoiceId: paying.id, fromAccountId: fromAcct.id, amountMinor: payDueStr }, intentKey(fp))
-            clearIntentKey(fp)
-            return r
+            return bank.payInvoice({ invoiceId: paying.id, fromAccountId: fromAcct.id, amountMinor: payDueStr }, k)
           }}
           onClose={() => { setPaying(null); setFrom('') }}
         />
@@ -491,6 +490,7 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
       </FlowScreen>
       {review && a && minor && (
         <MoneyAction
+          intent={['escrow-create', payer, payeeId, payeeAcct, minor, desc]}
           title="Confirm escrow funding"
           lead="You put in escrow"
           amount={<AmountDisplay size="lg" minor={minor} decimals={d} asset={a.asset} />}

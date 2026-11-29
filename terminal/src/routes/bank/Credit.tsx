@@ -81,7 +81,7 @@ function LineRow({ v, onOpen }: { v: CreditLineView; onOpen: () => void }) {
   return <ListRow onClick={onOpen} leading={<Avatar icon="borrow" />} title={lineName(v)} meta={v.owed ? `You owe ${moneyText(v.owed.totalMinor, dec, v.line.loanAsset)}` : 'Nothing borrowed'} trailing={<StatusPill status={v.health?.level ?? v.line.status} />} chevron />
 }
 
-/** Amount entry then review then result for borrow, repay and collateral withdrawal. Requests and idempotency intent unchanged. */
+/** Amount entry then review then result for borrow, repay and collateral withdrawal. Requests unchanged; idempotency intent is the explicit pre-redesign fingerprint. */
 function LineAction({ v, mode, onClose }: { v: CreditLineView; mode: Act; onClose: () => void }) {
   const loanDec = useLoanDecimals(v.line.loanAsset, v.line.chain)
   const dec = mode === 'withdraw' ? v.line.collateralDecimals ?? null : loanDec
@@ -113,6 +113,7 @@ function LineAction({ v, mode, onClose }: { v: CreditLineView; mode: Act; onClos
   }
   return (
     <MoneyAction
+      intent={['credit', mode, v.line.id, v.line.loanAsset, v.line.chain, all ? 'all' : minor]}
       title={`Review: ${title.toLowerCase()}`}
       lead={mode === 'draw' ? 'You borrow' : mode === 'repay' ? 'You repay' : 'You withdraw'}
       amount={amountNode}
@@ -190,6 +191,8 @@ function OpenLine({ markets, initialMarket = '', onClose }: { markets: CreditMar
   if (!mk) return null
   return (
     <MoneyAction
+      intent={['credit-open', accountId, marketId, mk.collateralAsset.symbol, minor]}
+      conflictIsDefinitive
       title="Review credit line"
       lead="You put up as collateral"
       amount={<AmountDisplay size="lg" minor={minor} decimals={mk.collateralAsset.decimals} asset={mk.collateralAsset.symbol} />}

@@ -151,6 +151,7 @@ function RunDetail({ id, onClose }: { id: string; onClose: () => void }) {
       )}
       {step && run && d !== null && (
         <MoneyAction
+          intent={['payroll-run', step, id, step === 'approve' ? !!tok : null]}
           title={step === 'approve' ? 'Review payroll' : step === 'execute' ? 'Review payroll payment' : 'Retry failed payouts'}
           lead={step === 'approve' ? 'You approve' : 'You pay'}
           amount={<AmountDisplay size="lg" minor={stepTotal} decimals={d} asset={run.asset} />}

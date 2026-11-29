@@ -80,6 +80,7 @@ export function Convert() {
       {list.length >= 2 && !native && <StickyAction><Button block disabled={!ready} loading={quote.isPending} onClick={review}>Review</Button></StickyAction>}
       {open && qd && a && b && (
         <MoneyAction
+          intent={['fx', from, to, a?.asset, b?.asset, amountMinor]}
           title="Review conversion"
           lead="You convert"
           amount={<AmountDisplay size="lg" minor={qd.fromAmountMinor} decimals={a.decimals} asset={qd.fromAsset} />}
@@ -92,9 +93,11 @@ export function Convert() {
             { label: 'Into', value: `${b.label || humanizeKey(b.kind)} · ${b.asset} on ${chainName(b.chain)}` },
           ]}
           confirmLabel={`Convert ${moneyText(qd.fromAmountMinor, a.decimals, qd.fromAsset)}`}
-          run={async (_k) => {
-            // MONEY-PATH: same idempotency handling as before (key from the intent fingerprint, reset on success, settled on definitive failure).
-            try { const r = await bank.fxExecute({ fromAccountId: from, toAccountId: to, amountMinor: amountMinor as string, minToMinor: qd.minToMinor }, key.current()); key.reset(); sent.current = true; return r } catch (e) { key.settle(e); throw e }
+          run={async (k) => {
+            // MONEY-PATH: same fingerprint as before (identical JSON, so the same stored key); MoneyAction resets it on success and settles on definitive failure.
+            const r = await bank.fxExecute({ fromAccountId: from, toAccountId: to, amountMinor: amountMinor as string, minToMinor: qd.minToMinor }, k)
+            sent.current = true
+            return r
           }}
           trackId={transferIdOf.fx}
           successText={`Converted. The money is in ${b.label || humanizeKey(b.kind)}.`}

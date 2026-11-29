@@ -39,6 +39,7 @@ export function UnsecuredLine({ asset, chain }: { asset: string; chain: string }
       )}
       {open && review && a && (
         <MoneyAction
+          intent={['credit-unsecured', a.id, asset, chain]}
           title="Review credit line"
           lead="You request a line in"
           amount={<span className="bk-num text-[36px] leading-[40px] font-medium tracking-[-0.02em]">{asset}</span>}
@@ -108,6 +109,7 @@ export function Receivables() {
       )}
       {inv && review && a && (
         <MoneyAction
+          intent={['credit-finance', a.id, inv.id]}
           title="Review advance"
           lead="Invoice you finance"
           amount={<AmountDisplay size="lg" minor={inv.amountMinor} decimals={dec(inv)} asset={inv.asset} />}

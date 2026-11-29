@@ -19,7 +19,7 @@ const trimNum = (minor: string, dec: number) => formatMinor(minor, dec, { minFra
 
 type Mode = 'deposit' | 'withdraw'
 
-/** Enter amount, review (MoneyAction), result. Same requests and same idempotency intent as before. */
+/** Enter amount, review (MoneyAction), result. Same requests as before; idempotency intent is the explicit fingerprint ['earn', mode, accountId, vault.address, chain, asset, all ? 'all' : minor] restored from the pre-redesign code. */
 function MoveFlow({ mode, vault, accountId, position, onClose }: { mode: Mode; vault: Vault; accountId: string; position?: EarnPosition; onClose: () => void }) {
   const accounts = useBankAccounts()
   const acct = accounts.data?.find((a) => a.id === accountId)
@@ -47,6 +47,7 @@ function MoveFlow({ mode, vault, accountId, position, onClose }: { mode: Mode; v
   }
   return (
     <MoneyAction
+      intent={['earn', mode, accountId, vault.address, vault.chain, vault.asset, all ? 'all' : minor]}
       title={`Review ${label.toLowerCase()}`}
       lead={mode === 'deposit' ? 'You deposit' : 'You withdraw'}
       amount={<AmountDisplay size="lg" minor={shownMinor} decimals={vault.decimals} asset={vault.asset} />}

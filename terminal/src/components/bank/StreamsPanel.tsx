@@ -85,6 +85,7 @@ function CreateStream({ onClose }: { onClose: () => void }) {
       </FlowScreen>
       {review && a && capM && amountM && (
         <MoneyAction
+          intent={['stream-create', payer, payee.trim(), kind, capM, kind === 'rate' ? rateM : unitM, kind === 'rate' ? period : null]}
           title="Confirm stream"
           lead={kind === 'rate' ? 'You will pay' : 'You will be charged'}
           amount={<><AmountDisplay size="lg" minor={amountM} decimals={d} asset={a.asset} /><p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-1">{kind === 'rate' ? periodText(period) : 'per use'}</p></>}
@@ -112,7 +113,7 @@ function Usage({ sv, decimals, onClose }: { sv: StreamView; decimals: number | n
   const ok = /^[1-9]\d{0,17}$/.test(units)
   const done = () => { void qc.invalidateQueries({ queryKey: ['bank', 'streams'] }); onClose() }
   if (review) {
-    return <MoneyAction title="Report usage" lead="Units used" amount={<span className="bk-num text-[36px] leading-[40px] font-medium">{units}</span>} rows={[{ label: 'Price per unit', value: sv.stream.unitPriceMinor ? txt(sv.stream.unitPriceMinor, decimals, sv.stream.asset) : '--' }]} confirmLabel="Report usage" note="Only the receiver can report usage. The payer is charged for these units." successText="Usage reported." run={(k) => bank.streamUsage(sv.stream.id, units, k)} onClose={done} />
+    return <MoneyAction intent={['stream-usage', sv.stream.id, units]} title="Report usage" lead="Units used" amount={<span className="bk-num text-[36px] leading-[40px] font-medium">{units}</span>} rows={[{ label: 'Price per unit', value: sv.stream.unitPriceMinor ? txt(sv.stream.unitPriceMinor, decimals, sv.stream.asset) : '--' }]} confirmLabel="Report usage" note="Only the receiver can report usage. The payer is charged for these units." successText="Usage reported." run={(k) => bank.streamUsage(sv.stream.id, units, k)} onClose={done} />
   }
   return (
     <InputSheet title="Report usage" hint="How many units were used since the last report?" ready={ok} onReview={() => setReview(true)} onClose={onClose}>
@@ -127,7 +128,7 @@ function Advance({ sv, decimals, onClose }: { sv: StreamView; decimals: number |
   const m = decimals !== null ? parseToMinor(amt, decimals) : null
   const ok = !!m && cmpMinor(m, sv.advanceAvailableMinor) <= 0
   if (review && m) {
-    return <MoneyAction title="Take earned wages early" lead="You receive now" amount={<AmountDisplay size="lg" minor={m} decimals={decimals} asset={sv.stream.asset} />} rows={[{ label: 'Available now', value: txt(sv.advanceAvailableMinor, decimals, sv.stream.asset) }, { label: 'Fee', value: 'None shown by the API' }]} confirmLabel="Take advance" successText="Advance received." trackId={transferIdOf.ewa} run={(k) => bank.streamAdvance(sv.stream.id, m, k)} onClose={onClose} />
+    return <MoneyAction intent={['stream-advance', sv.stream.id, m]} title="Take earned wages early" lead="You receive now" amount={<AmountDisplay size="lg" minor={m} decimals={decimals} asset={sv.stream.asset} />} rows={[{ label: 'Available now', value: txt(sv.advanceAvailableMinor, decimals, sv.stream.asset) }, { label: 'Fee', value: 'None shown by the API' }]} confirmLabel="Take advance" successText="Advance received." trackId={transferIdOf.ewa} run={(k) => bank.streamAdvance(sv.stream.id, m, k)} onClose={onClose} />
   }
   return (
     <InputSheet title="Take wages early" hint="Get part of what you have earned before it is paid out." ready={ok} onReview={() => setReview(true)} onClose={onClose}>
@@ -227,9 +228,10 @@ export function StreamsPanel() {
           onAdvance={() => setAdv(open)}
         />
       )}
-      {settling && <MoneyAction title="Pay out now" lead="Paid out now" amount={<AmountDisplay size="lg" minor={settling.unsettledMinor} decimals={d(settling.stream)} asset={settling.stream.asset} />} rows={[{ label: 'From', value: shortAddress(settling.stream.payerAccountId), mono: true }, { label: 'To', value: shortAddress(settling.stream.payeeAccountId), mono: true }, { label: 'Fee', value: 'None shown by the API' }]} confirmLabel="Pay out" note="The amount actually paid is whatever has accrued when the request runs." successText="Paid out." trackId={transferIdOf.stream} run={() => bank.streamAction(settling.stream.id, 'settle')} onClose={() => { setSettling(null); refresh() }} />}
+      {settling && <MoneyAction intent={['stream-settle', settling.stream.id]} title="Pay out now" lead="Paid out now" amount={<AmountDisplay size="lg" minor={settling.unsettledMinor} decimals={d(settling.stream)} asset={settling.stream.asset} />} rows={[{ label: 'From', value: shortAddress(settling.stream.payerAccountId), mono: true }, { label: 'To', value: shortAddress(settling.stream.payeeAccountId), mono: true }, { label: 'Fee', value: 'None shown by the API' }]} confirmLabel="Pay out" note="The amount actually paid is whatever has accrued when the request runs." successText="Paid out." trackId={transferIdOf.stream} run={() => bank.streamAction(settling.stream.id, 'settle')} onClose={() => { setSettling(null); refresh() }} />}
       {stopping && (
         <MoneyAction
+          intent={['stream-action', stopping.sv.stream.id, stopping.a]}
           title={stopping.a === 'pause' ? 'Pause this stream?' : 'Stop this stream?'}
           lead="Paid out to them now"
           amount={<AmountDisplay size="lg" minor={stopping.sv.unsettledMinor} decimals={d(stopping.sv.stream)} asset={stopping.sv.stream.asset} />}

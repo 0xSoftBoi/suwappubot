@@ -301,6 +301,7 @@ export function BillsPanel({ orgId }: { orgId: string }) {
       )}
       {sched && review && fromAcct && when && (
         <MoneyAction
+          intent={['bill-schedule', orgId, sched.id, from, when]}
           title="Review scheduled payment"
           lead="You pay"
           amount={<AmountDisplay size="lg" minor={sched.amountMinor} decimals={dec(sched)} asset={sched.asset} />}
@@ -464,6 +465,7 @@ export function OrgTransfer({ orgId, currency }: { orgId: string; currency: stri
       {review && a && aDec !== null && minor && (
         <MoneyAction
           key={tok}
+          intent={['org-transfer', orgId, a.id, mode === 'account' ? toAcct : null, mode === 'external' ? addr.toLowerCase() : null, minor, memo.trim(), !!tok]}
           title="Review transfer"
           lead="You send"
           amount={<AmountDisplay size="lg" minor={minor} decimals={aDec} asset={a.asset} />}

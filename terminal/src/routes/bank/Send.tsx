@@ -1,12 +1,10 @@
 import { useMemo, useRef, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import { useMutation } from '@tanstack/react-query'
 import { QRCodeSVG } from '../../lib/QRCodeSVG'
 import { BankApiError, bank, parseToMinor, cmpMinor, str, transferIdOf, type BankAccount } from '../../lib/bankApi'
 import { useBankAccounts, useBankAssets } from '../../hooks/bank/useBankCore'
 import { useClaimPreview, useExternalAccounts, useRemittances } from '../../hooks/bank/useBankDomains'
-import { clearIntentKey, intentKey } from '../../hooks/bank/intentKey'
-import { isDefinitiveFailure } from '../../hooks/bank/useIdempotencyKey'
 import { isTelegramId, isTelegramUsername } from '../../lib/bankValidate'
 import { BankShell } from '../../components/bank/BankShell'
 import { AccountPickerSheet, AccountSelect, accountName } from '../../components/bank/AccountSelect'
@@ -116,9 +114,8 @@ export function Send() {
   const recipient = target?.kind === 'user' ? { kind: 'user' as const, username } : target?.kind === 'address' ? { kind: 'address' as const, address: address.trim() } : claimBound ? claimRecipient : { kind: 'claim' as const }
   const recipientOk = target?.kind === 'user' ? username.length > 0 : target?.kind === 'address' ? address.trim().length >= 20 : target?.kind === 'claim' ? openLink || claimValid : false
   const who = claimIsId ? `Telegram id ${claimRaw}` : `@${claimRaw}`
-  const sig = JSON.stringify([kind, from, acct?.asset, amountMinor, username, address, memo, claimBound ? claimRaw.toLowerCase() : 'open'])
-  // Same intent (even after closing/reopening the review sheet) => same key; any input change => new key.
-  const fp = `send:${sig}`
+  // Same intent (even after closing/reopening the review sheet) => same key; any input change => new key. Ids and exact base units only.
+  const sendIntent = ['send', kind, from, acct?.asset, amountMinor, username, address.trim(), memo.trim(), claimBound ? claimRaw.toLowerCase() : 'open'] as const
   useClosingConfirmation(amount !== '' || query !== '')
 
   const quote = useMutation({ mutationFn: () => bank.remitQuote({ fromAccountId: from, amountMinor: amountMinor as string }) })
@@ -295,6 +292,7 @@ export function Send() {
       {picking && <AccountPickerSheet title="Send from" accounts={list} value={from} onPick={(id) => { setFromSel(id); quote.reset() }} onClose={() => setPicking(false)} />}
       {review && acct && target && (
         <MoneyAction
+          intent={sendIntent}
           title="Review"
           lead={kind === 'claim' ? 'You lock in a link' : 'You send'}
           amount={<AmountDisplay size="lg" minor={amountMinor} decimals={acct.decimals} asset={acct.asset} />}
@@ -303,15 +301,13 @@ export function Send() {
           rows={rows}
           note={q?.note ? humanNote(String(q.note)) : undefined}
           confirmLabel={kind === 'claim' ? `Create link for ${amountText}` : `Send ${amountText}`}
-          run={async (_k) => {
-            // MONEY-PATH: unchanged request and idempotency handling. Key is per intent fingerprint, cleared on success or a definitive rejection.
+          run={async (k) => {
+            // MONEY-PATH: unchanged request. MoneyAction keeps the key per `intent` and clears it on success or a definitive rejection.
             try {
-              const r = await bank.remitSend({ fromAccountId: from, amountMinor, memo: memo.trim() || undefined, recipient }, intentKey(fp))
-              clearIntentKey(fp)
+              const r = await bank.remitSend({ fromAccountId: from, amountMinor, memo: memo.trim() || undefined, recipient }, k)
               sent.current = true
               return r
             } catch (e) {
-              if (isDefinitiveFailure(e)) clearIntentKey(fp)
               if (e instanceof BankApiError && e.code === 'NOT_FOUND' && target.kind === 'user') { setNotFound(true); setReview(false) }
               throw e
             }
@@ -371,8 +367,10 @@ function BankPicker({ list, value, onChange }: { list: Array<{ id: string; provi
   )
 }
 
-export function Claim() {
-  const { token } = useParams()
+/** The claim token is a bearer secret: it lives only in memory (never in the address bar or a query key), and is cleared once claimed. */
+export const heldClaimToken: { value: string | undefined } = { value: undefined }
+
+export function Claim({ token }: { token?: string }) {
   const nav = useNavigate()
   const accounts = useBankAccounts()
   const preview = useClaimPreview(token)
@@ -399,7 +397,7 @@ export function Claim() {
   const canClaim = status === 'awaiting_claim' && block === null && (choice === 'keep' ? true : !!ext)
   const label = dec !== null ? `Claim ${amountText}` : 'Claim'
   const open = () => setReview(true)
-  const showForm = !preview.isLoading && !preview.isError && status === 'awaiting_claim' && block === null
+  const showForm = !!token && !preview.isLoading && !preview.isError && status === 'awaiting_claim' && block === null
   const native = useMainButton(showForm ? { text: label, onClick: open, enabled: canClaim } : null)
 
   const claim = async () => {
@@ -407,6 +405,7 @@ export function Claim() {
     try {
       const r = await bank.claim(token as string, choice === 'cashout' ? { choice, externalAccountId: ext } : { choice, accountId: toId || undefined })
       sent.current = true
+      heldClaimToken.value = undefined
       return r
     } catch (e) {
       if (e instanceof BankApiError) {
@@ -421,6 +420,9 @@ export function Claim() {
   const home = <Button variant="text" onClick={() => nav('/bank')}>Go to Bank</Button>
 
   const content = (() => {
+    if (!token) {
+      return <ClaimNotice icon="link" title="Open your link again" body="For your safety the link is hidden once it opens, so reloading this page can't find it. Tap the claim link you were sent to continue.">{home}</ClaimNotice>
+    }
     if (preview.isLoading) {
       return (
         <div className="px-4 pt-8" role="status" aria-label="Loading">

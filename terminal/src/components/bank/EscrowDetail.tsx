@@ -159,6 +159,7 @@ export function EscrowDetail({ e, onClose }: { e: Escrow; onClose: () => void })
       {act?.step === 'review' && ready && (
         <MoneyAction
           key={`${act.seq}-${act.a}`}
+          intent={['escrow', e.id, act.seq, act.a, act.a === 'resolve' ? releaseMinor : null, act.a === 'deliver' || act.a === 'dispute' ? text : null]}
           title={TITLE[act.a]}
           lead={act.a === 'resolve' ? 'To the seller' : act.a === 'refund' ? 'Back to the buyer' : act.a === 'confirm' ? 'To the seller' : 'Amount in escrow'}
           amount={<AmountDisplay size="lg" minor={act.a === 'resolve' ? releaseMinor : act.amount} decimals={decs} asset={e.asset} />}
