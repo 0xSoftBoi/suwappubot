@@ -509,6 +509,7 @@ export function Ramps() {
   const [mode, setMode] = useState<Mode>(loc.pathname.endsWith('cashout') ? 'out' : 'add')
   const [view, setView] = useState<View>('main')
   const [result, setResult] = useState(false)
+  useEffect(() => { document.querySelector('.bk')?.scrollTo({ top: 0 }) }, [view])
   const kyc = useKyc('bridge')
   const ext = useExternalAccounts()
   const kycText = kyc.data ? (moneyState(kyc.data.kycStatus) === 'done' ? 'Verified' : 'In progress') : 'Not started'
