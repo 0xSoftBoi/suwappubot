@@ -1,3 +1,6 @@
+/* Newsreader: the one display serif (greeting line, public invoice issuer). Latin variable subset, self-hosted, loaded only when used. */
+@font-face { font-family: 'Newsreader'; src: url('/fonts/Newsreader-normal.woff2') format('woff2'); font-weight: 200 800; font-style: normal; font-display: swap; }
+
 /* Suwappu Bank design tokens. Spec: docs/plans/neobank-design-direction.md section c.
    Scoped under .bk so the trading terminal is untouched. */
 .bk {
@@ -36,6 +39,15 @@
   --bk-d-sheet-in: 280ms;
   --bk-d-sheet-out: 200ms;
   --bk-d-count: 420ms;
+
+  /* Screens not yet moved to ui/ primitives still use terminal-* utilities; map those channels onto the bank palette so they match. */
+  --terminal-c-canvas: 10 11 15;
+  --terminal-c-bg: 10 11 15;
+  --terminal-c-bg-secondary: 17 19 24;
+  --terminal-c-panel: 17 19 24;
+  --terminal-c-bg-tertiary: 26 29 35;
+  --terminal-c-border: 30 33 39;
+  --terminal-c-up: 143 204 158;
 
   background: var(--bk-canvas);
   color: var(--bk-ink);

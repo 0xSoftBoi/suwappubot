@@ -46,9 +46,9 @@ export function ReviewRow({ label, value, strong = false }: { label: string; val
 }
 
 /** Review step of every money flow. The confirm action is Telegram's MainButton (in-sheet button outside Telegram). */
-export function ConfirmSheet({ title, lead, amount, recipient, children, warning, confirmLabel, onConfirm, onEdit, submitting = false, destructive = false }: {
+export function ConfirmSheet({ title, lead, amount, recipient, children, warning, confirmLabel, onConfirm, onEdit, submitting = false, destructive = false, editLabel = 'Edit' }: {
   title: string; lead?: string; amount?: ReactNode; recipient?: ReactNode; children?: ReactNode; warning?: ReactNode
-  confirmLabel: string; onConfirm: () => void; onEdit: () => void; submitting?: boolean; destructive?: boolean
+  confirmLabel: string; onConfirm: () => void; onEdit: () => void; submitting?: boolean; destructive?: boolean; editLabel?: string
 }) {
   useEffect(() => { if (destructive) warningHaptic() }, [destructive])
   const native = useMainButton({ text: confirmLabel, onClick: onConfirm, loading: submitting, destructive })
@@ -60,7 +60,7 @@ export function ConfirmSheet({ title, lead, amount, recipient, children, warning
       footer={
         <div className="flex flex-col gap-1">
           {!native && <Button block variant={destructive ? 'destructive-filled' : 'primary'} loading={submitting} onClick={onConfirm}>{confirmLabel}</Button>}
-          <Button variant="text" disabled={submitting} onClick={onEdit} className="self-center">Edit</Button>
+          <Button variant="text" disabled={submitting} onClick={onEdit} className="self-center">{editLabel}</Button>
         </div>
       }
     >
