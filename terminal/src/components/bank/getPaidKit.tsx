@@ -88,7 +88,7 @@ export function FlowScreen({ step, total, stepTitle, heading, onBack, action, ch
         {total ? <Stepper step={step} total={total} title={stepTitle} /> : null}
         <h1 className="px-4 mt-4 text-[22px] leading-7 font-medium tracking-[-0.02em]">{heading}</h1>
       </div>
-      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain pb-6">{children}</div>
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain pb-6">{children}{native && <div aria-hidden className="h-16" />}</div>
       {action && !native && (
         <div className="shrink-0 px-4 pt-3 border-t border-[var(--bk-line)] bg-[var(--bk-canvas)]" style={{ paddingBottom: 'max(16px, env(safe-area-inset-bottom))' }}>
           <Button block disabled={!action.enabled} loading={action.loading} onClick={action.onClick}>{action.label}</Button>

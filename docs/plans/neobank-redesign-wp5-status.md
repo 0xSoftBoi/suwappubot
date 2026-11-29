@@ -8,7 +8,11 @@ Files: `terminal/src/routes/bank/Payments.tsx`, `components/bank/EscrowDetail.ts
 - StreamsPanel.tsx: rows with rate and streamed-so-far, detail with progress, pause/resume, stop (confirm), pay out now, usage, advance; stepped create.
 
 ## Remaining
-- Visual review of screenshots (harness `scratchpad/design/harness/wp5.cjs`, shots in `scratchpad/design/wp5/`): invoice list and detail looked right at 390; escrow, streams, create flows and 360x640 still to be inspected. Some harness steps failed on a selector and need a re-run.
+- Not exercised end to end: real Telegram MainButton (harness draws a stand-in bar), pay-invoice and escrow-seller flows (harness selector failed, code path unchanged from before), loading/empty/error states were rendered but only glanced at.
+- Fixture escrow role queries make the user buyer and arbiter at once; real data shows one role.
+
+## Verified
+`bun run build` green. Shots at 390x844 and 360x640 in `scratchpad/design/wp5/` (list, detail, void confirm, create steps, escrow timelines, streams, empty/error/loading). Sheets reserve 64px under content so the native MainButton never hides the last action.
 
 ## Requests
 - WP1: More could link Payments three ways: `/bank/payments?tab=invoices|escrow|streams`.

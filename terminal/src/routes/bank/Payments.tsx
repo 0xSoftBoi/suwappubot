@@ -103,12 +103,13 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
   const a = accounts.data?.find((x) => x.id === acct)
   const d = a?.decimals ?? null
 
-  const parsed = items.map((x) => {
+  const used = items.filter((x) => x.d.trim() || x.u.trim())
+  const parsed = used.map((x) => {
     const unit = d !== null ? parseToMinor(x.u, d) : null
     const qty = /^[1-9]\d{0,6}$/.test(x.q) ? Number(x.q) : null
     return { description: x.d.trim(), quantity: qty, unit }
   })
-  const itemsOk = parsed.every((x) => x.description && x.quantity !== null && x.unit)
+  const itemsOk = parsed.length > 0 && parsed.every((x) => x.description && x.quantity !== null && x.unit)
   const itemsTotal = itemsOk ? parsed.reduce((s, x) => s + BigInt(x.unit as string) * BigInt(x.quantity as number), 0n) : null
   const single = d !== null ? parseToMinor(amount, d) : null
   const minor = mode === 'single' ? single : itemsTotal !== null && itemsTotal > 0n ? itemsTotal.toString() : null
@@ -280,6 +281,7 @@ function InvoiceDetail({ inv, role, decimals, onClose, onPay, onAccept, onPublis
             {canAccept && <Button variant="text" onClick={onAccept}>Accept invoice</Button>}
             {canVoid && <Button variant="destructive" disabled={busy} onClick={onVoid}>Cancel this link</Button>}
           </div>
+          {native && <div aria-hidden className="h-16" />}
         </div>
       )}
     </Sheet>

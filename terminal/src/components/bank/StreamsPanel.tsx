@@ -167,6 +167,7 @@ function StreamDetail({ sv, decimals, onClose, onResume, onPause, onStop, onSett
           {canAdvance && <Button variant="text" onClick={onAdvance}>Take wages early</Button>}
           {s.status !== 'cancelled' && <Button variant="destructive" disabled={busy} onClick={onStop}>Stop this stream</Button>}
         </div>
+        {native && <div aria-hidden className="h-16" />}
       </div>
     </Sheet>
   )

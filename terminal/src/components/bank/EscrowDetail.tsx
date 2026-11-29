@@ -113,10 +113,10 @@ export function EscrowDetail({ e, onClose }: { e: Escrow; onClose: () => void })
             const pk = primaryKind(m)
             return (
               <div key={m.id} className="mt-6 pt-4 border-t border-[var(--bk-line)]">
-                {(ms.length > 1 || m.description) && (
+                {ms.length > 1 && (
                   <div className="flex items-baseline justify-between gap-3 mb-3">
-                    <p className="text-[15px] leading-5 font-semibold min-w-0 break-words">{ms.length > 1 ? `Part ${m.seq}${m.description ? `: ${m.description}` : ''}` : m.description}</p>
-                    {ms.length > 1 && <span className="shrink-0">{money(m.amountMinor)}</span>}
+                    <p className="text-[15px] leading-5 font-semibold min-w-0 break-words">Part {m.seq}{m.description ? `: ${m.description}` : ''}</p>
+                    <span className="shrink-0">{money(m.amountMinor)}</span>
                   </div>
                 )}
                 <Timeline steps={stepsFor(m)} />
@@ -133,6 +133,7 @@ export function EscrowDetail({ e, onClose }: { e: Escrow; onClose: () => void })
             )
           })}
           {!d.isLoading && !d.isError && roles.length === 0 && !roleQs.some((q) => q.isLoading) && <p className="mt-5 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">You can follow this escrow here. There is nothing for your account to do on it.</p>}
+          {native && <div aria-hidden className="h-16" />}
         </div>
       </Sheet>
 
