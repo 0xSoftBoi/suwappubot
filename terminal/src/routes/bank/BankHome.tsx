@@ -193,7 +193,7 @@ export function BankHome() {
           {groupByDate(transfers.data ?? [], (t) => t.createdAt).map((g) => (
             <div key={g.label}>
               <DateHeader>{g.label}</DateHeader>
-              {g.items.map((t) => <TransferRow key={t.id} t={t} mine={mine} decimals={decimalsFor(t.asset, t.chain, accounts.data, assets.data)} onOpen={() => setOpen(t)} />)}
+              {g.items.map((t) => <TransferRow key={t.id} t={t} mine={mine} accounts={accounts.data} decimals={decimalsFor(t.asset, t.chain, accounts.data, assets.data)} onOpen={() => setOpen(t)} />)}
             </div>
           ))}
         </Section>}

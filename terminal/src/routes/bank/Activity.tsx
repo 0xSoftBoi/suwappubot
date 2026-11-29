@@ -24,8 +24,8 @@ export function Activity() {
       <div className="pb-24 max-w-xl mx-auto w-full">
         {(accounts.data?.length ?? 0) > 1 && (
           <div className="px-4 pt-2">
-            <button type="button" onClick={() => setPicking(true)} className="bk-press bk-focus inline-flex items-center gap-2 h-11 pl-3.5 pr-3 rounded-full border border-[var(--bk-line-strong)] bg-[var(--bk-sunk)] text-[13px]">
-              <span className="text-[var(--bk-ink-2)]">Showing</span><span className="font-medium">{current ? current.label || current.kind : 'All accounts'}</span><Icon name="down" size={14} className="text-[var(--bk-ink-3)]" />
+            <button type="button" onClick={() => setPicking(true)} className="bk-press bk-focus inline-flex items-center gap-2 h-11 pl-3.5 pr-3 rounded-[12px] border border-[var(--bk-line-strong)] bg-[var(--bk-sunk)] text-[13px]">
+              <span className="font-medium">{current ? current.label || current.kind : 'All accounts'}</span><Icon name="down" size={14} className="text-[var(--bk-ink-3)]" />
             </button>
           </div>
         )}
@@ -35,7 +35,7 @@ export function Activity() {
         {groupByDate(list, (t) => t.createdAt).map((g) => (
           <div key={g.label}>
             <DateHeader>{g.label}</DateHeader>
-            {g.items.map((t) => <TransferRow key={t.id} t={t} mine={mine} decimals={decimalsFor(t.asset, t.chain, accounts.data, assets.data)} onOpen={() => setOpen(t)} />)}
+            {g.items.map((t) => <TransferRow key={t.id} t={t} mine={mine} accounts={accounts.data} decimals={decimalsFor(t.asset, t.chain, accounts.data, assets.data)} onOpen={() => setOpen(t)} />)}
           </div>
         ))}
         {list.length >= limit && limit < 200 && <div className="px-4 pt-4"><Button block variant="secondary" loading={q.isFetching} onClick={() => setLimit((l) => l + PAGE)}>Show more</Button></div>}

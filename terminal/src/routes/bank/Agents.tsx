@@ -32,7 +32,6 @@ export function Agents() {
   const dec = (r: AgentResource) => assets.data?.find((a) => a.symbol === r.asset && a.chain === r.chain)?.decimals ?? null
   const price = (r: AgentResource) => (isMinor(r.priceMinor) && dec(r) !== null ? <><Money minor={r.priceMinor} decimals={dec(r)} symbol={r.asset} /> per call</> : null)
   const priceText = (r: AgentResource) => (isMinor(r.priceMinor) && dec(r) !== null ? <span className="bk-num text-[13px] text-[var(--bk-ink-2)]"><Money minor={r.priceMinor} decimals={dec(r)} symbol={r.asset} /> per call</span> : undefined)
-  const sentence = (m: Mandate) => `Can pay ${hostWord(m.allowedHosts ?? [])}`
   return (
     <BankPage title="Agent payments" flush>
       <p className="px-4 pb-4 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Let AI agents pay for services from an account, within limits you set. A permission says where an agent may pay, in what currency, and until when.</p>
@@ -43,7 +42,7 @@ export function Agents() {
           <QueryState query={mandates} rows={3} isEmpty={(d) => d.length === 0} empty={<EmptyState icon="agent" title="No agent permissions yet" body="A permission lets an agent spend from one of your accounts, only where and how you allow. Agents can ask for one from their own side." />}>
             {(l) => <>{l.map((m) => {
               const a = acct(m.accountId); const p = statusPill(m.status)
-              return <RuleRow key={m.id} onClick={() => setSelM(m)} leading={<Avatar icon="agent" />} title={a ? accountName(a) : 'Agent permission'} trailing={<>{p && <span className="mr-1"><StatusPill status={p.status} label={p.label} /></span>}<Icon name="chevron" size={18} className="shrink-0 mr-4 text-[var(--bk-ink-3)]" /></>}>{sentence(m)}{m.expiresAt ? ` · until ${shortDate(m.expiresAt)}` : ''}</RuleRow>
+              return <RuleRow key={m.id} onClick={() => setSelM(m)} leading={<Avatar icon="agent" />} title={(m.allowedHosts ?? []).length ? hostWord(m.allowedHosts ?? []) : 'Any service'} trailing={<>{p && <span className="mr-1"><StatusPill status={p.status} label={p.label} /></span>}<Icon name="chevron" size={18} className="shrink-0 mr-4 text-[var(--bk-ink-3)]" /></>}>From {a ? accountName(a) : 'your account'}{m.expiresAt ? ` · Expires ${shortDate(m.expiresAt)}` : ''}</RuleRow>
             })}</>}
           </QueryState>
         </Section>
