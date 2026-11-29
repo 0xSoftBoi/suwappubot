@@ -17,7 +17,11 @@ const GROUPS: Array<{ title: string; items: Item[] }> = [
     { icon: 'borrow', title: 'Borrow', meta: 'Credit lines and repayments', to: '/bank/credit' },
   ] },
   { title: 'Spend', items: [{ icon: 'card', title: 'Cards', meta: 'Virtual cards with your limits', to: '/bank/cards' }] },
-  { title: 'Get paid', items: [{ icon: 'invoice', title: 'Invoices, escrow and streams', meta: 'Payment links and held funds', to: '/bank/payments' }] },
+  { title: 'Get paid', items: [
+    { icon: 'invoice', title: 'Invoices', meta: 'Payment links you send to be paid', to: '/bank/payments?tab=invoices' },
+    { icon: 'bank', title: 'Escrow', meta: 'Hold funds until a job is done', to: '/bank/payments?tab=escrow' },
+    { icon: 'earn', title: 'Streams', meta: 'Pay or get paid by the second', to: '/bank/payments?tab=streams' },
+  ] },
   { title: 'Business', items: [
     { icon: 'people', title: 'Payroll', meta: 'Pay people in bulk', to: '/bank/payroll' },
     { icon: 'business', title: 'Business', meta: 'Treasury, approvals and members', to: '/bank/business' },

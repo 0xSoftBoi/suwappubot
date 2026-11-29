@@ -7,7 +7,7 @@ import { Send, Claim } from './Send'
 import { Convert } from './Convert'
 import { More } from './More'
 import { Activity } from './Activity'
-import { ReceivePlaceholder } from './ReceivePlaceholder'
+import { Receive } from './Receive'
 import { Skeleton } from '../../components/bank/ui'
 
 const lz = <K extends string>(f: () => Promise<Record<K, React.ComponentType>>, k: K) => lazy(() => f().then((m) => ({ default: m[k] })))
@@ -40,7 +40,7 @@ export function BankRoutes() {
         <Route path="accounts/:id" element={<AccountDetail />} />
         <Route path="more" element={<More />} />
         <Route path="activity" element={<Activity />} />
-        <Route path="receive" element={<ReceivePlaceholder />} />
+        <Route path="receive" element={<Receive />} />
         <Route path="send" element={<Send />} />
         <Route path="claim/:token" element={<ClaimGate />} />
         <Route path="convert" element={<Convert />} />

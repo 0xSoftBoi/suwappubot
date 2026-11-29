@@ -16,13 +16,6 @@ import { a11yToast } from '@/lib/a11yToast'
 
 const copy = (t: string, what = 'Copied') => navigator.clipboard.writeText(t).then(() => a11yToast.success(what), () => a11yToast.error('Could not copy'))
 
-/** The public endpoint now also returns the amount still due and the wallet checkout state (api-ts PublicInvoiceView). */
-type PublicInvoiceView = Omit<PublicInvoice, 'paymentRequest'> & {
-  paymentRequest: PaymentRequest | null
-  amountDueMinor?: string
-  walletCheckout?: 'available' | 'unavailable_after_partial' | 'unavailable'
-}
-
 /** Solana Pay carries the amount in decimal user units on the wire (`amount=`). */
 const solanaDecimalAmount = (uri: string): string | null => {
   const m = /[?&]amount=([0-9]+(?:\.[0-9]+)?)/.exec(uri)
@@ -45,7 +38,7 @@ function Brand() {
   )
 }
 
-function PayFromAccount({ inv, due, onPaid }: { inv: PublicInvoiceView; due: string; onPaid: () => void }) {
+function PayFromAccount({ inv, due, onPaid }: { inv: PublicInvoice; due: string; onPaid: () => void }) {
   const accounts = useBankAccounts()
   const [from, setFrom] = useState('')
   const [open, setOpen] = useState(false)
@@ -107,7 +100,7 @@ function AcceptBanner({ slug, amount }: { slug: string; amount: string }) {
 }
 
 /** The "send exactly" block: amount first, then the QR, then copy actions. */
-function WalletPay({ inv, req }: { inv: PublicInvoiceView; req: PaymentRequest }) {
+function WalletPay({ inv, req }: { inv: PublicInvoice; req: PaymentRequest }) {
   const sol = req.family === 'solana' ? solanaDecimalAmount(req.uri) : null
   const exact = sol ?? plainDecimal(req.payAmountMinor, inv.decimals)
   const net = inv.chainName || chainName(req.chain)
@@ -146,7 +139,7 @@ function Loading() {
   )
 }
 
-function Hero({ inv, due, overdue, partial }: { inv: PublicInvoiceView; due: string; overdue: boolean; partial: boolean }) {
+function Hero({ inv, due, overdue, partial }: { inv: PublicInvoice; due: string; overdue: boolean; partial: boolean }) {
   const paid = inv.status === 'paid'
   const voided = inv.status === 'void'
   const closed = !paid && !voided && due === '0'
@@ -199,7 +192,7 @@ function Hero({ inv, due, overdue, partial }: { inv: PublicInvoiceView; due: str
   )
 }
 
-function Details({ inv }: { inv: PublicInvoiceView }) {
+function Details({ inv }: { inv: PublicInvoice }) {
   const [all, setAll] = useState(false)
   const items = inv.lineItems ?? []
   const shown = all ? items : items.slice(0, 3)
@@ -234,7 +227,7 @@ export function PayInvoice() {
   const { slug = '' } = useParams()
   // Bank APIs only accept Telegram initData (see lib/bankApi.ts), so "signed in" means opened inside Telegram.
   const isAuthenticated = telegramInitData().length > 0
-  const q = useQuery({ queryKey: ['public-invoice', slug], queryFn: () => fetchPublicInvoice(slug) as Promise<PublicInvoiceView>, retry: 1, refetchInterval: (s) => (s.state.data && ['paid', 'void'].includes(s.state.data.status) ? false : 15_000) })
+  const q = useQuery({ queryKey: ['public-invoice', slug], queryFn: () => fetchPublicInvoice(slug) as Promise<PublicInvoice>, retry: 1, refetchInterval: (s) => (s.state.data && ['paid', 'void'].includes(s.state.data.status) ? false : 15_000) })
   const inv = q.data
   const notFound = q.isError && q.error instanceof BankApiError && (q.error.status === 404 || q.error.code === 'NOT_FOUND')
 
