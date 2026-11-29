@@ -66,10 +66,6 @@ export function Field({ label, hint, children }: { label: string; hint?: string;
 export function Input(p: InputHTMLAttributes<HTMLInputElement>) {
   return <input {...p} className={`${inputClass} ${p.className ?? ''}`} />
 }
-export function Select({ children, ...p }: React.SelectHTMLAttributes<HTMLSelectElement>) {
-  return <select {...p} className={`${inputClass} ${p.className ?? ''}`}>{children}</select>
-}
-
 export function Loading({ rows = 3 }: { rows?: number }) {
   return <div className="-mx-4"><SkeletonList rows={rows} /></div>
 }

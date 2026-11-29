@@ -171,7 +171,7 @@ export function Earn() {
         {totals.map((t) => (
           <div key={t.asset} className="pt-2 pb-3">
             <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">Earning now</p>
-            <AmountDisplay size="hero" minor={t.value.toString()} decimals={t.dec} asset={t.asset} hideBalance={hidden} />
+            <AmountDisplay size="hero" minor={t.value.toString()} decimals={t.dec} asset={t.asset} hidden={hidden} />
             <p className="mt-1 text-[13px] leading-[18px]"><span className="text-[var(--bk-in)] font-medium">+{moneyText(t.yld.toString(), t.dec, t.asset)} earned so far</span>{t.value > 0n && t.weighted > 0 && <span className="text-[var(--bk-ink-2)]"> · {(t.weighted / Number(t.value)).toFixed(2)}% a year</span>}</p>
           </div>
         ))}

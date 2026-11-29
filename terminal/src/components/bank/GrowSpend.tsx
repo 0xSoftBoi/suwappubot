@@ -1,7 +1,6 @@
 /** Shared pieces for Earn, Borrow and Cards: amount sheet, token list, query state. */
 import { useState, type ReactNode } from 'react'
-import type { BankAccount } from '../../lib/bankApi'
-import { Avatar, AmountDisplay, AmountInput, Button, ErrorState, Icon, ListRow, Sheet, SkeletonList, amountParts, chainName, useMainButton } from './ui'
+import { AmountInput, Button, ErrorState, Icon, Sheet, SkeletonList, useMainButton } from './ui'
 
 /**
  * Amount entry step of a money flow: big value, keypad, "Review" as Telegram's MainButton (in-sheet button outside Telegram).

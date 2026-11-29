@@ -1,9 +1,16 @@
 # Neobank redesign: integration pass status
 
-## Done
-- 1a Receive imported directly; ReceivePlaceholder.tsx deleted.
-- 1b PublicInvoice widened in lib/bankApi.ts; local type removed from PayInvoice.tsx.
-- 1c More links Payments as three entries (?tab=invoices|escrow|streams).
+## 1 Requests: DONE
+- a Receive imported directly; ReceivePlaceholder.tsx deleted.
+- b PublicInvoice widened in lib/bankApi.ts (matches api-ts PublicInvoiceView); local type removed from PayInvoice.tsx.
+- c More links Payments as three entries (?tab=invoices|escrow|streams).
+- d Native selects replaced by `ChoiceSelect` (components/bank/AccountSelect.tsx) in BusinessExtra and PayrollExtra; BankUI `Select` removed; Ramps local picker replaced by AccountSelect.
 
-## In progress
-- 1d native selects (BusinessExtra, PayrollExtra), 2 duplication, 3 Needs you, 4 escrow payee, 5 sweep, 6 build and renders.
+## 2 Duplication: DONE
+One implementation each: `components/bank/format.ts` (moneyText, dates, accountName, networkLine), `share.ts` (copyText, shareLink, shareToTelegram), `components/bank/ui/Rows.tsx` (Switch, ToggleRow, CheckRow, CopyRow, SecretRow, Details, Line, Band, Meter, Timeline, usePrimary, PagePrimary), `ui/Flow.tsx` QRTile (QRBlock and LinkQR), `AccountSelect.tsx` (replaces AccountField and both AccountPicker variants). `wp6Shared.tsx` and `moneyText.ts` deleted. Not merged: FlowScreen footer vs usePrimary (different layout).
+Type check (bunx tsc, bank files): clean. Build: green.
+
+## 3 Home "Needs you": IN PROGRESS
+## 4 Escrow payee fields: TODO
+## 5 Consistency sweep: TODO
+## 6 Build, type check, renders and sheets: build green so far; renders TODO

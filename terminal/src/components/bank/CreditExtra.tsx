@@ -76,7 +76,7 @@ export function Receivables() {
   const close = () => { setInv(null); setReview(false); setAcct('') }
   const native = useMainButton(inv && !review && can(inv) ? { text: 'Review', onClick: () => setReview(true), enabled: !!a } : null)
   const why = (i: Invoice) => i.acceptance?.required
-    ? i.acceptance.acceptedAt ? `Accepted by the payer on ${plainDate(i.acceptance.acceptedAt)}` : 'Waiting for the payer to accept. Financing is refused until they do.'
+    ? i.acceptance.acceptedAt ? `Accepted by the payer on ${shortDate(i.acceptance.acceptedAt)}` : 'Waiting for the payer to accept. Financing is refused until they do.'
     : 'This invoice has no named payer, so it cannot be accepted or financed.'
   const list = (d: Invoice[]) => d.filter((i) => i.status !== 'draft')
   return (
@@ -87,7 +87,7 @@ export function Receivables() {
           <button key={i.id} type="button" onClick={() => setInv(i)} className="bk-focus group w-full text-left flex items-center gap-3 min-h-[60px] px-4 active:bg-[var(--bk-accent-wash)]">
             <Avatar icon="invoice" />
             <span className="flex-1 min-w-0 flex items-center gap-3 self-stretch py-2.5 border-b border-[var(--bk-line)] group-last:border-b-0">
-              <span className="flex-1 min-w-0"><span className="block truncate text-[15px] leading-5 font-medium">{i.memo || i.reference || 'Invoice'}</span><span className="block truncate text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{can(i) ? 'Ready to finance' : i.acceptance?.acceptedAt ? 'Accepted' : 'Not accepted yet'}{i.dueAt ? ` · Due ${plainDate(i.dueAt)}` : ''}</span></span>
+              <span className="flex-1 min-w-0"><span className="block truncate text-[15px] leading-5 font-medium">{i.memo || i.reference || 'Invoice'}</span><span className="block truncate text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{can(i) ? 'Ready to finance' : i.acceptance?.acceptedAt ? 'Accepted' : 'Not accepted yet'}{i.dueAt ? ` · Due ${shortDate(i.dueAt)}` : ''}</span></span>
               <span className="shrink-0 flex flex-col items-end gap-1"><AmountDisplay minor={i.amountMinor} decimals={dec(i)} asset={i.asset} />{i.status !== 'open' && <StatusPill status={i.status === 'partially_paid' ? 'partial' : i.status} />}</span>
             </span>
           </button>

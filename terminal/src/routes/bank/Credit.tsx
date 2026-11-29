@@ -303,7 +303,7 @@ export function Credit() {
                       {Object.entries(s.factors).map(([k, val]) => <ReviewRow key={k} label={humanizeKey(k)} value={plain(val)} />)}
                     </div>
                   )}
-                  {s.computedAt && <p className="text-[12px] leading-4 text-[var(--bk-ink-2)] mt-3">Updated {plainDateTime(s.computedAt)}</p>}
+                  {s.computedAt && <p className="text-[12px] leading-4 text-[var(--bk-ink-2)] mt-3">Updated {longDate(s.computedAt)}</p>}
                 </div>
               )}
             </QState>

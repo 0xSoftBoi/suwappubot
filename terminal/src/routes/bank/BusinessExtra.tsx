@@ -1,9 +1,10 @@
+import { ChoiceSelect } from '../../components/bank/AccountSelect'
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { bank, transferIdOf, fiatDecimals, formatMinor, parseToMinor, type ApprovalPolicy, type ApprovalRequest, type Bill, type CardBudget } from '../../lib/bankApi'
 import { useBankAssets } from '../../hooks/bank/useBankCore'
 import { useOrgData, usePayrollRuns } from '../../hooks/bank/useBankDomains'
-import { ErrorBox, Field, Input, QueryState, Select, Sheet } from '../../components/bank/BankUI'
+import { ErrorBox, Field, Input, QueryState, Sheet } from '../../components/bank/BankUI'
 import { AmountInput } from '../../components/bank/Amount'
 import { Money } from '../../components/bank/Amount'
 import { MoneyAction } from '../../components/bank/MoneyAction'
@@ -320,9 +321,9 @@ export function BillsPanel({ orgId }: { orgId: string }) {
       {creating && (
         <Sheet title="New bill" onClose={() => setCreating(false)} dismissible={!addB.isPending} footer={primary ?? undefined}>
           <div className="space-y-4">
-            <Field label="Vendor"><Select aria-label="Vendor" value={vendorId} onChange={(e) => setVendorId(e.target.value)}><option value="">Choose a vendor</option>{(vendors.data?.vendors ?? []).map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}</Select></Field>
+            <Field label="Vendor"><ChoiceSelect label="Vendor" placeholder="Choose a vendor" value={vendorId} onChange={setVendorId} options={(vendors.data?.vendors ?? []).map((v) => ({ id: v.id, title: v.name }))} /></Field>
             {vendors.isSuccess && vendors.data.vendors.length === 0 && <p className="text-[13px] text-[var(--bk-ink-2)]">Add a vendor first, under the Vendors tab.</p>}
-            <Field label="Currency and network"><Select aria-label="Asset" value={pair} onChange={(e) => setPair(e.target.value)}><option value="">Choose</option>{(assets.data ?? []).map((x) => <option key={`${x.symbol}|${x.chain}`} value={`${x.symbol}|${x.chain}`}>{x.symbol} on {chainName(x.chain)}</option>)}</Select></Field>
+            <Field label="Currency and network"><ChoiceSelect label="Currency and network" value={pair} onChange={setPair} options={(assets.data ?? []).map((x) => ({ id: `${x.symbol}|${x.chain}`, title: `${x.symbol} on ${chainName(x.chain)}` }))} /></Field>
             <Field label="Amount"><AmountInput value={amount} onChange={setAmount} symbol={a?.symbol} decimals={a?.decimals ?? null} /></Field>
             <Field label="Reference (optional)"><Input value={ref} maxLength={120} onChange={(e) => setRef(e.target.value)} /></Field>
             <Field label="Due date"><Input type="date" value={due} onChange={(e) => setDue(e.target.value)} /></Field>

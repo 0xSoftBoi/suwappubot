@@ -1,9 +1,10 @@
+import { ChoiceSelect } from '../../components/bank/AccountSelect'
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { bank, formatMinor, isMinor, parseToMinor, transferIdOf, type PayrollSchedule } from '../../lib/bankApi'
 import { useBankAccounts, useBankAssets } from '../../hooks/bank/useBankCore'
 import { usePayees } from '../../hooks/bank/useBankDomains'
-import { ErrorBox, Field, Input, QueryState, Select, Sheet } from '../../components/bank/BankUI'
+import { ErrorBox, Field, Input, QueryState, Sheet } from '../../components/bank/BankUI'
 import { AmountInput } from '../../components/bank/Amount'
 import { MoneyAction } from '../../components/bank/MoneyAction'
 import { AmountDisplay, Button, EmptyState, Section, Segmented, SkeletonList, TransactionRow, chainName } from '../../components/bank/ui'
@@ -73,14 +74,14 @@ export function CreateSchedule({ onClose }: { onClose: () => void }) {
         <Field label="Name"><Input value={name} maxLength={120} placeholder="Monthly payroll" onChange={(e) => setName(e.target.value)} /></Field>
         <Field label="Paid from"><AccountSelect accounts={accounts.data ?? []} value={funding} onChange={setFunding} title="Paid from" /></Field>
         <Segmented label="How often" options={FREQ.map((f) => ({ id: f, label: FREQ_LABEL[f] }))} value={freq} onChange={setFreq} />
-        {freq === 'monthly' ? <Field label="Day of the month (1 to 31)"><Input inputMode="numeric" value={dom} onChange={(e) => setDom(e.target.value)} /></Field> : <Field label="Day of the week"><Select aria-label="Weekday" value={dow} onChange={(e) => setDow(Number(e.target.value))}>{DAYS.map((x, i) => <option key={x} value={i}>{x}</option>)}</Select></Field>}
+        {freq === 'monthly' ? <Field label="Day of the month (1 to 31)"><Input inputMode="numeric" value={dom} onChange={(e) => setDom(e.target.value)} /></Field> : <Field label="Day of the week"><ChoiceSelect label="Day of the week" value={String(dow)} onChange={(v) => setDow(Number(v))} options={DAYS.map((x, i) => ({ id: String(i), title: x }))} /></Field>}
         <div className="grid grid-cols-2 gap-3"><Field label="Time (24 hour)"><Input value={time} maxLength={5} onChange={(e) => setTime(e.target.value)} /></Field><Field label="Time zone"><Input value={tz} onChange={(e) => setTz(e.target.value)} /></Field></div>
         <div>
           <p className="text-[13px] font-medium text-[var(--bk-ink-2)] mb-1">Who gets paid</p>
           <div className="space-y-4">
             {lines.map((l, i) => (
               <div key={i} className="space-y-2 pb-3 border-b border-[var(--bk-line)] last:border-b-0">
-                <Select aria-label="Person" value={l.payeeId} onChange={(e) => setLine(i, { payeeId: e.target.value })}><option value="">Choose a person</option>{(payees.data ?? []).filter((p) => p.status !== 'archived').map((p) => <option key={p.id} value={p.id}>{p.name} · {p.currency}</option>)}</Select>
+                <ChoiceSelect label="Person" placeholder="Choose a person" value={l.payeeId} onChange={(v) => setLine(i, { payeeId: v })} options={(payees.data ?? []).filter((p) => p.status !== 'archived').map((p) => ({ id: p.id, title: p.name, meta: p.currency }))} />
                 <AmountInput value={l.amount} onChange={(v) => setLine(i, { amount: v })} symbol={a?.asset} decimals={d} ariaLabel="Amount" />
                 <Field label="Early pay limit (optional)" hint="How much of their accrued pay they can take early, in basis points. 5000 is 50%."><Input inputMode="numeric" value={l.ewa} onChange={(e) => setLine(i, { ewa: e.target.value })} /></Field>
                 {lines.length > 1 && <Button variant="destructive" onClick={() => setLines(lines.filter((_, k) => k !== i))}>Remove this person</Button>}
@@ -126,7 +127,7 @@ export function MyPayouts() {
         {check && (
           <div className="px-4 space-y-3">
             <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Take part of the pay you have already earned before payday.</p>
-            {pairs.length > 1 && <Field label="Payroll"><Select aria-label="Payroll schedule" value={`${check.sid}|${check.pid}`} onChange={(e) => setPairKey(e.target.value)}>{pairs.map((p) => <option key={`${p.sid}|${p.pid}`} value={`${p.sid}|${p.pid}`}>{p.name}</option>)}</Select></Field>}
+            {pairs.length > 1 && <Field label="Payroll"><ChoiceSelect label="Payroll" value={`${check.sid}|${check.pid}`} onChange={setPairKey} options={pairs.map((p) => ({ id: `${p.sid}|${p.pid}`, title: p.name }))} /></Field>}
             {avail.isLoading && <SkeletonList rows={2} />}
             {avail.isError && <ErrorBox error={avail.error} onRetry={() => void avail.refetch()} />}
             {avail.data && !ad && <Band>Early pay is unavailable right now because the pay-out currency could not be determined. Nothing was sent.</Band>}
