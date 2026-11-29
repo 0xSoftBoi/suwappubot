@@ -1,18 +1,7 @@
-/** Shared pieces for Earn, Borrow and Cards (WP4): amount sheet, account picker, switch, gauge, token list. */
+/** Shared pieces for Earn, Borrow and Cards: amount sheet, token list, query state. */
 import { useState, type ReactNode } from 'react'
 import type { BankAccount } from '../../lib/bankApi'
 import { Avatar, AmountDisplay, AmountInput, Button, ErrorState, Icon, ListRow, Sheet, SkeletonList, amountParts, chainName, useMainButton } from './ui'
-
-/** Plain text money at display precision. `trim` drops a trailing .00 ("$200"). */
-export function moneyText(minor: string | null | undefined, decimals: number | null | undefined, asset?: string | null, trim = false): string {
-  const p = amountParts(minor, decimals, asset)
-  if (!p) return '--'
-  const frac = trim && /^0*$/.test(p.frac) ? '' : p.frac
-  return `${p.symbol ?? ''}${p.whole}${frac ? '.' + frac : ''}${p.code ? ' ' + p.code : ''}`
-}
-
-export const accountName = (a: BankAccount) => a.label || (a.kind === 'savings' ? 'Savings' : 'Spending')
-export const accountMeta = (a: BankAccount) => `${a.asset} on ${chainName(a.chain)}`
 
 /**
  * Amount entry step of a money flow: big value, keypad, "Review" as Telegram's MainButton (in-sheet button outside Telegram).
@@ -38,64 +27,6 @@ export function AmountSheet({ title, asset, decimals, value, onChange, available
         )}
       </div>
     </Sheet>
-  )
-}
-
-/** Account chosen from a sheet that shows balances. Replaces the native select. */
-export function AccountField({ label, accounts, value, onChange, hidden = false, placeholder = 'Choose an account' }: {
-  label: string; accounts: BankAccount[]; value: string; onChange: (id: string) => void; hidden?: boolean; placeholder?: string
-}) {
-  const [open, setOpen] = useState(false)
-  const cur = accounts.find((a) => a.id === value)
-  return (
-    <div>
-      <span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">{label}</span>
-      <button type="button" onClick={() => setOpen(true)} className="bk-focus w-full min-h-12 px-3.5 py-2 rounded-[var(--bk-r-control)] bg-[var(--bk-sunk)] border border-[var(--bk-line-strong)] flex items-center gap-3 text-left">
-        <span className="flex-1 min-w-0">
-          {cur ? (
-            <>
-              <span className="block truncate text-[15px] leading-5 font-medium">{accountName(cur)}</span>
-              <span className="block truncate text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{accountMeta(cur)} · <AmountDisplay minor={cur.balanceMinor} decimals={cur.decimals} asset={cur.asset} hidden={hidden} className="!text-[13px] !leading-[18px] !text-[var(--bk-ink-2)]" /></span>
-            </>
-          ) : <span className="text-[15px] text-[var(--bk-ink-3)]">{placeholder}</span>}
-        </span>
-        <Icon name="down" size={16} className="shrink-0 text-[var(--bk-ink-3)]" />
-      </button>
-      {open && (
-        <Sheet title={label} onClose={() => setOpen(false)}>
-          <div className="-mx-5">
-            {accounts.length === 0 && <p className="px-4 py-4 text-[15px] text-[var(--bk-ink-2)]">No account fits here yet.</p>}
-            {accounts.map((a) => (
-              <ListRow key={a.id} onClick={() => { onChange(a.id); setOpen(false) }} leading={<Avatar text={accountName(a)} />} title={accountName(a)} meta={accountMeta(a)}
-                trailing={<><AmountDisplay minor={a.balanceMinor} decimals={a.decimals} asset={a.asset} hidden={hidden} />{a.id === value && <Icon name="check" size={16} className="text-[var(--bk-accent)]" />}</>} />
-            ))}
-          </div>
-        </Sheet>
-      )}
-    </div>
-  )
-}
-
-export function Switch({ on, onChange, label, disabled = false }: { on: boolean; onChange: (v: boolean) => void; label: string; disabled?: boolean }) {
-  return (
-    <button type="button" role="switch" aria-checked={on} aria-label={label} disabled={disabled} onClick={() => onChange(!on)} className="bk-focus shrink-0 w-12 h-11 grid place-items-center">
-      <span className={`relative block w-[44px] h-[26px] rounded-full transition-colors ${disabled ? 'bg-[var(--bk-disabled-bg)]' : on ? 'bg-[var(--bk-accent)]' : 'bg-[var(--bk-line-strong)]'}`}>
-        <span className={`absolute top-[3px] left-[3px] w-5 h-5 rounded-full transition-transform duration-[160ms] ${on ? 'translate-x-[18px] bg-[var(--bk-on-accent)]' : 'bg-[var(--bk-ink)]'} ${disabled ? '!bg-[var(--bk-ink-3)]' : ''}`} />
-      </span>
-    </button>
-  )
-}
-
-export type Level = 'ok' | 'warn' | 'critical'
-const LEVEL_COLOR: Record<Level, string> = { ok: 'var(--bk-in)', warn: 'var(--bk-pending)', critical: 'var(--bk-fail)' }
-
-/** Horizontal meter. `ratio` is 0..1 of the way to the limit. */
-export function Gauge({ ratio, level, label }: { ratio: number; level: Level; label: string }) {
-  const r = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0))
-  return (
-    <div role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(r * 100)} className="h-2 rounded-full bg-[var(--bk-sunk)] border border-[var(--bk-line)] overflow-hidden">
-      <div className="h-full rounded-full transition-[width] duration-[420ms]" style={{ width: `${Math.max(r * 100, r > 0 ? 3 : 0)}%`, background: LEVEL_COLOR[level] }} />
-    </div>
   )
 }
 
@@ -156,8 +87,6 @@ export function TokenField({ label, hint, value, onChange, describe, placeholder
   )
 }
 
-export const plainDate = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
-export const plainDateTime = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
 
 /** Loading skeleton, designed error (what happened + retry), designed empty, then data. Raw errors never render. */
 export function QState<T>({ query, what, rows = 3, isEmpty, empty, children }: {

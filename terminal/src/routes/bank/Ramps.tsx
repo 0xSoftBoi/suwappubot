@@ -1,3 +1,4 @@
+import { AccountSelect } from '../../components/bank/AccountSelect'
 import { useEffect, useState, type ReactNode } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
@@ -44,40 +45,6 @@ function NotAvailable({ title = 'Not available yet', body, onReceive }: { title?
       body={body}
       action={onReceive ? <Button variant="text" onClick={onReceive}>Receive crypto instead</Button> : undefined}
     />
-  )
-}
-
-/** Account chip row that opens a picker sheet (no native select). */
-function AccountPicker({ accounts, value, onChange, label }: { accounts: BankAccount[]; value: string; onChange: (id: string) => void; label: string }) {
-  const [open, setOpen] = useState(false)
-  const sel = accounts.find((a) => a.id === value)
-  return (
-    <>
-      <ListRow
-        onClick={() => setOpen(true)}
-        leading={<Avatar icon="bank" />}
-        title={sel ? sel.label || `${sel.asset} account` : 'Choose an account'}
-        meta={sel ? `${sel.asset} on ${chainName(sel.chain)}` : label}
-        trailing={sel ? <AmountDisplay minor={sel.balanceMinor} decimals={sel.decimals} asset={sel.asset} /> : undefined}
-        chevron
-      />
-      {open && (
-        <Sheet title={label} onClose={() => setOpen(false)}>
-          <div className="-mx-4">
-            {accounts.map((a) => (
-              <ListRow
-                key={a.id}
-                onClick={() => { onChange(a.id); setOpen(false) }}
-                leading={<Avatar icon="bank" />}
-                title={a.label || `${a.asset} account`}
-                meta={`${a.asset} on ${chainName(a.chain)}`}
-                trailing={<AmountDisplay minor={a.balanceMinor} decimals={a.decimals} asset={a.asset} />}
-              />
-            ))}
-          </div>
-        </Sheet>
-      )}
-    </>
   )
 }
 
@@ -262,7 +229,7 @@ function AddMoney({ go }: { go: (v: View) => void }) {
         <div className="pt-1 space-y-4">
           <div>
             <p className="px-4 mb-1.5 text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)]">Deposit into</p>
-            <AccountPicker accounts={accounts.data ?? []} value={accountId} onChange={setPick} label="Deposit into" />
+            <AccountSelect className="px-4" accounts={accounts.data ?? []} value={accountId} onChange={setPick} label="Deposit into" />
           </div>
           <div className="px-4">
             <p className="mb-1.5 text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)]">Bank currency</p>

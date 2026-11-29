@@ -12,7 +12,10 @@ import { MoneyAction } from '../../components/bank/MoneyAction'
 import { humanError } from '../../components/bank/humanError'
 import { StreamsPanel } from '../../components/bank/StreamsPanel'
 import { EscrowDetail } from '../../components/bank/EscrowDetail'
-import { escrowLine, AccountPicker, FlowScreen, LinkQR, Progress, accountName, longDate, networkLine, shortDate, useDecimals } from '../../components/bank/getPaidKit'
+import { escrowLine, FlowScreen, LinkQR, useDecimals } from '../../components/bank/getPaidKit'
+import { accountName, longDate, networkLine, shortDate } from '../../components/bank/format'
+import { Meter } from '../../components/bank/ui'
+import { AccountSelect } from '../../components/bank/AccountSelect'
 import {
   AmountDisplay, AmountInput, Avatar, Button, EmptyState, ErrorState, Icon, ListRow, Section, Segmented, Sheet, SkeletonList, StatusPill, TabBar, ReviewRow,
   chainName, fiatSymbol, inputClass, useMainButton, StickyAction, hasTelegramChrome,
@@ -145,7 +148,7 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
     <FlowScreen step={step} total={3} stepTitle={stepTitle} heading={step === 1 ? 'Request a payment' : step === 2 ? 'How much?' : 'Check and create'} onBack={back} action={action}>
       {step === 1 && (
         <div className="space-y-5">
-          <AccountPicker label="Get paid into" accounts={accounts.data ?? []} value={acct} onChange={setAcct} />
+          <AccountSelect className="px-4" label="Get paid into" accounts={accounts.data ?? []} value={acct} onChange={setAcct} />
           <label className="block px-4">
             <span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">What is it for?</span>
             <input className={inputClass} value={memo} maxLength={280} placeholder="Logo design, invoice 114" onChange={(e) => setMemo(e.target.value)} autoComplete="off" />
@@ -252,7 +255,7 @@ function InvoiceDetail({ inv, role, decimals, onClose, onPay, onAccept, onPublis
           <div className="mt-1"><AmountDisplay size="lg" minor={shownMinor} decimals={decimals} asset={inv.asset} state={g === 'closed' ? 'failed' : 'done'} direction={undefined} className={g === 'paid' ? '!text-[var(--bk-in)]' : ''} /></div>
           {paid > 0n && g === 'open' && (
             <div className="mt-3">
-              <Progress pct={pct} label="Payment progress" />
+              <Meter ratio={pct / 100} label="Payment progress" />
               <p className="mt-1.5 text-[13px] leading-[18px] text-[var(--bk-ink-2)]"><Money minor={inv.paidMinor} decimals={decimals} symbol={inv.asset} /> of <Money minor={inv.amountMinor} decimals={decimals} symbol={inv.asset} /> paid</p>
             </div>
           )}
@@ -466,7 +469,7 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
         )}
         {step === 2 && (
           <div className="space-y-5">
-            <AccountPicker label="Fund from" accounts={accounts} value={payer} onChange={(id) => { setPayer(id); setAmount('') }} />
+            <AccountSelect className="px-4" label="Fund from" accounts={accounts} value={payer} onChange={(id) => { setPayer(id); setAmount('') }} />
             {d !== null && a ? <AmountInput value={amount} onChange={setAmount} asset={a.asset} decimals={d} availableMinor={a.balanceMinor} /> : <p className="px-4 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Pick the account the money comes from.</p>}
           </div>
         )}

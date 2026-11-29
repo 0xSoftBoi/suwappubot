@@ -7,7 +7,9 @@ import { ErrorBox, Field, Input, QueryState, Select, Sheet } from '../../compone
 import { AmountInput } from '../../components/bank/Amount'
 import { MoneyAction } from '../../components/bank/MoneyAction'
 import { AmountDisplay, Button, EmptyState, Section, Segmented, SkeletonList, TransactionRow, chainName } from '../../components/bank/ui'
-import { AccountPicker, Band, Line, PagePrimary, ToggleRow, accountName, usePrimary } from './wp6Shared'
+import { accountName } from '../../components/bank/format'
+import { Band, Line, PagePrimary, ToggleRow, usePrimary } from '../../components/bank/ui'
+import { AccountSelect } from '../../components/bank/AccountSelect'
 
 const FREQ = ['weekly', 'biweekly', 'monthly'] as const
 const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
@@ -69,7 +71,7 @@ export function CreateSchedule({ onClose }: { onClose: () => void }) {
     <Sheet title="New payroll schedule" onClose={onClose} footer={primary ?? undefined}>
       <div className="space-y-4">
         <Field label="Name"><Input value={name} maxLength={120} placeholder="Monthly payroll" onChange={(e) => setName(e.target.value)} /></Field>
-        <Field label="Paid from"><AccountPicker accounts={accounts.data ?? []} value={funding} onChange={setFunding} title="Paid from" /></Field>
+        <Field label="Paid from"><AccountSelect accounts={accounts.data ?? []} value={funding} onChange={setFunding} title="Paid from" /></Field>
         <Segmented label="How often" options={FREQ.map((f) => ({ id: f, label: FREQ_LABEL[f] }))} value={freq} onChange={setFreq} />
         {freq === 'monthly' ? <Field label="Day of the month (1 to 31)"><Input inputMode="numeric" value={dom} onChange={(e) => setDom(e.target.value)} /></Field> : <Field label="Day of the week"><Select aria-label="Weekday" value={dow} onChange={(e) => setDow(Number(e.target.value))}>{DAYS.map((x, i) => <option key={x} value={i}>{x}</option>)}</Select></Field>}
         <div className="grid grid-cols-2 gap-3"><Field label="Time (24 hour)"><Input value={time} maxLength={5} onChange={(e) => setTime(e.target.value)} /></Field><Field label="Time zone"><Input value={tz} onChange={(e) => setTz(e.target.value)} /></Field></div>

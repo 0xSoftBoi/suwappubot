@@ -9,7 +9,7 @@ import { AmountDisplay, Avatar, BalanceHero, Button, EmptyState, ErrorState, Ico
 import { ApprovalsInbox, BillsPanel, CardBudgets, OrgTransfer, PoliciesEditor, VendorsPanel } from './BusinessExtra'
 import { a11yToast } from '@/lib/a11yToast'
 import { isEmailLike, isTelegramId } from '../../lib/bankValidate'
-import { CheckRow, PagePrimary, SecretRow, usePrimary } from './wp6Shared'
+import { CheckRow, PagePrimary, SecretRow, usePrimary } from '../../components/bank/ui'
 
 type Tab = 'treasury' | 'transfer' | 'approvals' | 'members' | 'bills' | 'vendors' | 'policies' | 'cards'
 const ROLES: Array<{ id: string; blurb: string }> = [

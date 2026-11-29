@@ -7,7 +7,10 @@ import { useCreditEvents, useCreditLines, useCreditMarkets, useCreditScore } fro
 import { BankPage, Field, Input } from '../../components/bank/BankUI'
 import { MoneyAction } from '../../components/bank/MoneyAction'
 import { humanizeKey } from '../../components/bank/humanError'
-import { AccountField, AmountSheet, Gauge, QState, accountName, moneyText, plainDateTime, type Level } from '../../components/bank/GrowSpend'
+import { AmountSheet, QState } from '../../components/bank/GrowSpend'
+import { accountName, longDate, moneyText } from '../../components/bank/format'
+import { Meter } from '../../components/bank/ui'
+import { AccountSelect } from '../../components/bank/AccountSelect'
 import { AmountDisplay, Avatar, Button, DateHeader, EmptyState, Icon, ListRow, ReviewRow, Section, Sheet, StatusPill, TabBar, chainName, groupByDate, rowTime, useMainButton } from '../../components/bank/ui'
 
 const bpsPct = (n: unknown) => (typeof n === 'number' ? `${(n / 100).toFixed(2).replace(/\.00$/, '')}%` : '--')
@@ -22,6 +25,8 @@ function useLoanDecimals(asset: string, chain: string): number | null {
   return typeof d === 'number' && Number.isInteger(d) && d >= 0 ? d : null
 }
 
+type Level = 'ok' | 'warn' | 'critical'
+const LEVEL_TONE = { ok: 'in', warn: 'pending', critical: 'fail' } as const
 const LEVEL_WORD: Record<Level, string> = { ok: 'Healthy', warn: 'Watch closely', critical: 'At risk' }
 const lineName = (v: CreditLineView) => `${v.line.loanAsset} line on ${chainName(v.line.chain)}`
 
@@ -53,7 +58,7 @@ function LineBlock({ v, markets, onAct }: { v: CreditLineView; markets: CreditMa
 
       <div className="mt-5">
         <div className="flex items-center justify-between mb-2"><span className="text-[15px] leading-5 font-semibold">{LEVEL_WORD[level]}</span><span className="bk-num text-[13px] text-[var(--bk-ink-2)]">Loan is {bpsPct(ltv)}{max !== null && ` of ${bpsPct(max)} allowed`}</span></div>
-        <Gauge ratio={ratio} level={level} label="Loan compared to the liquidation limit" />
+        <Meter ratio={ratio} tone={LEVEL_TONE[level]} label="Loan compared to the liquidation limit" />
         <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-2.5">{lead} {max !== null ? `If your loan reaches ${bpsPct(max)} of what ${tok} is worth, ` : 'If you reach the limit, '}some of your collateral is sold automatically to repay it.{price && ` With ${tok} that would happen near $${price}.`}</p>
         {room && <p className="text-[13px] leading-[18px] text-[var(--bk-ink)] mt-2">Room before that limit: about {moneyText(room, dec, v.line.loanAsset)}. Borrow less to stay safe.</p>}
       </div>
@@ -170,7 +175,7 @@ function OpenLine({ markets, initialMarket = '', onClose }: { markets: CreditMar
               <Icon name="down" size={16} className="shrink-0 text-[var(--bk-ink-3)]" />
             </button>
           </div>
-          <AccountField label="Borrow into" accounts={eligible} value={accountId} onChange={setAccountId} placeholder={mk ? 'Choose an account' : 'Choose a market first'} />
+          <AccountSelect label="Borrow into" accounts={eligible} value={accountId} onChange={setAccountId} placeholder={mk ? 'Choose an account' : 'Choose a market first'} />
         </div>
         {pick && <MarketPicker markets={markets} value={marketId} onPick={(id) => { setMarketId(id); setAccountId('') }} onClose={() => setPick(false)} />}
       </Sheet>

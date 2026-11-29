@@ -5,7 +5,10 @@ import { useBankAccounts } from '../../hooks/bank/useBankCore'
 import { useStreams } from '../../hooks/bank/useBankDomains'
 import { MoneyAction } from './MoneyAction'
 import { humanError } from './humanError'
-import { AccountPicker, FlowScreen, Progress, accountName, networkLine, useDecimals } from './getPaidKit'
+import { FlowScreen, useDecimals } from './getPaidKit'
+import { accountName, networkLine } from './format'
+import { Meter } from './ui'
+import { AccountSelect } from './AccountSelect'
 import {
   AmountDisplay, AmountInput, Avatar, Button, EmptyState, ErrorState, ListRow, ReviewRow, Section, Segmented, Sheet, SkeletonList, StatusPill, StickyAction,
   amountParts, hasTelegramChrome, inputClass, shortAddress, useMainButton,
@@ -63,7 +66,7 @@ function CreateStream({ onClose }: { onClose: () => void }) {
           <div className="space-y-5">
             <div className="px-4"><Segmented label="Stream type" value={kind} onChange={setKind} options={[{ id: 'rate', label: 'Pay over time' }, { id: 'metered', label: 'Pay per use' }]} /></div>
             <p className="px-4 -mt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{kind === 'rate' ? 'Money moves to them continuously, like a salary by the second.' : 'You are charged for each unit the receiver reports, like an API call.'}</p>
-            <AccountPicker label="Pay from" accounts={accounts.data ?? []} value={payer} onChange={(id) => { setPayer(id); setRate(''); setUnit(''); setCap('') }} />
+            <AccountSelect className="px-4" label="Pay from" accounts={accounts.data ?? []} value={payer} onChange={(id) => { setPayer(id); setRate(''); setUnit(''); setCap('') }} />
             <label className="block px-4"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Their account ID</span><input className={`${inputClass} bk-mono`} value={payee} maxLength={64} onChange={(e) => setPayee(e.target.value)} autoComplete="off" spellCheck={false} /><span className="block text-[12px] leading-4 mt-1.5 text-[var(--bk-ink-2)]">The receiving account, in the same asset and network.</span></label>
           </div>
         )}
@@ -149,7 +152,7 @@ function StreamDetail({ sv, decimals, onClose, onResume, onPause, onStop, onSett
         <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)] flex items-center gap-2">{s.status === 'active' ? 'Streamed so far' : s.status === 'paused' ? 'Paused at' : 'Streamed in total'}<StatusPill status={s.status === 'active' ? undefined : s.status} /></p>
         <div className="mt-1"><AmountDisplay size="lg" minor={sv.accruedMinor} decimals={decimals} asset={s.asset} /></div>
         <div className="mt-3">
-          <Progress tone="accent" pct={pct} label="Share of the limit streamed" />
+          <Meter tone="accent" ratio={pct / 100} label="Share of the limit streamed" />
           <p className="mt-1.5 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Stops at {txt(s.capMinor, decimals, s.asset)}</p>
         </div>
         <div className="mt-4">

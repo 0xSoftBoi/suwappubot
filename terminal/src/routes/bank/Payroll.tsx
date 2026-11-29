@@ -12,7 +12,9 @@ import { humanizeKey } from '../../components/bank/humanError'
 import { AmountDisplay, Avatar, Button, EmptyState, ListRow, Section, Segmented, SkeletonList, Stepper, StatusPill, TabBar, chainName } from '../../components/bank/ui'
 import { CreateSchedule, MyPayouts, cadence } from './PayrollExtra'
 import { a11yToast } from '@/lib/a11yToast'
-import { AccountPicker, Band, CheckRow, CopyRow, Line, PagePrimary, accountName, shortDate, usePrimary } from './wp6Shared'
+import { accountName, shortDate } from '../../components/bank/format'
+import { Band, CheckRow, CopyRow, Line, PagePrimary, usePrimary } from '../../components/bank/ui'
+import { AccountSelect } from '../../components/bank/AccountSelect'
 
 const METHOD: Record<string, string> = { wallet: 'Crypto wallet' }
 const KIND: Record<string, string> = { worker: 'Worker', contractor: 'Contractor' }
@@ -193,7 +195,7 @@ function NewRun({ onClose, onCreated }: { onClose: () => void; onCreated: (id: s
       <div className="-mx-4 pb-4"><Stepper step={stepN} total={3} title={stepN === 1 ? 'Who' : stepN === 2 ? 'Amounts' : 'Review'} /></div>
       {stepN === 1 && (
         <div className="space-y-4">
-          <Field label="Pay from"><AccountPicker accounts={accounts.data ?? []} value={fund} onChange={setFund} title="Pay from" /></Field>
+          <Field label="Pay from"><AccountSelect accounts={accounts.data ?? []} value={fund} onChange={setFund} title="Pay from" /></Field>
           <Field label="Name this run (optional)"><Input value={label} maxLength={80} placeholder="November payroll" onChange={(e) => setLabel(e.target.value)} /></Field>
           <div>
             <p className="text-[13px] font-medium text-[var(--bk-ink-2)] mb-1">Who gets paid</p>

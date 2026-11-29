@@ -7,7 +7,8 @@ import { BankPage, ErrorBox, Field, Input, Sheet } from '../../components/bank/B
 import { humanizeKey } from '../../components/bank/humanError'
 import { Avatar, EmptyState, ErrorState, ListRow, Section, Segmented, SkeletonList } from '../../components/bank/ui'
 import { a11yToast } from '@/lib/a11yToast'
-import { CheckRow, CopyRow, PagePrimary, SecretRow, ToggleRow, accountMeta, accountName } from './wp6Shared'
+import { accountMeta, accountName } from '../../components/bank/format'
+import { CheckRow, CopyRow, PagePrimary, SecretRow, ToggleRow } from '../../components/bank/ui'
 
 const obj = (v: unknown): Array<[string, string]> => Object.entries((v ?? {}) as Record<string, unknown>).filter(([, x]) => ['string', 'number', 'boolean'].includes(typeof x)).map(([k, x]) => [k, String(x)])
 const secretKey = (k: string) => /secret|token|apikey|api_key|private|password/i.test(k)

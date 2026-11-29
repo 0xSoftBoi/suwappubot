@@ -13,7 +13,7 @@ import { AccountPickerSheet, AccountSelect, accountName } from '../../components
 import { CheapestChainHint } from '../../components/bank/CheapestChainHint'
 import { MoneyAction } from '../../components/bank/MoneyAction'
 import { humanError, humanizeKey } from '../../components/bank/humanError'
-import { moneyText } from '../../components/bank/moneyText'
+import { moneyText } from '../../components/bank/format'
 import { copyText, shareToTelegram } from '../../components/bank/share'
 import {
   AmountDisplay, AmountInput, Avatar, Button, EmptyState, ErrorState, Field, Icon, ListRow, Segmented, Sheet, Skeleton, StickyAction,

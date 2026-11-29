@@ -8,7 +8,7 @@ import { BankShell } from '../../components/bank/BankShell'
 import { AccountSelect } from '../../components/bank/AccountSelect'
 import { MoneyAction } from '../../components/bank/MoneyAction'
 import { humanError, humanizeKey } from '../../components/bank/humanError'
-import { moneyText } from '../../components/bank/moneyText'
+import { moneyText } from '../../components/bank/format'
 import { AmountDisplay, AmountInput, Button, EmptyState, ErrorState, Icon, Skeleton, StickyAction, chainName, useClosingConfirmation, useMainButton } from '../../components/bank/ui'
 
 const gas = (usd: string) => { const n = Number(usd); return !Number.isFinite(n) ? null : n < 0.01 ? 'under $0.01' : `about $${n.toFixed(2)}` }

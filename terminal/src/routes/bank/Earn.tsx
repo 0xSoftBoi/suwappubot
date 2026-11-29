@@ -7,7 +7,10 @@ import { useEarnHistory, useEarnPositions, useEarnSettings, useVaults } from '..
 import { BankPage, ErrorBox, Field, Input } from '../../components/bank/BankUI'
 import { MoneyAction } from '../../components/bank/MoneyAction'
 import { humanizeKey } from '../../components/bank/humanError'
-import { AccountField, AmountSheet, QState, Switch, accountName, moneyText } from '../../components/bank/GrowSpend'
+import { AmountSheet, QState } from '../../components/bank/GrowSpend'
+import { accountName, moneyText } from '../../components/bank/format'
+import { Switch } from '../../components/bank/ui'
+import { AccountSelect } from '../../components/bank/AccountSelect'
 import { AmountDisplay, Avatar, Button, DateHeader, EmptyState, Icon, ListRow, ReviewRow, Section, Segmented, Sheet, Skeleton, StatusPill, chainName, groupByDate, rowTime, shortAddress, useHideBalances } from '../../components/bank/ui'
 import { a11yToast } from '@/lib/a11yToast'
 
@@ -168,7 +171,7 @@ export function Earn() {
         {totals.map((t) => (
           <div key={t.asset} className="pt-2 pb-3">
             <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">Earning now</p>
-            <AmountDisplay size="hero" minor={t.value.toString()} decimals={t.dec} asset={t.asset} hidden={hidden} />
+            <AmountDisplay size="hero" minor={t.value.toString()} decimals={t.dec} asset={t.asset} hideBalance={hidden} />
             <p className="mt-1 text-[13px] leading-[18px]"><span className="text-[var(--bk-in)] font-medium">+{moneyText(t.yld.toString(), t.dec, t.asset)} earned so far</span>{t.value > 0n && t.weighted > 0 && <span className="text-[var(--bk-ink-2)]"> · {(t.weighted / Number(t.value)).toFixed(2)}% a year</span>}</p>
           </div>
         ))}
@@ -182,7 +185,7 @@ export function Earn() {
 
       <div className="px-4 pb-4">
         {accounts.isLoading ? <Skeleton className="h-12 w-full !rounded-[12px]" /> : (
-          <AccountField label="Earn from" accounts={accounts.data ?? []} value={accountId} onChange={setAccountId} hidden={hidden} />
+          <AccountSelect label="Earn from" accounts={accounts.data ?? []} value={accountId} onChange={setAccountId} hideBalance={hidden} />
         )}
         {accounts.isError && <ErrorBox error={accounts.error} onRetry={() => void accounts.refetch()} />}
       </div>

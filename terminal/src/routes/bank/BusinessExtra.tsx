@@ -11,7 +11,9 @@ import { ConfirmSheet } from '../../components/bank/ConfirmSheet'
 import { humanizeKey } from '../../components/bank/humanError'
 import { AmountDisplay, Avatar, Button, EmptyState, ListRow, Section, Segmented, SkeletonList, StatusPill, ErrorState, Icon, chainName } from '../../components/bank/ui'
 import { a11yToast } from '@/lib/a11yToast'
-import { AccountPicker, Band, CheckRow, Details, Line, PagePrimary, SecretRow, accountMeta, accountName, inDays, shortDate, usePrimary } from './wp6Shared'
+import { accountMeta, accountName, inDays, shortDate } from '../../components/bank/format'
+import { Band, CheckRow, Details, Line, PagePrimary, SecretRow, usePrimary } from '../../components/bank/ui'
+import { AccountSelect } from '../../components/bank/AccountSelect'
 
 const RULES: Array<{ id: ApprovalPolicy['ruleType']; label: string }> = [{ id: 'transfer_over', label: 'Transfer over' }, { id: 'new_payee', label: 'New payee' }, { id: 'payroll_run', label: 'Payroll run' }]
 const APPROVER_ROLES = ['owner', 'admin', 'approver'] as const
@@ -291,7 +293,7 @@ export function BillsPanel({ orgId }: { orgId: string }) {
         <Sheet title="Schedule payment" onClose={() => setSched(null)} footer={primary ?? undefined}>
           <div className="pb-3"><AmountDisplay size="lg" minor={sched.amountMinor} decimals={dec(sched)} asset={sched.asset} /><p className="text-[13px] text-[var(--bk-ink-2)] mt-1">to {vendorName(sched.vendorId)}</p></div>
           <div className="space-y-4">
-            <Field label="Pay from"><AccountPicker accounts={(accts.data ?? []).filter((x) => x.asset === sched.asset && x.chain === sched.chain)} value={from} onChange={setFrom} title="Pay from" /></Field>
+            <Field label="Pay from"><AccountSelect accounts={(accts.data ?? []).filter((x) => x.asset === sched.asset && x.chain === sched.chain)} value={from} onChange={setFrom} title="Pay from" /></Field>
             <Field label="Pay on"><Input type="date" min={new Date().toISOString().slice(0, 10)} value={when} onChange={(e) => setWhen(e.target.value)} /></Field>
           </div>
         </Sheet>
@@ -446,11 +448,11 @@ export function OrgTransfer({ orgId, currency }: { orgId: string; currency: stri
       {accts.isSuccess && l.length === 0 && <EmptyState icon="bank" title="No business accounts yet" body="Open an account for this business and you can send from it here." />}
       {l.length > 0 && (
         <div className="px-4 space-y-5 pt-3">
-          <Field label="From"><AccountPicker accounts={l} value={from} onChange={(v) => { setFrom(v); setToAcct('') }} title="Send from" /></Field>
+          <Field label="From"><AccountSelect accounts={l} value={from} onChange={(v) => { setFrom(v); setToAcct('') }} title="Send from" /></Field>
           {a && aDec === null && <Band>This account's precision is not available, so amounts cannot be entered safely. Nothing was sent.</Band>}
           <Segmented label="Send to" options={[{ id: 'account', label: 'Our account' }, { id: 'external', label: 'Outside address' }]} value={mode} onChange={setMode} />
           {mode === 'account'
-            ? <Field label="To"><AccountPicker accounts={l.filter((x) => !a || (x.asset === a.asset && x.chain === a.chain))} value={toAcct} onChange={setToAcct} exclude={from} title="Send to" placeholder="Choose a business account" /></Field>
+            ? <Field label="To"><AccountSelect accounts={l.filter((x) => !a || (x.asset === a.asset && x.chain === a.chain))} value={toAcct} onChange={setToAcct} exclude={from} title="Send to" placeholder="Choose a business account" /></Field>
             : <Field label="Address"><Input className="bk-mono" value={addr} maxLength={128} placeholder="0x…" onChange={(e) => setAddr(e.target.value.trim())} /></Field>}
           <Field label="Amount">{a ? <AmountInput value={amt} onChange={setAmt} symbol={a.asset} decimals={aDec} /> : <p className="text-[13px] text-[var(--bk-ink-2)]">Pick the account to send from first.</p>}</Field>
           <Field label="Memo (optional)"><Input value={memo} maxLength={140} onChange={(e) => setMemo(e.target.value)} /></Field>

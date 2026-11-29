@@ -5,7 +5,7 @@ import { scanLocally, type LocalMatch } from '../../lib/stealthScan'
 import { BankPage, ErrorBox, Field, Input, Sheet } from '../../components/bank/BankUI'
 import { humanizeKey } from '../../components/bank/humanError'
 import { Avatar, Button, ListRow, Section } from '../../components/bank/ui'
-import { Band, CopyRow, Details, SecretRow, ToggleRow, usePrimary } from './wp6Shared'
+import { Band, CopyRow, Details, SecretRow, ToggleRow, usePrimary } from '../../components/bank/ui'
 
 const toHexBlock = (v: string): string | null => { const t = v.trim(); if (/^0x[0-9a-fA-F]+$/.test(t)) return t; return /^\d{1,15}$/.test(t) ? `0x${Number(t).toString(16)}` : null }
 const show = (v: unknown): string => (typeof v === 'string' ? v : JSON.stringify(v))

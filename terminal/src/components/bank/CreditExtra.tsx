@@ -4,7 +4,9 @@ import { bank, type Invoice } from '../../lib/bankApi'
 import { useBankAccounts, useBankAssets } from '../../hooks/bank/useBankCore'
 import { useCreditScore, useInvoices } from '../../hooks/bank/useBankDomains'
 import { MoneyAction } from './MoneyAction'
-import { AccountField, QState, accountName, moneyText, plainDate } from './GrowSpend'
+import { QState } from './GrowSpend'
+import { accountName, moneyText, shortDate } from './format'
+import { AccountSelect } from './AccountSelect'
 import { AmountDisplay, Avatar, Button, EmptyState, ReviewRow, Section, Sheet, StatusPill, chainName, useMainButton } from './ui'
 
 /** Unsecured line: score first, then request. Only one unsecured line per asset/chain; the server says so if one exists. */
@@ -32,7 +34,7 @@ export function UnsecuredLine({ asset, chain }: { asset: string; chain: string }
         <Sheet title="Request a credit line" onClose={close} footer={native ? undefined : <Button block disabled={!a} onClick={() => setReview(true)}>Review</Button>}>
           {eligible.length === 0
             ? <p className="text-[15px] leading-[22px] text-[var(--bk-ink-2)]">Open a {asset} account on {chainName(chain)} first. Borrowed money is paid into it.</p>
-            : <AccountField label="Borrowed money is paid into" accounts={eligible} value={acct} onChange={setAcct} />}
+            : <AccountSelect label="Borrowed money is paid into" accounts={eligible} value={acct} onChange={setAcct} />}
         </Sheet>
       )}
       {open && review && a && (
@@ -99,7 +101,7 @@ export function Receivables() {
           <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-3">{why(inv)}</p>
           {can(inv) && (
             <div className="mt-4">
-              {eligible.length > 1 || !a ? <AccountField label="The advance is paid into" accounts={eligible} value={acct} onChange={setAcct} /> : <ReviewRow label="The advance is paid into" value={accountName(a)} />}
+              {eligible.length > 1 || !a ? <AccountSelect label="The advance is paid into" accounts={eligible} value={acct} onChange={setAcct} /> : <ReviewRow label="The advance is paid into" value={accountName(a)} />}
             </div>
           )}
         </Sheet>

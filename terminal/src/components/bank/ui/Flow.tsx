@@ -71,22 +71,31 @@ export function RecipientPicker({ recent = [], saved = [], onPick, onClaimLink }
 }
 
 /** Cream QR surface with the address grouped in fours and the network warning. */
-export function QRBlock({ value, address, network, onCopy, onShare }: { value: string; address: string; network: string; onCopy?: () => void; onShare?: () => void }) {
+/** Scannable cream tile. `logo` puts the brand mark in the middle (needs the high correction level). */
+export function QRTile({ value, label, size = 232, logo = false }: { value: string; label: string; size?: number; logo?: boolean }) {
   const [svg, setSvg] = useState('')
   useEffect(() => {
     let live = true
-    QRCode.toString(value, { type: 'svg', margin: 0, errorCorrectionLevel: 'H', color: { dark: '#0A0B0F', light: '#FAF3E6' } }).then((s) => live && setSvg(s)).catch(() => live && setSvg(''))
+    QRCode.toString(value, { type: 'svg', margin: 0, errorCorrectionLevel: logo ? 'H' : 'M', color: { dark: '#0A0B0F', light: '#FAF3E6' } }).then((s) => live && setSvg(s)).catch(() => live && setSvg(''))
     return () => { live = false }
-  }, [value])
+  }, [value, logo])
+  return (
+    <div className="relative rounded-[var(--bk-r-surface)] bg-[var(--bk-cream)] p-4">
+      <div role="img" aria-label={label} style={{ width: size, height: size }} className="[&>svg]:w-full [&>svg]:h-full" dangerouslySetInnerHTML={{ __html: svg }} />
+      {logo && (
+        <span aria-hidden className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-11 h-11 rounded-[12px] bg-[var(--bk-cream)] grid place-items-center">
+          <span className="w-8 h-8 rounded-full bg-[var(--bk-accent)] shadow-[inset_0_-3px_0_rgba(0,0,0,0.15)] relative"><span className="absolute -top-1 left-1/2 -translate-x-1/2 w-3 h-2 rounded-t-full bg-[var(--bk-in)]" /></span>
+        </span>
+      )}
+    </div>
+  )
+}
+
+export function QRBlock({ value, address, network, onCopy, onShare }: { value: string; address: string; network: string; onCopy?: () => void; onShare?: () => void }) {
   const grouped = address.replace(/(.{4})/g, '$1 ').trim()
   return (
     <div className="mx-4 flex flex-col items-center">
-      <div className="relative rounded-[var(--bk-r-surface)] bg-[var(--bk-cream)] p-4">
-        <div role="img" aria-label={`QR code for ${address}`} className="w-[232px] h-[232px] [&>svg]:w-full [&>svg]:h-full" dangerouslySetInnerHTML={{ __html: svg }} />
-        <span aria-hidden className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-11 h-11 rounded-[12px] bg-[var(--bk-cream)] grid place-items-center">
-          <span className="w-8 h-8 rounded-full bg-[var(--bk-accent)] shadow-[inset_0_-3px_0_rgba(0,0,0,0.15)] relative"><span className="absolute -top-1 left-1/2 -translate-x-1/2 w-3 h-2 rounded-t-full bg-[#5E9C6F]" /></span>
-        </span>
-      </div>
+      <QRTile value={value} label={`QR code for ${address}`} logo />
       <p className="mt-4 bk-mono text-[13px] leading-5 text-center text-[var(--bk-ink)] [word-spacing:0.1em] max-w-[260px]">{grouped}</p>
       <p className="mt-1 text-[13px] leading-[18px] text-[var(--bk-ink-2)] text-center">{network}</p>
       <div className="mt-3 flex gap-2">

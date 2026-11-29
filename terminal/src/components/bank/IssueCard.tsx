@@ -5,7 +5,7 @@ import { bank, isNotAvailable } from '../../lib/bankApi'
 import { useBankAccounts } from '../../hooks/bank/useBankCore'
 import { useIdempotencyKey } from '../../hooks/bank/useIdempotencyKey'
 import { Field, Input, ErrorBox } from './BankUI'
-import { AccountField } from './GrowSpend'
+import { AccountSelect } from './AccountSelect'
 import { SAFE_TOP } from './BankShell'
 import { Button, Icon, ReviewRow, Segmented, StickyAction, Stepper, useBackButton, useClosingConfirmation, useMainButton } from './ui'
 import { a11yToast } from '@/lib/a11yToast'
@@ -117,7 +117,7 @@ export function IssueCard({ onClose }: { onClose: () => void }) {
             <>
               <H note="A virtual card works online right away. A physical card is posted to you.">Choose a card</H>
               <Segmented label="Card type" value={type} onChange={setType} options={[{ id: 'virtual', label: 'Virtual' }, { id: 'physical', label: 'Physical' }]} />
-              <AccountField label="Spends from" accounts={accounts.data ?? []} value={accountId} onChange={setAccountId} />
+              <AccountSelect label="Spends from" accounts={accounts.data ?? []} value={accountId} onChange={setAccountId} />
               <T label="Name (optional)" hint="For example Ads or Travel. Only you see it." value={label} maxLength={80} onChange={(e) => setLabel(e.target.value)} />
             </>
           )}

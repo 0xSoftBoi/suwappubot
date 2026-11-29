@@ -8,7 +8,8 @@ import { ConfirmSheet } from '../../components/bank/ConfirmSheet'
 import { Money } from '../../components/bank/Amount'
 import { Avatar, Button, EmptyState, Icon, ListRow, Section, Segmented, StatusPill, chainName } from '../../components/bank/ui'
 import { RuleRow } from './BusinessExtra'
-import { CopyRow, Line, accountName, shortDate } from './wp6Shared'
+import { accountName, shortDate } from '../../components/bank/format'
+import { CopyRow, Line } from '../../components/bank/ui'
 import { a11yToast } from '@/lib/a11yToast'
 
 const hostWord = (hosts: string[]) => (hosts.length === 0 ? 'any service' : hosts.length === 1 ? hosts[0] : `${hosts[0]} and ${hosts.length - 1} more`)
