@@ -14,7 +14,7 @@ import { StreamsPanel } from '../../components/bank/StreamsPanel'
 import { EscrowDetail } from '../../components/bank/EscrowDetail'
 import { escrowLine, FlowScreen, LinkQR, useDecimals } from '../../components/bank/getPaidKit'
 import { accountName, longDate, networkLine, shortDate } from '../../components/bank/format'
-import { Meter } from '../../components/bank/ui'
+import { Details, Meter } from '../../components/bank/ui'
 import { AccountSelect } from '../../components/bank/AccountSelect'
 import {
   AmountDisplay, AmountInput, Avatar, Button, EmptyState, ErrorState, Icon, ListRow, Section, Segmented, Sheet, SkeletonList, StatusPill, TabBar, ReviewRow,
@@ -462,9 +462,12 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
     <>
       <FlowScreen step={step} total={3} stepTitle={['Who gets paid', 'Amount', 'Review'][step - 1]} heading={step === 1 ? 'Who is this for?' : step === 2 ? 'How much to hold?' : 'Check the escrow'} onBack={back} action={review ? null : action}>
         {step === 1 && (
-          <div className="space-y-5">
-            <label className="block px-4"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Their Suwappu user ID</span><input className={`${inputClass} bk-num`} inputMode="numeric" value={payeeId} onChange={(e) => setPayeeId(e.target.value)} autoComplete="off" /></label>
-            <label className="block px-4"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Their account ID</span><input className={`${inputClass} bk-mono`} value={payeeAcct} onChange={(e) => setPayeeAcct(e.target.value)} autoComplete="off" spellCheck={false} /><span className="block text-[12px] leading-4 mt-1.5 text-[var(--bk-ink-2)]">The account that receives the money when you release it.</span></label>
+          <div className="space-y-3">
+            <p className="px-4 text-[15px] leading-5 text-[var(--bk-ink-2)]">Escrow holds your money until the seller delivers. Ask the seller for the two details below.</p>
+            <Details title="Advanced: seller details" defaultOpen><div className="space-y-5 pt-2">
+            <label className="block"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Seller's Suwappu ID (a number)</span><input className={`${inputClass} bk-num`} inputMode="numeric" value={payeeId} onChange={(e) => setPayeeId(e.target.value)} autoComplete="off" /></label>
+            <label className="block"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Seller's receiving account ID</span><input className={`${inputClass} bk-mono`} value={payeeAcct} onChange={(e) => setPayeeAcct(e.target.value)} autoComplete="off" spellCheck={false} /><span className="block text-[12px] leading-4 mt-1.5 text-[var(--bk-ink-2)]">The account that receives the money when you release it.</span></label>
+            </div></Details>
           </div>
         )}
         {step === 2 && (

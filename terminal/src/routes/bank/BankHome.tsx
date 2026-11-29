@@ -72,16 +72,43 @@ function OpenAccount({ onClose }: { onClose: () => void }) {
 const ALERT_TITLE: Record<string, string> = { transfer: 'Transfer is delayed', earn_op: 'Savings move is delayed', credit_op: 'Credit change is delayed', ramp_transfer: 'Bank transfer is delayed' }
 const age = (m: number) => (m >= 1440 ? `${Math.round(m / 1440)} d` : m >= 120 ? `${Math.round(m / 60)} h` : `${m} min`)
 
-/** Items waiting on the user or stuck, from GET /bank/ops/alerts. Advisory: renders nothing when empty or failing. */
+interface Need { key: string; icon: 'clock' | 'invoice' | 'alert' | 'receive' | 'business'; title: string; meta: string; to?: string; pill?: 'pending' | 'failed' }
+const quiet = { retry: 0, staleTime: 60_000 } as const
+
+/** What is waiting on the user: delayed operations, approvals, invoices to pay, loans at risk, unclaimed transfers. Advisory: each source fails quietly. */
 function NeedsYou() {
-  const q = useQuery({ queryKey: ['bank', 'ops-alerts'], queryFn: async () => (await bank.opsAlerts()).alerts, retry: 0, staleTime: 60_000 })
+  const nav = useNavigate()
+  const ops = useQuery({ queryKey: ['bank', 'ops-alerts'], queryFn: async () => (await bank.opsAlerts()).alerts, ...quiet })
+  const owed = useQuery({ queryKey: ['bank', 'home-invoices-payer'], queryFn: async () => (await bank.invoices({ role: 'payer' })).invoices, ...quiet })
+  const lines = useQuery({ queryKey: ['bank', 'credit', 'lines'], queryFn: async () => (await bank.creditLines()).lines, ...quiet })
+  const sent = useQuery({ queryKey: ['bank', 'home-remittances'], queryFn: async () => (await bank.remittances(20)).sent, ...quiet })
+  const orgs = useQuery({ queryKey: ['bank', 'home-orgs'], queryFn: async () => (await bank.orgs()).orgs ?? [], ...quiet })
+  const approvals = useQuery({
+    queryKey: ['bank', 'home-approvals', (orgs.data ?? []).map((o) => o.id).join(',')],
+    enabled: (orgs.data ?? []).length > 0,
+    queryFn: async () => (await Promise.all((orgs.data ?? []).slice(0, 3).map(async (o) => ({ org: o, list: (await bank.approvals(o.id, 'pending')).requests ?? [] })))),
+    ...quiet,
+  })
   const [all, setAll] = useState(false)
-  const list = q.data ?? []
+  const list: Need[] = []
+  for (const a of approvals.data ?? []) if (a.list.length > 0) list.push({ key: `ap${a.org.id}`, icon: 'business', title: a.list.length === 1 ? 'An approval is waiting for you' : `${a.list.length} approvals are waiting for you`, meta: a.org.name, to: '/bank/business' })
+  for (const l of lines.data ?? []) {
+    const lvl = l.health?.level
+    if (lvl === 'warn' || lvl === 'critical') list.push({ key: `cl${l.line.id}`, icon: 'alert', title: lvl === 'critical' ? 'Your loan is at risk' : 'Watch your loan', meta: `${l.line.loanAsset} loan on ${chainName(l.line.chain)}. Add collateral or repay some.`, to: '/bank/credit', pill: lvl === 'critical' ? 'failed' : 'pending' })
+  }
+  const now = Date.now()
+  const due = (owed.data ?? []).filter((i) => ['open', 'partially_paid', 'overdue'].includes(i.status))
+  const late = due.filter((i) => i.status === 'overdue' || (i.dueAt && new Date(i.dueAt).getTime() < now))
+  if (late.length > 0) list.push({ key: 'inv-late', icon: 'invoice', title: late.length === 1 ? 'An invoice is overdue' : `${late.length} invoices are overdue`, meta: 'Pay it to stay in good standing.', to: '/bank/payments?tab=invoices', pill: 'failed' })
+  else if (due.length > 0) list.push({ key: 'inv-open', icon: 'invoice', title: due.length === 1 ? 'You have an invoice to pay' : `${due.length} invoices to pay`, meta: 'Open invoices addressed to you.', to: '/bank/payments?tab=invoices' })
+  const unclaimed = (sent.data ?? []).filter((r) => r.status === 'awaiting_claim')
+  if (unclaimed.length > 0) list.push({ key: 'claims', icon: 'receive', title: unclaimed.length === 1 ? 'A transfer you sent is unclaimed' : `${unclaimed.length} transfers you sent are unclaimed`, meta: 'The money comes back to you if nobody claims it in time.', to: '/bank/activity' })
+  for (const a of ops.data ?? []) list.push({ key: `${a.kind}${a.id}`, icon: 'clock', title: ALERT_TITLE[a.kind] ?? 'Something is delayed', meta: `Waiting ${age(a.ageMinutes)}. Flagged for review.`, pill: 'pending' })
   if (list.length === 0) return null
   return (
     <Section title="Needs you" action={list.length > 3 ? <Button variant="text" onClick={() => setAll((x) => !x)}>{all ? 'Show less' : `See all ${list.length}`}</Button> : undefined}>
-      {(all ? list : list.slice(0, 3)).map((a) => (
-        <ListRow key={`${a.kind}${a.id}`} leading={<Avatar icon="clock" />} title={ALERT_TITLE[a.kind] ?? 'Something is delayed'} meta={`Waiting ${age(a.ageMinutes)}. Flagged for review.`} trailing={<StatusPill status="pending" />} />
+      {(all ? list : list.slice(0, 3)).map((n) => (
+        <ListRow key={n.key} onClick={n.to ? () => nav(n.to as string) : undefined} chevron={!!n.to} leading={<Avatar icon={n.icon} />} title={n.title} meta={n.meta} trailing={n.pill ? <StatusPill status={n.pill} /> : undefined} />
       ))}
     </Section>
   )

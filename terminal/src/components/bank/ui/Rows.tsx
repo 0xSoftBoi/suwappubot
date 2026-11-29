@@ -75,8 +75,8 @@ export function SecretRow({ label, value, hint }: { label: string; value: string
 }
 
 /** Collapsed disclosure row ("Advanced", "Technical details"). */
-export function Details({ title = 'Technical details', children }: { title?: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false)
+export function Details({ title = 'Technical details', children, defaultOpen = false }: { title?: string; children: ReactNode; defaultOpen?: boolean }) {
+  const [open, setOpen] = useState(defaultOpen)
   return (
     <div>
       <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="bk-focus w-full flex items-center justify-between min-h-[48px] px-4 text-[13px] font-semibold text-[var(--bk-ink-2)]">
