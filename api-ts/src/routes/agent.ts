@@ -1350,9 +1350,10 @@ function policyUnavailableResponse(
  * policies (see lib/agentWalletCap.ts for why this is enforced here and not by
  * Turnkey). Runs before anything is handed to the signer on POST /swap/execute
  * (the route that signs managed-wallet SWAPS; signing itself happens in
- * python-api). It covers managed SWAP execution only: routes/predict.ts also
- * signs Polymarket EIP-712 orders via signRawPayload, which this cap does not
- * touch (those move USDC, not native value). Scope: caps the native token value
+ * python-api). The value check covers managed SWAP execution only.
+ * routes/predict.ts signs Polymarket EIP-712 orders via signRawPayload, which
+ * move USDC and cannot be valued against a native cap, so that route refuses
+ * orders outright while any cap exists (same lookup, fail closed). Scope: caps the native token value
  * (wei) of each swap transaction only — NOT ERC-20 amounts, not a time-window
  * limit, and the same agent key can delete the policy, so it guards runaway
  * logic, not a compromised key. Policies live on the EVM sub-org; if the agent
@@ -3101,7 +3102,7 @@ agentRoutes.post('/swap/execute', async (c) => {
 			await releaseApprovalReserve(outcome.reserve)
 			await refundSwapExecuteCharge(c, agent, 'quote recipient is not the managed wallet')
 			return agentError(c, 403, 'POLICY_VIOLATION', "Managed execution only pays out to the agent's own managed wallet.", {
-				hint: 'Re-quote without to_wallet_address.',
+				hint: 'Request a new approval using your managed wallet as wallet_address.',
 			})
 		}
 

@@ -88,7 +88,7 @@ async function main() {
 	logger.info(`Database: ${env.DATABASE_URL ? 'configured' : 'not configured'}`)
 
 	// Read-only boot check; logs counts only and never blocks or fails startup.
-	void runWalletIntegrityCheck(env.DATABASE_URL)
+	void runWalletIntegrityCheck(env.DATABASE_URL).catch(() => {})
 
 	// Seed the paper agent this environment declares, if it is missing. Paper
 	// only, and never modifies an agent that already exists. If the schema is not

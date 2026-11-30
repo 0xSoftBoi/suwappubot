@@ -261,6 +261,7 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 					success: false,
 					status: 'error',
 					code: 'POLICY_CHECK_UNAVAILABLE',
+					error_code: 'POLICY_CHECK_UNAVAILABLE',
 					retryable: true,
 					error:
 						'Spend-policy check is temporarily unavailable, so this order was not processed. Nothing was signed or sent. Retry shortly.',
