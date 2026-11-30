@@ -1,7 +1,7 @@
 # Neobank web approvals (WP-B) status
 
 Scope: section 2 of `neobank-web-version.md` + browser sign-in approved in Telegram. MONEY-PATH + SECURITY (custody).
-State: Part 1 in progress (store, summary builder, migration, DDL written; hook, routes, notifier, bot link next). Nothing below is marked verified until listed under "Verified".
+State: Parts 1 and 2 built and verified on the local live stack (see Verified). `bun run check`, `check:openapi` green; `check:mcp` prints its informational list (near_resolve_asset, perps_markets), unrelated.
 
 ## Design as built
 
@@ -43,7 +43,7 @@ interface ApprovalView { id: string; kind: 'action'|'login'; status: ApprovalSta
 // GET  /inbox (Mini App)         additionally { pendingApprovals: ApprovalView[] }
 ```
 
-Part 2 (web login, TO BUILD; shapes fixed now):
+Part 2 (web login, built):
 ```ts
 // POST /bank/web-login/start (public, IP limited) -> sets cookie `suwappu_wl` (httponly, secure, SameSite=Lax, Path=/bank/web-login, 10 min)
 interface WebLoginStart { loginId: string; code: string /*6 chars*/; deepLink: string; expiresAt: string }
@@ -54,10 +54,13 @@ interface WebLoginPoll { status: 'pending'|'approved'|'declined'|'expired'|'cons
 // Mini App: GET /approvals/login/:loginId -> ApprovalView & { code, warning: string }; POST /approvals/login/:loginId/approve|decline
 ```
 
-## Done / remaining
-- [x] Drizzle schema + migration 0052 + Python DDL; store (`webApprovals.ts`); summary builder.
-- [ ] Hook (create/consume), notifier, decision routes, inbox, bot `approve_` link, SDK types, WEB_SAFE table additions.
-- [ ] Verify scenarios 1-6 live. [ ] Part 2 + scenario 7. [ ] Scenario 8, check:openapi, check:mcp, Python parse + black.
+Public routes (unauthenticated, outside bankAuth, listed in `PUBLIC_UNAUTHENTICATED` in `middleware/bankWebApproval.ts`): POST /bank/web-login/start (IP limit 30/min + 10 pending/IP; grants nothing until approved), GET /bank/web-login/:loginId (status only, binding cookie required else 404), POST /bank/web-login/complete (binding cookie + approved + unexpired + unconsumed in one atomic UPDATE). Session minted = Python's claims (address, walletAddress, user_id, userId, src:'telegram', iat, exp) + `amr:'bot_approval'`, HS256 JWT_SECRET, cookie `suwappu_auth` HttpOnly Secure SameSite=Lax Path=/ (+SESSION_COOKIE_DOMAIN), 12h. Browser-binding cookie `suwappu_wl` (Path=/bank/web-login, 5 min, only its sha256 stored). The Mini App login view carries a `warning` string (check the code; approving signs a browser in with read access; money still needs per-action approval). The edge (terminal nginx / CF worker) must route `/bank/web-login/*` to api-ts.
 
-## Verified
-(nothing yet)
+SDK types: `packages/sdk/src/types.ts` (BankApproval*, BankWebLogin*).
+
+## Done / remaining
+- [x] Part 1 and Part 2 as described; bot deep links `approve_` / `weblogin_` in `bot/handlers/bank.py` (parse + black clean); migration 0052 + Python DDL `web_approvals.py`; expiry job.
+- Remaining / limits: replay of a consumed approval works only for POST /transfers (other routes: 403 APPROVAL_USED; their idempotency layers were not audited for gate use). Route schema pre-validation only for /transfers, /fx/execute, /accounts. Summary builder is generic + account/recipient lookups (no per-family fee quotes). Telegram message not exercised against the real Bot API (local token is a throwaway: `notified:false` locally). Mini App UI routes `/bank/approve/<id>` and `/bank/approve/login/<id>` are for the UI agent. `/inbox` approvals overlay is only for Mini App viewers.
+
+## Verified (local live stack, scripts s1.ts / s2.ts in the scratchpad live dir)
+1 web POST /transfers 1 USDC A->B: 202 + approval, ledger entries 140 -> 140. 2 re-submit while pending: 403 APPROVAL_NOT_APPROVED, unchanged. 3 A approves with Mini App init data, re-submit: 200, transfer returned, entries +2. 4 replay same key: same transfer, entries unchanged; same approval with different amount: 403 APPROVAL_MISMATCH; consumed approval + new key: 403; different amount: 403. 5 B approve/GET A's approval: 404; web session approve: 403 APPROVAL_MINIAPP_ONLY. 6 decline then re-submit: 403, approve-after-decline 409; expiry (SQL) -> 403 APPROVAL_EXPIRED. Garbage body 400, missing key 400, cancel 200, inbox `pendingApprovals`, Mini App transfer unchanged. 7 web-login start/poll/approve/complete: session cookie works on GET /bank/app/summary and /session; no/wrong/other cookie refused; second complete LOGIN_USED; declined and expired refused. 8 check.ts summary/inbox/feed 113 PASS 0 FAIL; resolve 18 PASS 0 FAIL (run separately).
