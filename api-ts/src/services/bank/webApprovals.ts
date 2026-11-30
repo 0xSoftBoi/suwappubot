@@ -2,8 +2,8 @@
  * Bank web approvals store (WP-B). MONEY-PATH + SECURITY: every state transition is ONE conditional UPDATE
  * (status/owner/expiry/request-fingerprint in the WHERE clause); a row count of exactly 1 is the only success signal.
  */
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { and, eq, gt, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm'
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
+import { and, eq, gt, inArray, isNull, lt, or, sql } from 'drizzle-orm'
 import { Effect } from 'effect'
 import { type DbClient, requireDb } from '../../db'
 import { type BankWebApproval, bankTransfers, bankWebApprovals, type WebApprovalStatus } from '../../db/schema'
@@ -15,7 +15,9 @@ import { registerBankJob } from './jobs'
 
 export const APPROVAL_TTL_MS = 5 * 60_000
 export const MAX_PENDING_PER_OWNER = 5
-export const KEEP_DAYS = 7
+/** Terminal/expired rows are deleted this long after expiry (bodies are never stored). */
+export const KEEP_HOURS = 24
+export const MAX_CODE_ATTEMPTS = 5
 
 export interface Owner {
 	ownerType: string
@@ -48,8 +50,8 @@ export interface ApprovalView {
 	expiresAt: string
 	decidedAt?: string
 	summary: ApprovalSummary
-	/** Login only. */
-	code?: string
+	/** Login only: wrong-code attempts left (the code itself is NEVER returned to the Mini App). */
+	attemptsLeft?: number
 }
 
 /** A pending row past its expiry is reported as expired even before the sweep job runs. */
@@ -60,7 +62,7 @@ export const toView = (r: BankWebApproval, now = new Date()): ApprovalView => ({
 	expiresAt: r.expiresAt.toISOString(),
 	...(r.decidedAt ? { decidedAt: r.decidedAt.toISOString() } : {}),
 	summary: r.summary as unknown as ApprovalSummary,
-	...(r.kind === 'login' && r.code ? { code: r.code } : {}),
+	...(r.kind === 'login' ? { attemptsLeft: Math.max(0, MAX_CODE_ATTEMPTS - r.codeAttempts) } : {}),
 })
 
 export async function createActionApproval(db: DbClient, a: {
@@ -68,7 +70,6 @@ export async function createActionApproval(db: DbClient, a: {
 	method: string
 	route: string
 	path: string
-	body: unknown
 	bodyHash: string
 	idempotencyKey: string | null
 	summary: ApprovalSummary
@@ -97,10 +98,9 @@ export async function createActionApproval(db: DbClient, a: {
 			ownerId: a.owner.ownerId,
 			kind: 'action',
 			method: a.method,
-			route: a.route.slice(0, 200),
-			path: a.path.slice(0, 400),
+			route: a.route,
+			path: a.path,
 			bodyHash: a.bodyHash,
-			body: a.body ?? null,
 			idempotencyKey: a.idempotencyKey,
 			summary: a.summary as unknown as Record<string, unknown>,
 			status: 'pending',
@@ -130,11 +130,11 @@ export async function listPending(db: DbClient, owner: Owner): Promise<BankWebAp
 }
 
 /** pending -> approved|declined|cancelled. Conditional on owner + still pending + not expired. Returns true iff exactly one row changed. */
-export async function decide(db: DbClient, id: string, owner: Owner, to: 'approved' | 'declined' | 'cancelled'): Promise<boolean> {
+export async function decide(db: DbClient, id: string, owner: Owner, to: 'approved' | 'declined' | 'cancelled', initDataHash?: string): Promise<boolean> {
 	const now = new Date()
 	const rows = await db
 		.update(bankWebApprovals)
-		.set({ status: to, decidedAt: now })
+		.set({ status: to, decidedAt: now, body: null, ...(initDataHash ? { initDataHash } : {}) })
 		.where(and(eq(bankWebApprovals.id, id), eq(bankWebApprovals.kind, 'action'), eq(bankWebApprovals.ownerType, owner.ownerType), eq(bankWebApprovals.ownerId, owner.ownerId), eq(bankWebApprovals.status, 'pending'), gt(bankWebApprovals.expiresAt, now)))
 		.returning({ id: bankWebApprovals.id })
 	return rows.length === 1
@@ -159,7 +159,7 @@ export async function consume(db: DbClient, id: string, owner: Owner, fp: Finger
 	const now = new Date()
 	const rows = await db
 		.update(bankWebApprovals)
-		.set({ status: 'consumed', consumedAt: now })
+		.set({ status: 'consumed', consumedAt: now, body: null })
 		.where(
 			and(
 				eq(bankWebApprovals.id, id),
@@ -202,10 +202,21 @@ export const REPLAY_GATES: Record<string, (db: DbClient, owner: Owner, key: stri
 }
 
 // ---------------------------------------------------------------- login (Part 2)
-const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+/** 31 symbols: no 0/O/1/I/L. 8 characters (~39 bits), shown as XXXX-XXXX. */
+export const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
 export const newLoginCode = (): string => {
-	const b = randomBytes(6)
-	return Array.from(b, (x) => CODE_ALPHABET[x % CODE_ALPHABET.length]).join('')
+	let out = ''
+	while (out.length < 8) out += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)]
+	return out
+}
+export const formatLoginCode = (c: string): string => `${c.slice(0, 4)}-${c.slice(4)}`
+/** Typed input -> comparable form: strip spaces/dashes, upper-case. */
+export const normaliseLoginCode = (s: string): string => s.replace(/[\s-]+/g, '').toUpperCase()
+/** Constant-time, length-safe comparison of two strings. */
+export const safeEqualText = (a: string, b: string): boolean => {
+	const x = createHash('sha256').update(a).digest()
+	const y = createHash('sha256').update(b).digest()
+	return timingSafeEqual(x, y) && a.length === b.length
 }
 export const safeEqualHex = (a: string, b: string): boolean => {
 	const x = Buffer.from(a, 'hex')
@@ -219,14 +230,16 @@ export async function expireSweep(): Promise<{ expired: number; pruned: number }
 	const now = new Date()
 	const e = await db
 		.update(bankWebApprovals)
-		.set({ status: 'expired' })
+		.set({ status: 'expired', body: null, code: null })
 		.where(and(inArray(bankWebApprovals.status, ['pending', 'approved']), lt(bankWebApprovals.expiresAt, now)))
 		.returning({ id: bankWebApprovals.id })
-	const cutoff = new Date(now.getTime() - KEEP_DAYS * 86_400_000)
-	const p = await db
-		.delete(bankWebApprovals)
-		.where(and(lt(bankWebApprovals.expiresAt, cutoff), or(ne(bankWebApprovals.status, 'pending'), sql`true`)))
-		.returning({ id: bankWebApprovals.id })
+	// Scrub any leftover body / login code on rows that reached a terminal state, then delete rows KEEP_HOURS after expiry.
+	await db
+		.update(bankWebApprovals)
+		.set({ body: null, code: null })
+		.where(and(inArray(bankWebApprovals.status, ['declined', 'consumed', 'expired', 'cancelled']), or(sql`${bankWebApprovals.body} is not null`, sql`${bankWebApprovals.code} is not null`)))
+	const cutoff = new Date(now.getTime() - KEEP_HOURS * 3_600_000)
+	const p = await db.delete(bankWebApprovals).where(lt(bankWebApprovals.expiresAt, cutoff)).returning({ id: bankWebApprovals.id })
 	if (e.length || p.length) logger.info({ expired: e.length, pruned: p.length }, '[bank] web approvals sweep')
 	return { expired: e.length, pruned: p.length }
 }

@@ -1,21 +1,24 @@
 import { Effect, Either, Option } from 'effect'
 import type { Context, Next } from 'hono'
-import { deleteCookie, getCookie } from 'hono/cookie'
+import { getCookie } from 'hono/cookie'
 import { EnvService } from '../config/EnvService'
 import { logger } from '../lib/logger'
 import { runEffectEither } from '../runtime'
 import { UserService } from '../services'
 import { isCorsOriginAllowed } from './cors'
-import { requireWebApproval } from './bankWebApproval'
-import { SESSION_COOKIE, verifyAuthJwt } from './flexAuth'
+import { bankRelativePath, requireWebApproval } from './bankWebApproval'
+import { BANK_WEB_COOKIE, BANK_WEB_SESSION_SECONDS, verifyBankWebToken } from '../lib/bankWebToken'
+import { isSessionLive } from '../services/bank/webSessions'
+import { webDenied } from './bankWebPolicy'
 import { telegramAuth } from './telegram'
 
 /**
  * Auth for the user-facing bank mounts (/webapp/bank/*, /bank/app/*).
  *
  *  - `miniapp`: valid X-Telegram-Init-Data, exactly the previous telegramAuth() behaviour.
- *  - `web`: a `suwappu_auth` cookie whose JWT has `src === 'telegram'` (Log in with Telegram). Nothing else is accepted
- *    (siwe / passkey / oauth / weak / no src are rejected), and an Authorization: Bearer header is ignored.
+ *  - `web`: ONLY the dedicated host-only `suwappu_bank_web` cookie (src 'bank_web', aud 'suwappu-bank-web', HKDF-derived signing key,
+ *    live `bank_web_sessions` row), ONLY on the `/bank/app` mount. NOT Authorization: Bearer, NOT `suwappu_auth` (the generic Telegram-widget
+ *    session no longer opens the bank: web access = bot-approved login only), NOT `/webapp/bank`, NOT any agent mount.
  * Init data wins when both are present. A web session gets NO `telegramUser` in context, so every path that reads
  * verified init data (claim eligibility, inbox claim filter) sees none and fails closed.
  */
@@ -24,6 +27,8 @@ export interface BankAuthContext {
 	source: BankAuthSource
 	/** users.id (web only; miniapp resolves it from telegramUser as before). */
 	userId?: number
+	/** Web: session id (jti). */
+	sessionId?: string
 	iat?: number
 	exp?: number
 	/** Web: min(exp, iat + 12h) in epoch ms. */
@@ -38,21 +43,14 @@ declare module 'hono' {
 	}
 }
 
-export const WEB_SESSION_MAX_AGE_SECONDS = 12 * 60 * 60
+export const WEB_SESSION_MAX_AGE_SECONDS = BANK_WEB_SESSION_SECONDS
 const IAT_SKEW_SECONDS = 60
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
-const REFRESH_COOKIE = 'suwappu_refresh'
+/** The ONLY mount where the bank web cookie is honoured (it is Path=/bank, so it is never sent to /webapp/bank anyway). */
+const WEB_MOUNT = '/bank/app'
 
 const deny = (c: Context, status: 401 | 403, error: string, message: string, extra: Record<string, unknown> = {}) =>
 	c.json({ success: false, error, error_code: error, message, ...extra }, status)
-
-/** Same attributes Python sets (httponly, secure, samesite=lax, path=/), once with the shared parent domain and once host-only. */
-export function clearSessionCookies(c: Context, cookieDomain: string | undefined): void {
-	for (const name of [SESSION_COOKIE, REFRESH_COOKIE]) {
-		deleteCookie(c, name, { path: '/', httpOnly: true, secure: true, sameSite: 'Lax' })
-		if (cookieDomain) deleteCookie(c, name, { path: '/', domain: cookieDomain, httpOnly: true, secure: true, sameSite: 'Lax' })
-	}
-}
 
 type WebResolve =
 	| { ok: true; auth: BankAuthContext }
@@ -65,34 +63,31 @@ async function resolveWebSession(token: string): Promise<WebResolve> {
 			const env = yield* EnvService
 			if (!env.JWT_SECRET) return yield* Effect.fail(new Error('JWT_SECRET not configured'))
 			const secret = env.JWT_SECRET
-			const decoded = yield* Effect.try({
-				try: () => verifyAuthJwt(token, secret) as { userId?: unknown; src?: unknown; iat?: unknown; exp?: unknown },
-				catch: () => new Error('Invalid JWT'),
-			})
-			if (decoded.src !== 'telegram') return yield* Effect.fail(new Error('Unsupported session source'))
-			const { userId, iat, exp } = decoded
-			if (typeof userId !== 'number' || !Number.isSafeInteger(userId) || userId <= 0) return yield* Effect.fail(new Error('Bad userId'))
-			if (typeof iat !== 'number' || typeof exp !== 'number') return yield* Effect.fail(new Error('Missing iat/exp'))
+			const claims = yield* Effect.try({ try: () => verifyBankWebToken(token, secret), catch: () => new Error('Invalid bank web token') })
 			const users = yield* UserService
-			const user = yield* users.getUserById(userId)
+			const user = yield* users.getUserById(claims.userId)
 			if (Option.isNone(user) || user.value.telegramId == null) return yield* Effect.fail(new Error('Unknown user'))
 			const u = user.value
 			const displayName = [u.firstName, u.lastName].filter(Boolean).join(' ').trim() || (u.username ? `@${u.username}` : 'Suwappu user')
-			return { userId, iat, exp, displayName, handle: u.username ?? undefined }
+			return { ...claims, displayName, handle: u.username ?? undefined }
 		}),
 	)
 	if (Either.isLeft(r)) {
 		logger.debug({ reason: r.left instanceof Error ? r.left.message : 'unknown' }, '[bankAuth] web session rejected')
 		return invalid
 	}
-	const { userId, iat, exp, displayName, handle } = r.right
+	const { userId, iat, exp, jti, displayName, handle } = r.right
 	const now = Math.floor(Date.now() / 1000)
-	if (iat > now + IAT_SKEW_SECONDS || now - iat > WEB_SESSION_MAX_AGE_SECONDS) {
+	if (iat > now + IAT_SKEW_SECONDS || now - iat > BANK_WEB_SESSION_SECONDS) {
 		return { ok: false, status: 401, error: 'SESSION_EXPIRED', message: 'Session expired. Log in with Telegram again.' }
 	}
+	// Server-side revocation: a live row is required on EVERY web request (<= 15 s in-memory cache; see services/bank/webSessions.ts).
+	let live = false
+	try { live = await isSessionLive(jti, String(userId)) } catch (e) { logger.error({ err: e instanceof Error ? e.message : 'unknown' }, '[bankAuth] session store unavailable') }
+	if (!live) return { ok: false, status: 401, error: 'SESSION_REVOKED', message: 'This session ended. Log in with Telegram again.' }
 	return {
 		ok: true,
-		auth: { source: 'web', userId, iat, exp, sessionExpiresAt: Math.min(exp, iat + WEB_SESSION_MAX_AGE_SECONDS) * 1000, displayName, ...(handle ? { handle } : {}) },
+		auth: { source: 'web', userId, sessionId: jti, iat, exp, sessionExpiresAt: Math.min(exp, iat + BANK_WEB_SESSION_SECONDS) * 1000, displayName, ...(handle ? { handle } : {}) },
 	}
 }
 
@@ -108,8 +103,9 @@ export function bankAuth() {
 			return
 		}
 
-		// 2. Web session: the cookie ONLY.
-		const cookie = getCookie(c, SESSION_COOKIE)
+		// 2. Web session: the dedicated bank cookie ONLY, and only on the /bank/app mount.
+		const onWebMount = c.req.path === WEB_MOUNT || c.req.path.startsWith(`${WEB_MOUNT}/`)
+		const cookie = onWebMount ? getCookie(c, BANK_WEB_COOKIE) : undefined
 		if (!cookie) {
 			// No credentials at all: dev bypass (development only) is handled inside telegramAuth(); otherwise a UI-friendly 401.
 			if (process.env.NODE_ENV === 'development' && process.env.DEV_AUTH_ENABLED === 'true' && c.req.header('X-Dev-User-Id')) {
@@ -126,6 +122,12 @@ export function bankAuth() {
 		const session = await resolveWebSession(cookie)
 		if (!session.ok) return deny(c, session.status, session.error, session.message, { loginRequired: true })
 		c.set('bankAuth', session.auth)
+
+		// 2b. MINIAPP_ONLY / unclassified GET: a browser never reaches secret-revealing or unreviewed routes, whatever the method.
+		const rel = bankRelativePath(c.req.path)
+		if (rel === null || webDenied(c.req.method === 'HEAD' ? 'GET' : c.req.method, rel)) {
+			return deny(c, 403, 'MINIAPP_ONLY', 'Open this in Telegram')
+		}
 
 		// 3. Browser hardening for every state-changing request.
 		if (!SAFE_METHODS.has(c.req.method)) {

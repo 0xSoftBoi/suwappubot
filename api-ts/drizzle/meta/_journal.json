@@ -351,6 +351,13 @@
       "when": 1792160000000,
       "tag": "0052_bank_web_approvals",
       "breakpoints": true
+    },
+    {
+      "idx": 50,
+      "version": "7",
+      "when": 1792246400000,
+      "tag": "0053_bank_web_sessions",
+      "breakpoints": true
     }
   ]
 }

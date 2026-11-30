@@ -54,6 +54,16 @@ export function errorCause(error: unknown): string {
 
 export function ErrorState({ what, error, onRetry }: { what: string; error: unknown; onRetry?: () => void }) {
   if (import.meta.env.DEV && error) console.warn('[bank]', what, error)
+  // Web session reading something that only Telegram may show (keys, secrets, card details).
+  if (error instanceof BankApiError && error.code === 'MINIAPP_ONLY') {
+    return (
+      <div role="status" className="px-4 py-4">
+        <p className="text-[15px] leading-5 font-medium text-[var(--bk-ink)]">Open this in Telegram</p>
+        <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-0.5">For your safety, this is only shown inside the Suwappu Mini App, never in a browser.</p>
+        <a href={`https://t.me/${import.meta.env.VITE_TELEGRAM_BOT_USERNAME || 'suwappubot'}`} target="_blank" rel="noreferrer" className="bk-focus mt-2 inline-flex min-h-[44px] items-center text-[15px] font-semibold text-[var(--bk-accent)]">Open Telegram</a>
+      </div>
+    )
+  }
   return (
     <div role="alert" className="px-4 py-4 flex gap-3">
       <Icon name="alert" size={16} className="shrink-0 mt-[3px] text-[var(--bk-fail)]" />

@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { bank, formatMinor } from '../../lib/bankApi'
+import { bank, bankWebSessions, formatMinor } from '../../lib/bankApi'
+import { bankMode } from '../../lib/bankAuth'
+import { useQuery } from '@tanstack/react-query'
 import { useBankAccounts } from '../../hooks/bank/useBankCore'
 import { useFeatures, useSegments } from '../../hooks/bank/useBankDomains'
 import { BankShell } from '../../components/bank/BankShell'
@@ -40,6 +42,8 @@ export function BankSettings() {
           <ListRow leading={<Avatar icon={hidden ? 'eyeOff' : 'eye'} />} title="Hide balances" meta="Dots instead of amounts" onClick={() => setHidden(!hidden)}
             trailing={<span role="switch" aria-checked={hidden} className={`w-11 h-6 rounded-full p-0.5 transition-colors ${hidden ? 'bg-[var(--bk-accent)]' : 'bg-[var(--bk-line-strong)]'}`}><span className={`block w-5 h-5 rounded-full bg-[var(--bk-ink)] transition-transform ${hidden ? 'translate-x-5' : ''}`} /></span>} />
         </Section>
+
+        {bankMode() === 'miniapp' && <WebSessions />}
 
         <Section title="Account profile">
           {accounts.isError && <ErrorState what="Couldn't load your accounts." error={accounts.error} onRetry={() => void accounts.refetch()} />}
@@ -104,5 +108,25 @@ export function BankSettings() {
         </ConfirmSheet>
       )}
     </BankShell>
+  )
+}
+
+/** Mini App only: browsers signed in to this bank, with revoke. */
+function WebSessions() {
+  const qc = useQueryClient()
+  const q = useQuery({ queryKey: ['bank', 'web-sessions'], queryFn: bankWebSessions.list, retry: false })
+  const revoke = useMutation({ mutationFn: (id: string | null) => (id ? bankWebSessions.revoke(id) : bankWebSessions.revokeAll()), onSuccess: () => { void qc.invalidateQueries({ queryKey: ['bank', 'web-sessions'] }); a11yToast.success('Signed out') } })
+  const rows = q.data ?? []
+  if (q.isError || (q.isSuccess && rows.length === 0)) return q.isError ? null : <Section title="Signed-in browsers"><p className="px-4 py-3 text-[14px] text-[var(--bk-ink-2)]">No browsers are signed in.</p></Section>
+  const t = (iso?: string) => { const d = iso ? new Date(iso) : null; return d && !Number.isNaN(d.getTime()) ? d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '' }
+  return (
+    <Section title="Signed-in browsers">
+      {q.isLoading && <SkeletonList rows={1} />}
+      {rows.map((r) => (
+        <ListRow key={r.id} leading={<Avatar icon="user" />} title={r.browser || r.ua || 'Browser'} meta={[r.ipMasked, r.signedInAt || r.createdAt ? `Signed in ${t(r.signedInAt ?? r.createdAt)}` : '', r.lastSeenAt ? `Last seen ${t(r.lastSeenAt)}` : ''].filter(Boolean).join(' · ')}
+          trailing={<Button variant="destructive" disabled={revoke.isPending} onClick={() => revoke.mutate(r.id)}>Sign out</Button>} />
+      ))}
+      {rows.length > 1 && <div className="px-4 pt-2"><Button block variant="secondary" disabled={revoke.isPending} onClick={() => revoke.mutate(null)}>Sign out everywhere</Button></div>}
+    </Section>
   )
 }

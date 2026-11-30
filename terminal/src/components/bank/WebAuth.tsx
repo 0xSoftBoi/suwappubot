@@ -193,3 +193,15 @@ export function SessionBar({ variant }: { variant: 'top' | 'card' }) {
     </section>
   )
 }
+
+/** Claim link opened in a browser: claiming needs Telegram's signature, so point the user there with the same link. */
+export function OpenInTelegramClaim({ token }: { token?: string }) {
+  const href = token ? `${TELEGRAM_BOT_URL}?start=claim_${token}` : TELEGRAM_BOT_URL
+  return (
+    <div role="status" className="px-6 py-16 max-w-sm mx-auto">
+      <h1 className="bk-display text-[26px] leading-8">Open this link in Telegram to claim</h1>
+      <p className="mt-3 text-[15px] leading-[22px] text-[var(--bk-ink-2)]">Claiming money needs Telegram to confirm it's you, so it can't be done in a browser.</p>
+      <a href={href} target="_blank" rel="noreferrer" className="bk-press bk-focus mt-8 flex h-[52px] w-full items-center justify-center rounded-[var(--bk-r-control)] bg-[var(--bk-accent)] text-[15px] font-semibold text-[var(--bk-on-accent)]">Open in Telegram</a>
+    </div>
+  )
+}

@@ -1,9 +1,10 @@
 /**
  * Bank web approvals (WP-B): a browser session's money action (kind 'action') or browser sign-in (kind 'login') that must be
  * approved in Telegram. Mirrors database/bank_ddl/web_approvals.py and drizzle/0052_bank_web_approvals.sql (idempotent).
- * `body` is stored as plain jsonb (no secrets beyond what the user typed; there is no general bank encryption-at-rest helper).
+ * `body` is ALWAYS null since the security round (hash + summary only); the column remains for old rows.
  */
-import { index, jsonb, pgTable, text, timestamp, varchar } from 'drizzle-orm/pg-core'
+import { sql } from 'drizzle-orm'
+import { index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, varchar } from 'drizzle-orm/pg-core'
 
 export type WebApprovalStatus = 'pending' | 'approved' | 'declined' | 'consumed' | 'expired' | 'cancelled'
 export type WebApprovalKind = 'action' | 'login'
@@ -25,9 +26,13 @@ export const bankWebApprovals = pgTable(
 		idempotencyKey: varchar('idempotency_key', { length: 160 }),
 		summary: jsonb('summary').$type<Record<string, unknown>>().notNull().default({}),
 		status: varchar('status', { length: 12 }).$type<WebApprovalStatus>().notNull().default('pending'),
-		/** Login only: 6-char human code shown in the browser and the Mini App; sha256 of the browser-binding cookie secret. */
+		/** Login only: 8-char human code (stored normalised, shown XXXX-XXXX) shown in the browser and the Mini App; sha256 of the browser-binding cookie secret. */
 		code: varchar('code', { length: 8 }),
 		bindingHash: varchar('binding_hash', { length: 64 }),
+		/** Login: wrong-code attempts (5 -> dead). */
+		codeAttempts: integer('code_attempts').notNull().default(0),
+		/** sha256 of the Telegram init data that decided this approval (unique: one init data decides one approval). */
+		initDataHash: varchar('init_data_hash', { length: 64 }),
 		expiresAt: timestamp('expires_at').notNull(),
 		decidedAt: timestamp('decided_at'),
 		consumedAt: timestamp('consumed_at'),
@@ -38,6 +43,7 @@ export const bankWebApprovals = pgTable(
 	(t) => ({
 		ownerIdx: index('ix_bank_web_approvals_owner').on(t.ownerType, t.ownerId, t.status),
 		expiresIdx: index('ix_bank_web_approvals_expires').on(t.status, t.expiresAt),
+		initDataIdx: uniqueIndex('ux_bank_web_approvals_init_data').on(t.initDataHash).where(sql`${t.initDataHash} is not null`),
 	}),
 )
 

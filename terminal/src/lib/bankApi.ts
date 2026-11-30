@@ -998,7 +998,15 @@ export const bankApprovals = {
   approve: (id: string) => post<{ approval: ApprovalView }>(`/approvals/${encodeURIComponent(id)}/approve`, {}),
   decline: (id: string) => post<{ approval: ApprovalView }>(`/approvals/${encodeURIComponent(id)}/decline`, {}),
   getLogin: (id: string) => get<{ approval?: ApprovalView } & Partial<ApprovalView>>(`/approvals/login/${encodeURIComponent(id)}`).then((r) => (r.approval ?? r) as ApprovalView),
-  approveLogin: (id: string) => post<{ approval: ApprovalView }>(`/approvals/login/${encodeURIComponent(id)}/approve`, {}),
+  approveLogin: (id: string, code: string) => post<{ approval: ApprovalView }>(`/approvals/login/${encodeURIComponent(id)}/approve`, { code }),
   declineLogin: (id: string) => post<{ approval: ApprovalView }>(`/approvals/login/${encodeURIComponent(id)}/decline`, {}),
   pending: () => get<{ approvals: ApprovalView[] }>('/approvals', { status: 'pending' }),
+}
+
+export interface WebSessionRow { id: string; browser?: string; ua?: string; ipMasked?: string; createdAt?: string; signedInAt?: string; lastSeenAt?: string; current?: boolean }
+/** Mini App only: browsers currently signed in to this bank. */
+export const bankWebSessions = {
+  list: () => get<{ sessions?: WebSessionRow[] }>('/web-sessions').then((r) => r.sessions ?? []),
+  revoke: (id: string) => req<unknown>('DELETE', `/web-sessions/${encodeURIComponent(id)}`),
+  revokeAll: () => req<unknown>('DELETE', '/web-sessions'),
 }

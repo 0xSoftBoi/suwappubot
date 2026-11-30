@@ -66,6 +66,11 @@ const KEYED_ROUTES: ReadonlySet<string> = new Set([
 	'/ramps/offramp', '/remittance/send', '/payroll/ewa/schedules/:id/:id/advance', '/payroll/ewa/streams/:id/advance',
 ])
 
+/** Column widths of bank_web_approvals (path 400, route 200, idempotency_key 160). */
+const MAX_PATH = 400
+const MAX_ROUTE = 200
+const MAX_KEY = 160
+
 const DECIDE_RE = /^\/approvals\/(?:login\/)?[^/]+\/(?:approve|decline)$/
 const CANCEL_RE = /^\/approvals\/[^/]+\/cancel$/
 
@@ -86,7 +91,8 @@ const REFUSALS: Record<string, string> = {
 
 /**
  * Returns a Response to short-circuit with, or null to let the request through to the normal handler.
- * Only called for authSource==='web', non-GET, after the CSRF checks.
+ * Only called for authSource==='web', non-GET, after the CSRF checks and the MINIAPP_ONLY policy (bankWebPolicy.ts).
+ * The request body is hashed and summarised but NEVER stored (the client re-submits it with X-Bank-Approval; only the hash must match).
  */
 export async function requireWebApproval(c: Context): Promise<Response | null> {
 	if (isWebSafe(c.req.method, c.req.path)) return null
@@ -114,6 +120,9 @@ export async function requireWebApproval(c: Context): Promise<Response | null> {
 	const headerKey = c.req.header('Idempotency-Key')?.trim() || null
 	const idempotencyKey = (typeof obj.idempotencyKey === 'string' && obj.idempotencyKey ? obj.idempotencyKey : null) ?? headerKey
 	const approvalId = c.req.header('X-Bank-Approval')?.trim()
+	// Over-long inputs are refused up front (never silently truncated into an approval that could not be consumed or would 500 on insert).
+	if (path.length > MAX_PATH || route.length > MAX_ROUTE) return fail(c, 400, 'REQUEST_TOO_LONG', 'Request path or query is too long')
+	if (idempotencyKey && idempotencyKey.length > MAX_KEY) return fail(c, 400, 'REQUEST_TOO_LONG', 'Idempotency key is too long (max 160 characters)')
 	const db = await getDb()
 
 	if (approvalId) {
@@ -139,7 +148,7 @@ export async function requireWebApproval(c: Context): Promise<Response | null> {
 	const ip = resolveRequestIp(c)
 	const ua = c.req.header('User-Agent') ?? null
 	const summary = await buildApprovalSummary(db, { method, route, path, body, owner, ip, ua, at: new Date() })
-	const row = await createActionApproval(db, { owner, method, route, path, body, bodyHash, idempotencyKey, summary, ip, ua })
+	const row = await createActionApproval(db, { owner, method, route, path, bodyHash, idempotencyKey, summary, ip, ua })
 	const notified = await notifyApproval(userId, row.id, summary)
 	return c.json(
 		{ approvalRequired: true, approvalId: row.id, expiresAt: row.expiresAt.toISOString(), summary, telegramDeepLink: await deepLinkFor('approve', row.id), notified },

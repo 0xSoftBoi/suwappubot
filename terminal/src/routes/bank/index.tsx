@@ -8,6 +8,9 @@ import { More } from './More'
 import { Activity } from './Activity'
 import { NeedsYou } from './NeedsYou'
 import { Receive } from './Receive'
+import { ApproveAction, ApproveLogin } from './Approve'
+import { bankMode } from '../../lib/bankAuth'
+import { OpenInTelegramClaim } from '../../components/bank/WebAuth'
 import { Skeleton } from '../../components/bank/ui'
 
 const lz = <K extends string>(f: () => Promise<Record<K, React.ComponentType>>, k: K) => lazy(() => f().then((m) => ({ default: m[k] })))
@@ -36,6 +39,8 @@ function ClaimGate() {
     if (urlToken) heldClaimToken.value = urlToken
     window.history.replaceState(window.history.state, '', '/bank/claim')
   }, [urlToken])
+  // Claiming needs Telegram's signature: a browser session can only point the user there.
+  if (bankMode() === 'web') return <OpenInTelegramClaim token={token} />
   return <Claim key={token ?? ''} token={token} />
 }
 
@@ -50,6 +55,8 @@ export function BankRoutes() {
         <Route path="needs-you" element={<NeedsYou />} />
         <Route path="receive" element={<Receive />} />
         <Route path="send" element={<Send />} />
+        <Route path="approve/login/:id" element={<ApproveLogin />} />
+        <Route path="approve/:id" element={<ApproveAction />} />
         <Route path="claim/:token" element={<ClaimGate />} />
         <Route path="claim" element={<ClaimGate />} />
         <Route path="convert" element={<Convert />} />
