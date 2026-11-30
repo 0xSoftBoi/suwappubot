@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from typing import Generator, TypeVar, Callable
 from concurrent.futures import ThreadPoolExecutor
 import asyncio
+import json
 import logging
 import time
 
@@ -569,6 +570,8 @@ def _ensure_schema(db_engine) -> None:
         _add_swap_price_columns(db_engine, inspector, is_sqlite)
         _add_swap_error_category_column(db_engine, inspector, is_sqlite)
         _add_swap_realized_output_columns(db_engine, inspector, is_sqlite)
+        _add_swap_nonce_columns(db_engine, inspector, is_sqlite)
+        _add_swap_intended_hash_column(db_engine, inspector, is_sqlite)
 
     # --- user_settings: MEV protection column + quick trade presets ---
     if "user_settings" in tables:
@@ -2334,6 +2337,190 @@ def _add_swap_error_category_column(db_engine, inspector, is_sqlite: bool) -> No
             )
         with db_engine.begin() as conn:
             conn.execute(text(ddl))
+
+
+def _add_swap_nonce_columns(db_engine, inspector, is_sqlite: bool) -> None:
+    """Add the pre-broadcast EVM identity columns to swap_transactions.
+
+    (sender_address, nonce) is recorded BEFORE send_raw_transaction, so it
+    survives the one failure mode that loses tx_hash: the RPC call times out,
+    or the process dies, between the broadcast and the hash write. A row with
+    no hash cannot be looked up by tx_poller at all (it filters on
+    tx_hash IS NOT NULL) and so waited on a human to read the chain — while
+    also blocking resume_dca, which refuses while a tranche's swap is UNKNOWN.
+
+    Additive and idempotent. Both columns are nullable with no default: NULL
+    means "no nonce identity recorded" (every pre-existing row, plus every
+    Solana/Tron row, which have no account nonce), never nonce 0.
+
+    Also backfills the one place a nonce was previously persisted:
+    swap_engine's _persist_0x_crosschain_route_data wrote it as
+    route_data["intended_nonce"], a JSON blob no index or query could filter
+    on. Those rows are migrated into the column here so the poller's
+    resolution pass sees them, and the engine now writes the column directly.
+    The JSON key is left in place on historical rows rather than rewritten —
+    reading it back out is a one-way migration and route_data is otherwise
+    untouched by this change.
+    """
+    cols = {c["name"] for c in inspector.get_columns("swap_transactions")}
+
+    specs = (("sender_address", "VARCHAR(64)"), ("nonce", "INTEGER"))
+    added = False
+    for col_name, col_type in specs:
+        if col_name in cols:
+            continue
+        if is_sqlite:
+            ddl = f"ALTER TABLE swap_transactions ADD COLUMN {col_name} {col_type}"
+        else:
+            ddl = f"ALTER TABLE swap_transactions ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
+        with db_engine.begin() as conn:
+            conn.execute(text(ddl))
+        added = True
+
+    if not added:
+        return
+
+    # Partial index for the poller's hashless-resolution pass. That query is
+    # the only reader of these columns and selects a handful of rows out of
+    # the whole swap history, so an unqualified index would be mostly dead
+    # weight; Postgres can restrict it to exactly the rows that pass.
+    try:
+        if is_sqlite:
+            ddl = (
+                "CREATE INDEX IF NOT EXISTS ix_swap_transactions_nonce_unresolved "
+                "ON swap_transactions(sender_address, nonce)"
+            )
+        else:
+            ddl = (
+                "CREATE INDEX IF NOT EXISTS ix_swap_transactions_nonce_unresolved "
+                "ON swap_transactions(sender_address, nonce) "
+                "WHERE tx_hash IS NULL AND nonce IS NOT NULL"
+            )
+        with db_engine.begin() as conn:
+            conn.execute(text(ddl))
+    except Exception as e:
+        # An index is an optimisation, not a correctness requirement — the
+        # poller's pass is bounded by created_at anyway.
+        logger.warning("Could not create ix_swap_transactions_nonce_unresolved: %s", e)
+
+    # Backfill route_data["intended_nonce"] -> nonce. Bounded to rows that
+    # actually carry the key, and deliberately NOT given a sender_address:
+    # the 0x cross-chain path never recorded one, and inventing it here
+    # (e.g. from the user's current wallet) could attribute a nonce to an
+    # address that never held it. A nonce with no sender still tells the
+    # poller the row is incomplete; resolution requires both, so these rows
+    # stay unresolved rather than being resolved against a guess.
+    try:
+        with db_engine.begin() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT id, route_data FROM swap_transactions "
+                    "WHERE nonce IS NULL AND route_data IS NOT NULL "
+                    "AND route_data LIKE '%intended_nonce%'"
+                )
+            ).fetchall()
+            migrated = 0
+            for row in rows:
+                try:
+                    blob = json.loads(row[1] or "{}")
+                except (TypeError, ValueError):
+                    continue
+                value = blob.get("intended_nonce")
+                if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                    continue
+                conn.execute(
+                    text("UPDATE swap_transactions SET nonce = :n WHERE id = :i"),
+                    {"n": value, "i": row[0]},
+                )
+                migrated += 1
+            if migrated:
+                logger.info("Backfilled %d swap nonce(s) from route_data", migrated)
+    except Exception as e:
+        logger.warning("Could not backfill swap nonces from route_data: %s", e)
+
+
+def _add_swap_intended_hash_column(db_engine, inspector, is_sqlite: bool) -> None:
+    """Add the pre-broadcast transaction hash to swap_transactions.
+
+    An EVM transaction hash is keccak256 of the signed payload, so it is fully
+    determined at SIGNING time — one step before send_raw_transaction, which is
+    exactly where the hash is lost when the RPC call times out or the process
+    dies. Recording it at signing therefore removes both ambiguities the
+    (sender_address, nonce) pair added by _add_swap_nonce_columns cannot
+    resolve:
+
+      1. A nonce identifies a slot, not a transaction. Most executors send an
+         ERC20 approval and re-fetch the nonce for the swap, so a success at
+         the recorded nonce may belong to an approval whose swap never
+         followed.
+      2. If a broadcast never landed, the wallet's next send takes the same
+         nonce and passes the (sender, nonce) checks identically.
+
+    A hash is immune to both, so with intended_tx_leg beside it this is what
+    lets the poller conclude COMPLETED — which the nonce path deliberately
+    never does. The nonce columns stay: they prove the complementary half
+    (nonce never consumed, so nothing can land and no funds moved), which
+    needs no explorer and which a hash lookup alone cannot tell apart from
+    "mined but not yet visible".
+
+    intended_tx_leg ("swap" or "prep") is not optional decoration. A hash says
+    WHICH transaction, not which LEG, and executors record on every send — so
+    a process killed during an approval's receipt wait leaves the approval's
+    mined, successful hash here with no swap ever built. Only a "swap" leg may
+    settle an outcome; see SwapTransaction.intended_tx_leg.
+
+    Additive and idempotent, per docs/development/migrations.md. Nullable with
+    no default: NULL means "no hash was recorded" on every pre-existing row,
+    every non-EVM row, and any send whose recording failed. VARCHAR(66) is
+    0x + 64 hex exactly.
+
+    No backfill is possible or attempted. The hash of a transaction that was
+    signed before this column existed is not recoverable from anything the
+    database kept, so historical hashless rows stay on the nonce path, which is
+    precisely why that path is retained rather than replaced.
+    """
+    cols = {c["name"] for c in inspector.get_columns("swap_transactions")}
+
+    for col_name, col_type in (
+        ("intended_tx_hash", "VARCHAR(66)"),
+        ("intended_tx_leg", "VARCHAR(16)"),
+    ):
+        if col_name in cols:
+            continue
+        if is_sqlite:
+            ddl = f"ALTER TABLE swap_transactions ADD COLUMN {col_name} {col_type}"
+        else:
+            ddl = f"ALTER TABLE swap_transactions ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
+        with db_engine.begin() as conn:
+            conn.execute(text(ddl))
+
+    # Attempted on every boot, NOT only when the column was just added, and
+    # that is deliberate. A database created fresh gets this column from
+    # SQLAlchemy's create_all (it is on the model), so the add above is a
+    # no-op there — and an index created only in the add branch would exist
+    # on every upgraded database and on no new one, which is a schema
+    # difference waiting to confuse someone reading a plan. The statement is
+    # IF NOT EXISTS, so the steady-state cost is a catalog lookup.
+    #
+    # Deliberately NOT partial, unlike the nonce index above. Its reader is
+    # tx_poller's _hash_claimed_elsewhere, which asks
+    #   WHERE (tx_hash IN (...) OR intended_tx_hash IN (...)) AND id != :id
+    # for every candidate in a pass. Postgres cannot prove a predicate like
+    # "tx_hash IS NULL AND intended_tx_hash IS NOT NULL" from that query, so a
+    # partial index would be unusable there and the guard would sequentially
+    # scan the whole swap history once per candidate. A plain index on the
+    # column is what that lookup can actually use.
+    try:
+        ddl = (
+            "CREATE INDEX IF NOT EXISTS ix_swap_transactions_intended_hash "
+            "ON swap_transactions(intended_tx_hash)"
+        )
+        with db_engine.begin() as conn:
+            conn.execute(text(ddl))
+    except Exception as e:
+        # An index is an optimisation, not a correctness requirement — the
+        # poller's pass is bounded by created_at anyway.
+        logger.warning("Could not create ix_swap_transactions_intended_hash: %s", e)
 
 
 def _add_swap_execution_savings_columns(db_engine, inspector, is_sqlite: bool) -> None:

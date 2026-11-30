@@ -15,6 +15,7 @@ from bot.models.swap import SwapTransaction, SwapStatus
 from bot.config.chains import get_chain_by_name, ChainType
 from bot.utils.http_client import get_session
 from database.db import get_session as get_db_session
+from database.db import run_in_db
 from bot.config.settings import settings
 from bot.services.rpc_manager import rpc_manager
 from bot.services.lifi_api import LiFiAPI
@@ -88,6 +89,15 @@ class TransactionPoller:
                 await redis_cache.set("service:tx_poller:heartbeat", time.time(), ttl_seconds=90)
             except Exception as e:
                 logger.error(f"Transaction poll error: {e}")
+
+            # Separate pass, and separate try: the hashless rows are the ones
+            # the main pass structurally cannot see (it filters on
+            # tx_hash IS NOT NULL), and a failure resolving them must not stop
+            # the ordinary polling above from reporting its heartbeat.
+            try:
+                await self._resolve_hashless_rows()
+            except Exception as e:
+                logger.error(f"Hashless swap resolution error: {e}")
 
             # Adaptive interval: poll faster while freshly-submitted txs are pending
             interval = (
@@ -246,6 +256,569 @@ class TransactionPoller:
                 return True
         return False
 
+    async def _resolve_hashless_rows(self) -> None:
+        """Resolve swaps that have no tx_hash, from what was recorded before the send.
+
+        These are the rows the main pass cannot touch. `_check_pending_transactions`
+        filters on `tx_hash IS NOT NULL` because a hash is the only thing it
+        can look a swap up by, so a row that lost its hash — the RPC call timed
+        out, or the process died between `send_raw_transaction` and the hash
+        write — was unresolvable from the database alone and sat UNKNOWN until
+        a human read the chain. It also blocked `orders.resume_dca`, which
+        refuses to advance while a tranche's swap is UNKNOWN.
+
+        Two identities are recorded before every EVM broadcast, and this method
+        tries them in order of how much they can prove.
+
+        **`intended_tx_hash` first.** A transaction hash is keccak256 of the
+        signed payload, so it is settled at signing — one step before the send
+        that loses it — and it names exactly one transaction, which no
+        replacement or nonce-reusing send can impersonate. One
+        `eth_getTransactionReceipt` on it is therefore unambiguous, and this is
+        the only path here that can get a row to COMPLETED:
+
+        - HASH_RESOLVED on a row whose `intended_tx_leg` is `swap` settles it:
+          a revert is applied as FAILED, and a success adopts the hash and
+          hands the row to the main pass so the provider rules decide (see
+          `_resolve_from_intended_hash`).
+        - HASH_RESOLVED on a `prep` leg settles nothing. The hash identifies
+          the transaction, but an approval's receipt says nothing about whether
+          the swap ran — and a successful one usually means the swap was never
+          built. It is noted as operator evidence and falls through.
+        - HASH_UNMINED (no receipt) proves nothing by itself — the transaction
+          may be in the mempool, or the broadcast may never have left — so it
+          falls through to the nonce path, which is the half that can tell
+          those apart.
+
+        **`(sender_address, nonce)` second**, for rows written before
+        `intended_tx_hash` existed (their hashes are not recoverable, which is
+        why this path is kept rather than replaced) and to supply the negative
+        proof the hash cannot. `swap_nonce.resolve_tx_by_sender_nonce`'s
+        verdicts are deliberately asymmetric and this method preserves that
+        exactly as it was — a nonce identifies a slot, not a transaction, so it
+        still never concludes COMPLETED:
+
+        - NOT_MINED is conclusive and the nonce was never spent, so the swap
+          FAILED and no funds moved. This is the common case and the one worth
+          having: it clears the row and unblocks the DCA schedule with no
+          human and no explorer.
+        - RESOLVED means a transaction was found AND verified over our own RPC
+          as having this sender and this nonce. A REVERT resolves the row to
+          FAILED. A SUCCESS does not resolve it to COMPLETED: a nonce cannot
+          tell a swap's own transaction from the ERC20 approval most
+          executors send first, so a successful receipt may belong to an
+          approval whose swap never followed. The hash is recorded as an
+          operator note and the row stays UNKNOWN.
+        - CONSUMED_UNKNOWN means the nonce was spent but we cannot say on
+          what. Left UNKNOWN on purpose — "something mined at that nonce" is
+          not grounds to claim a swap succeeded, and a replacement or cancel
+          at the same nonce looks identical from here.
+        - PENDING_UNMINED means a transaction at that nonce is in the mempool,
+          so the broadcast did happen and is simply waiting. Left alone.
+        - INDETERMINATE means we could not reach the chain. Retried next pass.
+
+        Only EVM rows are selected. Solana and Tron record neither identity —
+        they have no account nonce, and their signatures are not derived the
+        same way — so their rows carry nothing here and are excluded both by
+        the query and by the EVM check in the loop.
+        """
+        from bot.services import swap_nonce
+
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=self._max_age_hours)
+
+        # A swap records its nonce BEFORE it broadcasts, so for a short window
+        # a perfectly healthy in-flight swap looks exactly like the thing this
+        # method hunts: EXECUTING, no hash, nonce set. Resolving one of those
+        # would read "nonce not yet consumed", call it NOT_MINED and mark a
+        # swap FAILED while its broadcast was still on the wire — and FAILED
+        # is what the engine's idempotency guard reads as "safe to retry".
+        #
+        # So ignore anything recent enough to still be executing. The rows
+        # that matter here were stranded by a dead process or a timed-out RPC
+        # and are not going to resolve themselves in the next few minutes.
+        settle_after = datetime.now(timezone.utc) - timedelta(minutes=self.HASHLESS_MIN_AGE_MINUTES)
+
+        with get_db_session() as session:
+            rows = (
+                session.query(SwapTransaction)
+                .filter(
+                    SwapTransaction.tx_hash.is_(None),
+                    # Either identity qualifies a row. The nonce pair needs
+                    # both halves to be usable at all, while a recorded hash
+                    # stands alone — it is self-identifying, so a row carrying
+                    # one is resolvable even if the nonce write did not land.
+                    or_(
+                        SwapTransaction.intended_tx_hash.isnot(None),
+                        and_(
+                            SwapTransaction.nonce.isnot(None),
+                            SwapTransaction.sender_address.isnot(None),
+                        ),
+                    ),
+                    SwapTransaction.status.in_(
+                        [
+                            SwapStatus.UNKNOWN.value,
+                            SwapStatus.EXECUTING.value,
+                        ]
+                    ),
+                    SwapTransaction.created_at >= cutoff,
+                    SwapTransaction.created_at <= settle_after,
+                )
+                .limit(self.HASHLESS_RESOLVE_BATCH)
+                .all()
+            )
+            candidates = [
+                {
+                    "id": r.id,
+                    "user_id": r.user_id,
+                    "status": r.status,
+                    "from_chain": r.from_chain,
+                    "to_chain": r.to_chain,
+                    "from_token": r.from_token,
+                    "to_token": r.to_token,
+                    "route_provider": getattr(r, "route_provider", None),
+                    "route_data": getattr(r, "route_data", None),
+                    "from_amount": r.from_amount,
+                    "error_message": r.error_message,
+                    "created_at": r.created_at,
+                    # Null by definition — these rows are selected BECAUSE
+                    # they have no hash. Kept in the dict so the shape matches
+                    # the main pass's, since both feed _apply_status_update.
+                    "tx_hash": None,
+                    "sender_address": r.sender_address,
+                    "nonce": r.nonce,
+                    "intended_tx_hash": r.intended_tx_hash,
+                    "intended_tx_leg": r.intended_tx_leg,
+                }
+                for r in rows
+            ]
+
+        if not candidates:
+            return
+
+        logger.info(
+            "Resolving %d hashless swap row(s) from pre-broadcast identity", len(candidates)
+        )
+
+        for tx_dict in candidates:
+            chain = get_chain_by_name(tx_dict["from_chain"])
+            if not chain or chain.chain_type != ChainType.EVM:
+                continue
+
+            # The recorded hash is tried first and is the only evidence here
+            # strong enough to conclude COMPLETED. If it resolves, the row is
+            # settled and the nonce path is not consulted at all.
+            if tx_dict.get("intended_tx_hash") and await self._resolve_from_intended_hash(tx_dict):
+                continue
+
+            if tx_dict["nonce"] is None or not tx_dict["sender_address"]:
+                # Selected on the hash alone, and the hash did not settle it.
+                # There is no second identity to fall back to.
+                continue
+
+            try:
+                result = await swap_nonce.resolve_tx_by_sender_nonce(
+                    tx_dict["from_chain"], tx_dict["sender_address"], tx_dict["nonce"]
+                )
+            except Exception as e:
+                logger.warning("Nonce resolution failed for swap %s: %s", tx_dict["id"], e)
+                continue
+
+            if result.verdict == swap_nonce.NOT_MINED:
+                logger.info(
+                    "Swap %s: nonce %s never consumed on %s (%s) — marking FAILED",
+                    tx_dict["id"],
+                    tx_dict["nonce"],
+                    tx_dict["from_chain"],
+                    result.detail,
+                )
+                tx_dict["error_message"] = self.NONCE_UNSPENT_REASON
+                await self._apply_status_update(tx_dict, SwapStatus.FAILED.value)
+
+            elif result.verdict == swap_nonce.RESOLVED:
+                # A verified (sender, nonce) match is NOT by itself proof the
+                # transaction is this swap's. If this swap's broadcast never
+                # landed, the wallet's next send — very likely the user's next
+                # swap — legitimately takes the same nonce, and that
+                # transaction passes the sender and nonce checks identically.
+                # Adopting it would mark this row COMPLETED on the strength of
+                # a different swap's execution and duplicate its hash.
+                #
+                # So refuse any hash another row already owns. That is the
+                # realistic shape of the collision: the send that reused the
+                # nonce succeeded normally and recorded its own hash.
+                if await self._hash_claimed_elsewhere(result.tx_hash, tx_dict["id"]):
+                    logger.warning(
+                        "Swap %s: nonce %s resolved to %s, but that hash belongs to "
+                        "another swap — the nonce was almost certainly reused by a "
+                        "later send, so leaving this row unresolved",
+                        tx_dict["id"],
+                        tx_dict["nonce"],
+                        result.tx_hash,
+                    )
+                    continue
+
+                # A nonce does not say WHICH of a swap's transactions it
+                # belongs to. Most executors send an ERC20 approval first and
+                # re-fetch the nonce for the swap itself, so the recorded
+                # nonce is the approval's for as long as the swap tx has not
+                # been built — and if the process dies in that window, the
+                # approval is mined and successful while the swap never
+                # happened at all. Concluding COMPLETED from that receipt
+                # would tell the user a swap executed when only an allowance
+                # was granted, and would release resume_dca on a tranche that
+                # never traded.
+                #
+                # So success is never concluded here. A revert is, because it
+                # is unambiguous: whichever of the two transactions occupied
+                # the nonce, it reverted, so the swap did not complete.
+                if result.status == SwapStatus.FAILED.value:
+                    logger.info(
+                        "Swap %s: the transaction at nonce %s reverted (%s) — marking FAILED",
+                        tx_dict["id"],
+                        tx_dict["nonce"],
+                        result.tx_hash,
+                    )
+                    await self._adopt_resolved_hash(tx_dict["id"], result.tx_hash)
+                    tx_dict["tx_hash"] = result.tx_hash
+                    await self._apply_status_update(tx_dict, SwapStatus.FAILED.value)
+                else:
+                    # Left UNKNOWN deliberately. The hash is recorded on the
+                    # row as an operator note rather than as tx_hash, because
+                    # adopting it would hand the row to the ordinary polling
+                    # pass, which reads a successful receipt as COMPLETED and
+                    # would reintroduce exactly the false success this branch
+                    # exists to avoid. What the operator needed — which
+                    # transaction to go and look at — is now on the row
+                    # instead of nowhere.
+                    logger.warning(
+                        "Swap %s: nonce %s was consumed by %s, which succeeded, but a "
+                        "nonce cannot distinguish the swap from its approval — leaving "
+                        "UNKNOWN for review rather than claiming COMPLETED",
+                        tx_dict["id"],
+                        tx_dict["nonce"],
+                        result.tx_hash,
+                    )
+                    await self._note_resolution_evidence(tx_dict["id"], result.tx_hash)
+
+            else:
+                logger.info(
+                    "Swap %s still unresolved by nonce %s: %s (%s)",
+                    tx_dict["id"],
+                    tx_dict["nonce"],
+                    result.verdict,
+                    result.detail,
+                )
+
+    async def _resolve_from_intended_hash(self, tx_dict: dict) -> bool:
+        """Settle a hashless row from the hash recorded at signing.
+
+        Returns True when the row no longer needs the nonce path — either
+        because FAILED was applied, or because the hash was adopted and the
+        ordinary polling pass now owns the row.
+
+        A hash is proof of identity in a way a nonce is not: it is keccak256 of
+        the signed payload, so a receipt returned for it is a receipt for the
+        exact transaction this swap signed, and no replacement or nonce-reusing
+        send can impersonate it.
+
+        But identity is not enough on its own, and this is the subtle part. A
+        hash says WHICH transaction; it does not say which LEG. Executors
+        record before every send, approvals included, so a process killed while
+        an approval's receipt is being awaited leaves the APPROVAL's hash on
+        the row — mined and successful, with no swap transaction ever built.
+        Reading that success as the swap's would report COMPLETED for a granted
+        allowance and release a DCA tranche that never traded, which is exactly
+        the false success the nonce path refuses below. So only a `swap` leg may
+        settle an outcome; a `prep` leg (or a NULL one, which is never assumed
+        to be the stronger case) is recorded as operator evidence and falls
+        through to the nonce path.
+
+        What is concluded, for a swap leg:
+
+        - A revert is applied as FAILED directly. That is sound for every
+          provider: the transaction that moves the funds did not execute, so
+          nothing bridged either.
+        - A success is NOT concluded here. The hash is adopted and the row is
+          handed back to the ordinary pass, which already knows that a mined
+          origin receipt completes a same-chain swap but does not complete a
+          cross-chain route before its destination fill. Both statuses this
+          method selects (UNKNOWN, EXECUTING) are in that pass's filter once a
+          hash is present, so the row resolves there with the provider rules
+          applied by the code that owns them — and this method never persists a
+          non-terminal status, which would otherwise strand a cross-chain row
+          in CONFIRMING where neither pass re-selects it.
+        """
+        from bot.services import swap_nonce
+
+        intended = tx_dict.get("intended_tx_hash")
+        leg = tx_dict.get("intended_tx_leg")
+        try:
+            result = await swap_nonce.resolve_tx_by_intended_hash(
+                tx_dict["from_chain"], intended, tx_dict.get("sender_address")
+            )
+        except Exception as e:
+            logger.warning("Recorded-hash resolution failed for swap %s: %s", tx_dict["id"], e)
+            return False
+
+        if result.verdict != swap_nonce.HASH_RESOLVED:
+            # HASH_UNMINED means no receipt, which is NOT evidence of failure:
+            # the transaction may be in the mempool, or the broadcast may never
+            # have left. Only the nonce path can tell those apart, so fall
+            # through to it rather than concluding anything here.
+            logger.info(
+                "Swap %s not settled by its recorded hash %s: %s (%s)",
+                tx_dict["id"],
+                intended,
+                result.verdict,
+                result.detail,
+            )
+            return False
+
+        if leg != swap_nonce.SWAP_LEG:
+            # A preparatory transaction (allowance reset, approval, permit).
+            # Its receipt says nothing about whether the swap executed, and if
+            # it succeeded, the swap transaction was very likely never built at
+            # all — the process died in between. Record which transaction it
+            # was so nobody has to read the chain, and let the nonce path, which
+            # is conservative by construction, decide what to do with the row.
+            logger.warning(
+                "Swap %s has a recorded %s-leg hash %s (%s on-chain), not the swap "
+                "transaction — leaving the outcome to the nonce path rather than "
+                "settling a swap from a preparatory transaction",
+                tx_dict["id"],
+                leg or "unmarked",
+                result.tx_hash,
+                result.status,
+            )
+            await self._note_prep_leg_evidence(tx_dict["id"], result.tx_hash, leg, result.status)
+            return False
+
+        # One on-chain transaction belongs to one swap. A duplicate here is far
+        # less likely than on the nonce path — it needs a retry that rebuilt a
+        # byte-identical payload, not merely a reused nonce — but if any other
+        # row already claims this hash, two rows would be counting one
+        # transaction, so refuse rather than double-count it.
+        if await self._hash_claimed_elsewhere(result.tx_hash, tx_dict["id"]):
+            logger.warning(
+                "Swap %s recorded hash %s, but another swap already claims that "
+                "hash — refusing to claim one transaction for two swaps",
+                tx_dict["id"],
+                result.tx_hash,
+            )
+            return False
+
+        await self._adopt_resolved_hash(tx_dict["id"], result.tx_hash)
+        tx_dict["tx_hash"] = result.tx_hash
+
+        if result.status == SwapStatus.FAILED.value:
+            logger.info(
+                "Swap %s: its swap transaction %s reverted on %s — marking FAILED",
+                tx_dict["id"],
+                result.tx_hash,
+                tx_dict["from_chain"],
+            )
+            await self._apply_status_update(tx_dict, SwapStatus.FAILED.value)
+            return True
+
+        # Mined and successful. The outcome is deliberately NOT concluded here:
+        # the hash is now on the row, so the ordinary pass selects it and
+        # applies the provider rules (including the destination-fill checks
+        # that stop a mined origin receipt from completing a bridge). Writing a
+        # verdict here would duplicate that logic, and writing a non-terminal
+        # one would strand a cross-chain row in a status neither pass re-reads.
+        logger.info(
+            "Swap %s: its swap transaction %s mined successfully; hash adopted, outcome "
+            "left to the ordinary polling pass so provider rules apply",
+            tx_dict["id"],
+            result.tx_hash,
+        )
+        return True
+
+    async def _adopt_resolved_hash(self, swap_id: int, tx_hash: str) -> None:
+        """Write a nonce-resolved hash onto the row, if it still has none.
+
+        Guarded on `tx_hash IS NULL` so this can never overwrite a hash the
+        engine or another worker recorded in the meantime — that hash came
+        from our own broadcast and outranks one reconstructed from an index.
+        """
+
+        def _work():
+            with get_db_session() as session:
+                db_tx = (
+                    session.query(SwapTransaction)
+                    .filter(
+                        SwapTransaction.id == swap_id,
+                        SwapTransaction.tx_hash.is_(None),
+                    )
+                    .first()
+                )
+                if db_tx:
+                    db_tx.tx_hash = tx_hash
+                    session.commit()
+
+        try:
+            await run_in_db(_work)
+        except Exception as e:
+            logger.warning("Could not adopt resolved hash for swap %s: %s", swap_id, e)
+
+    async def _note_resolution_evidence(self, swap_id: int, tx_hash: str) -> None:
+        """Record which transaction consumed the nonce, without claiming it.
+
+        Writes to error_message, not tx_hash: the row stays UNKNOWN and out of
+        the ordinary polling pass, but whoever reviews it no longer has to
+        read the chain to find the candidate. Only ever written onto a row
+        that is still UNKNOWN and still hashless, so this cannot overwrite a
+        real outcome recorded in the meantime.
+        """
+        note = (
+            f"Nonce consumed by {tx_hash}, which succeeded — but a nonce cannot "
+            "distinguish this swap's transaction from its ERC20 approval, so the "
+            "outcome is not asserted. Check that transaction to settle this row."
+        )
+
+        def _work():
+            with get_db_session() as session:
+                db_tx = (
+                    session.query(SwapTransaction)
+                    .filter(
+                        SwapTransaction.id == swap_id,
+                        SwapTransaction.tx_hash.is_(None),
+                        SwapTransaction.status == SwapStatus.UNKNOWN.value,
+                    )
+                    .first()
+                )
+                if db_tx:
+                    db_tx.error_message = note
+
+        try:
+            await run_in_db(_work)
+        except Exception as e:
+            logger.warning("Could not note resolution evidence for swap %s: %s", swap_id, e)
+
+    async def _note_prep_leg_evidence(
+        self, swap_id: int, tx_hash: str, leg: Optional[str], status: Optional[str]
+    ) -> None:
+        """Record that the hash on this row is a preparatory transaction, not the swap.
+
+        Written to error_message, never to tx_hash: adopting it would hand the
+        row to the ordinary polling pass, which reads a successful receipt as a
+        completed swap — and this receipt belongs to an approval. The row stays
+        where it was, but whoever reviews it can see what actually happened
+        instead of having to reconstruct it from the chain.
+
+        Written onto a row that is still hashless and still in one of the two
+        non-terminal states this pass selects, so it cannot overwrite a real
+        outcome recorded in the meantime. EXECUTING has to be included and is
+        in fact the *primary* case: the canonical way to end up here is a
+        process killed while an approval's receipt was being awaited, and that
+        process never got to write UNKNOWN — so a filter demanding UNKNOWN
+        would no-op precisely when this note is most needed.
+
+        Appended rather than assigned, and only once. `error_message` may
+        already hold the engine's own exception text, which is the most useful
+        thing on the row for diagnosing why the swap stopped between its two
+        sends; replacing it to say "something stopped between the two sends"
+        would destroy the better evidence to write the worse. Re-running the
+        pass must also not stack the same paragraph repeatedly.
+        """
+        verb = "succeeded" if status == SwapStatus.COMPLETED.value else "reverted"
+        note = (
+            f"Pre-broadcast hash on this row is the {leg or 'unmarked'} leg "
+            f"({tx_hash}), which {verb} on-chain — not the swap transaction. The swap "
+            "was most likely never broadcast (the process stopped between the two "
+            "sends), so no outcome is asserted. Check that transaction and the "
+            "sender's nonce to settle this row."
+        )
+
+        def _work():
+            with get_db_session() as session:
+                db_tx = (
+                    session.query(SwapTransaction)
+                    .filter(
+                        SwapTransaction.id == swap_id,
+                        SwapTransaction.tx_hash.is_(None),
+                        SwapTransaction.status.in_(
+                            [SwapStatus.UNKNOWN.value, SwapStatus.EXECUTING.value]
+                        ),
+                    )
+                    .first()
+                )
+                if not db_tx:
+                    return
+                existing = db_tx.error_message or ""
+                if tx_hash in existing:
+                    # Already noted on an earlier pass.
+                    return
+                db_tx.error_message = f"{existing}\n{note}".strip() if existing else note
+
+        try:
+            await run_in_db(_work)
+        except Exception as e:
+            logger.warning("Could not note prep-leg evidence for swap %s: %s", swap_id, e)
+
+    async def _hash_claimed_elsewhere(self, tx_hash: str, swap_id: int) -> bool:
+        """True if any OTHER swap row already claims `tx_hash`.
+
+        The guard against nonce reuse. One on-chain transaction belongs to one
+        swap; if a row already owns this hash, a nonce-based match to a second
+        row means the nonce was recycled after the first row's broadcast was
+        lost, not that both swaps executed.
+
+        "Claims" covers `intended_tx_hash` as well as `tx_hash`, and the
+        difference matters: when two rows are both hashless from the same
+        wallet and only one of their broadcasts landed, the row that did land
+        holds that transaction solely in `intended_tx_hash`. A guard reading
+        only `tx_hash` would see no owner and let the OTHER row adopt it, so
+        the transaction would be attributed to the swap that never sent — and
+        the row that really sent it would then be refused its own hash.
+
+        Fails CLOSED: an error here returns True and leaves the row
+        unresolved, because the cost of a wrong False is a swap reported
+        COMPLETED on another swap's transaction.
+
+        Matched against BOTH spellings of the hash, which is load-bearing
+        rather than defensive. The values compared here come from different
+        producers and do not agree on the `0x` prefix: a resolved candidate is
+        prefixed (Blockscout returns it that way, and `record_intended_hash`
+        writes it that way because `eth_getTransactionReceipt` needs it), while
+        the `tx_hash` column holds what an executor returned — and under the
+        pinned hexbytes 1.3.1 `HexBytes.hex()` yields the digest with no
+        prefix. A plain equality test therefore compares a prefixed string to
+        a bare one and never matches, which would silently turn this guard into
+        a no-op on exactly the money-path check it exists to perform.
+        """
+        from bot.services.swap_nonce import tx_hash_variants
+
+        variants = tx_hash_variants(tx_hash)
+        if not variants:
+            # Not a hash we can look up. Fail closed, as above.
+            return True
+
+        def _work():
+            with get_db_session() as session:
+                return (
+                    session.query(SwapTransaction.id)
+                    .filter(
+                        or_(
+                            SwapTransaction.tx_hash.in_(variants),
+                            SwapTransaction.intended_tx_hash.in_(variants),
+                        ),
+                        SwapTransaction.id != swap_id,
+                    )
+                    .first()
+                    is not None
+                )
+
+        try:
+            return await run_in_db(_work)
+        except Exception as e:
+            logger.warning(
+                "Could not check hash ownership for swap %s (treating as claimed): %s",
+                swap_id,
+                e,
+            )
+            return True
+
     async def _apply_status_update(
         self, tx_dict: dict, new_status: str, dest_tx_hash: Optional[str] = None
     ):
@@ -293,13 +866,26 @@ class TransactionPoller:
                         SwapStatus.COMPLETED.value,
                         SwapStatus.FAILED.value,
                     )
-                    # UNKNOWN is settled only while there is nothing to check.
-                    # A swap that broadcast and then failed to persist its
-                    # status still has its hash (swap_engine records it on the
-                    # error path), and that row MUST stay pollable so it
-                    # resolves itself instead of waiting on a human. Without
-                    # the tx_hash condition this branch would strand it.
-                    or (tx.status == SwapStatus.UNKNOWN.value and tx.tx_hash is None)
+                    # UNKNOWN is settled only while there is genuinely nothing
+                    # to check. A swap that broadcast and then failed to
+                    # persist its status still has its hash (swap_engine
+                    # records it on the error path), and that row MUST stay
+                    # pollable so it resolves itself instead of waiting on a
+                    # human. Without the tx_hash condition this branch would
+                    # strand it.
+                    #
+                    # The nonce condition is the same argument for the rows
+                    # that have no hash at all: a recorded (sender, nonce) is
+                    # a second way to ask the chain what happened, so such a
+                    # row is NOT settled either, and _resolve_hashless_rows
+                    # exists to move it. Treating it as settled here would
+                    # reject that pass's own writes and leave the row exactly
+                    # as stuck as before.
+                    or (
+                        tx.status == SwapStatus.UNKNOWN.value
+                        and tx.tx_hash is None
+                        and tx.nonce is None
+                    )
                 ):
                     # The legacy status may already have been written by the
                     # websocket path or an older worker. Projection is
@@ -322,6 +908,16 @@ class TransactionPoller:
                         tx.realized_to_amount_usd = tx_dict.get("_realized_to_amount_usd")
                 if dest_tx_hash:
                     tx.destination_tx_hash = dest_tx_hash
+                if (
+                    new_status == SwapStatus.FAILED.value
+                    and tx_dict.get("error_message") == self.NONCE_UNSPENT_REASON
+                ):
+                    # Set by _resolve_hashless_rows: the sending wallet's nonce
+                    # was proven never consumed, so the swap definitively did
+                    # not execute. Worth persisting verbatim — "no funds moved"
+                    # is the single thing a user or an operator looking at this
+                    # row needs to know, and it is not inferable from FAILED.
+                    tx.error_message = self.NONCE_UNSPENT_REASON
                 if new_status == SwapStatus.FAILED.value and tx_dict.get("error_message") in (
                     self.BRIDGE_UNSETTLED_TIMEOUT_REASON,
                     self.LIFI_REFUNDED_REASON,
@@ -574,6 +1170,28 @@ class TransactionPoller:
     # i.e. the funds already left the wallet and are in the bridge, as
     # opposed to a genuine origin-tx revert where the funds never moved.
     BRIDGE_UNSETTLED_TIMEOUT_REASON = "bridge_unsettled_timeout"
+
+    # Written on rows whose broadcast outcome was never observed and whose
+    # sending nonce is proven never to have been consumed. The exact opposite
+    # of the reason above: there, the funds are in the bridge; here, they never
+    # left the wallet. See _resolve_hashless_rows.
+    NONCE_UNSPENT_REASON = (
+        "Broadcast outcome was never observed, and the sending wallet's nonce was "
+        "never used on-chain — this swap did not execute and no funds moved."
+    )
+
+    # Ceiling on hashless rows resolved per pass. Each one costs an
+    # eth_getTransactionCount and possibly an explorer crawl, so a backlog
+    # drains over several passes rather than stalling the poll loop.
+    HASHLESS_RESOLVE_BATCH = 25
+
+    # How old a hashless row must be before this pass will touch it. Covers
+    # the window in which a healthy swap has recorded its nonce but not yet
+    # returned a hash, so an in-flight broadcast is never mistaken for a
+    # stranded one. Generous on purpose: these rows have waited for a human
+    # until now, so minutes cost nothing, and a wrong FAILED costs a retry of
+    # a swap that already executed.
+    HASHLESS_MIN_AGE_MINUTES = 15
 
     async def _check_zerox_crosschain_status_dict(
         self, tx_dict: dict

@@ -28,6 +28,39 @@ export const swapTransactions = pgTable('swap_transactions', {
 	// Transaction details
 	status: varchar('status', { length: 30 }).default('pending'),
 	txHash: varchar('tx_hash', { length: 255 }),
+
+	// Pre-broadcast EVM identity: the sender and the nonce the swap was about
+	// to spend. Written BEFORE send_raw_transaction, so they survive the one
+	// failure that loses txHash (RPC timeout / process death between the send
+	// and the hash write). (senderAddress, nonce) is what lets tx_poller
+	// resolve a hashless row against the chain instead of leaving it for a
+	// human. EVM only — NULL on Solana/Tron rows and on every row predating
+	// the column, so NULL means "no nonce identity recorded", never nonce 0.
+	senderAddress: varchar('sender_address', { length: 64 }),
+	nonce: integer('nonce'),
+
+	// The exact transaction the swap was about to broadcast. An EVM hash is
+	// keccak256 of the signed payload, so it is settled at SIGNING time — one
+	// step before the send that loses it. Recording it there removes what the
+	// nonce pair above cannot resolve: a nonce names a slot, so a success at
+	// that nonce may be an ERC20 approval whose swap never followed, or a
+	// later send that reused the nonce after a lost broadcast. A hash names
+	// one transaction, so this is what lets tx_poller conclude COMPLETED —
+	// which the nonce path deliberately never does. The nonce columns stay
+	// because they prove the opposite half (nonce never consumed => nothing
+	// can land) with no explorer. 66 chars = 0x + 64 hex; NULL on non-EVM
+	// rows, on rows predating the column, and when recording failed.
+	intendedTxHash: varchar('intended_tx_hash', { length: 66 }),
+
+	// WHICH leg intendedTxHash names: 'swap' for the transaction that moves
+	// the funds, 'prep' for an allowance reset, approval or permit sent first.
+	// Load-bearing, not decoration: a hash says which transaction, not which
+	// leg, and executors record on every send — so a process killed during an
+	// approval's receipt wait leaves the approval's mined, successful hash
+	// here with no swap ever built. Only a 'swap' leg may settle an outcome;
+	// 'prep' (and NULL) fall through to the conservative nonce path.
+	intendedTxLeg: varchar('intended_tx_leg', { length: 16 }),
+
 	bridgeTxHash: varchar('bridge_tx_hash', { length: 255 }),
 	destinationTxHash: varchar('destination_tx_hash', { length: 255 }),
 
