@@ -106,6 +106,7 @@ async function loadAccount(db: DbClient, accountId: string): Promise<Acct | null
 	const [a] = await db.select().from(bankAccounts).where(eq(bankAccounts.id, accountId)).limit(1)
 	return a ?? null
 }
+const SYSTEM_LABEL = /^(remit|escrow|earn):/i // keep in step with routes/bank/core.ts isUserSelectableAccount
 const isOwn = (a: Acct, o: Owner) => a.ownerType === o.ownerType && a.ownerId === o.ownerId
 
 /** The paying account: must belong to the owner, be active and spendable, and have a known asset (decimals come from OUR table). */
@@ -170,7 +171,7 @@ const transfers: Approvable = {
 		if (b.toAccountId) {
 			if (b.toAccountId === from.acct.id) return refuse(400, 'SAME_ACCOUNT', 'Source and destination are the same account')
 			const t = await loadAccount(db, b.toAccountId)
-			if (!t || t.status !== 'active' || isSystemKind(t.kind)) return refuse(404, 'RECIPIENT_NOT_FOUND', 'Destination account not found')
+			if (!t || t.status !== 'active' || isSystemKind(t.kind) || SYSTEM_LABEL.test(t.label ?? '')) return refuse(404, 'RECIPIENT_NOT_FOUND', 'Destination account not found')
 			if (isOwn(t, o)) {
 				lines.push({ label: 'To', value: `Your account: ${acctName(t)}` }, { label: 'Destination account id', value: t.id }, { label: 'Network fee', value: 'None (internal transfer)' }, ...memoL)
 				return { ...base, title: 'Move between your accounts', lines, to: { kind: 'own_account', display: acctName(t), telegram: `your account ${acctName(t)}` } }
@@ -232,7 +233,7 @@ const fx: Approvable = {
 		const from = await payingAccount(db, o, b.fromAccountId)
 		if (isRefusal(from)) return from
 		const to = await loadAccount(db, b.toAccountId)
-		if (!to || !isOwn(to, o) || to.status !== 'active' || isSystemKind(to.kind)) return refuse(404, 'ACCOUNT_NOT_FOUND', 'Destination account not found')
+		if (!to || !isOwn(to, o) || to.status !== 'active' || isSystemKind(to.kind) || SYSTEM_LABEL.test(to.label ?? '')) return refuse(404, 'ACCOUNT_NOT_FOUND', 'Destination account not found')
 		if (to.id === from.acct.id) return refuse(400, 'SAME_ACCOUNT', 'Source and destination are the same account')
 		const toAsset = findAsset(to.asset, to.chain)
 		if (!toAsset) return refuse(400, 'ASSET_UNSUPPORTED', `Unsupported asset ${to.asset} on ${to.chain}`)

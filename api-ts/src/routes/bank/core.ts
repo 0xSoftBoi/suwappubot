@@ -18,6 +18,10 @@ export const presentAccount = <T extends { balanceMinor: string; asset: string; 
 	return { ...a, selectable, balance: asset ? fromMinor(BigInt(a.balanceMinor), asset.decimals) : null, decimals: asset?.decimals ?? null }
 }
 
+/** MONEY-PATH: server-side twin of `selectable` for DESTINATIONS on user-facing money routes (fx/transfers): never rely on the client to hide these. */
+export const isUserSelectableAccount = (a: { kind: string; status?: string | null; label?: string | null }): boolean =>
+	(a.status == null || a.status === 'active') && !isSystemKind(a.kind) && !SYSTEM_LABEL.test(a.label ?? '')
+
 export async function readJson(c: { req: { json: () => Promise<unknown> } }): Promise<unknown | undefined> {
 	try {
 		return await c.req.json()
@@ -123,6 +127,10 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 			Effect.gen(function* () {
 				const ledger = yield* BankLedgerService
 				const transfers = yield* BankTransferService
+				if (b.toAccountId) {
+					const dest = yield* ledger.getAccountById(b.toAccountId)
+					if (!isUserSelectableAccount(dest)) return yield* Effect.fail(bankErr('VALIDATION', 'That account cannot receive transfers'))
+				}
 				let amountMinor = b.amountMinor
 				if (!amountMinor) {
 					const from = yield* ledger.getAccount(owner, b.fromAccountId)

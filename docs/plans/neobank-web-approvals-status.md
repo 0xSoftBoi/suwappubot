@@ -1,3 +1,10 @@
+## CHANGED (PR #1159 api fixes) - see neobank-1159-fixes-api.md
+- `/bank/web-login/*`: separate limits. start 10/min per real IP + 120/min GLOBAL -> 429 `LOGIN_BUSY` (or `RATE_LIMITED`); status poll 120/min per loginId+binding cookie; complete 30/min per loginId+binding cookie. UI: on 429 from poll/complete keep retrying (Retry in a few seconds); do not treat as final.
+- Invoice pay: the approval binds the exact amount due at approval; if the invoice's amount due / state differs at execution -> 409 `APPROVAL_CHANGED` (request a new approval). Execution debits exactly the approved amount.
+- `POST /payments/invoices/:id/publish` is now allowed from a web session for the user's OWN invoice (draft/open); other user's invoice -> 403 `FORBIDDEN`. accept/void stay Telegram-only.
+- `POST /fx/execute` and `POST /transfers` reject escrow/pool/`remit:`/`escrow:`/`earn:` destination accounts server-side (400 `VALIDATION`); the web approval builders refuse them too (404).
+- Telegram proof replay fingerprint is canonical (hash+auth_date+user): the same init data re-encoded -> 409 `INITDATA_REPLAY`.
+
 ## CHANGED (security round 2) - UI contract (verified on the local live stack; see neobank-web-security-fixes2-status.md)
 
 ```ts
