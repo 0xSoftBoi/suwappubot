@@ -36,6 +36,15 @@ agentSessionRoutes.use('*', recordUsage())
 agentSessionRoutes.get('*', requireScope('trade:read'))
 agentSessionRoutes.post('*', requireScope('swap:execute'))
 agentSessionRoutes.delete('*', requireScope('swap:execute'))
+// Wallet sessions act on an agent's own managed wallet, so they need an agent
+// key. agentFlexAuth authenticates EITHER an org API key OR an agent, never both;
+// with an org key `agent` is unset and every handler below would fail on it.
+agentSessionRoutes.use('*', async (c, next) => {
+	if (!c.get('agent')) {
+		return agentError(c, 403, 'UNAUTHORIZED', 'Wallet sessions require an agent API key (suwappu_sk_...), not an organisation key.')
+	}
+	await next()
+})
 
 const warned = new Set<string>()
 function warnOnce(name: string, value: string) {
@@ -101,7 +110,9 @@ async function withDeps(c: any, fn: (deps: SessionDeps) => Promise<Response>): P
 	}
 }
 
-const orgOf = (c: any): string | null => (c.get('apiKeyAuth') as { orgId: string } | undefined)?.orgId ?? null
+// Agent-key requests carry no organisation (see the guard above), so session
+// audit rows go to the global chain, as other agent-key calls do.
+const AUDIT_ORG: string | null = null
 const chainOk = (c: any) => {
 	const ch = (c.req.query('chain') ?? 'base').toLowerCase()
 	return ch === 'base'
@@ -118,7 +129,7 @@ agentSessionRoutes.post('/', async (c) => {
 	if (!parsed.success) return c.json({ success: false, error: 'Validation error', error_code: 'VALIDATION_ERROR', fields: formatZodErrors(parsed.error) }, 400)
 	const agent = c.get('agent')
 	return withDeps(c, async (deps) => {
-		const out = await createSession(deps, agent as any, orgOf(c), { perTxCapWei: BigInt(parsed.data.per_tx_cap_wei), dailyCapWei: BigInt(parsed.data.daily_cap_wei) })
+		const out = await createSession(deps, agent as any, AUDIT_ORG, { perTxCapWei: BigInt(parsed.data.per_tx_cap_wei), dailyCapWei: BigInt(parsed.data.daily_cap_wei) })
 		return c.json({ success: true, status: 'pending', setup_tx_hash: out.setup_tx_hash, session_address: out.session_address, expires_at: out.expires_at, policy: out.policy, note: out.broadcast === 'submitted' ? 'Setup transaction submitted. Poll GET /v1/agent/wallet/session until status is active.' : 'Setup transaction broadcast could not be confirmed; it may still land. Poll GET /v1/agent/wallet/session; the status resolves from the on-chain receipt.' }, 202)
 	})
 })
@@ -126,14 +137,14 @@ agentSessionRoutes.post('/', async (c) => {
 agentSessionRoutes.get('/', async (c) => {
 	if (!chainOk(c)) return agentError(c, 400, 'CHAIN_UNSUPPORTED', 'Only chain=base is supported')
 	const agent = c.get('agent')
-	return withDeps(c, async (deps) => c.json({ success: true, session: await getSession(deps, agent as any, orgOf(c)) }))
+	return withDeps(c, async (deps) => c.json({ success: true, session: await getSession(deps, agent as any, AUDIT_ORG) }))
 })
 
 agentSessionRoutes.delete('/', async (c) => {
 	if (!chainOk(c)) return agentError(c, 400, 'CHAIN_UNSUPPORTED', 'Only chain=base is supported')
 	const agent = c.get('agent')
 	return withDeps(c, async (deps) => {
-		const out = await revokeSession(deps, agent as any, orgOf(c))
+		const out = await revokeSession(deps, agent as any, AUDIT_ORG)
 		return c.json({
 			success: true,
 			...out,
