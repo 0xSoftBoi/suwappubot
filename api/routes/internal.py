@@ -381,6 +381,34 @@ async def create_agent_session_wallet(
     if not is_agent_user:
         raise HTTPException(status_code=403, detail="user is not an agent user")
 
+    # Idempotent per agent: a session wallet that no delegation row references
+    # (a setup attempt that failed before anything was signed for it) is reused,
+    # so retries do not pile up orphan keys. A wallet that any delegation row
+    # has ever referenced is never handed out again.
+    from bot.models.agent_session_delegation import AgentSessionDelegation
+
+    with get_session() as session:
+        used_ids = {
+            row[0]
+            for row in session.query(AgentSessionDelegation.session_wallet_id)
+            .filter(AgentSessionDelegation.agent_id == request.agent_id)
+            .all()
+        }
+        candidates = (
+            session.query(Wallet)
+            .filter(
+                Wallet.user_id == request.user_id,
+                Wallet.is_active.is_(False),
+                Wallet.wallet_provider == "local",
+                Wallet.name.like(f"session_{int(request.agent_id)}_%"),
+            )
+            .order_by(Wallet.id.asc())
+            .all()
+        )
+        for w in candidates:
+            if w.id not in used_ids:
+                return {"wallet_id": w.id, "address": w.address}
+
     try:
         address, pk = wallet_service.create_evm_wallet()
         created = wallet_service.save_wallet(

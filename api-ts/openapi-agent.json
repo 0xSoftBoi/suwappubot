@@ -4450,6 +4450,14 @@
             "type": "string",
             "nullable": true
           },
+          "execution": {
+            "type": "string",
+            "enum": [
+              "session_key",
+              "custody_signer"
+            ],
+            "description": "Which signer broadcast the swap: the wallet's chain-limited session key, or the custody signer."
+          },
           "tracking": {
             "type": "object",
             "properties": {
