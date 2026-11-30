@@ -22,6 +22,12 @@ export function TransferTracker({ transferId, onDone, bare = false }: { transfer
       {q.isError && !q.data && (bare
         ? <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Still checking. We'll update this when it lands.</p>
         : <ErrorBox error={q.error} onRetry={() => void q.refetch()} />)}
+      {q.isError && q.data && !done && (
+        <div role="alert" className="flex items-center justify-between gap-3 text-[13px] leading-[18px] text-[var(--bk-pending)]">
+          <span>We couldn't refresh this. It may be out of date.</span>
+          <Button variant="text" className="shrink-0" onClick={() => void q.refetch()}>Try again</Button>
+        </div>
+      )}
       {q.data && (
         <div className="space-y-1">
           <p className="flex items-center gap-2 text-[15px] leading-5 font-medium">
