@@ -3430,10 +3430,11 @@ agentRoutes.post('/swap/execute', async (c) => {
 				})
 			}
 		}
-		// The signer (Turnkey / backup key) could not sign. Nothing was sent and the
-		// charge was refunded above. Say so plainly as a 503; never relay the
+		// The signer (Turnkey / backup key) could not sign the swap, so no swap was
+		// executed (a token approval may already have been sent) and the charge was
+		// refunded above. Say so plainly as a 503; never relay the
 		// signer's own message (plan/quota details, internal wallet ids).
-		if (!internalOutcomeUnknown && /turnkey|backup key|signing is disabled|signer/i.test(result.left.message ?? '')) {
+		if (!internalOutcomeUnknown && /turnkey|backup key|signing is disabled/i.test(result.left.message ?? '')) {
 			logger.error(
 				{ event: 'managed_signing_unavailable', agentId: agentIdentifier, error: String(result.left.message).slice(0, 300) },
 				'[swap/execute] managed signing unavailable',
@@ -3443,7 +3444,7 @@ agentRoutes.post('/swap/execute', async (c) => {
 				c,
 				503,
 				'UPSTREAM_ERROR',
-				'Managed wallet signing is temporarily unavailable. Nothing was signed or sent, and the charge was refunded.',
+				'Managed wallet signing is temporarily unavailable. No swap was executed, and the charge was refunded.',
 				{ hint: 'Retry later. If it persists, contact support.' },
 			)
 		}
