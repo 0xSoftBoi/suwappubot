@@ -1,3 +1,43 @@
+## CHANGED (security round) - UI contract (supersedes the Part 2 text below where they differ)
+
+Status: decided; server implementation in progress (see neobank-web-security-fixes-status.md). Build against these types.
+
+```ts
+// Web session credential: cookie `suwappu_bank_web` (HttpOnly, Secure, SameSite=Strict, host-only, Path=/bank, 12h). `suwappu_auth` is NO LONGER used
+// or set by the bank; a generic Telegram-widget login does NOT open the bank. Only same-origin /bank/app/* + /bank/web-login/* (cookie is not sent to /webapp/bank).
+// Any bank web request without a live session: 401 { error: 'UNAUTHENTICATED'|'INVALID_SESSION'|'SESSION_EXPIRED'|'SESSION_REVOKED', loginRequired: true }.
+
+// POST /bank/web-login/start: code is now 8 chars, shown XXXX-XXXX (alphabet has no 0/O/1/I/L). Binding cookie `suwappu_wl` is now SameSite=Strict.
+interface WebLoginStart { loginId: string; code: string /* 'XXXX-XXXX' */; deepLink: string; expiresAt: string }
+interface WebLoginPoll { status: 'pending'|'approved'|'declined'|'expired'|'consumed'; expiresAt: string; locked?: true /* declined because 5 wrong codes */ }
+// POST /bank/web-login/complete -> { success:true, sessionExpiresAt } + Set-Cookie suwappu_bank_web. Extra error: 403 LOGIN_CODE_LOCKED.
+
+// Mini App. The code is NEVER returned. The approver TYPES the code shown in the browser (spaces/dash/case ignored).
+type ApprovalWarningKey = 'LOGIN_WARN_TYPE_CODE'|'LOGIN_WARN_ONLY_IF_STARTED'|'LOGIN_WARN_READ_ACCESS'|'LOGIN_WARN_MONEY_NEEDS_APPROVAL'|'LOGIN_WARN_NEVER_SHARE'
+// GET /approvals/login/:loginId -> ApprovalView & { attemptsLeft: number; warnings: { key: ApprovalWarningKey; text: string }[]; warning: string } (no `code`; summary has no Code line)
+// POST /approvals/login/:loginId/approve  body { code: string }   -> { success:true, approval: ApprovalView }
+//   400 LOGIN_CODE_INVALID { attemptsLeft: number }   403 LOGIN_CODE_LOCKED (5 wrong: login dead, status 'declined')   429 RATE_LIMITED   409 APPROVAL_NOT_PENDING
+// POST /approvals/login/:loginId/decline  (no body needed)
+// ApprovalView.code is REMOVED; login views carry attemptsLeft?: number.
+
+// Fresh proof for BOTH kinds (login and action) approve/decline: Telegram init data auth_date must be <= 60 s old, and one init data can decide only ONE approval.
+//   403 INITDATA_STALE  (re-open the Mini App from the deep link / bot button)      409 INITDATA_REPLAY
+// Approval requests no longer store the request body (hash + summary only). Resubmit flow (X-Bank-Approval) is unchanged: the client resends the same body.
+// 400 REQUEST_TOO_LONG for path+query > 400 chars or idempotency key > 160 chars (instead of a silent truncation).
+
+// New: 403 { error: 'MINIAPP_ONLY', message: 'Open this in Telegram' } for a web session on any route it must not reach, any method
+// (compliance export, card reveal, /platform/*, claim-link routes, KYC, /web-sessions, and any GET not on the reviewed list). Show an "Open in Telegram" state.
+// Mini App only (web gets 403 MINIAPP_ONLY):
+interface WebSessionView { id: string; createdAt: string; lastSeenAt: string; expiresAt: string; ua: string | null; ipMasked: string | null }
+// GET  /web-sessions                 -> { success:true, sessions: WebSessionView[] }   (active only; max 5 per user, oldest auto-revoked)
+// POST /web-sessions/:id/revoke      -> { success:true, revoked: boolean }
+// POST /web-sessions/revoke-all      -> { success:true, revoked: number }
+// POST /session/logout now revokes the server-side session (then the cookie is useless); revocation is immediate on the same instance, <= 15 s elsewhere.
+// GET /session (web) additionally returns sessionId: string.
+```
+
+---
+
 # Neobank web approvals (WP-B) status
 
 Scope: section 2 of `neobank-web-version.md` + browser sign-in approved in Telegram. MONEY-PATH + SECURITY (custody).
