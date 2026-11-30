@@ -323,6 +323,13 @@
       "when": 1791900700000,
       "tag": "0048_bank_feed_idx",
       "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "7",
+      "when": 1791900800000,
+      "tag": "0049_bank_integrity",
+      "breakpoints": true
     }
   ]
 }
