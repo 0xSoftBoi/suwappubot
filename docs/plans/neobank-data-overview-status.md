@@ -1,5 +1,18 @@
 # Neobank data overview: GET /summary and GET /inbox
 
+## CHANGED (security-review round; supersedes anything below that conflicts)
+
+- `GET /summary` now also returns, per account: `bucket: 'spendable'|'held'`, `valueBasis: 'ledger_balance'|'current_value'`, `valueAsOf: Iso`.
+- **`total` is spendable only.** Kinds counted: `checking`, `savings`, `treasury`, `credit`. `total.totalMinor` is the exact sum of the returned spendable accounts' `reporting.valueMinor`. Savings with an earn position are valued at the current vault asset value (`valueBasis:'current_value'`, `valueAsOf` = the live read), otherwise ledger balance.
+- **New `held` block** (never folded into `total`): kinds `escrow` (item `kind:'escrow'`, or `'claim_link'` for claim-link escrows) and `pool` (`'pool'`). `held: { currency:'USD', decimals:2, totalMinor, items:[{accountId, kind, asset, chain, balanceMinor, reporting|null, releaseCondition}], excluded[] }`. `releaseCondition` is display text explaining when (and whether) the money returns. Collateral and other holds are NOT in `held`: they stay in each account's `holdsMinor` (reduces `availableMinor`).
+- Reporting values are computed in exact BigInt and rounded DOWN (floor) to cents, rate truncated to 12 dp (was half-up per account).
+- `freshness.reconcile[]` keeps the ledger-internal fields (`status`, `deltaMinor`, `basis:'ledger_entries'`) and adds `onchain: { status:'in_sync'|'settling'|'drift'|'unknown', checkedAt: Iso|null, reason: string|null }` (real on-chain reconcile of the account's wallet). Failure to read it: `onchain.status 'unknown'` and `'onchain_status'` in `failedSources`.
+- `earn.reason`/`monthReason` when earn fails is the machine code `earn_unavailable` (no raw error text in a 200 body).
+- Rate limit: 60 requests/min per owner on `/summary` and on `/inbox`; over it -> `429 {error_code:'RATE_LIMITED'}` + `Retry-After`.
+- Errors: a database failure is `500 {success:false, error:'INTERNAL', error_code:'INTERNAL', message:'Internal error', correlation_id}` (no SQL). New codes: `RATE_LIMITED` (429), `SOURCE_UNAVAILABLE` (503), `INTERNAL` (500).
+- Inbox: `claim_incoming` lists only links bound to the caller's immutable Telegram id (username-only links are not listed). `payroll_funding` titles: `Payroll run needs approval` (draft), `Payroll run needs funding` (approved, short), `Payroll run ready to run`.
+
+
 Mounted on every bank app: `/webapp/bank/*` (Telegram auth), `/v1/agent/bank/*` (agent key). Response is wrapped by the shared `run()` as `{ success: true, ...body }`. All money is an integer base-unit string; no floats. Read-only: no ledger writes, no fund movement.
 
 ## Response types (contract)

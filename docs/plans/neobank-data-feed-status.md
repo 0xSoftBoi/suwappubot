@@ -1,5 +1,17 @@
 # Neobank data feed: GET /feed, GET /recipients/resolve, GET /recipients/recent
 
+## CHANGED (security-review round; supersedes anything below that conflicts)
+
+- **`GET /recipients/resolve` accepts ONLY an `@handle`/handle (letter first, 3-32 chars `[A-Za-z0-9_]`) or an on-chain address (0x EVM / Solana).** Numeric Telegram ids and anything else -> `400 VALIDATION`. A valid but unknown handle still returns `200 {found:false}`.
+- Response is now `{ found, kind:'user'|'address'|'unknown', displayName, handle?, address?, firstTime, accounts: [{id, asset, chain}], recipientRef? }`. REMOVED: `userId`, first names (`displayName` is `@handle` or a shortened address), anything balance-like. `accounts` is always an array (empty for addresses / not found).
+- `recipientRef` (kind `user`, not yourself): opaque, caller-bound, valid 15 minutes. Use it as `payeeRef` in `POST /escrows` instead of `payee` (exactly one of `payee` / `payeeRef`; escrow also needs `payeeAccountId` from `accounts`). A ref minted for another caller, tampered or expired -> `400`. For send / claim links keep using handle / address / telegram id as before; they never needed the internal id.
+- `GET /recipients/recent`: unchanged shape for your own counterparties (still includes `userId`), plus `recipientRef`.
+- Rate limits: resolve 20/min per owner (+ `ipRateLimit(30)`; MCP callers are now bucketed per agent), feed 120/min per owner; `429 RATE_LIMITED`.
+- **Feed never skips a failed source.** If any source query fails the whole request fails `503 {error_code:'SOURCE_UNAVAILABLE', reason:'feed_source_unavailable'}` with `Retry-After: 3`; retry the SAME request/cursor. `partial` is always `false` and `failedSources` always `[]` (kept for compatibility).
+- New item source: on-chain invoice payments you made as payer (`type:'invoice_paid'`, `direction:'out'`, `accountId:null`).
+- `earn_yield` scan is bounded to the page window; `feeMinor` lookup is indexed. Errors: DB failures are `500 INTERNAL` with `correlation_id` (no SQL).
+
+
 Mounted on every bank app: `/webapp/bank/*` (Telegram auth), `/v1/agent/bank/*` (agent key). Responses are wrapped by the shared `run()` as `{ success: true, ...body }`. All money is an integer base-unit string. Read-only. Status: IN PROGRESS (see Done/Remaining at the bottom).
 
 ## Response types (contract)
