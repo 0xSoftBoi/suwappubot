@@ -190,14 +190,14 @@ Read-only review, security-auditor, 2026-11-30, branch HEAD b50b6a8b. No source 
 
 ## Simulation evidence (2026-11-30, Base mainnet state, no funds, nothing broadcast)
 
-A testnet cannot run these swaps: the router (Li.Fi) has no testnet support (`bot/config/chains.py:126`), and the agent API has no non-Li.Fi signing route. The equivalent no-funds proof is `eth_simulateV1` on Base's public node (`mainnet.base.org`), with only the sender's balance overridden. Script: `scripts/audit/simulate_swap_recipient.py`. Sender in every case: the test agent's managed wallet `0x6e3F…10eC`; 0.0005 ETH -> USDC.
+A testnet cannot run these EVM swaps: the router (Li.Fi) has no testnet support (`bot/config/chains.py:126`), and on EVM chains the agent API has no non-Li.Fi signing route (pure-Solana swaps sign through Jupiter and are not covered here). The equivalent no-funds proof is `eth_simulateV1` on Base's public node (`mainnet.base.org`), with only the sender's balance overridden. Script: `scripts/audit/simulate_swap_recipient.py`. Sender in every case: the test agent's managed wallet `0x6e3F…10eC`; 0.0005 ETH -> USDC.
 
-| Case | Transaction | Result | USDC final recipient |
+| Case | Transaction | Simulated result (state block) | USDC final recipient |
 |---|---|---|---|
 | A. Old Mini App behaviour | Li.Fi quote built for the placeholder `0xd8dA…6045`, executed from the wallet | success, block 64346045 | **placeholder** `0xd8dA…6045` (0.817720 USDC) |
 | B. New behaviour | Li.Fi quote rebuilt for the signing wallet | success, block 64346046 | the wallet (0.817720 USDC) |
 | C. Production's own output | the unsigned transaction `POST /v1/agent/swap` returned for the wallet | success, block 64346138 | the wallet (0.811170 USDC) |
 
-A confirms the bug was real on-chain behaviour, not a reading of the code: the transaction succeeds and pays the placeholder. B and C confirm the rebuilt transaction pays the signer.
+These are simulations, not mined transactions: `eth_simulateV1` ran each call against the stated block's state with the sender's balance overridden, and nothing was broadcast. A demonstrates the execution semantics of the old path (the call succeeds and the output is transferred to the placeholder), not a transaction that happened. B and C show the rebuilt transaction pays the signer.
 
 Still not proven by this: Turnkey signing and broadcast of a managed agent swap (needs a funded wallet), the Mini App route end to end (needs a Telegram user session), and the idempotency replay stop.

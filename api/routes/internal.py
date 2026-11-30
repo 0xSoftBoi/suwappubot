@@ -497,7 +497,7 @@ async def execute_agent_swap(
                     content={
                         "outcome": "unknown",
                         "tx_hash": cur.tx_hash,
-                        "detail": str(cur),
+                        "detail": "Swap broadcast outcome unknown; reconcile by tx_hash.",
                     },
                 )
             cur = cur.__cause__ or cur.__context__
