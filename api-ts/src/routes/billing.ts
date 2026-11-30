@@ -1,5 +1,6 @@
 import { Effect, Either, Option } from 'effect'
 import { Hono } from 'hono'
+import { webCheckoutReturnUrls } from '../lib/billingReturnUrls'
 import type Stripe from 'stripe'
 import { eq, sql } from 'drizzle-orm'
 import { z } from 'zod'
@@ -88,8 +89,7 @@ billingRoutes.get('/stripe/checkout', ipRateLimit(5), flexAuth(), async (c) => {
 			// throw for exactly the users this route was just opened up to.
 			const dbUserId = yield* resolveCallerUserId(c)
 
-			const baseUrl =
-				env.ALLOWED_ORIGINS?.split(',')[0]?.trim() || 'https://app.suwappu.bot'
+			const returnUrls = webCheckoutReturnUrls(env.BILLING_WEB_RETURN_URL, tier)
 
 			const checkoutUrl = yield* stripeService.createCheckoutSession({
 				tier,
@@ -97,8 +97,7 @@ billingRoutes.get('/stripe/checkout', ipRateLimit(5), flexAuth(), async (c) => {
 				// web callers, who have no Telegram identity.
 				telegramId: telegramUser ? String(telegramUser.id) : '',
 				userId: dbUserId,
-				successUrl: `${baseUrl}/premium?upgrade=success&tier=${tier}`,
-				cancelUrl: `${baseUrl}/premium`,
+				...returnUrls,
 			})
 
 			return { url: checkoutUrl }

@@ -17,8 +17,12 @@ export const EnvSchema = Schema.Struct({
 
 	// Telegram
 	TELEGRAM_BOT_TOKEN: Schema.optional(Schema.String),
-	// Bot @username (no @) for bank approval / web-login deep links (t.me/<bot>?start=...). Same default as the Python settings.
+	// Telegram bot @username (no @). Used for bank approval / web-login deep links and for
+	// Stripe card checkouts started in the bot, which return through a t.me deep link.
 	TELEGRAM_BOT_USERNAME: Schema.optionalWith(Schema.String, { default: () => 'suwappubot' }),
+	// Where web (non-Telegram) Stripe checkouts return. Must be a page that exists:
+	// the old default (first ALLOWED_ORIGINS entry, app.suwappu.bot) has no deployment.
+	BILLING_WEB_RETURN_URL: Schema.optionalWith(Schema.String, { default: () => 'https://terminal.suwappu.bot' }),
 
 	// API Keys
 	ADMIN_API_KEY: Schema.optional(Schema.String),
