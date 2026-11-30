@@ -366,7 +366,8 @@ export function Send() {
         <Sheet onClose={() => { setReview(false); quote.reset() }} title="Review">
           <div className="py-6 px-1" role="alert">
             <p className="text-[15px] leading-[22px] font-medium">Couldn't check this send</p>
-            <p className="mt-1 text-[14px] leading-5 text-[var(--bk-ink-2)]">{humanError(quote.error)} Nothing was sent.</p>
+            <p className="mt-1 text-[14px] leading-5 text-[var(--bk-ink-2)]">{humanError(quote.error)}</p>
+            <p className="mt-1 text-[14px] leading-5 text-[var(--bk-ink-2)]">Nothing was sent.</p>
             <div className="mt-4"><Button block onClick={() => quote.mutate(quoteKey)}>Try again</Button></div>
           </div>
         </Sheet>

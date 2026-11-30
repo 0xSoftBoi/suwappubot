@@ -13,6 +13,6 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 
 	app.get('/inbox', async (c) => {
 		const owner = await resolveOwner(c)
-		return run(c, Effect.flatMap(BankOverviewService, (s) => s.inbox(owner)))
+		return run(c, Effect.flatMap(BankOverviewService, (s) => s.inbox(owner, deps.audience === 'webapp' ? (c.get('telegramUser' as never) as { username?: string } | undefined)?.username ?? null : undefined)))
 	})
 }

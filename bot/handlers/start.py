@@ -4,6 +4,7 @@ import asyncio
 import logging
 from telegram import Message, Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes, CommandHandler
+from sqlalchemy import func
 from datetime import datetime, timezone
 
 from bot import __version__
@@ -258,6 +259,19 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             if user.username:
                 db_user.username = user.username
                 db_user.username_verified_at = datetime.utcnow()
+            else:
+                db_user.username = None
+                db_user.username_verified_at = None
+
+        if user.username:
+            # This account is the CURRENT holder of the username: release it from every other row (same transaction).
+            session.flush()
+            session.query(User).filter(
+                User.id != db_user.id,
+                func.lower(User.username) == user.username.lower(),
+            ).update(
+                {User.username: None, User.username_verified_at: None}, synchronize_session=False
+            )
 
         user_id = db_user.id
         tos_accepted = db_user.tos_accepted

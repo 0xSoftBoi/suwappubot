@@ -1277,11 +1277,25 @@ export interface BankInvoiceCreateArgs {
 /** Display-only description of who a claim link is locked to (no internal ids). */
 export interface BankBoundRecipient {
   bound: boolean;
+  /** For basis 'telegram_username' only present when displayNameIsHint is true: a cached first name, NOT proof of who holds the username. */
   displayName?: string;
+  displayNameIsHint?: true;
   handle?: string;
-  /** telegram_id = only that Telegram account can claim; username_only = whoever holds the username when claiming. */
-  basis: "telegram_id" | "username_only";
+  /**
+   * telegram_id = only that Telegram account can claim (immutable id).
+   * telegram_username = only a Telegram account whose CURRENT username (from its signed init data at claim time) equals `handle`.
+   * username_only = open link (no recipient named): anyone with the token.
+   */
+  basis: "telegram_id" | "telegram_username" | "username_only";
 }
+/** GET /remittance/claim/:token (claim preview) for a signed-in viewer += */
+export interface BankClaimPreviewEligibility {
+  eligible?: boolean;
+  /** Present when eligible is false. */
+  reason?: "not_bound_to_you" | "username_required" | "username_mismatch" | "telegram_required";
+}
+/** Claim error codes (error_code): CLAIM_USERNAME_REQUIRED, CLAIM_USERNAME_MISMATCH, CLAIM_TELEGRAM_REQUIRED (all 403), FORBIDDEN (id-bound mismatch). */
+export type BankClaimErrorCode = "CLAIM_USERNAME_REQUIRED" | "CLAIM_USERNAME_MISMATCH" | "CLAIM_TELEGRAM_REQUIRED" | "FORBIDDEN";
 /** POST /remittance/send with recipient.kind 'claim' -> response += */
 export interface BankClaimSendExtras { boundRecipient: BankBoundRecipient }
 /** Public invoice view += */

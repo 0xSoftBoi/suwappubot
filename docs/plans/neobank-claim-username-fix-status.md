@@ -13,9 +13,6 @@
 10. `USERNAME_FRESH_DAYS` 30 -> 7 (display hint only). Init-data max age: 300 s (TelegramAuthService).
 
 ## Status
-- [ ] api-ts service/route/inbox/errors
-- [ ] UserService hygiene
-- [ ] Python hygiene (start.py, api/main.py)
-- [ ] SDK types, openapi/mcp checks
-- [ ] Live scenarios (a)-(e)
-- [ ] CHANGED (round 6) section in neobank-data-feed-status.md
+Done: api-ts service/route/inbox/errors (BankRemittanceService.ts, routes/bank/remittance.ts, routes/bank/overview.ts, BankOverviewService.ts, errors.ts); UserService hygiene; Python hygiene (bot/handlers/start.py, api/main.py); SDK types; bun run check + check:openapi OK; black OK.
+Live (local stack): (a) C claims @carol_c link 200; (b) T cached carol_c but init username mallory/none/agent key -> 403 CLAIM_USERNAME_MISMATCH / CLAIM_USERNAME_REQUIRED / CLAIM_TELEGRAM_REQUIRED, ledger entries 108 -> 108; (c) @Carol_C/CAROL_C/carol_c variants all claim 200; (d) login clears username from throwaway row, no-username login clears own; (e) cancel refunds (balance restored).
+Remaining: check:mcp reports near_resolve_asset/perps_markets missing Zod schemas (unrelated to this change); terminal UI to code against the new basis/codes.
