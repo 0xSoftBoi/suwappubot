@@ -349,21 +349,28 @@
       "idx": 49,
       "version": "7",
       "when": 1792160000000,
-      "tag": "0052_bank_web_approvals",
+      "tag": "0052_agent_session_delegations",
       "breakpoints": true
     },
     {
       "idx": 50,
       "version": "7",
       "when": 1792246400000,
-      "tag": "0053_bank_web_sessions",
+      "tag": "0053_bank_web_approvals",
       "breakpoints": true
     },
     {
       "idx": 51,
       "version": "7",
       "when": 1792332800000,
-      "tag": "0054_bank_web_approvals_r2",
+      "tag": "0054_bank_web_sessions",
+      "breakpoints": true
+    },
+    {
+      "idx": 52,
+      "version": "7",
+      "when": 1792419200000,
+      "tag": "0055_bank_web_approvals_r2",
       "breakpoints": true
     }
   ]

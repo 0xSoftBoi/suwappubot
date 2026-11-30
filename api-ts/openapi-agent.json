@@ -3218,6 +3218,255 @@
           }
         }
       }
+    },
+    "/wallet/session": {
+      "post": {
+        "summary": "Create chain-enforced session (beta)",
+        "operationId": "createWalletSession",
+        "description": "Beta, Base only, ETH-in swaps only. Disabled (404) unless the deployment enables AGENT_SESSION_EXECUTION_ENABLED. One-time setup: the wallet's custody signer signs two delegations and an EIP-7702 setup transaction (sent by the owner to itself, also seeding the session address with a small gas amount). Returns 202 with status pending; poll GET until active. The chain enforces: Li.Fi diamond only, native-in swap selectors only, swap receiver pinned to the owner, per-tx and per-day native value caps, and an expiry (TimestampEnforcer; response field expires_at). NOT enforced: ERC-20 amounts, slippage or minimum output, number of calls, other chains. Who is bounded: a holder of the session key is bounded by the chain. The agent API key is NOT: it can create a session, choose caps up to the platform ceiling (AGENT_SESSION_MAX_DAILY_CAP_WEI, default 1 ETH) and revoke it, so these limits do NOT protect against a stolen agent API key, and the platform custody signer remains able to sign for the wallet. No minimum output is pinned: a stolen session key could still lose up to the daily cap per day through bad swaps until expiry. While a session is active the API refuses swaps the session cannot express on that chain (token-in swaps and bridges from Base are unavailable for that wallet). Every session expires on-chain (default 30 days, max 90); to renew, DELETE then POST. Needs the owner to hold the gas seed plus fees (else 400, reason INSUFFICIENT_BALANCE). 409 if an active or pending session exists.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "chain",
+                  "per_tx_cap_wei",
+                  "daily_cap_wei"
+                ],
+                "properties": {
+                  "chain": {
+                    "type": "string",
+                    "enum": [
+                      "base"
+                    ]
+                  },
+                  "per_tx_cap_wei": {
+                    "type": "string",
+                    "description": "Digits only, >0, <= daily_cap_wei. daily_cap_wei must be <= the platform ceiling (default 1e18 wei); 400 states the ceiling."
+                  },
+                  "daily_cap_wei": {
+                    "type": "string"
+                  }
+                }
+              },
+              "example": {
+                "chain": "base",
+                "per_tx_cap_wei": "1000000000000000",
+                "daily_cap_wei": "3000000000000000"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Setup transaction submitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {
+                  "success": true,
+                  "status": "pending",
+                  "setup_tx_hash": "0x...",
+                  "session_address": "0x...",
+                  "policy": {
+                    "chainId": 8453
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error or INSUFFICIENT_BALANCE (reason field)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Feature not enabled, no managed wallet, or no session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A session is already active or being set up for this chain (SESSION_EXISTS)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "502": {
+            "description": "Signer, session-wallet service or RPC failure; the row is marked failed and nothing is active",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "Get chain-enforced session status (beta)",
+        "operationId": "getWalletSession",
+        "description": "Beta, Base only, ETH-in swaps only. Disabled (404) unless the deployment enables AGENT_SESSION_EXECUTION_ENABLED. Returns caps, addresses, status (pending, active, expired, revoked, failed), expires_at, tx hashes and policy (never signatures or key material). An active row past expires_at is reported as expired. A pending session is resolved against the setup receipt and on-chain account code; a failed setup never coexists with a live delegation. For a revoked session, onchain.revoke is confirmed, pending, failed, not_submitted or unverified, and when confirmed onchain.swap_delegation_disabled reports the DelegationManager's disabledDelegations value.  `onchain` is read live; values are 'unverified' on RPC failure.",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "base"
+              ],
+              "default": "base"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {
+                  "success": true,
+                  "session": {
+                    "status": "active",
+                    "onchain": {
+                      "delegated": true,
+                      "session_gas_wei": "50000000000000"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error or INSUFFICIENT_BALANCE (reason field)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Feature not enabled, no managed wallet, or no session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Revoke chain-enforced session (beta)",
+        "operationId": "revokeWalletSession",
+        "description": "Beta, Base only, ETH-in swaps only. Disabled (404) unless the deployment enables AGENT_SESSION_EXECUTION_ENABLED. Marks the session revoked in the API immediately (the API stops using the session key), then submits an owner-signed on-chain disableDelegation. If the on-chain step is not submitted (response onchain.submitted=false with a fixed onchain.reason code), the delegation REMAINS VALID ON-CHAIN for anyone holding the session key until it is disabled or expires. 409 SETUP_PENDING while setup is still pending. A failed row that has signed delegations can be revoked on-chain too. The agent API key can revoke and re-create a session, so revoking is not an owner-only control.",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "base"
+              ],
+              "default": "base"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Revoked in API; see onchain for the chain step",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {
+                  "success": true,
+                  "revoked_in_api": true,
+                  "onchain": {
+                    "submitted": true,
+                    "tx_hash": "0x..."
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error or INSUFFICIENT_BALANCE (reason field)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Feature not enabled, no managed wallet, or no session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SETUP_PENDING (setup transaction still unconfirmed) or REVOKE_PENDING (previous revoke transaction still pending); retry after it settles",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -4210,6 +4459,14 @@
           "tx_hash": {
             "type": "string",
             "nullable": true
+          },
+          "execution": {
+            "type": "string",
+            "enum": [
+              "session_key",
+              "custody_signer"
+            ],
+            "description": "Which signer broadcast the swap: the wallet's chain-limited session key, or the custody signer."
           },
           "tracking": {
             "type": "object",

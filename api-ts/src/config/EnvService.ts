@@ -286,6 +286,16 @@ export const EnvSchema = Schema.Struct({
 	REWARDS_DISTRIBUTOR_ADDRESS: Schema.optional(Schema.String),
 	REWARDS_RPC_URL: Schema.optional(Schema.String),
 
+	// Chain-enforced agent session keys (EIP-7702 + delegation caveats, Base). Default OFF.
+	// String 'true'/'false' like the other *_ENABLED flags. Seed = native wei moved from the
+	// owner to the fresh session address in the setup tx (default 0.00005 ETH).
+	AGENT_SESSION_EXECUTION_ENABLED: Schema.optionalWith(Schema.String, { default: () => 'false' }),
+	AGENT_SESSION_GAS_SEED_WEI: Schema.optionalWith(Schema.String, { default: () => '50000000000000' }),
+	// Session lifetime in days (clamped 1..90; the chain enforces expiry via TimestampEnforcer).
+	AGENT_SESSION_TTL_DAYS: Schema.optionalWith(Schema.String, { default: () => '30' }),
+	// Ceiling for a session's daily cap in wei (default 1 ETH). per_tx <= daily <= this.
+	AGENT_SESSION_MAX_DAILY_CAP_WEI: Schema.optionalWith(Schema.String, { default: () => '1000000000000000000' }),
+
 	// OpenTelemetry tracing — fully optional, OFF by default. Unset/false = no
 	// SDK init, no exporter, no network calls, no added latency (see lib/otel.ts).
 	// Follows the same string 'true'/'false' convention as the other *_ENABLED

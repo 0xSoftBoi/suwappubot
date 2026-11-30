@@ -1,6 +1,6 @@
 /**
  * Bank web approvals (WP-B): a browser session's money action (kind 'action') or browser sign-in (kind 'login') that must be
- * approved in Telegram. Mirrors database/bank_ddl/web_approvals.py and drizzle/0052_bank_web_approvals.sql (idempotent).
+ * approved in Telegram. Mirrors database/bank_ddl/web_approvals.py and drizzle/0053_bank_web_approvals.sql (idempotent).
  * `body` is ALWAYS null since the security round (hash + summary only); the column remains for old rows.
  */
 import { sql } from 'drizzle-orm'

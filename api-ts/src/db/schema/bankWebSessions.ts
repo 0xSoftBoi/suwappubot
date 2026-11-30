@@ -1,6 +1,6 @@
 /**
  * Bank web sessions (security round): one row per signed-in browser, id = the token's jti. Mirrors
- * database/bank_ddl/web_sessions.py and drizzle/0053_bank_web_sessions.sql. A web request is authenticated only while its row is live.
+ * database/bank_ddl/web_sessions.py and drizzle/0054_bank_web_sessions.sql. A web request is authenticated only while its row is live.
  */
 import { index, pgTable, text, timestamp, varchar } from 'drizzle-orm/pg-core'
 
