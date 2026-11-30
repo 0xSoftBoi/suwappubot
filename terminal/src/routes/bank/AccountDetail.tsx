@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { bankMode } from '../../lib/bankAuth'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { bank, formatSignedMinor, type BankAccount, type ReconcileReport } from '../../lib/bankApi'
@@ -52,7 +53,7 @@ export function AccountDetail() {
   // Deposits are picked up automatically while this screen is open (and again when the app returns to the foreground).
   const inflight = useRef(false)
   useEffect(() => {
-    if (!id) return
+    if (!id || bankMode() === 'web') return // deposit sync is a Telegram-only write (403 MINIAPP_ONLY on web)
     let alive = true
     let delay = 45_000
     let timer: ReturnType<typeof setTimeout> | undefined
