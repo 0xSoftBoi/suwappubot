@@ -11,7 +11,7 @@ No cross-ORM foreign keys (agent_id / session_wallet_id are plain integers).
 
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Index, Integer, String, Text
+from sqlalchemy import Column, DateTime, Index, Integer, String, Text, func
 
 from database.db import Base
 
@@ -35,20 +35,24 @@ class AgentSessionDelegation(Base):
     # pending | active | revoked | failed
     setup_tx_hash = Column(String(255), nullable=True)
     revoke_tx_hash = Column(String(255), nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(
+        DateTime, nullable=False, default=datetime.utcnow, server_default=func.now()
+    )
+    updated_at = Column(
+        DateTime, nullable=False, default=datetime.utcnow, server_default=func.now()
+    )
     revoked_at = Column(DateTime, nullable=True)
 
     __table_args__ = (
         Index("ix_agent_session_delegations_agent_chain", "agent_id", "chain_id"),
-        # At most one ACTIVE delegation per (agent, chain).
+        # At most one ACTIVE-or-PENDING (setup in flight) delegation per (agent, chain).
         Index(
             "uq_agent_session_delegations_active",
             "agent_id",
             "chain_id",
             unique=True,
-            postgresql_where=(status == "active"),
-            sqlite_where=(status == "active"),
+            postgresql_where=status.in_(["active", "pending"]),
+            sqlite_where=status.in_(["active", "pending"]),
         ),
     )
 

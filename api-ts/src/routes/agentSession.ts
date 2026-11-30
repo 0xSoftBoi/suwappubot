@@ -17,6 +17,7 @@ import { agentError } from '../lib/agentError'
 import { logger } from '../lib/logger'
 
 import { agentFlexAuth } from '../middleware/agentFlexAuth'
+import { recordUsage } from '../middleware/recordUsage'
 import { rateLimit } from '../middleware/rateLimit'
 import { requireScope } from '../middleware/requireScope'
 import { runEffectEither } from '../runtime'
@@ -30,6 +31,8 @@ export const agentSessionRoutes = new Hono<Ctx>()
 
 agentSessionRoutes.use('*', agentFlexAuth())
 agentSessionRoutes.use('*', rateLimit())
+// Parity with /wallet/policy: agentRoutes' catch-all recordUsage() does not run because this router is mounted first.
+agentSessionRoutes.use('*', recordUsage())
 agentSessionRoutes.get('*', requireScope('trade:read'))
 agentSessionRoutes.post('*', requireScope('swap:execute'))
 agentSessionRoutes.delete('*', requireScope('swap:execute'))

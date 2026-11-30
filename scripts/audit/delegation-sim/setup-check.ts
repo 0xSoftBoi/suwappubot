@@ -8,7 +8,8 @@ import {
   attachSignature, buildSessionPlan, buildSetupTx, setupAuthorizationDigest, setupAuthorizationNonce, setupCalldata, setupDelegatorImpl, toRsy, txDigest,
 } from "../../../api-ts/src/lib/agentSessionSetup";
 import { buildRevokeTx } from "../../../api-ts/src/lib/agentSessionSetup";
-import { buildRedeemGasTopUpTx, getDelegationContracts } from "../../../api-ts/src/lib/sessionDelegation";
+import { encodeFunctionData, parseAbi } from "viem";
+import { buildRedeemGasTopUpTx, delegationHash, getDelegationContracts } from "../../../api-ts/src/lib/sessionDelegation";
 
 const CHAIN = 8453;
 const RPCS = ["https://mainnet.base.org", "https://base-rpc.publicnode.com"];
@@ -79,18 +80,30 @@ check("redeem moves seed owner -> session", transferTo(calls[1], SESSION, seed))
 
 // ---- revoke: batch disableDelegation x2 (owner -> self), then redeem must be refused
 const rv = buildRevokeTx({ chainId: CHAIN, owner: OWNER, nonce: 1, gas: 250_000n, maxFeePerGas: 1n, maxPriorityFeePerGas: 1n, swap: swapD, gasDelegation: gasD });
+const DM = getDelegationContracts(CHAIN).delegationManager;
+const disabledAbi = parseAbi(["function disabledDelegations(bytes32) view returns (bool)"]);
+const readDisabled = (d: typeof swapD) => ({ from: SESSION, to: DM, value: "0x0", data: encodeFunctionData({ abi: disabledAbi, functionName: "disabledDelegations", args: [delegationHash(d, CHAIN)] }), gas: "0x30d40" });
 const sim2 = await rpc("eth_simulateV1", [{
   blockStateCalls: [{
     stateOverrides: { [OWNER]: { balance: toHex(parseEther("1")), code: designator }, [SESSION]: { balance: toHex(parseEther("0.01")) } },
     calls: [
+      readDisabled(swapD), readDisabled(gasD),
       { from: OWNER, to: OWNER, value: "0x0", data: rv.data, gas: "0x7a120" },
       { from: SESSION, to: redeem.to, value: "0x0", data: redeem.data, gas: "0x7a120" },
+      readDisabled(swapD), readDisabled(gasD),
     ],
   }],
   validation: false, traceTransfers: true,
 }, "latest"]);
-check("revoke batch (2x disableDelegation) succeeds", sim2[0].calls[0].status === "0x1", sim2[0].calls[0].error ? JSON.stringify(sim2[0].calls[0].error) : "");
-check("redeem after revoke is refused", sim2[0].calls[1].status !== "0x1");
+check("revoke batch (2x disableDelegation) succeeds", sim2[0].calls[2].status === "0x1", sim2[0].calls[2].error ? JSON.stringify(sim2[0].calls[2].error) : "");
+check("redeem after revoke is refused", sim2[0].calls[3].status !== "0x1");
+const isTrue = (c: any) => c.status === "0x1" && BigInt(c.returnData) === 1n;
+const isFalse = (c: any) => c.status === "0x1" && BigInt(c.returnData) === 0n;
+const cs = sim2[0].calls;
+check("disabledDelegations(swap) false before revoke", isFalse(cs[0]));
+check("disabledDelegations(gas) false before revoke", isFalse(cs[1]));
+check("disabledDelegations(swap) true after revoke", isTrue(cs[4]));
+check("disabledDelegations(gas) true after revoke", isTrue(cs[5]));
 
 if (failed) { console.error(`${failed} assertion(s) failed`); process.exit(1); }
 console.log("setup-check: ALL PASS");

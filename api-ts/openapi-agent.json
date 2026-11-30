@@ -3303,7 +3303,7 @@
             }
           },
           "409": {
-            "description": "Active or pending session exists (reason SESSION_EXISTS)",
+            "description": "A session is already active or being set up for this chain (SESSION_EXISTS)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3444,6 +3444,16 @@
           },
           "404": {
             "description": "Feature not enabled, no managed wallet, or no session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SETUP_PENDING (setup transaction still unconfirmed) or REVOKE_PENDING (previous revoke transaction still pending); retry after it settles",
             "content": {
               "application/json": {
                 "schema": {

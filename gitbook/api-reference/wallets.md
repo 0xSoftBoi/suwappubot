@@ -86,15 +86,17 @@ If no wallet exists yet, `wallets` is an empty array with a hint to create one.
 
 ## Chain-enforced session limits (beta, Base, ETH-in swaps only)
 
-Optional and disabled unless the deployment enables it (otherwise these endpoints return 404). A one-time setup turns your agent wallet into a chain-limited smart account (EIP-7702) and gives a separate session key a signed delegation. Eligible swaps (same-chain, native ETH in, on Base) are then signed by the session key instead of the custody key.
+Optional and disabled unless the deployment enables it (otherwise these endpoints return 404). Enabling takes two flags, in this order: the Python service flag `agent_session_execution_enabled` first, then the api-ts flag `AGENT_SESSION_EXECUTION_ENABLED`. With only the API flag on, setup works but swaps are refused with "session execution disabled". A one-time setup turns your agent wallet into a chain-limited smart account (EIP-7702) and gives a separate session key a signed delegation. Eligible swaps (same-chain, native ETH in, on Base) are then signed by the session key instead of the custody key.
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/v1/agent/wallet/session` | POST | Body `{ "chain": "base", "per_tx_cap_wei": "...", "daily_cap_wei": "..." }`. Returns `202` with status `pending`, the setup transaction hash and `expires_at` |
+| `/v1/agent/wallet/session` | POST | Body `{ "chain": "base", "per_tx_cap_wei": "...", "daily_cap_wei": "..." }`. Returns `202` with status `pending`, the setup transaction hash and `expires_at`. Returns `409` if a session is already active or being set up for the chain |
 | `/v1/agent/wallet/session?chain=base` | GET | Status (`pending`, `active`, `expired`, `revoked`, `failed`), `expires_at`, caps, addresses, tx hashes, policy and live `onchain` state. Resolves `pending` from the setup receipt |
 | `/v1/agent/wallet/session?chain=base` | DELETE | Revoke (see below) |
 
-**What the chain enforces** (by the delegation contracts, not by the API): the session key can only call the Li.Fi diamond on Base; only native-in swap selectors; the swap output receiver must be your wallet; native value per transaction is at most `per_tx_cap_wei`; native value per 24-hour window is at most `daily_cap_wei`; and every redeem fails after the expiry.
+**What the chain enforces** (by the delegation contracts, not by the API): for swap redeems, the session key can only call the Li.Fi diamond on Base; only native-in swap selectors; the swap output receiver must be your wallet; native value per transaction is at most `per_tx_cap_wei`; native value per 24-hour window is at most `daily_cap_wei`; and every redeem fails after the expiry.
+
+**Gas top-up delegation.** Setup signs a second, separate delegation: the session key can also move the configured gas seed amount from your wallet to itself, capped per top-up and per day. Automatic top-ups are not wired yet, so once the seed is spent, swaps fail until the session is renewed.
 
 **Who is and is not bounded.**
 
@@ -192,3 +194,6 @@ You can only delete policies your agent created; admin/guardrail policies are pr
 |--------|-------|
 | `400` | No managed wallet found, or invalid policy body |
 | `401` | Missing or invalid API key |
+| `400` | Session caps above the platform ceiling (`CAP_ABOVE_CEILING`), or wallet balance too low for setup (`INSUFFICIENT_BALANCE`) |
+| `404` | Session endpoints are not enabled, or no session exists |
+| `409` | Session already active or pending (`SESSION_EXISTS`); `SETUP_PENDING` or `REVOKE_PENDING` on `DELETE` while a transaction is unconfirmed |

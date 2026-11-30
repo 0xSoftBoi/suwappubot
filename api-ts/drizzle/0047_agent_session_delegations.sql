@@ -14,9 +14,9 @@ CREATE TABLE IF NOT EXISTS "agent_session_delegations" (
 	"status" varchar(20) DEFAULT 'pending' NOT NULL,
 	"setup_tx_hash" varchar(255),
 	"revoke_tx_hash" varchar(255),
-	"created_at" timestamp DEFAULT now(),
-	"updated_at" timestamp DEFAULT now(),
+	"created_at" timestamp DEFAULT now() NOT NULL,
+	"updated_at" timestamp DEFAULT now() NOT NULL,
 	"revoked_at" timestamp
 );--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS "ix_agent_session_delegations_agent_chain" ON "agent_session_delegations" USING btree ("agent_id","chain_id");--> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS "uq_agent_session_delegations_active" ON "agent_session_delegations" USING btree ("agent_id","chain_id") WHERE status = 'active';
+CREATE UNIQUE INDEX IF NOT EXISTS "uq_agent_session_delegations_active" ON "agent_session_delegations" USING btree ("agent_id","chain_id") WHERE status IN ('active', 'pending');

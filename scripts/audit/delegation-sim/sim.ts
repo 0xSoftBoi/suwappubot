@@ -68,15 +68,18 @@ const baseOv = (code: Hex) => ({
   [SESSION]: { balance: toHex(parseEther("0.01")) },
 });
 let designatorProbe = "";
+const ALLOW_FALLBACK = process.argv.includes("--allow-bytecode-fallback");
 for (const url of RPCS) {
   try {
     const r = await simRaw([[{ from: SESSION, to: OWNER, data: encodeFunctionData({ abi: delegatorAbi, functionName: "delegationManager" }) }]], baseOv(DESIGNATOR), url);
     const c = r[0].calls[0];
     designatorProbe += `${url}: status=${c.status} return=${c.returnData} err=${JSON.stringify(c.error ?? null)}\n`;
-    if (c.status === "0x1" && c.returnData?.length === 66 && getAddress("0x" + c.returnData.slice(26)) === DM) { codeMethod = `EIP-7702 designator override (0xef0100||impl) honoured by ${url}`; rpcUsed = url; break; }
+    if (c.status === "0x1" && c.returnData?.length === 66 && getAddress("0x" + c.returnData.slice(26)) === DM) { codeMethod = `EIP-7702 designator override (0xef0100||impl) honoured by ${rpcUsed}`; break; }
   } catch (e: any) { designatorProbe += `${url}: ERROR ${e.message}\n`; }
 }
+let fallbackUsed = false;
 if (!codeMethod) {
+  fallbackUsed = true;
   ownerCode = await rpc("eth_getCode", [IMPL, "latest"]);
   codeMethod = "FALLBACK: OWNER code overridden with implementation RUNTIME BYTECODE (designator not followed by any RPC); NOT a delegation designator";
 }
@@ -148,7 +151,7 @@ async function run(id: string, desc: string, expect: "success" | "revert", expec
   let pass = (expect === "success") === okStatus;
   if (pass && expect === "revert" && expectMatch && !expectMatch.test(reason)) pass = false;
   if (pass && usdcExpect && !usdcExpect(moves)) pass = false;
-  rows.push({ id, desc, expect: expect + (expectMatch ? ` (${expectMatch.source})` : ""), status: okStatus ? "success" : "revert", reason, usdc: fmtU(moves), block, node: rpcUsed, pass });
+  rows.push({ id, desc, expect: expect + (expectMatch ? ` (${expectMatch.source.replace(/\|/g, "\\|")})` : ""), status: okStatus ? "success" : "revert", reason, usdc: fmtU(moves), block, node: rpcUsed, pass });
   console.log(`[${pass ? "PASS" : "FAIL"}] ${id} ${desc}\n   status=${c.status} reason=${reason}\n   usdc=${fmtU(moves)} gasUsed=${c.gasUsed}`);
 }
 
@@ -231,5 +234,9 @@ Also cross-checked against the SDK's built-in v1.3.0 Base environment (Delegatio
 - ValueLte/period caveats bound native ETH sent per call/period only; they do not bound ERC-20 amounts or the number of calls (no LimitedCalls caveat used).
 `;
 await Bun.write(new URL("./RESULTS.md", import.meta.url).pathname, md);
+if (fallbackUsed && !ALLOW_FALLBACK) {
+  console.log("INVALID RESULT: the EIP-7702 designator probe failed on every RPC, so OWNER code was overridden with implementation bytecode. This did NOT test 7702 delegation. Re-run against an RPC that follows designators, or pass --allow-bytecode-fallback to accept a bytecode-only run.");
+  process.exit(2);
+}
 console.log(allPass ? "ALL PASS" : "SOME FAILED");
 process.exit(allPass ? 0 : 1);

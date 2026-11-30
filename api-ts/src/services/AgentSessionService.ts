@@ -22,6 +22,7 @@ import {
 } from 'viem'
 import { base } from 'viem/chains'
 import { recoverAuthorizationAddress } from 'viem/utils'
+import { isUniqueViolation } from './bank/db'
 import { getRpcFallbackUrl, getRpcUrl } from '../config/chains'
 import type { DbClient } from '../db/client'
 import { agentSessionDelegations, type AgentSessionDelegation } from '../db/schema/agentSessionDelegations'
@@ -30,6 +31,7 @@ import {
 	buildSessionPlan,
 	buildSetupTx,
 	parseStoredDelegation,
+	SignedDelegationParseError,
 	serializeStoredDelegation,
 	setupAuthorizationDigest,
 	setupAuthorizationNonce,
@@ -251,7 +253,9 @@ export async function createSession(
 	const session = await callPythonSessionWallet(deps, internalUserId, agent.id)
 	const periodStartSec = nowSec()
 	const expiresAt = periodStartSec + ttlDays * 86400
-	const [row] = await deps.db
+	let row: AgentSessionDelegation | undefined
+	try {
+		;[row] = await deps.db
 		.insert(agentSessionDelegations)
 		.values({
 			agentId: agent.id,
@@ -268,6 +272,11 @@ export async function createSession(
 			status: 'pending',
 		})
 		.returning()
+	} catch (e) {
+		// Partial unique index (agent, chain) WHERE status IN ('active','pending'): a concurrent POST won the slot.
+		if (isUniqueViolation(e)) throw new SessionServiceError(409, 'SESSION_EXISTS', 'A session is already active or being set up for this chain')
+		throw e
+	}
 	if (!row) throw new SessionServiceError(502, 'DB_ERROR', 'Failed to create session row')
 
 	// Race guard: a concurrent POST may have inserted too. Lower id wins; the loser fails without broadcasting.
@@ -609,7 +618,7 @@ export async function revokeSession(deps: SessionDeps, agent: SessionAgent, orgI
 		txHash = localTxHash(serialized)
 		await deps.db.update(agentSessionDelegations).set({ revokeTxHash: txHash, updatedAt: new Date() }).where(eq(agentSessionDelegations.id, r.id))
 	} catch (e) {
-		return bail('RPC_ERROR', e)
+		return bail(e instanceof SignedDelegationParseError ? 'STORED_DELEGATION_INVALID' : 'RPC_ERROR', e)
 	}
 	onchain.tx_hash = txHash
 	try {

@@ -29,14 +29,14 @@ export const agentSessionDelegations = pgTable('agent_session_delegations', {
 	status: varchar('status', { length: 20 }).notNull().default('pending'),
 	setupTxHash: varchar('setup_tx_hash', { length: 255 }),
 	revokeTxHash: varchar('revoke_tx_hash', { length: 255 }),
-	createdAt: timestamp('created_at').defaultNow(),
-	updatedAt: timestamp('updated_at').defaultNow(),
+	createdAt: timestamp('created_at').notNull().defaultNow(),
+	updatedAt: timestamp('updated_at').notNull().defaultNow(),
 	revokedAt: timestamp('revoked_at'),
 }, (table) => ({
 	agentChainIdx: index('ix_agent_session_delegations_agent_chain').on(table.agentId, table.chainId),
 	activeUniq: uniqueIndex('uq_agent_session_delegations_active')
 		.on(table.agentId, table.chainId)
-		.where(sql`status = 'active'`),
+		.where(sql`status IN ('active', 'pending')`),
 }))
 
 export type AgentSessionDelegation = typeof agentSessionDelegations.$inferSelect
