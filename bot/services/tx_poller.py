@@ -258,9 +258,16 @@ class TransactionPoller:
         old_status = tx_dict["status"]
         try:
             with get_db_session() as session:
+                # Row lock: the poller, the websocket watcher and
+                # swap_engine.check_status can all reach here for the same row.
+                # Without it two of them read a non-terminal status, both write,
+                # and the later commit overwrites a terminal one (and notifies
+                # twice). The terminal-status guard below is only sound if the
+                # read it is based on cannot go stale before the commit.
                 tx = (
                     session.query(SwapTransaction)
                     .filter(SwapTransaction.id == tx_dict["id"])
+                    .with_for_update()
                     .first()
                 )
                 if not tx:
@@ -315,14 +322,16 @@ class TransactionPoller:
                         tx.realized_to_amount_usd = tx_dict.get("_realized_to_amount_usd")
                 if dest_tx_hash:
                     tx.destination_tx_hash = dest_tx_hash
-                if (
-                    new_status == SwapStatus.FAILED.value
-                    and tx_dict.get("error_message") == self.BRIDGE_UNSETTLED_TIMEOUT_REASON
+                if new_status == SwapStatus.FAILED.value and tx_dict.get("error_message") in (
+                    self.BRIDGE_UNSETTLED_TIMEOUT_REASON,
+                    self.LIFI_REFUNDED_REASON,
                 ):
                     # Set by _handle_zerox_status_unresolved / the
-                    # bridge_pending wall-clock bound: a mined origin
-                    # receipt with no bridge settlement, NOT a revert.
-                    tx.error_message = self.BRIDGE_UNSETTLED_TIMEOUT_REASON
+                    # bridge_pending wall-clock bound (a mined origin receipt
+                    # with no bridge settlement, NOT a revert), or by the
+                    # Li.Fi DONE/REFUNDED branch (funds returned on the
+                    # origin chain).
+                    tx.error_message = tx_dict["error_message"]
 
                 # MONEY-PATH invariant: authoritative legacy status, realized
                 # receive amount, canonical lifecycle event/fill, and outbox
@@ -465,6 +474,12 @@ class TransactionPoller:
             return None
         return format(amount, "f")
 
+    # Persisted as error_message when Li.Fi reports DONE/REFUNDED.
+    LIFI_REFUNDED_REASON = (
+        "Bridge refunded: the cross-chain transfer did not complete and the "
+        "funds were returned on the origin chain."
+    )
+
     async def _check_lifi_status_dict(self, tx_dict: dict) -> tuple[Optional[str], Optional[str]]:
         """Check cross-chain swap via Li.Fi; return (new_status, dest_tx_hash)."""
         try:
@@ -476,6 +491,29 @@ class TransactionPoller:
                 ),
                 timeout=10,
             )
+
+            substatus = (getattr(status, "substatus", None) or "").upper()
+            if status.status == "DONE" and substatus == "REFUNDED":
+                # MONEY-PATH: Li.Fi reports DONE for a bridge that was refunded
+                # on the ORIGIN chain. Nothing arrived on the destination, so
+                # COMPLETED would tell the user their funds landed where they
+                # did not. It is terminal and the swap did not happen: FAILED,
+                # with a reason that says where the funds are.
+                tx_dict["error_message"] = self.LIFI_REFUNDED_REASON
+                return SwapStatus.FAILED.value, None
+
+            if status.status == "DONE" and substatus == "PARTIAL":
+                # The bridge delivered, but in a different token than quoted
+                # (Li.Fi could not do the destination swap). Funds did arrive,
+                # so the row is COMPLETED — but receiving.amount is denominated
+                # in that other token, so it must not be stored as the realized
+                # amount of to_token. Leaving it NULL projects as RECONCILING
+                # for execution_reconciler instead of a false fill.
+                logger.warning(
+                    f"Li.Fi PARTIAL completion for tx {tx_dict.get('id')}: "
+                    "destination funds arrived in a different token than quoted"
+                )
+                return SwapStatus.COMPLETED.value, status.receiving_tx_hash or None
 
             if status.status == "DONE":
                 # Realized output — the amount that actually settled on the
