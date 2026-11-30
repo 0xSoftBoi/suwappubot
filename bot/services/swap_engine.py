@@ -4749,6 +4749,13 @@ class SwapEngine:
                         "toChain": quote.to_chain,
                         "fromToken": quote.from_token,
                         "toToken": quote.to_token,
+                        # A swap that may have been broadcast is NOT a plain
+                        # failure: consumers must not retry it blindly.
+                        **(
+                            {"outcome": "unknown", "txHash": broadcast_tx_hash}
+                            if broadcast_tx_hash
+                            else {}
+                        ),
                     },
                 )
 
@@ -4979,7 +4986,9 @@ class SwapEngine:
         raw_bytes = bytes.fromhex(signed_tx_hex.replace("0x", ""))
         chain_id = getattr(chain, "chain_id", None)
 
+        relay_attempted = False
         if isinstance(chain_id, int) and flashbots_relay.should_route(chain_id):
+            relay_attempted = True
             try:
                 current_block = await asyncio.to_thread(lambda: web3.eth.block_number)
             except Exception:
@@ -5002,15 +5011,28 @@ class SwapEngine:
             )
 
         # Hash is derived locally so it is known even if the node's reply is lost.
-        local_hash = "0x" + Web3.keccak(raw_bytes).hex().removeprefix("0x")
+        # Same formatting as the node's own reply (HexBytes.hex()), so stored
+        # hashes keep one format.
+        local_hash = Web3.keccak(raw_bytes).hex()
         try:
             tx_hash = await asyncio.to_thread(lambda: web3.eth.send_raw_transaction(raw_bytes))
-            return "0x" + tx_hash.hex().removeprefix("0x")
+            return tx_hash.hex()
         except Exception as send_exc:
             text = str(send_exc).lower()
-            if "already known" in text or "known transaction" in text or "already_exists" in text:
+            if any(
+                m in text
+                for m in ("already known", "alreadyknown", "known transaction", "already_exists")
+            ):
                 return local_hash
-            if self._is_definitive_node_rejection(send_exc):
+            # "nonce too low" / "replacement underpriced" can mean THIS tx already
+            # landed (earlier relay submission, or a lost reply): never treat
+            # them as proof nothing was sent. The same goes for any rejection
+            # after a private-relay attempt.
+            ambiguous = relay_attempted or any(
+                m in text for m in ("nonce too low", "replacement transaction underpriced")
+            )
+            definitive = self._is_definitive_node_rejection(send_exc)
+            if definitive and not ambiguous:
                 # Node answered with a JSON-RPC error: the tx was not accepted.
                 # Mark it so the outer retry loop never re-signs after a send.
                 send_exc._broadcast_attempted = True  # type: ignore[attr-defined]
