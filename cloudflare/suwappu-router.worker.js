@@ -60,10 +60,29 @@ const API_TS_WEBAPP_PREFIXES = ["/webapp/data", "/webapp/tokens", "/webapp/p2p",
 // that exists now. 302, not 301, so the mapping can change without stale caches.
 function appHostRedirect(url) {
   if (url.hostname !== "app.suwappu.bot") return null;
-  const p = url.pathname;
-  if (p === "/enterprise" || p.startsWith("/enterprise/")) return "https://www.suwappu.bot/enterprise";
-  if (p === "/premium" || p.startsWith("/premium/")) return "https://www.suwappu.bot/pricing" + url.search;
-  return "https://terminal.suwappu.bot" + p + url.search;
+  const p = url.pathname.replace(/\/+$/, "") || "/";
+  // Exact pages only: any deeper path keeps its path on the terminal fallback.
+  if (p === "/enterprise") return "https://www.suwappu.bot/enterprise";
+  if (p === "/premium") return "https://www.suwappu.bot/pricing" + url.search;
+  return "https://terminal.suwappu.bot" + url.pathname + url.search;
+}
+
+// The old webapp served its TON Connect manifest at this URL; wallets fetch it
+// and expect JSON, so it is answered here rather than redirected to HTML.
+const TONCONNECT_MANIFEST = JSON.stringify({
+  url: "https://app.suwappu.bot",
+  name: "Suwappu",
+  iconUrl: "https://suwappu.bot/logo.svg",
+});
+function appHostStatic(url) {
+  if (url.hostname !== "app.suwappu.bot" || url.pathname !== "/tonconnect-manifest.json") return null;
+  return new Response(TONCONNECT_MANIFEST, {
+    headers: {
+      "content-type": "application/json",
+      "access-control-allow-origin": "*",
+      "cache-control": "public, max-age=3600",
+    },
+  });
 }
 
 function pickOrigin(hostname, pathname) {
@@ -93,6 +112,8 @@ function pickOrigin(hostname, pathname) {
 export default {
   async fetch(request) {
     const url = new URL(request.url);
+    const fixed = appHostStatic(url);
+    if (fixed) return fixed;
     const redirect = appHostRedirect(url);
     if (redirect) return Response.redirect(redirect, 302);
     const origin = pickOrigin(url.hostname, url.pathname);
