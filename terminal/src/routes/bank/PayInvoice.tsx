@@ -277,7 +277,7 @@ function Details({ inv, due }: { inv: PublicInvoice; due: string }) {
       <dl className="mt-4 px-4 text-[13px] leading-[18px]">
         <div className="flex justify-between gap-3 py-2 border-t border-[var(--bk-line)]"><dt className="text-[var(--bk-ink-2)]">Network</dt><dd className="font-medium">{inv.chainName || chainName(inv.chain)}</dd></div>
         <div className="flex justify-between gap-3 py-2 border-t border-[var(--bk-line)]"><dt className="text-[var(--bk-ink-2)]">Paid in</dt><dd className="font-medium">{inv.symbol}</dd></div>
-        {inv.acceptance?.required && (
+        {inv.acceptance?.required && inv.status !== 'paid' && (
           <div className="flex justify-between gap-3 py-2 border-t border-[var(--bk-line)]"><dt className="text-[var(--bk-ink-2)]">Acceptance</dt><dd className="font-medium text-right">{inv.acceptance.acceptedAt ? `Accepted ${fmtDate(inv.acceptance.acceptedAt)}` : 'Waiting for the payer'}</dd></div>
         )}
       </dl>
