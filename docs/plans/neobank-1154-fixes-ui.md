@@ -23,6 +23,41 @@ State as of this update: P1 edits were applied and `bun run build` + tsc filter 
 | C16,C21,C22,C23,C24,C25,C26,C27,C28,C29,C36,C40,C41,C42,C43,C54,C57,C59,C60,C51(done above) | NOT TRIAGED (C51 fixed) | | | | out of budget; need verification |
 | C18,C19,C20,C45,C47,C48,C49,C53,C55,C56 | NOT TRIAGED | doc | | | out of budget |
 
+## P2 pass
+
+| id | verdict | severity | fix | file:line |
+|----|---------|----------|-----|-----------|
+| C15b | - | - | - | - |
+| C16 | PENDING | | | |
+| C21 | PENDING | | | |
+| C22 | PENDING | | | |
+| C23 | PENDING | | | |
+| C24 | PENDING | | | |
+| C25 | PENDING | | | |
+| C26 | PENDING | | | |
+| C27 | PENDING | | | |
+| C28 | PENDING | | | |
+| C29 | PENDING | | | |
+| C36 | PENDING | | | |
+| C40 | PENDING | | | |
+| C41 | PENDING | | | |
+| C42 | PENDING | | | |
+| C43 | PENDING | | | |
+| C54 | PENDING | | | |
+| C57 | PENDING | | | |
+| C59 | PENDING | | | |
+| C60 | PENDING | | | |
+| C18 | PENDING | | | |
+| C19 | PENDING | | | |
+| C20 | PENDING | | | |
+| C45 | PENDING | | | |
+| C47 | PENDING | | | |
+| C48 | PENDING | | | |
+| C49 | PENDING | | | |
+| C53 | PENDING | | | |
+| C55 | PENDING | | | |
+| C56 | PENDING | | | |
+
 ## Requests (for the API owner)
 - Optional: a sender-only way to re-obtain a claim link (store an encrypted token, or let the sender rotate the token on an `awaiting_claim` remittance) so a replayed send can show the link instead of only offering cancel.
 - Claim-link quote (`recipientKind: 'claim'`) should report the claim-time network fee honestly: claiming pays on-chain gas from the sender's wallet when the claimer's wallet differs.
