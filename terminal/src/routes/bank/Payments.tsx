@@ -28,8 +28,8 @@ import {
 import { a11yToast } from '@/lib/a11yToast'
 
 type Role = 'payee' | 'payer'
-import { WebGate } from '../../components/bank/TelegramOnly'
-import { TELEGRAM_ONLY_PAYMENT_TABS } from '../../lib/bankWebCapabilities'
+import { WebGate, TelegramOnlySheet } from '../../components/bank/TelegramOnly'
+import { isWeb, TELEGRAM_ONLY_PAYMENT_TABS } from '../../lib/bankWebCapabilities'
 type Tab = 'invoices' | 'escrow' | 'streams'
 
 interface Item { description: string; quantity: number; unitAmountMinor: string }
@@ -329,6 +329,7 @@ function Invoices({ showRoles }: { showRoles: boolean }) {
   const [paying, setPaying] = useState<Invoice | null>(null)
   const [accepting, setAccepting] = useState<Invoice | null>(null)
   const [voiding, setVoiding] = useState<Invoice | null>(null)
+  const [tgOnly, setTgOnly] = useState(false)
   const [from, setFrom] = useState('')
   const act = useMutation({
     mutationFn: ({ id, a }: { id: string; a: 'publish' | 'void' }) => (a === 'publish' ? bank.publishInvoice(id) : bank.voidInvoice(id)),
@@ -370,9 +371,9 @@ function Invoices({ showRoles }: { showRoles: boolean }) {
           inv={open} role={role} decimals={dec(open.asset, open.chain)} busy={act.isPending} error={act.isError ? act.error : null}
           onClose={() => setOpenId(null)}
           onPay={() => { setFrom(''); setPaying(open) }}
-          onAccept={() => setAccepting(open)}
-          onPublish={() => act.mutate({ id: open.id, a: 'publish' })}
-          onVoid={() => { act.reset(); setVoiding(open) }}
+          onAccept={() => (isWeb() ? setTgOnly(true) : setAccepting(open))}
+          onPublish={() => (isWeb() ? setTgOnly(true) : act.mutate({ id: open.id, a: 'publish' }))}
+          onVoid={() => { if (isWeb()) { setTgOnly(true); return } act.reset(); setVoiding(open) }}
         />
       )}
       {voiding && (
@@ -384,6 +385,7 @@ function Invoices({ showRoles }: { showRoles: boolean }) {
           onConfirm={() => act.mutate({ id: voiding.id, a: 'void' })} onClose={() => { act.reset(); setVoiding(null) }}
         />
       )}
+      {tgOnly && <TelegramOnlySheet name="Publishing, accepting or cancelling a payment link" why="Publishing, accepting and cancelling payment links" onClose={() => setTgOnly(false)} />}
       {accepting && <AcceptInvoice invoice={accepting} onClose={() => setAccepting(null)} />}
       {paying && !fromAcct && (
         <Sheet title="Pay from" onClose={() => setPaying(null)}>

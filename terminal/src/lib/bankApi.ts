@@ -468,6 +468,8 @@ export type Json = Record<string, unknown>
 export interface BankAsset { symbol: string; chain: string; family: string; decimals: number; currency: string; name: string; address: string }
 export interface BankAccount {
   id: string
+  /** Server flag: false for system sub-accounts (remit/escrow/earn). Never offer these as a source or destination. */
+  selectable?: boolean
   kind: string
   asset: string
   chain: string

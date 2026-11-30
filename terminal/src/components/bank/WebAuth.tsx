@@ -54,7 +54,9 @@ export function SignIn() {
 
   const finish = useCallback(async (id: string) => {
     setPhase('approved')
-    for (let i = 0; i < 4; i++) {
+    // Approved already: never abandon. 429 (throttled) retries with growing backoff for ~1 minute; other network errors 4 times.
+    let fails = 0
+    for (let i = 0; i < 12; i++) {
       try {
         await bankWebLogin.complete(id)
         qc.clear()
@@ -63,8 +65,10 @@ export function SignIn() {
       } catch (e) {
         if (!alive.current) return
         if (e instanceof BankApiError && e.code === 'LOGIN_EXPIRED') { setPhase('expired'); return }
+        if (e instanceof BankApiError && e.status === 429) { await new Promise((r) => setTimeout(r, Math.min(2000 * (i + 1), 10000))); continue }
         if (e instanceof BankApiError && e.status >= 400 && e.status < 500) { setProblem(humanError(e)); setPhase('error'); return }
-        await new Promise((r) => setTimeout(r, 1200 * (i + 1)))
+        if (++fails >= 4) break
+        await new Promise((r) => setTimeout(r, 1200 * fails))
       }
     }
     if (alive.current) { setProblem("Couldn't reach Suwappu Bank. Check your connection and try again."); setPhase('error') }
@@ -76,23 +80,26 @@ export function SignIn() {
     let stop = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let netFails = 0
+    let throttled = 0
+    const t0 = Date.now()
     const tick = async () => {
       if (stop || document.visibilityState !== 'visible') return
       try {
         const r = await bankWebLogin.poll(login.loginId)
-        netFails = 0
+        netFails = 0; throttled = 0
         if (stop) return
         if (r.status === 'approved') { void finish(login.loginId); return }
         if (r.status === 'declined') { if (r.locked) { setProblem('Too many wrong codes were typed in Telegram, so this sign-in was cancelled. Get a new code.'); setPhase('error') } else setPhase('declined'); return }
         if (r.status === 'expired' || r.status === 'consumed') { setPhase('expired'); return }
       } catch (e) {
         if (stop) return
-        if (e instanceof BankApiError && e.status === 429) { timer = setTimeout(tick, 5000); return }
+        if (e instanceof BankApiError && e.status === 429) { throttled++; timer = setTimeout(tick, Math.min(5000 * 2 ** (throttled - 1), 30000)); return }
         if (e instanceof BankApiError && e.status === 404) { setProblem('This sign-in was started in a different window. Get a new code.'); setPhase('error'); return }
         netFails++
         if (netFails >= 5) { setProblem("Couldn't reach Suwappu Bank. Check your connection and try again."); setPhase('error'); return }
       }
-      timer = setTimeout(tick, 1500 + Math.random() * 1500)
+      // First 20 s: every 1.5-3 s. After that at least 3 s (3-4.5 s), well under the server's poll quota. One request in flight (sequential).
+      timer = setTimeout(tick, Date.now() - t0 < 20000 ? 1500 + Math.random() * 1500 : 3000 + Math.random() * 1500)
     }
     const onVis = () => { if (document.visibilityState === 'visible') { clearTimeout(timer); void tick() } else clearTimeout(timer) }
     document.addEventListener('visibilitychange', onVis)
@@ -167,19 +174,27 @@ export function SessionBar({ variant }: { variant: 'top' | 'card' }) {
   const s = useBankSession()
   const qc = useQueryClient()
   const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState(false)
   if (s.source !== 'web' || s.status !== 'authed' || !s.user) return null
   const until = clock(s.sessionExpiresAt)
   const logout = async () => {
-    setBusy(true)
-    try { await bankSession.logout() } catch { /* the cookie may already be gone; either way this browser leaves */ }
+    setBusy(true); setFailed(false)
+    try { await bankSession.logout() } catch (e) {
+      // Only a 401 (already signed out) lets this browser leave without the server confirming; anything else keeps the session shown.
+      if (!(e instanceof BankApiError && e.status === 401)) { setBusy(false); setFailed(true); return }
+    }
     qc.clear(); resetSession()
   }
+  const failNote = failed && (
+    <p role="alert" className="text-[12px] leading-4 text-[var(--bk-fail)]">Couldn't sign out. Try again, or use "Sign out everywhere" from Telegram.</p>
+  )
   const who = <><span className="font-medium text-[var(--bk-ink)]">{s.user.displayName}</span>{s.user.handle && <span className="text-[var(--bk-ink-2)]"> @{s.user.handle.replace(/^@/, '')}</span>}</>
   if (variant === 'top') {
     return (
       <>
         <span className="hidden min-[1180px]:inline text-[12px] leading-4 text-[var(--bk-ink-3)]">Money moves need your approval in Telegram</span>
         <span className="flex flex-col items-end leading-4"><span className="text-[13px] leading-[18px]">{who}</span>{until && <span className="text-[12px] leading-4 text-[var(--bk-ink-2)]">Signed in on this browser until {until}</span>}</span>
+        {failNote}
         <Button variant="secondary" className="!h-9 !px-3 !text-[13px]" disabled={busy} onClick={() => void logout()}>Log out</Button>
       </>
     )
@@ -189,6 +204,7 @@ export function SessionBar({ variant }: { variant: 'top' | 'card' }) {
       <p className="text-[15px] leading-5">{who}</p>
       {until && <p className="mt-0.5 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Signed in on this browser until {until}</p>}
       <p className="mt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Money moves need your approval in Telegram.</p>
+      {failNote && <div className="mt-2">{failNote}</div>}
       <Button variant="secondary" className="mt-3 !h-10" disabled={busy} onClick={() => void logout()}>Log out</Button>
     </section>
   )

@@ -1,7 +1,7 @@
 import { Link } from 'react-router-dom'
 import type { ReactNode } from 'react'
 import { BankShell } from './BankShell'
-import { Icon } from './ui'
+import { Icon, Sheet } from './ui'
 import { TELEGRAM_DEEP_LINK, isWeb } from '../../lib/bankWebCapabilities'
 
 /** Designed web-only state for a Telegram-only area. Rendered INSTEAD of the screen, so no form and no data request happens first. */
@@ -27,4 +27,9 @@ export function WebGate({ name, why, children, inline = false }: { name: string;
 /** Small marker on nav entries that open the Telegram-only state on web. */
 export function InTelegramTag() {
   return <span className="shrink-0 rounded-full border border-[var(--bk-line)] px-2 py-0.5 text-[11px] leading-4 font-medium text-[var(--bk-ink-2)]">In Telegram</span>
+}
+
+/** Sheet shown INSTEAD of a form on web for an action the server only accepts from the Mini App. */
+export function TelegramOnlySheet({ name, why, onClose }: { name: string; why: string; onClose: () => void }) {
+  return <Sheet title="Do this in Telegram" onClose={onClose}><TelegramOnly name={name} why={why} /></Sheet>
 }

@@ -7,6 +7,8 @@ import { useSummary } from '../../hooks/bank/useBankData'
 import { BankShell } from '../../components/bank/BankShell'
 import { ErrorBox } from '../../components/bank/BankUI'
 import { FeedList } from '../../components/bank/activity'
+import { TelegramOnlySheet } from '../../components/bank/TelegramOnly'
+import { isWeb } from '../../lib/bankWebCapabilities'
 import { HeldSection, HowCalculatedSheet, NeedsYou, StaleBanner, UpdatedLine, excludedLine, syncOf, usd } from '../../components/bank/overview'
 import { moneyText } from '../../components/bank/format'
 import {
@@ -46,6 +48,7 @@ function OpenAccount({ onClose }: { onClose: () => void }) {
   })
   const go = () => { if (pick && !m.isPending) m.mutate() }
   const native = useMainButton({ text: 'Open account', onClick: go, enabled: !!pick, loading: m.isPending })
+  if (isWeb()) return <TelegramOnlySheet name="Opening an account" why="Opening an account" onClose={onClose} />
   return (
     <Sheet title="Open an account" onClose={onClose} dismissible={!m.isPending} footer={!native ? <Button block disabled={!pick} loading={m.isPending} onClick={go}>Open account</Button> : undefined}>
       <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] pb-3">Pick the currency and network this account holds. You can open more later.</p>

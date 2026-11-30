@@ -4,14 +4,14 @@ Status key: CONFIRMED / FALSE-POSITIVE / not yet verified. Updated as work lands
 
 | Item | Verdict | Fix | Where | Verified |
 |---|---|---|---|---|
-| A | CONFIRMED | Single predicate `isTelegramMiniApp()` (non-empty initData); `telegramWebApp()` returns SDK object only then. | src/lib/bankAuth.ts; ui/telegram.ts `tg()`; share.ts; lib/telegramHaptics.ts | code edited; build + Playwright pending |
-| B | CONFIRMED (by code read) | Desktop `overflow-y-hidden` only when shell has chrome (signed in, non-bare). | BankShell.tsx:53 | edited; viewport check pending |
-| C | not yet verified | pending | WebAuth.tsx | pending |
-| D | not yet verified | pending | NeedsYou.tsx / overview.tsx | pending |
-| E | CONFIRMED (by code read): web-blocked mutations still offered: openAccount (BankHome), setSegment (BankSettings), syncDeposit (AccountDetail), cancelRemit (Send), publish/void invoice (Payments), acceptInvoice (PayInvoice). createInvoice + payInvoice are allowed. | pending | | pending |
-| F | not yet verified | pending | AccountSelect usages | pending |
-| G | CONFIRMED | `parsePastedAmount` in lib/bankValidate.ts: both separators -> last is decimal; single sep + exactly 3 digits (head 1-3 digits, not 0) rejected with "Type the amount"; applied in ui/AmountInput.tsx onPaste, Amount.tsx, Payments.tsx price field | edited; build pending |
-| H | not yet verified | pending | WebAuth.tsx:~175 | pending |
+| A | CONFIRMED | One predicate `isTelegramMiniApp()` (non-empty initData); `telegramWebApp()` only then; telegram.ts `tg()`, share.ts, telegramHaptics.ts, `bankMode()` use it. Harness W contexts now inject a production-like stub (object present, initData '', MainButton/BackButton). | src/lib/bankAuth.ts, ui/telegram.ts, share.ts, lib/telegramHaptics.ts; scratchpad design/webflow-final/final.cjs + design/harness/real.cjs (WEBSTUB) | Real stack + stub: S1 PASS (sign-in, real balances), S3 PASS (in-page Review + Request approval, 0 ledger rows while pending, 1 transfer after approve), S10 PASS (logout -> sign-in, /summary 401; via s10.cjs). Full final.cjs later died at S6 (convert, 'Request approval' not found) - NOT investigated (could be a real stub regression or fixture state). Web dialog/pay-page button assertions not run. |
+| B | CONFIRMED | Desktop overflow-hidden only when shell has chrome. | BankShell.tsx:53 | b.cjs: overflow-y auto at 1440x900, 1024x768, 1280x600 on /bank (sign-in) and /pay/nope. Real invoice page + long signed-in screen not scrolled. |
+| C | CONFIRMED | Poll 1.5-3s for 20s then 3-4.5s, hidden pause, single in-flight; 429 backs off 5s doubling to 30s and keeps waiting; `complete` retries 429 up to 12 times with backoff. Server limits (routes/bankWebLogin.ts): start 10/min/IP, 120 global/min; poll 120/min per browser key, 60/min anon-IP; complete 30/min; app.ts coarse 600/min/IP. Already split by API agent. | components/bank/WebAuth.tsx | build only |
+| D | CONFIRMED | Home preview shows pendingApprovals first (urgent, above Accounts), links to approval screen; `inboxCount` includes them. No separate badge element added. | components/bank/overview.tsx | build only |
+| E | CONFIRMED | "Do this in Telegram" sheet before forms on web: open account (Home), profile (Settings), publish/accept/cancel invoice (Payments), accept (PayInvoice), cancel claim link (Send). Deposit sync already web-gated. createInvoice/payInvoice allowed by server. | routes/bank/{BankHome,BankSettings,Payments,PayInvoice,Send}.tsx; TelegramOnly.tsx `TelegramOnlySheet` | build only |
+| F | CONFIRMED | `selectable` added to BankAccount; AccountPickerSheet drops `selectable === false` (all AccountSelect usages, web and Mini App). | lib/bankApi.ts, components/bank/AccountSelect.tsx | build only |
+| G | CONFIRMED | `parsePastedAmount` (both separators: last is decimal; lone `,`/`.` + exactly 3 digits after a 1-3 digit non-zero head rejected, "Type the amount"). Used in ui/AmountInput onPaste, Amount.tsx, Payments price field. | lib/bankValidate.ts | bun spot-check (1,234 null; 1,234.56 ok; 0.123 ok); build |
+| H | CONFIRMED | Logout failure keeps session shown with "Couldn't sign out..."; only success or 401 clears local state. | WebAuth.tsx SessionBar | build only |
 
 ## A detail
 

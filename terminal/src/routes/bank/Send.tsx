@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { bankMode } from '../../lib/bankAuth'
-import { CLAIM_LINKS_HINT } from '../../lib/bankWebCapabilities'
+import { isWeb, CLAIM_LINKS_HINT } from '../../lib/bankWebCapabilities'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { QRCodeSVG } from '../../lib/QRCodeSVG'
@@ -101,7 +101,8 @@ function ClaimLinkMissing({ id }: { id: string }) {
     <div className="flex flex-col gap-3" role="status">
       <p className="text-[14px] leading-5">The link was created, but we can't show it again. Cancel it to get your money back, then create a new link.</p>
       {cancel.isError && <p role="alert" className="text-[13px] leading-[18px] text-[var(--bk-fail)]">{humanError(cancel.error)}</p>}
-      <Button variant="secondary" loading={cancel.isPending} onClick={() => cancel.mutate()}>Cancel this link</Button>
+      <Button variant="secondary" loading={cancel.isPending} onClick={() => cancel.mutate()} disabled={isWeb()}>Cancel this link</Button>
+      {isWeb() && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-2">Do this in Telegram. Cancelling a link is not available in a browser.</p>}
     </div>
   )
 }

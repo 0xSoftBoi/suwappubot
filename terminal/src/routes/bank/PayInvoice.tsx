@@ -1,3 +1,5 @@
+import { TelegramOnlySheet } from '../../components/bank/TelegramOnly'
+import { isWeb } from '../../lib/bankWebCapabilities'
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
@@ -102,7 +104,8 @@ function AcceptBanner({ slug, amount }: { slug: string; amount: string }) {
       <p className="text-[15px] leading-5 font-semibold">This invoice needs your acceptance</p>
       <p className="mt-1 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">The issuer may finance it once you accept. You still pay it as usual.</p>
       <Button block variant="secondary" className="mt-3" onClick={() => setOpen(true)}>Accept invoice</Button>
-      {open && (
+      {open && isWeb() && <TelegramOnlySheet name="Accepting an invoice" why="Accepting an invoice" onClose={() => setOpen(false)} />}
+      {open && !isWeb() && (
         <MoneyAction
           intent={['invoice-accept', target.id]}
           title="Accept invoice"

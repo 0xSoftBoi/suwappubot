@@ -9,6 +9,8 @@ import { useFeatures, useSegments } from '../../hooks/bank/useBankDomains'
 import { BankShell } from '../../components/bank/BankShell'
 import { ErrorBox } from '../../components/bank/BankUI'
 import { humanizeKey } from '../../components/bank/humanError'
+import { TelegramOnlySheet } from '../../components/bank/TelegramOnly'
+import { isWeb } from '../../lib/bankWebCapabilities'
 import { Avatar, Button, ConfirmSheet, ErrorState, Icon, ListRow, Section, Sheet, SkeletonList, useHideBalances, AmountDisplay } from '../../components/bank/ui'
 import { a11yToast } from '@/lib/a11yToast'
 
@@ -93,7 +95,8 @@ export function BankSettings() {
           </div>
         </Sheet>
       )}
-      {sheet === 'profile' && (
+      {isWeb() && sheet && <TelegramOnlySheet name="Changing your profile" why="Profile changes" onClose={() => setSheet(null)} />}
+      {!isWeb() && sheet === 'profile' && (
         <Sheet title="Choose a profile" onClose={() => setSheet(null)}>
           <div className="-mx-5">
             {(segments.data ?? []).map((s) => (
