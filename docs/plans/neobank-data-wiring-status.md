@@ -1,3 +1,5 @@
+> Superseded note: the `userId` request below conflicts with the privacy-preserving recipient contract. The picker should send `recipientRef` as `payeeRef`; do not reintroduce internal `userId`.
+
 # Neobank UI data wiring (terminal) - status
 
 Wires `terminal/src/*/bank` to `GET /summary`, `/inbox`, `/feed`, `/recipients/resolve`, `/recipients/recent`, card `last4/brand/exp`, credit `health.suggestedMaxBorrowMinor/bufferBps/asOf`. Contracts: `neobank-data-overview-status.md`, `neobank-data-feed-status.md`. Request bodies, intent fingerprints, auth untouched. No tests, commits, deploys.

@@ -27,7 +27,7 @@ Find out whether people can do the three core jobs inside Telegram on their own 
   - One open payment link they created ("Logo design for Acme", $150.00, unpaid).
 - Accomplice accounts the moderator controls: **@oren_test** (an existing Suwappu user who has received money from the participant before), **@dana_test** (on Suwappu, never paid), and an unknown handle that does not exist on Suwappu (give it as a name only, see Task 4).
 - A second phone in the moderator's hand, logged into a stranger account **outside** Telegram (mobile browser), for opening the participant's payment link and paying it on cue.
-- To force the failure in Task 3b, set a staging flag so the next send from the participant fails with an insufficient-balance error, or ask them to send more than is available.
+- To force the failure in Task 3b, enable the staging flag only AFTER Task 3a completes (3a is the next send and must succeed), so the next send fails with an insufficient-balance error; or rely on the $500 amount exceeding the balance and leave the flag off.
 
 **Recording**
 - Screen recording on the phone (iOS Control Centre or Android built-in), plus a room mic. Get recording consent in writing first.

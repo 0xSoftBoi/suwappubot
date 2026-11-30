@@ -38,8 +38,7 @@ A real stack is running; read `/tmp/claude-0/-home-user-suwappubot/56f114d7-35df
 api-ts on :8123 with real routes and Telegram-signed auth, PostgreSQL, a fork of Base, seeded
 users A/B/C, an org, invoices, claims. Do not reseed, wipe or restart it (a proof run is using
 it; it has deliberately left a 1-unit drift on one wallet — expect one "drift"/"settling" wallet).
-- Run the terminal dev server with its API proxy pointed at `http://localhost:8123` (check
-  `terminal/vite.config.*` for the proxy/env var; use an env override, do not commit a config change).
+- Run the terminal dev server through a TEMPORARY Vite wrapper config (do not commit it) that proxies `/bank/app` to `http://localhost:8123`. `terminal/vite.config.ts` has no `/bank/app` proxy and hard-codes `VITE_API_URL` to an empty string, so an env override does not work.
 - Sign in as a real seeded user: `mint.ts` prints a signed init-data string (valid ~5 minutes —
   mint a fresh one per run); inject it with Playwright `addInitScript` as
   `window.Telegram.WebApp.initData` plus the minimal WebApp stub the app needs (see how

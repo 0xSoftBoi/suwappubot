@@ -119,8 +119,9 @@ Deep links: /pay/:slug is public; /bank/claim/:token is behind ProtectedRoute, w
 Round 3 final: items 1-12 all BUILT (4 and 9 not functionally verified end-to-end: no live Stripe key / announcements feed; 3 relies on message-text matching). Build passes. Screenshots (scratchpad/webapp-verify/verify3.cjs, r3-*.png): pay signed-out, escrow tracked transfers, org transfer needing approval, developer keys, cards refund+shortfall, home alerts; no horizontal overflow.
 
 ## Response envelopes (round 3, explicit per endpoint)
+Exception: `GET /assets` does NOT go through `run()`; it returns an unwrapped `{ assets }` with no `success` field. Do not require `success === true` for it.
 Every success body is `{ success: true, ...serviceResult }` (`run()`); the SDK (`packages/sdk/src/bank.ts`) returns that whole envelope typed `BankEnvelope<T>` (never unwraps further).
-- FLAT (fields beside `success`): `GET /summary`, `GET /inbox` (`items`), `GET /feed`, `GET /recipients/recent` (`recipients`), `GET /accounts` (`accounts`), `GET /assets` (`assets`), transfers `POST /transfers` -> `transfer`, `POST /fx/execute` -> `transfer, quote`, `POST /remittance/send` -> `remittance, claimToken?, claimLink?, claimPath?, quote?`.
+- FLAT (fields beside `success`): `GET /summary`, `GET /inbox` (`items`), `GET /feed`, `GET /recipients/recent` (`recipients`), `GET /accounts` (`accounts`), transfers `POST /transfers` -> `transfer`, `POST /fx/execute` -> `transfer, quote`, `POST /remittance/send` -> `remittance, claimToken?, claimLink?, claimPath?, quote?`.
 - WRAPPED (single named key): `GET /recipients/resolve` -> `recipient`; `POST /remittance/quote` -> `quote`; `POST /fx/quote` -> `quote`; `GET /public/bank/invoices/:slug` -> `invoice`; `POST /accounts` -> `account`.
 - `POST /ramps/quote` is FLAT (`routed, fiatCurrency, decimals, provider, quoteId, expiresAt, receiveAmountMinor`).
 - All other endpoints listed in Part 1a return the shapes in that table, flat beside `success`.

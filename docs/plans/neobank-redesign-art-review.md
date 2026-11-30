@@ -1,3 +1,5 @@
+> As-of snapshot: written before later fixes landed (hero, payroll, invoice items below may already be fixed at HEAD). Re-verify against source before acting; do not treat the ship verdict as current.
+
 # Suwappu Bank redesign: art-director review
 
 Spec: `docs/plans/neobank-design-direction.md`. Evidence root: `/tmp/claude-0/-home-user-suwappubot/56f114d7-35df-54d5-b0c2-8208538647f9/scratchpad/design/` (`integrated/sheet-1..3.png`, fresh renders in `review/`). Realistic fixture harness: `harness/real.cjs` (+ `review-routes.cjs`, `review-flows.cjs`). Code was read only to classify a defect as fixture vs real; no terminal/ edits.

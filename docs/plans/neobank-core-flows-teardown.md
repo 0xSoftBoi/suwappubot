@@ -1,3 +1,5 @@
+> As-of snapshot: several work items below have shipped since. Re-verify each against HEAD before implementing.
+
 # Suwappu Bank core flows teardown: see, send, get paid
 
 Date: 2026-11-30. Author: art-director pass (read-only on code).

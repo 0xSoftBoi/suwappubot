@@ -29,33 +29,33 @@ State as of this update: P1 edits were applied and `bun run build` + tsc filter 
 |----|---------|----------|-----|-----------|
 | C16 | CONFIRMED | MONEY | FIXED: Business.tsx took reporting currency/decimals only from treasury, defaulting to USD and 6 decimals when treasury failed (amounts off by 10^4). Now currency comes from whichever of treasury/runway/fx carries it, decimals mirror api-ts currencyDecimals; runway/mix suppressed when currency unknown | terminal/src/routes/bank/Business.tsx:23,78-82 |
 | C21 | CONFIRMED | MINOR | FIXED (callsites): masked monetary meta on home hero (yield accrued) and account-detail hero (on hold / balance); Gallery fixture left | BankHome.tsx:~120, AccountDetail.tsx:~102 |
-| C22 | CONFIRMED (read) | CORRECTNESS | NOT YET FIXED: level defaults to 'ok' so missing health shows Healthy | Credit.tsx:46,60 |
-| C23 | PENDING | | | |
-| C24 | PENDING | | | |
-| C25 | PENDING | | | |
-| C26 | PENDING | | | |
-| C27 | PENDING | | | |
+| C22 | CONFIRMED | CORRECTNESS | FIXED: missing health shows "Can't check right now", Borrow more/Collateral disabled (Repay stays) | Credit.tsx:~46,72,88 |
+| C23 | CONFIRMED | MONEY | FIXED: price shown with `full` precision (sub-cent no longer $0) | Agents.tsx:~19-20 |
+| C24 | CONFIRMED | CORRECTNESS | FIXED: scopeWord shows recipient restriction in row, detail, revoke confirm | Agents.tsx:~15,45,70,79 |
+| C25 | CONFIRMED (partial) | CORRECTNESS | PARTIAL: no owner-scoped GET exists in api-ts (only by-handle); published address persisted in localStorage. NEEDS-FOLLOW-UP: API owner endpoint | Developers.tsx:~17,21 |
+| C26 | CONFIRMED | CORRECTNESS | FIXED: uses document.institution.domain from publish response, shows/copies handle@domain (server ignores the typed domain field, uses BANK_PAY_DOMAIN) | Developers.tsx:~27 |
+| C27 | CONFIRMED | CORRECTNESS | FIXED: Create bank details disabled until KYC done (server needs approved, ramps service:316) | Ramps.tsx:~244 |
 | C28 | CONFIRMED | CORRECTNESS | FIXED: API enum BankAccountKind = checking/savings/credit/escrow/pool/treasury; BankEarnService:226 rejects savings/pool/escrow/credit, so only checking/treasury are valid. Preselect and picker now filtered; unset if none | Earn.tsx (isEarnSource, earnable) |
 | C29 | CONFIRMED | MONEY | FIXED: server yieldMinor = value - principal (can be negative); totals regex accepted only unsigned so loss positions vanished. Now signed parse + signedMoney display | Earn.tsx (totals, signedMoney, VaultSheet, positions list) |
-| C36 | PENDING | | | |
-| C40 | PENDING | | | |
+| C36 | CONFIRMED | MONEY | FIXED: switch candidate must be checking/treasury and balance >= typed amount (no availableMinor on account type) | components/bank/CheapestChainHint.tsx:~29 |
+| C40 | CONFIRMED | CORRECTNESS | NEEDS-FOLLOW-UP: no start_param handling exists in terminal and bot deep-link config is outside terminal/ | PayInvoice.tsx:324 |
 | C41 | CONFIRMED | MINOR | FIXED: hold-detail line masked when hidden | BankHome.tsx:~80 |
-| C42 | PENDING | | | |
+| C42 | CONFIRMED | MONEY | FIXED (MONEY-PATH): create-run now sends one Idempotency-Key per intent via useIdempotencyKey (server supports it, payroll.ts:86); reset on success, settle on definitive error; createRun takes optional key | Payroll.tsx:~190, lib/bankApi.ts:772 |
 | C43 | CONFIRMED | MONEY (source account of a send; MONEY-PATH-adjacent, no submit/idempotency code touched) | FIXED: Account detail passes ?from=id; Send honours it only if it is one of the user's accounts | AccountDetail.tsx:~114, Send.tsx:~145,165 |
-| C54 | PENDING | | | |
-| C57 | PENDING | | | |
-| C59 | CONFIRMED (read: PEG/FIAT_SYMBOL lack BRZ/XSGD/MXNB/JPYC; api-ts assets.ts lists them as BRL/SGD/MXN/JPY) | CORRECTNESS | NOT YET FIXED | ui/money.ts:37-38 |
+| C54 | CONFIRMED | CORRECTNESS | FIXED: reads s.approved and s.reason (API BankCardService:880-890) | Cards.tsx:~300 |
+| C57 | CONFIRMED | MINOR | FIXED: dev Gallery specimen no longer offers a Bank transfer tab it cannot render | ui/Gallery.tsx:84 |
+| C59 | CONFIRMED | CORRECTNESS | FIXED: BRZ/XSGD/MXNB/JPYC pegs to BRL/SGD/MXN/JPY (same mapping as api-ts assets.ts); added R$ and MX$ symbols, no bare $ for non-USD | ui/money.ts:37-38 |
 | C60 | CONFIRMED | MINOR | FIXED: HeldRow takes hidden, HeldSection passes it | components/bank/overview.tsx:198-221 |
-| C18 | PENDING | | | |
-| C19 | PENDING | | | |
-| C20 | PENDING | | | |
-| C45 | PENDING | | | |
-| C47 | PENDING | | | |
-| C48 | PENDING | | | |
-| C49 | PENDING | | | |
-| C53 | PENDING | | | |
-| C55 | PENDING | | | |
-| C56 | PENDING | | | |
+| C18 | FALSE-POSITIVE | - | api-ts drizzle 0000 creates `users`; clean migrate does include it | - |
+| C19 | CONFIRMED | doc | FIXED: flag enabled after Task 3a | neobank-usability-test-script.md:30 |
+| C20 | FALSE-POSITIVE | - | Send.tsx:294 presents a Who-can-claim chooser; ETA/forwarding watch items match the flow | - |
+| C45 | NEEDS-FOLLOW-UP | - | resolveRecipient in BankFeedService emits userId at :687 area; needs read of the resolver branch | neobank-data-feed-status.md:160 |
+| C47 | NEEDS-FOLLOW-UP | - | BankError path returns success:false (payments.ts:225); other errors use mapErrorToResponse; not traced | neobank-module-contract.md:70 |
+| C48 | CONFIRMED | doc | MITIGATED: as-of snapshot banner (full regeneration not done) | neobank-redesign-art-review.md:1 |
+| C49 | CONFIRMED | doc | FIXED: vite.config.ts has no /bank/app proxy and hard-codes VITE_API_URL=''; doc says use temporary wrapper | neobank-core-flows-builder-brief.md:41 |
+| C53 | CONFIRMED | doc | MITIGATED: as-of snapshot banner | neobank-core-flows-teardown.md:1 |
+| C55 | CONFIRMED | doc | FIXED: superseded note, use recipientRef as payeeRef | neobank-data-wiring-status.md:1 |
+| C56 | CONFIRMED | doc | FIXED: core.ts:30 returns unwrapped {assets}; doc lists it as an exception. SDK BankEnvelope type for /assets (packages/sdk) NEEDS-FOLLOW-UP, not mine | neobank-webapp-contract.md:~120 |
 
 ## Requests (for the API owner)
 - Optional: a sender-only way to re-obtain a claim link (store an encrypted token, or let the sender rotate the token on an `awaiting_claim` remittance) so a replayed send can show the link instead of only offering cancel.
