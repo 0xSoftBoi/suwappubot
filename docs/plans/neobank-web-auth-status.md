@@ -145,4 +145,13 @@ Denied (109): everything below. "Why" is the reason a Telegram approval is neede
 
 ## Verification
 
-(filled in below after the live run)
+Progress (2026-11-30): DONE and `bun run check` green: `middleware/bankAuth.ts`, `middleware/bankWebApproval.ts` (WEB_SAFE + `requireWebApproval`), `/session` + `/session/logout` in `routes/bank.ts`, CORS `X-Suwappu-Web`, `ClaimViewer.via='web'`, gateway rate limits in `app.ts`, `SESSION_COOKIE_DOMAIN` env. REMAINING: `check.ts` rerun for Mini App (see below), `check:openapi`, `check:mcp`.
+
+Live run on the local stack (JWT minted with the stack's JWT_SECRET, HS256, claims userId/walletAddress/src/iat/exp like Python):
+- cookie `src:telegram` user 1: GET /summary 200, identical to the init-data response apart from `*AsOf` timestamps (both mounts); GET /session -> `{source:'web', user:{displayName:'Alice',handle:'alice_a'}, approvalsRequired:true, sessionExpiresAt}`.
+- `src:siwe`, no src, `src:weak`: 401 INVALID_SESSION. iat 13h old: 401 SESSION_EXPIRED. Bearer-only: 401 UNAUTHENTICATED. No credentials: 401 `{loginRequired:true}`. Init data + cookie: miniapp wins.
+- POST without Origin / foreign Origin / without X-Suwappu-Web: 403 CSRF.
+- POST /transfers, /remittance/send, unknown route, claim POST as web: 403 WEB_APPROVAL_REQUIRED; ledger entry count 126 before and after.
+- Safe route as web reaches its handler (qr/parse -> 400 QR_INVALID from the handler on junk input; ramps/quote -> 503 PROVIDER_NOT_CONFIGURED locally). Bank 200 on a safe POST: see final result.
+- Claim preview as web: `eligible:false`; inbox as web returns no username-bound claim items.
+- Logout: Set-Cookie `suwappu_auth=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax` (+ refresh cookie), `Cache-Control: no-store`.
