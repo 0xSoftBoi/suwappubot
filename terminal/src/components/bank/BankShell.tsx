@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { TerminalThemeScope } from '../../theme/TerminalThemeScope'
 import { useQueryClient } from '@tanstack/react-query'
-import { DEV_BYPASS, bankMode, onBankSignedOut, useSessionWatch } from '../../lib/bankAuth'
+import { DEV_BYPASS, bankMode, onBankSignedOut, useSessionUnavailable, useSessionWatch } from '../../lib/bankAuth'
 import { bankSession } from '../../lib/bankApi'
 import { TELEGRAM_BOT_URL } from '../../lib/botLink'
 import { useBankSession } from '../../hooks/bank/useBankSession'
@@ -33,6 +33,7 @@ export function BankShell({ title, onBack, children, bare = false, home = false 
   const signedIn = !web || sess.status === 'authed'
   const checking = web && !bare && sess.status === 'unknown'
   const back = onBack ?? (() => navigate('/bank'))
+  const unavailable = useSessionUnavailable()
   const inTelegram = hasTelegramChrome()
   const [detailEl, setDetailEl] = useState<HTMLElement | null>(null)
   useTelegramCanvas()
@@ -54,6 +55,7 @@ export function BankShell({ title, onBack, children, bare = false, home = false 
         style={{ WebkitOverflowScrolling: 'touch', paddingBottom: 'env(safe-area-inset-bottom)', paddingLeft: 'env(safe-area-inset-left)', paddingRight: 'env(safe-area-inset-right)' }}
       >
         <a href="#bk-main" className="bk-focus sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[90] focus:rounded-[12px] focus:bg-[var(--bk-accent)] focus:px-4 focus:py-2.5 focus:text-[15px] focus:font-semibold focus:text-[var(--bk-on-accent)]">Skip to content</a>
+        {web && (signedIn || checking) && unavailable && <p role="status" className="shrink-0 px-4 py-1.5 text-center text-[13px] leading-[18px] bg-[var(--bk-pending-wash)] text-[var(--bk-pending)]">Can't reach Suwappu Bank right now. Retrying…</p>}
         {chrome && <TopBar />}
         {chrome && web && <p className="shrink-0 px-4 py-1.5 text-center text-[12px] leading-4 text-[var(--bk-ink-2)] bg-[var(--bk-raised)] min-[900px]:hidden">Money moves need your approval in Telegram</p>}
         {!bare && !home && signedIn && (

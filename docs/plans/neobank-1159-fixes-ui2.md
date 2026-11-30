@@ -33,3 +33,12 @@ Claims verified against current code (read of the cited lines plus callers). Res
 ## Requests
 
 - C42: none from this side. If the API-side host gate is not enough, nginx would need `proxy_set_header Host terminal.suwappu.bot;` (or `$http_host` from the edge) in the api-ts proxy block.
+
+## Added during run: SESSION_UNAVAILABLE (503)
+
+CONFIRMED gap: `loadSession` sent any non-401 first-load error to sign-in; transport had no handling. Fix: `unavailable` flag in session state, `markSessionUnavailable()` (keeps status and data, retries `loadSession` with 3s doubling to 30s), transport calls it on 503 `SESSION_UNAVAILABLE`, quiet "Can't reach Suwappu Bank right now. Retrying…" banner in BankShell, `humanError` text. Sign-out still only on 401/403. Transport 401 handling already excluded 503. Files: lib/bankAuth.ts, lib/bankApi.ts, components/bank/BankShell.tsx, components/bank/humanError.ts. Verified: build + tsc only (outage not simulated).
+
+## Regression subset (reg.cjs, real local stack, after all fixes)
+
+R1 PASS, R3 PASS (1 transfer after approve, 0 while pending), R13 PASS.
+Not verified: leftover 2 at 390x844 (sticky footer) and leftover 1 (autofocus) have no screenshot/Playwright check; leftover 3 seen only as code. The Mini App approval screen's "USDC on base" is server-sent fromAccount text, left as is.

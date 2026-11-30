@@ -44,7 +44,7 @@ export interface BankSessionInfo {
   approvalsRequired: boolean
   sessionExpiresAt?: string
 }
-interface SessionState { status: 'unknown' | 'authed' | 'signedout'; session: BankSessionInfo | null; expiredNote: boolean }
+interface SessionState { status: 'unknown' | 'authed' | 'signedout'; session: BankSessionInfo | null; expiredNote: boolean; /** Session store outage (503 SESSION_UNAVAILABLE): NOT signed out; keep everything and retry. */ unavailable?: boolean }
 
 let state: SessionState = { status: 'unknown', session: null, expiredNote: false }
 const subs = new Set<() => void>()
@@ -72,15 +72,29 @@ export function markSignedOut(opts: { note: boolean }): void {
   onSignedOut.forEach((f) => { try { f() } catch { /* never block */ } })
 }
 
-export function markSignedIn(session: BankSessionInfo): void { set({ status: 'authed', session, expiredNote: false }) }
+export function markSignedIn(session: BankSessionInfo): void { set({ status: 'authed', session, expiredNote: false, unavailable: false }) }
 
 let inflight: Promise<void> | null = null
+let lastFetcher: (() => Promise<BankSessionInfo>) | null = null
+let retryTimer: ReturnType<typeof setTimeout> | undefined
+let retryN = 0
+const isUnavailable = (e: unknown) => { const x = e as { status?: number; code?: string } | null; return x?.code === 'SESSION_UNAVAILABLE' || x?.status === 503 }
+/** Session store outage: keep the signed-in state and data, show a quiet banner, re-check with backoff (3s doubling to 30s). */
+export function markSessionUnavailable(): void {
+  if (bankMode() !== 'web' || DEV_BYPASS) return
+  if (!state.unavailable) set({ ...state, unavailable: true })
+  if (retryTimer || !lastFetcher) return
+  const ms = Math.min(3000 * 2 ** retryN, 30000); retryN++
+  retryTimer = setTimeout(() => { retryTimer = undefined; if (lastFetcher) void loadSession(lastFetcher) }, ms)
+}
 /** GET /bank/app/session. 401 means signed out (no note: this is the first look, not an expiry). */
 export function loadSession(fetcher: () => Promise<BankSessionInfo>): Promise<void> {
   if (inflight) return inflight
+  lastFetcher = fetcher
   inflight = fetcher()
-    .then((s) => { if (s.source === 'web') markSignedIn(s); else set({ status: 'authed', session: s, expiredNote: false }) })
+    .then((s) => { retryN = 0; if (s.source === 'web') markSignedIn(s); else set({ status: 'authed', session: s, expiredNote: false }) })
     .catch((e: unknown) => {
+      if (isUnavailable(e)) { markSessionUnavailable(); return }
       const st = (e as { status?: number } | null)?.status
       if (st === 401 || st === 403) { if (state.status === 'authed') markSignedOut({ note: true }); else if (state.status === 'unknown') set({ status: 'signedout', session: null, expiredNote: false }) }
       else if (state.status === 'unknown') set({ status: 'signedout', session: null, expiredNote: false })
@@ -95,6 +109,7 @@ export function useHasBankCredential(): boolean {
   return hasBankCredential()
 }
 
+export function useSessionUnavailable(): boolean { return !!useBankSessionState().unavailable }
 export function useBankSessionState(): SessionState { return useSyncExternalStore(subscribe, snap, snap) }
 
 /** Local-only reset after logout (cookie already cleared server side). */

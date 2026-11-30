@@ -17,6 +17,7 @@ const APPROVAL_TEXT: Record<string, string> = {
   APPROVAL_NOT_PENDING: 'This request was already answered.',
   WEB_APPROVAL_REQUIRED: 'This needs your approval in Telegram. Start it again and approve it there.',
   CSRF: "We couldn't confirm this came from your open Suwappu Bank page. Reload the page and try again.",
+  SESSION_UNAVAILABLE: "Can't reach Suwappu Bank right now. You're still signed in. Try again in a moment.",
   SESSION_EXPIRED: "You've been signed out. Sign in again to continue.",
   UNAUTHENTICATED: "You've been signed out. Sign in again to continue.",
   INVALID_SESSION: "You've been signed out. Sign in again to continue.",

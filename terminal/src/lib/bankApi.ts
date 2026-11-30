@@ -6,7 +6,7 @@
  * - Every money-moving POST takes an idempotency key that the caller generates once per user
  *   intent (see hooks/bank/useIdempotencyKey) and reuses on retry.
  */
-import { DEV_BYPASS, bankMode, markSignedOut, telegramInitData, type BankSessionInfo } from './bankAuth'
+import { DEV_BYPASS, bankMode, markSessionUnavailable, markSignedOut, telegramInitData, type BankSessionInfo } from './bankAuth'
 import { approvalStore, type ApprovalRequired202, type ApprovalView } from './bankApproval'
 
 /**
@@ -262,7 +262,9 @@ async function req<T>(method: string, path: string, opts: ReqOpts = {}): Promise
   }
   if (!res.ok) {
     if (res.status === 401 && bankMode() === 'web') markSignedOut({ note: true })
-    throw toError(res, parsed)
+    const err = toError(res, parsed)
+    if (res.status === 503 && bankMode() === 'web' && err.code === 'SESSION_UNAVAILABLE') markSessionUnavailable()
+    throw err
   }
   if (parsed && typeof parsed === 'object' && (parsed as { success?: boolean }).success === false) throw toError(res, parsed)
   return parsed as T
