@@ -1,8 +1,13 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { TerminalThemeScope } from '../../theme/TerminalThemeScope'
-import { hasBankCredential } from '../../lib/bankAuth'
+import { useQueryClient } from '@tanstack/react-query'
+import { DEV_BYPASS, bankMode, onBankSignedOut, useSessionWatch } from '../../lib/bankAuth'
+import { bankSession } from '../../lib/bankApi'
 import { TELEGRAM_BOT_URL } from '../../lib/botLink'
+import { useBankSession } from '../../hooks/bank/useBankSession'
+import { ApprovalHost } from './ApprovalPanel'
+import { SessionBar, SessionCheck, SignIn } from './WebAuth'
 import { PersimmonMark } from '../brand/PersimmonLogo'
 import { DetailSlotContext, Icon, hasTelegramChrome, useBackButton, useTelegramCanvas } from './ui'
 import { RAIL_MAIN, RAIL_MORE, type NavItem } from './nav'
@@ -18,7 +23,14 @@ import { RAIL_MAIN, RAIL_MORE, type NavItem } from './nav'
 export function BankShell({ title, onBack, children, bare = false, home = false }: { title?: string; onBack?: () => void; children: ReactNode; bare?: boolean; home?: boolean }) {
   const navigate = useNavigate()
   const { pathname } = useLocation()
-  const signedIn = hasBankCredential()
+  const qc = useQueryClient()
+  const sess = useBankSession()
+  const web = bankMode() === 'web' && !DEV_BYPASS
+  useSessionWatch(bankSession.get)
+  // When a browser session ends, nothing from it may stay in memory.
+  useEffect(() => onBankSignedOut(() => qc.clear()), [qc])
+  const signedIn = !web || sess.status === 'authed'
+  const checking = web && !bare && sess.status === 'unknown'
   const back = onBack ?? (() => navigate('/bank'))
   const inTelegram = hasTelegramChrome()
   const [detailEl, setDetailEl] = useState<HTMLElement | null>(null)
@@ -42,6 +54,7 @@ export function BankShell({ title, onBack, children, bare = false, home = false 
       >
         <a href="#bk-main" className="bk-focus sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[90] focus:rounded-[12px] focus:bg-[var(--bk-accent)] focus:px-4 focus:py-2.5 focus:text-[15px] focus:font-semibold focus:text-[var(--bk-on-accent)]">Skip to content</a>
         {chrome && <TopBar />}
+        {chrome && web && <p className="shrink-0 px-4 py-1.5 text-center text-[12px] leading-4 text-[var(--bk-ink-2)] bg-[var(--bk-raised)] min-[900px]:hidden">Money moves need your approval in Telegram</p>}
         {!bare && !home && signedIn && (
           <header style={{ paddingTop: SAFE_TOP }} className="sticky top-0 z-20 shrink-0 bg-[var(--bk-canvas)] min-[900px]:hidden">
             <div className="flex items-center min-h-[48px] px-2">
@@ -62,11 +75,12 @@ export function BankShell({ title, onBack, children, bare = false, home = false 
                   <h1 className="min-w-0 truncate text-[22px] leading-7 font-medium tracking-[-0.02em]">{title}</h1>
                 </div>
               )}
-              <DetailSlotContext.Provider value={detailEl}>{signedIn || bare ? children : <NeedsTelegram />}</DetailSlotContext.Provider>
+              <DetailSlotContext.Provider value={detailEl}>{signedIn || bare ? children : checking ? <SessionCheck /> : web ? <SignIn /> : <NeedsTelegram />}</DetailSlotContext.Provider>
             </div>
           </main>
           {chrome && <aside ref={setDetailEl} aria-label="Details" data-slot="detail" className="hidden min-[900px]:block min-[900px]:empty:hidden w-[360px] min-[1280px]:w-[400px] shrink-0 overflow-y-auto overscroll-contain border-l border-[var(--bk-line)]" />}
         </div>
+        {web && signedIn && <ApprovalHost />}
       </div>
     </TerminalThemeScope>
   )
@@ -82,7 +96,7 @@ function TopBar() {
         <span aria-hidden className="grid place-items-center w-8 h-8"><PersimmonMark size={26} palette="sunrise" variant="slice" shell="coin" cutoutMode="none" withGlow={false} leafCount={4} /></span>
         <span className="text-[15px] leading-5 font-semibold">Suwappu Bank</span>
       </Link>
-      <div data-slot="session" className="ml-auto flex min-h-8 items-center gap-3 text-[13px] leading-[18px] text-[var(--bk-ink-2)]" />
+      <div data-slot="session" className="ml-auto flex min-h-8 items-center gap-4 text-[13px] leading-[18px] text-[var(--bk-ink-2)]"><SessionBar variant="top" /></div>
     </header>
   )
 }
