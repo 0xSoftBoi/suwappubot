@@ -21,6 +21,7 @@ from bot.models.subscription import (
     ConsumedPayment,
 )
 from bot.services.fee_service import TIER_FEE_RATES
+from bot.utils.tx_hash import canonical_tx_hash, tx_hash_variants
 from bot.services.wallet import WalletService
 from bot.services.x402_protocol import (
     ExpectedPayment,
@@ -859,7 +860,22 @@ class X402Service:
         # Canonical short name so "eip155:8453" and "base" can't both consume the
         # same tx (cross-format double redeem). Unknown ids keep the raw value.
         norm_chain = (normalize_network(chain) or chain or "").strip().lower()
-        norm_tx = (tx_hash or "").strip().lower()
+        # Write the canonical spelling only (0x + lowercase; x402 is EVM-only), but
+        # CHECK every spelling: ledger rows consumed before canonicalization hold the
+        # bare form, and a canonical-only read would re-open the replay.
+        norm_tx = canonical_tx_hash((tx_hash or "").strip(), "evm")
+        variants = set(tx_hash_variants(norm_tx)) | {v.lower() for v in tx_hash_variants(tx_hash)}
+        if variants:
+            prior = (
+                session.query(ConsumedPayment.id)
+                .filter(
+                    ConsumedPayment.chain == norm_chain,
+                    ConsumedPayment.tx_hash.in_(variants),
+                )
+                .first()
+            )
+            if prior is not None:
+                return False
         try:
             with session.begin_nested():
                 session.add(
