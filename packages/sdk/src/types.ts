@@ -1274,6 +1274,22 @@ export interface BankInvoiceCreateArgs {
   idempotencyKey?: string;
   publish?: boolean;
 }
+/** Display-only description of who a claim link is locked to (no internal ids). */
+export interface BankBoundRecipient {
+  bound: boolean;
+  displayName?: string;
+  handle?: string;
+  /** telegram_id = only that Telegram account can claim; username_only = whoever holds the username when claiming. */
+  basis: "telegram_id" | "username_only";
+}
+/** POST /remittance/send with recipient.kind 'claim' -> response += */
+export interface BankClaimSendExtras { boundRecipient: BankBoundRecipient }
+/** Public invoice view += */
+export interface BankPublicInvoiceIssuer {
+  issuerName: string | null;
+  /** false = free text from the requester: label it "name provided by the requester". */
+  issuerVerified: boolean;
+}
 export interface BankInvoiceListArgs { role?: "payer" | "payee"; status?: string }
 export interface BankInvoicePayArgs {
   idempotencyKey: string;

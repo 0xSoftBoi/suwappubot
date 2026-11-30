@@ -1744,6 +1744,7 @@ async def _complete_telegram_login(tg_user: Dict[str, Any], response: Response, 
         user = User(
             telegram_id=telegram_id,
             username=tg_user.get("username"),
+            username_verified_at=datetime.utcnow() if tg_user.get("username") else None,
             first_name=tg_user.get("first_name"),
             last_name=tg_user.get("last_name"),
             created_at=datetime.utcnow(),
@@ -1753,6 +1754,7 @@ async def _complete_telegram_login(tg_user: Dict[str, Any], response: Response, 
         user.last_active_at = datetime.now(timezone.utc)
         if tg_user.get("username"):
             user.username = tg_user.get("username")
+            user.username_verified_at = datetime.utcnow()
     # Commit so the user (and its id) is visible to the WalletService session below.
     db.commit()
     db.refresh(user)

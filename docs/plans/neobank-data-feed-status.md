@@ -1,5 +1,25 @@
 # Neobank data feed: GET /feed, GET /recipients/resolve, GET /recipients/recent
 
+## CHANGED (round 5) - additive only
+
+```ts
+// POST /remittance/send (recipient.kind 'claim', first creation only; an idempotent replay does not repeat it) -> response +=
+boundRecipient: {
+  bound: boolean                         // true = locked to one Telegram account
+  displayName?: string                   // that account's first name
+  handle?: string                        // '@name'
+  basis: 'telegram_id' | 'username_only' // username_only = legacy rule: whoever holds the username at claim time
+}
+// Public invoice view (GET public invoice by slug) +=
+issuerName: string | null
+issuerVerified: boolean   // true only when the name is the owning org's own name; false = "name provided by the requester"
+// Failure text: every bank response field failureReason / lastError / settlementError (string) is now the classified safe message,
+// with a sibling <field>Code ('INSUFFICIENT_FUNDS'|'INSUFFICIENT_GAS'|'REVERTED'|'EXPIRED'|'REJECTED'|'UNKNOWN'). Raw provider text is never returned.
+// REVERTED copy: the amount was not sent but the network fee for the attempt was spent.
+```
+
+Binding rule: a @username link binds to a telegram id only if exactly one users row has that username AND its `username_verified_at` is within 30 days; otherwise it is stored username-only. Existing rows have no timestamp until the user next opens /start or the webapp.
+
 ## CHANGED (round 4: gas) - additive only
 
 Suwappu does NOT sponsor gas. Every send that leaves a custody wallet is signed by the SENDER's wallet and paid in that wallet's native token (ETH on Base etc.); nothing is deducted from the sent amount. Same-wallet moves (incl. funding a claim-link escrow) are ledger-only: no gas.
