@@ -8,7 +8,7 @@ Files: `terminal/src/routes/bank/Payments.tsx`, `components/bank/EscrowDetail.ts
 - StreamsPanel.tsx: rows with rate and streamed-so-far, detail with progress, pause/resume, stop (confirm), pay out now, usage, advance; stepped create.
 
 ## Remaining
-- Not exercised end to end: real Telegram MainButton (harness draws a stand-in bar), pay-invoice and escrow-seller flows (harness selector failed, code path unchanged from before), loading/empty/error states were rendered but only glanced at.
+- Not exercised end to end: real Telegram MainButton (harness draws a stand-in bar), pay-invoice and escrow-seller flows (harness selector failed, code path was rewritten in this PR and was NOT exercised), loading/empty/error states were rendered but only glanced at.
 - Fixture escrow role queries make the user buyer and arbiter at once; real data shows one role.
 
 ## Verified

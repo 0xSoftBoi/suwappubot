@@ -84,7 +84,7 @@ export function BankSettings() {
         <Sheet title="Choose an account" onClose={() => setSheet(null)}>
           <div className="-mx-5">
             {(accounts.data ?? []).map((a) => (
-              <ListRow key={a.id} leading={<Avatar text={a.label || a.kind} />} title={a.label || a.kind} meta={<AmountDisplay minor={a.balanceMinor} decimals={a.decimals} asset={a.asset} />} trailing={a.id === id ? <Icon name="check" size={18} className="text-[var(--bk-accent)]" /> : undefined} onClick={() => { setId(a.id); setSeg(null); setSheet(null) }} />
+              <ListRow key={a.id} leading={<Avatar text={a.label || a.kind} />} title={a.label || a.kind} meta={<AmountDisplay minor={a.balanceMinor} decimals={a.decimals} asset={a.asset} hidden={hidden} />} trailing={a.id === id ? <Icon name="check" size={18} className="text-[var(--bk-accent)]" /> : undefined} onClick={() => { setId(a.id); setSeg(null); setSheet(null) }} />
             ))}
           </div>
         </Sheet>

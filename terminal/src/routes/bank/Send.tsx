@@ -73,7 +73,7 @@ function ClaimLinkResult({ link, bound, who, expires, amountText, br }: { br?: B
   return (
     <div className="flex flex-col gap-3">
       <div className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">
-        <p className={bound || br?.bound ? '' : 'text-[var(--bk-pending)]'}>{br?.bound && br.basis === 'username_only' ? `Anyone holding @${br.handle ?? who.replace(/^@/, '')} on Telegram can claim this.` : br?.bound && br.displayName ? `Locked to ${br.displayName}.` : bound ? `Only ${who} can claim it.` : 'Anyone who has this link can claim the money. Share it only with the person you mean.'}</p>
+        <p className={bound || br?.bound ? '' : 'text-[var(--bk-pending)]'}>{br?.basis === 'username_only' ? `Anyone holding @${br.handle ?? who.replace(/^@/, '')} on Telegram can claim this.` : br?.bound && br.displayName ? `Locked to ${br.displayName}.` : bound ? `Only ${who} can claim it.` : 'Anyone who has this link can claim the money. Share it only with the person you mean.'}</p>
         {expires ? <p className="mt-1">Expires {expiryText(expires)}. Unclaimed money comes back to you.</p> : <p className="mt-1">Unclaimed money comes back to you.</p>}
       </div>
       <p className="bk-mono text-[12px] leading-4 text-[var(--bk-ink-2)] break-all line-clamp-2" aria-label="Claim link">{link}</p>

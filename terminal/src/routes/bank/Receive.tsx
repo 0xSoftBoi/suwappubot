@@ -17,7 +17,7 @@ export function Receive() {
   const q = useBankAccounts()
   const [pick, setPick] = useState('')
   const [picking, setPicking] = useState(false)
-  const list = (q.data ?? []).filter((a) => a.address)
+  const list = (q.data ?? []).filter((a) => a.address && a.status === 'active' && !['escrow', 'credit', 'pool', 'claim_link'].includes(a.kind))
   const a = list.find((x) => x.id === pick) ?? list[0]
   const handle = tgHandle()
   const net = a ? `${a.asset} on ${chainName(a.chain)}` : ''

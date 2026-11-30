@@ -23,7 +23,7 @@ Spec: `docs/plans/neobank-design-direction.md`. WP1 (shell, home, nav, shared ad
 ## Adapter API for WP2-6
 ```tsx
 // Screens: shell + legacy-compatible helpers (new look automatically)
-import { BankPage, QueryState, Empty, ErrorBox, Btn, Row, Chip, Field, Input, Select, Tabs, Sheet } from '@/components/bank/BankUI'
+import { BankPage, QueryState, Empty, ErrorBox, Btn, Row, Chip, Field, Input, Tabs, Sheet } from '@/components/bank/BankUI' // Select no longer exists: use AccountSelect / ChoiceSelect
 <BankPage title="Cards" flush>   {/* flush = no gutter, so ui ListRow/Section run edge to edge. Omit it for legacy padded content */}
 import { Money } from '@/components/bank/Amount'          // inline text, 2dp for dollars; <Money minor decimals symbol="USDC" full />
 import { MoneyAction } from '@/components/bank/MoneyAction'

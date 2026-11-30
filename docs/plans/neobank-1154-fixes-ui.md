@@ -1,16 +1,28 @@
 # PR #1154 UI/doc findings: verify-then-fix log
 
-Status: in progress. Rows are updated as each finding is verified.
+State as of this update: P1 edits were applied and `bun run build` + tsc filter were clean after them. A concurrent git stash/pop happened afterwards, so each edit is being re-confirmed by grep (column "state"). All edits re-confirmed present by grep; build green; tsc filter empty. Playwright (fixture harness, script `scratchpad/design/harness/fix1154.cjs`): claim A->B PASS (preview requested A then B); legacy sheet typing PASS (full string typed, focus kept; no negative control run); IssueCard account picker PASS (dialog topmost at point test); tracker error state NOT driven (no reachable pending-transfer path in harness) - code-verified only.
 
-| id | verdict | class | fix | file:line | verified how |
-|----|---------|-------|-----|-----------|--------------|
-| C03 | pending | MONEY | | terminal/src/routes/bank/Send.tsx:369 | |
-| C32 | pending | SECURITY | | terminal/src/routes/bank/index.tsx:38 | |
-| C14 | pending | CORRECTNESS | | terminal/src/components/bank/TransferTracker.tsx:22 | |
-| C05 | pending | CORRECTNESS | | terminal/src/components/bank/BankUI.tsx:124 | |
-| C01 | pending | CORRECTNESS | | terminal/src/components/bank/IssueCard.tsx:108 | |
-| C15 | pending | MONEY | | terminal/src/routes/bank/Business.tsx:101 | |
-| D-Send127 | pending | | | terminal/src/routes/bank/Send.tsx:127 | |
+| id | verdict | class | fix | file:line | state / verified how |
+|----|---------|-------|-----|-----------|----------------------|
+| C03 | CONFIRMED | MONEY | Server replay (`BankRemittanceService.ts:202`) returns `{remittance}` only; token is hashed and shown once. Added `ClaimLinkMissing`: truthful "link created, can't show it again, cancel to get money back" using existing `bank.cancelRemit(id)` (`POST /remittance/:id/cancel`, refunds escrow). Success text no longer says "link is ready". | terminal/src/routes/bank/Send.tsx:~91,392 | applied; re-grep pending; read of API code |
+| C32 | CONFIRMED | SECURITY | `token = urlToken ?? heldClaimToken.value` (no latch), `<Claim key={token}>`; address-bar strip and memory-only hold unchanged | terminal/src/routes/bank/index.tsx:34 | applied; Playwright pending |
+| C14 | CONFIRMED | CORRECTNESS | Stale-data refetch error banner with retry; poll continues on error with backoff (to 20s) | components/bank/TransferTracker.tsx, hooks/bank/useTransferPoll.ts | applied; Playwright pending |
+| C05 | CONFIRMED (root cause in ui/Sheet.tsx, alias in BankUI.tsx is fine) | CORRECTNESS | onClose/dismissible held in refs; focus effect deps `[]` so focus/restore run on open/close only | components/bank/ui/Sheet.tsx | applied; Playwright pending |
+| C01 | CONFIRMED (sheet z-60 under flow z-65) | CORRECTNESS | All sheets z-68 (above FlowScreen/MoneyAction z-65, below toast z-70); fixes every flow generally | components/bank/ui/Sheet.tsx | applied; Playwright pending |
+| C51 | CONFIRMED | CORRECTNESS | Module-level open-sheet stack; only topmost handles Escape | components/bank/ui/Sheet.tsx | applied |
+| C15 | CONFIRMED | MONEY | Unrated fallback shows exact native `balance` + asset (single holding) else "Rate unavailable"; no Number(); expanded rows carry asset label | terminal/src/routes/bank/Business.tsx:101 | applied; Number() grep: remaining uses are non-money (pct, gas estimate in Convert.tsx:14 approximate by design, APY weight Earn.tsx:163) |
+| D-Send127 | CONFIRMED | MONEY | Claim payout from escrow to another wallet is an on-chain move from the sender's wallet (`BankTransferService` sameWallet check), so "claim link needs no network fee" was false. Removed the claim-link fallback from GasBlockSheet and the low-gas claim hint | terminal/src/routes/bank/Send.tsx:~124,334 | applied; read of API code |
+| C02 | CONFIRMED | CORRECTNESS | API returns `{bound:false,basis:'username_only'}`; warning now keys on basis only | Send.tsx:76 | applied; read API |
+| C31 | CONFIRMED | MINOR | `hidden={hidden}` on picker AmountDisplay | BankSettings.tsx:87 | applied |
+| C33 | CONFIRMED | CORRECTNESS | Receive list excludes escrow/credit/pool/claim_link and non-active accounts | Receive.tsx:20 | applied (kind names from API `escrow` kind; others defensive) |
+| C12 | CONFIRMED | SECURITY (doc) | Wording now distinguishes verified Telegram binding vs username-only | neobank-design-direction.md:150 | applied |
+| C50 | CONFIRMED | doc | now says MONEY-PATH tagged, needs reviewer approval | neobank-data-round3-status.md:7 | applied |
+| C52 | CONFIRMED | doc | removed `Select` import | neobank-redesign-wp1-status.md:26 | applied |
+| C58 | CONFIRMED | doc | states paths were rewritten, not exercised | neobank-redesign-wp5-status.md:11 | applied |
+| C46 | CONFIRMED | doc | invoice_paid items appear in feed | neobank-data-feed-status.md:193 | applied |
+| C16,C21,C22,C23,C24,C25,C26,C27,C28,C29,C36,C40,C41,C42,C43,C54,C57,C59,C60,C51(done above) | NOT TRIAGED (C51 fixed) | | | | out of budget; need verification |
+| C18,C19,C20,C45,C47,C48,C49,C53,C55,C56 | NOT TRIAGED | doc | | | out of budget |
 
 ## Requests (for the API owner)
-(none yet)
+- Optional: a sender-only way to re-obtain a claim link (store an encrypted token, or let the sender rotate the token on an `awaiting_claim` remittance) so a replayed send can show the link instead of only offering cancel.
+- Claim-link quote (`recipientKind: 'claim'`) should report the claim-time network fee honestly: claiming pays on-chain gas from the sender's wallet when the claimer's wallet differs.
