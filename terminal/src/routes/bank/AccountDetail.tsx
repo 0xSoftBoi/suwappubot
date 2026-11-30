@@ -91,7 +91,7 @@ export function AccountDetail() {
   const held = !!sa0 && sa0.holdsMinor !== '0' && sa0.availableMinor !== sa0.balanceMinor
   return (
     <BankShell title={a?.label || sa?.displayName || (a ? KIND[a.kind] ?? 'Account' : 'Account')}>
-      <div className="pb-24 max-w-xl mx-auto w-full pt-2">
+      <div className="pb-24 max-w-xl min-[900px]:max-w-none mx-auto w-full pt-2">
         {acct.isLoading && <BalanceHero label="Balance" loading />}
         {acct.isError && <><BalanceHero label="Balance" error={<span>Couldn't load this account.</span>} /><ErrorState what="Couldn't load this account." error={acct.error} onRetry={() => void acct.refetch()} /></>}
         {a && (

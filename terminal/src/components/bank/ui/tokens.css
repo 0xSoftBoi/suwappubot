@@ -76,8 +76,16 @@
 .bk-sheet { animation: bk-sheet-in var(--bk-d-sheet-in) var(--bk-ease-in); }
 .bk-scrim { animation: bk-fade-in var(--bk-d-fast) var(--bk-ease-fast); }
 
+@keyframes bk-dialog-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: none; } }
+@media (min-width: 900px) {
+  .bk-sheet { animation: bk-dialog-in 160ms var(--bk-ease-fast); }
+  /* Desktop pointer: amounts are typed; the on-screen keypad is for touch. */
+  @media (pointer: fine) { .bk-keypad { display: none; } }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .bk-skel { animation: none; background: #16181d; }
   .bk-sheet { animation: bk-fade-in 120ms linear; }
+  .bk-scrim { animation: none; }
   .bk-press:active:not(:disabled) { transform: none; }
 }

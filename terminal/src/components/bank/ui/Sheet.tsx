@@ -8,9 +8,24 @@ const swallowBack = () => {}
 /** Open sheets, topmost last: only the topmost handles Escape (nested pickers must not close their parent). */
 const openSheets: symbol[] = []
 
-/** Bottom sheet: grabber, left title, no close glyph. Scrim tap, Escape or Telegram BackButton close it unless not dismissible. */
+const FOCUSABLE = 'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'
+
+/** Keeps Tab inside the dialog. */
+function trapTab(e: React.KeyboardEvent<HTMLDivElement>) {
+  if (e.key !== 'Tab') return
+  const root = e.currentTarget
+  const els = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.offsetParent !== null || el === document.activeElement)
+  if (!els.length) { e.preventDefault(); root.focus(); return }
+  const first = els[0], last = els[els.length - 1], cur = document.activeElement
+  if (e.shiftKey && (cur === first || cur === root)) { e.preventDefault(); last.focus() }
+  else if (!e.shiftKey && cur === last) { e.preventDefault(); first.focus() }
+}
+
+/** Bottom sheet on mobile, centred dialog (max 480px) at >= 900px: grabber, left title, no close glyph. Scrim tap, Escape or Telegram BackButton close it unless not dismissible. */
 export function Sheet({ title, onClose, children, dismissible = true, footer }: { title: string; onClose: () => void; children: ReactNode; dismissible?: boolean; footer?: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null)
+  // The opener is whoever had focus at first render, before any child (e.g. an autofocused amount field) moves it.
+  const openerRef = useRef<HTMLElement | null>(typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null)
   // While not dismissible (confirm pending) keep this sheet's BackButton entry with a no-op, so Back never falls through to the page underneath.
   useBackButton(dismissible ? onClose : swallowBack)
   // Latest callback/flag via refs so an inline onClose (new identity each render) never re-runs the focus effect: focus moves on open, restores on close only.
@@ -21,14 +36,14 @@ export function Sheet({ title, onClose, children, dismissible = true, footer }: 
   useEffect(() => {
     const id = Symbol('sheet')
     openSheets.push(id)
-    const opener = document.activeElement as HTMLElement | null
-    ref.current?.focus()
+    const opener = openerRef.current
+    if (!ref.current?.contains(document.activeElement)) ref.current?.focus()
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && dismissRef.current && openSheets[openSheets.length - 1] === id) closeRef.current() }
     window.addEventListener('keydown', onKey)
     return () => { window.removeEventListener('keydown', onKey); const i = openSheets.indexOf(id); if (i >= 0) openSheets.splice(i, 1); if (opener && document.contains(opener)) opener.focus() }
   }, [])
   return createPortal(
-    <div className="bk fixed inset-0 z-[68] flex items-end justify-center !bg-transparent">
+    <div className="bk fixed inset-0 z-[68] flex items-end min-[900px]:items-center justify-center !bg-transparent">
       <div className="bk-scrim absolute inset-0 bg-[rgba(5,6,8,0.72)]" onClick={() => dismissRef.current && closeRef.current()} />
       <div
         ref={ref}
@@ -36,11 +51,12 @@ export function Sheet({ title, onClose, children, dismissible = true, footer }: 
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className="bk-sheet relative w-full max-w-xl max-h-[88dvh] overflow-y-auto overscroll-contain outline-none bg-[var(--bk-raised)] rounded-t-[var(--bk-r-surface)] shadow-[0_-12px_40px_rgba(0,0,0,0.5),inset_0_1px_0_var(--bk-line-strong)]"
+        onKeyDown={trapTab}
+        className="bk-sheet relative w-full max-w-xl max-h-[88dvh] overflow-y-auto overscroll-contain outline-none bg-[var(--bk-raised)] rounded-t-[var(--bk-r-surface)] shadow-[0_-12px_40px_rgba(0,0,0,0.5),inset_0_1px_0_var(--bk-line-strong)] min-[900px]:max-w-[480px] min-[900px]:max-h-[85dvh] min-[900px]:rounded-[var(--bk-r-surface)] min-[900px]:border min-[900px]:border-[var(--bk-line-strong)] min-[900px]:shadow-[0_24px_64px_rgba(0,0,0,0.6)]"
         style={{ paddingBottom: 'max(24px, env(safe-area-inset-bottom))' }}
       >
-        <div className="flex justify-center pt-2 pb-1">{dismissible && <span aria-hidden className="w-9 h-1 rounded-full bg-[var(--bk-line-strong)]" />}</div>
-        <h2 className="px-5 pt-2 pb-3 text-[17px] leading-6 font-semibold">{title}</h2>
+        <div className="flex justify-center pt-2 pb-1 min-[900px]:hidden">{dismissible && <span aria-hidden className="w-9 h-1 rounded-full bg-[var(--bk-line-strong)]" />}</div>
+        <h2 className="px-5 pt-2 pb-3 min-[900px]:pt-5 text-[17px] leading-6 font-semibold">{title}</h2>
         <div className="px-5">{children}</div>
         {footer && <div className="px-5 pt-4">{footer}</div>}
       </div>

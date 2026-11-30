@@ -347,7 +347,7 @@ export function PayInvoice() {
 
   return (
     <BankShell bare>
-      <div className="max-w-xl mx-auto w-full" style={{ paddingTop: 'max(16px, env(safe-area-inset-top))', paddingBottom: 'max(72px, calc(env(safe-area-inset-bottom) + 72px))' }}>
+      <div className="max-w-xl min-[900px]:max-w-none mx-auto w-full" style={{ paddingTop: 'max(16px, env(safe-area-inset-top))', paddingBottom: 'max(72px, calc(env(safe-area-inset-bottom) + 72px))' }}>
         <header className="px-4 flex items-center justify-between">
           <Brand />
           {!inv?.issuerName && <span className="text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)]">Payment request</span>}

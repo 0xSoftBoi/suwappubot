@@ -35,6 +35,9 @@ export const EnvSchema = Schema.Struct({
 		default: () => 'https://api.turnkey.com',
 	}),
 
+	// Parent domain of the session cookie (must equal Python's SESSION_COOKIE_DOMAIN); used only to clear it on bank logout.
+	SESSION_COOKIE_DOMAIN: Schema.optional(Schema.String),
+
 	// JWT
 	JWT_SECRET: Schema.optional(Schema.String),
 

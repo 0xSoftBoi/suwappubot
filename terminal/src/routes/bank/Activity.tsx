@@ -15,7 +15,7 @@ export function Activity() {
   const names = new Map((accounts.data ?? []).map((a) => [a.id, a.label || a.kind] as const))
   return (
     <BankShell title="Activity">
-      <div className="pb-24 max-w-xl mx-auto w-full">
+      <div className="pb-24 max-w-xl min-[900px]:max-w-none mx-auto w-full">
         <div className="pt-2 flex items-center gap-2 overflow-x-auto pl-4 pr-10 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [mask-image:linear-gradient(to_right,#000_calc(100%-40px),transparent)]" role="group" aria-label="Filter activity">
           {(accounts.data?.length ?? 0) > 1 && (
             <button type="button" onClick={() => setPicking(true)} className="bk-press bk-focus shrink-0 inline-flex items-center gap-2 h-11 pl-3.5 pr-3 rounded-[12px] border border-[var(--bk-line-strong)] bg-[var(--bk-sunk)] text-[13px]">

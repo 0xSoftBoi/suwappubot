@@ -76,7 +76,7 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 	})
 
 	// Verified identity of THIS request: Telegram-signed init data (webapp; username may be absent) or an API key (agent: no init data).
-	const liveOf = (c: Parameters<typeof run>[0]): ClaimViewer => (deps.audience === 'webapp' ? { via: 'telegram', username: (c.get('telegramUser' as never) as { username?: string } | undefined)?.username ?? null } : { via: 'agent' })
+	const liveOf = (c: Parameters<typeof run>[0]): ClaimViewer => (deps.audience === 'webapp' ? (c.get('bankAuth' as never) as { source?: string } | undefined)?.source === 'web' ? { via: 'web' } : { via: 'telegram', username: (c.get('telegramUser' as never) as { username?: string } | undefined)?.username ?? null } : { via: 'agent' })
 
 	// Preview of a claim link (token is the capability). Signed-in viewers also get `eligible` (+ `reason`); the bound username is never returned.
 	app.get('/remittance/claim/:token', async (c) => {

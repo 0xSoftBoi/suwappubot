@@ -67,14 +67,22 @@ export function useMainButton(spec: MainButtonSpec | null): boolean {
   const ref = useRef(spec)
   ref.current = spec
   const has = !!tg()?.MainButton
+  // Registered on the web too (no Telegram): triggerPrimary() lets Enter reach the page's primary action.
   useEffect(() => {
-    if (!has) return
     const e: MainEntry = { ref }
     mainStack.push(e); syncMain()
     return () => { const i = mainStack.indexOf(e); if (i >= 0) mainStack.splice(i, 1); syncMain() }
-  }, [has])
+  }, [])
   useEffect(() => { if (has) syncMain() }, [has, spec?.text, spec?.enabled, spec?.loading, spec?.destructive, spec?.visible])
   return has
+}
+
+/** Runs the topmost registered primary action (the same one Telegram's MainButton would run). True when it ran. Used for Enter on the web. */
+export function triggerPrimary(): boolean {
+  const s = mainStack[mainStack.length - 1]?.ref.current
+  if (!s || s.visible === false || s.enabled === false || s.loading) return false
+  s.onClick()
+  return true
 }
 
 /** Ask before closing the Mini App while a form holds unsent input. */

@@ -14,7 +14,7 @@ export function BankPage({ title, back = '/bank', children, flush = false }: { t
   const navigate = useNavigate()
   return (
     <BankShell title={title} onBack={() => (back === -1 ? navigate(-1) : navigate(back))}>
-      <div className={`${flush ? 'pt-2' : 'px-4 pt-3 space-y-5'} pb-24 max-w-xl mx-auto w-full`}>{children}</div>
+      <div className={`${flush ? 'pt-2' : 'px-4 pt-3 space-y-5'} pb-24 max-w-xl min-[900px]:max-w-none mx-auto w-full`}>{children}</div>
     </BankShell>
   )
 }

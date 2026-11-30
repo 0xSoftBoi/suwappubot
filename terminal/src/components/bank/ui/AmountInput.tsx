@@ -1,8 +1,10 @@
-import { useRef } from 'react'
+import { useEffect, useRef } from 'react'
 import { Icon } from './Icon'
 import { amountParts, fiatSymbol } from './money'
 import { telegramSelectionHaptic } from '../../../lib/telegramHaptics'
 import { isDecimalInput } from '../../../lib/bankValidate'
+import { useTypingPointer } from './layout'
+import { triggerPrimary } from './telegram'
 
 const KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', 'del'] as const
 
@@ -50,6 +52,23 @@ export function AmountInput({ value, onChange, asset, decimals, account, availab
   compact?: boolean
 }) {
   const sym = fiatSymbol(asset)
+  const typing = useTypingPointer()
+  const field = useRef<HTMLInputElement>(null)
+  useEffect(() => { const a = document.activeElement; if (typing && (!a || a === document.body)) field.current?.focus({ preventScroll: true }) }, [typing])
+  // Desktop typing goes through applyKey, the same function the keypad uses: exact digit strings, never a float.
+  const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return
+    if (e.key === 'Enter') { if (triggerPrimary()) e.preventDefault(); return }
+    const k = /^\d$/.test(e.key) ? e.key : e.key === '.' || e.key === ',' ? '.' : e.key === 'Backspace' ? 'del' : e.key === 'Delete' ? 'clear' : null
+    if (k) { e.preventDefault(); onChange(applyKey(value, k, decimals)) } else if (e.key.length === 1) e.preventDefault()
+  }
+  const onPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    e.preventDefault()
+    const t = e.clipboardData.getData('text').trim()
+    let v = ''
+    for (const ch of t.includes('.') ? t.replace(/,/g, '') : t.replace(',', '.')) if (/[\d.]/.test(ch)) v = applyKey(v, ch, decimals)
+    onChange(v)
+  }
   const over = availableMinor != null && value !== '' && toMinor(value, decimals) > BigInt(availableMinor)
   const maxOnly = availableMinor != null && over ? <button type="button" className="ml-2 text-[var(--bk-accent)] font-semibold" onClick={() => onChange(trimMax(availableMinor, decimals, decimals))}>Use max</button> : null
   const avail = availableMinor != null ? amountParts(availableMinor, decimals, asset) : null
@@ -63,7 +82,8 @@ export function AmountInput({ value, onChange, asset, decimals, account, availab
           <Icon name="chevron" size={16} className="rotate-90 text-[var(--bk-ink-3)]" />
         </button>
       )}
-      <div className="px-4" aria-live="polite">
+      <div className={`px-4 relative ${typing ? 'cursor-text rounded-[12px] has-[input:focus-visible]:outline-2 has-[input:focus-visible]:outline-offset-2 has-[input:focus-visible]:outline-[var(--bk-accent)]' : ''}`} aria-live="polite">
+        {typing && <input ref={field} readOnly aria-label={`Amount in ${asset}. Type digits, Enter to continue.`} value={value} onKeyDown={onKeyDown} onPaste={onPaste} className="absolute left-4 right-4 top-0 z-[1] h-10 cursor-text opacity-0" />}
         <p className={`bk-num text-[36px] leading-[40px] font-medium tracking-[-0.02em] ${over || error ? 'text-[var(--bk-fail)]' : value ? 'text-[var(--bk-ink)]' : 'text-[var(--bk-ink-3)]'}`}>
           {sym}{value || '0'}{!sym && <span className="text-[var(--bk-ink-2)] text-[22px] ml-2">{asset}</span>}
         </p>
@@ -71,7 +91,7 @@ export function AmountInput({ value, onChange, asset, decimals, account, availab
           {msg ?? helper ?? (avail ? <><span>Available {avail.symbol}{avail.whole}{avail.frac && '.' + avail.frac}</span> <button type="button" className="ml-2 text-[var(--bk-accent)] font-semibold min-h-[24px]" onClick={() => onChange(trimMax(availableMinor!, decimals, decimals))}>Use max</button></> : null)}
         </p>
       </div>
-      <Keypad compact={compact} decimalsAllowed={decimals > 0} onKey={(k) => onChange(applyKey(value, k, decimals))} />
+      <div className="bk-keypad"><Keypad compact={compact} decimalsAllowed={decimals > 0} onKey={(k) => onChange(applyKey(value, k, decimals))} /></div>
     </div>
   )
 }

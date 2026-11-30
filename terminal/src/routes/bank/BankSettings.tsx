@@ -35,7 +35,7 @@ export function BankSettings() {
   const f = features.data
   return (
     <BankShell title="Settings">
-      <div className="pb-24 max-w-xl mx-auto w-full pt-2">
+      <div className="pb-24 max-w-xl min-[900px]:max-w-none mx-auto w-full pt-2">
         <Section title="Privacy">
           <ListRow leading={<Avatar icon={hidden ? 'eyeOff' : 'eye'} />} title="Hide balances" meta="Dots instead of amounts" onClick={() => setHidden(!hidden)}
             trailing={<span role="switch" aria-checked={hidden} className={`w-11 h-6 rounded-full p-0.5 transition-colors ${hidden ? 'bg-[var(--bk-accent)]' : 'bg-[var(--bk-line-strong)]'}`}><span className={`block w-5 h-5 rounded-full bg-[var(--bk-ink)] transition-transform ${hidden ? 'translate-x-5' : ''}`} /></span>} />

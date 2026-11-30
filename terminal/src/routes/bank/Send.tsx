@@ -352,7 +352,7 @@ export function Send() {
 
   return (
     <BankShell title="Send" onBack={goBack}>
-      <div className="pt-3 pb-28 max-w-xl mx-auto w-full">{body}</div>
+      <div className="pt-3 pb-28 max-w-xl min-[900px]:max-w-none mx-auto w-full">{body}</div>
       {picking && <AccountPickerSheet title="Send from" accounts={list} value={from} onPick={(id) => { setFromSel(id); quote.reset() }} onClose={() => setPicking(false)} />}
       {/* MONEY-PATH: a quote that says the wallet cannot pay the network fee BLOCKS the review: no Send button exists in this state. */}
       {review && acct && target && quoteCurrent && tq?.gas && gasView(tq.gas) === 'blocked' && (
@@ -577,7 +577,7 @@ export function Claim({ token }: { token?: string }) {
 
   return (
     <BankShell title="Claim money">
-      <div className="pb-28 max-w-xl mx-auto w-full">{content}</div>
+      <div className="pb-28 max-w-xl min-[900px]:max-w-none mx-auto w-full">{content}</div>
       {review && (
         <MoneyAction
           intent={['claim', hash(token ?? ''), choice, choice === 'cashout' ? ext : toId]}

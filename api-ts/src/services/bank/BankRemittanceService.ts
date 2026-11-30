@@ -162,7 +162,7 @@ const USERNAME_FRESH_MS = USERNAME_FRESH_DAYS * 86_400_000
 /** Display-only: who a claim link is locked to. No internal ids. */
 export interface BoundRecipient { bound: boolean; displayName?: string; displayNameIsHint?: true; handle?: string; basis: 'telegram_id' | 'telegram_username' | 'username_only' }
 /** Who is looking, as proven by the request's auth. `username` is from VERIFIED Telegram init data (null = none set); `via:'agent'` has no init data at all. */
-export interface ClaimViewer { via: 'telegram' | 'agent'; username?: string | null | undefined }
+export interface ClaimViewer { via: 'telegram' | 'agent' | 'web'; username?: string | null | undefined }
 const normName = (s: string | null | undefined) => (s ?? '').replace(/^@/, '').trim().toLowerCase()
 type ClaimFor = { telegramId?: number; username?: string }
 type Eligibility = { ok: true } | { ok: false; reason: 'not_bound_to_you' | 'username_required' | 'username_mismatch' | 'telegram_required'; code: 'FORBIDDEN' | 'CLAIM_USERNAME_REQUIRED' | 'CLAIM_USERNAME_MISMATCH' | 'CLAIM_TELEGRAM_REQUIRED'; message: string }

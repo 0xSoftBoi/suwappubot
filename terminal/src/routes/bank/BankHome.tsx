@@ -128,7 +128,7 @@ export function BankHome() {
   const shown = showAll ? list : list.slice(0, 4)
   return (
     <BankShell home>
-      <div className="pb-24 max-w-xl mx-auto w-full">
+      <div className="pb-24 max-w-xl min-[900px]:max-w-none mx-auto w-full">
         <div className="flex items-center justify-between px-4 pt-5 pb-4">
           <h1 className="bk-display text-[22px] leading-7 min-w-0 truncate">{greeting()}</h1>
           <button type="button" aria-label="Settings" onClick={() => nav('/bank/settings')} className="bk-press bk-focus -mr-1 grid place-items-center w-11 h-11"><Avatar text={initial} icon={initial ? undefined : 'user'} /></button>

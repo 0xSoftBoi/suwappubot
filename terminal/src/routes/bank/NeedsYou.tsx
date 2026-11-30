@@ -11,7 +11,7 @@ export function NeedsYou() {
   const b = q.data
   return (
     <BankShell title="Needs you">
-      <div className="pb-24 max-w-xl mx-auto w-full pt-2">
+      <div className="pb-24 max-w-xl min-[900px]:max-w-none mx-auto w-full pt-2">
         {q.isLoading && <SkeletonList rows={4} />}
         {q.isError && !b && <ErrorState what="Couldn't load this list." error={q.error} onRetry={() => void q.refetch()} />}
         {b && b.items.length === 0 && !b.partial && <EmptyState icon="check" title="You're all caught up" body="Nothing needs your attention right now." />}

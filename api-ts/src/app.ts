@@ -288,6 +288,9 @@ export function createApp(config: AppConfig) {
 	// while browser auth and a small set of read-only Terminal feeds still live in
 	// Python. Bridge only that explicit allowlist; money-changing Python routes stay
 	// unreachable from api-ts until they receive their own reviewed implementation.
+	// Login endpoints mint sessions (and the widget one provisions wallets): rate limit per client IP at the gateway.
+	app.use('/auth/telegram', ipRateLimit(30))
+	app.use('/auth/telegram/widget', ipRateLimit(10))
 	app.route('/', createPythonProxyRoutes({ baseUrl: config.internalApiUrl }))
 
 	// Staking routes - SUWP token staking dashboard

@@ -12,7 +12,9 @@ import { HTTPException } from 'hono/http-exception'
 import { mapErrorToResponse } from '../errors'
 import { logger } from '../lib/logger'
 import type { Agent } from '../db'
-import { agentFlexAuth, rateLimit, telegramAuth } from '../middleware'
+import { EnvService } from '../config/EnvService'
+import { agentFlexAuth, bankAuth, rateLimit } from '../middleware'
+import { clearSessionCookies } from '../middleware/bankAuth'
 import { runEffectEither } from '../runtime'
 import { UserService } from '../services'
 import { BankError } from '../services/bank/errors'
@@ -88,6 +90,12 @@ const webappDeps: BankRouteDeps = {
 	audience: 'webapp',
 	run,
 	resolveOwner: async (c: Context): Promise<BankOwner> => {
+		// Web session (Log in with Telegram cookie): bankAuth already resolved users.id from the verified JWT.
+		const ba = c.get('bankAuth')
+		if (ba?.source === 'web') {
+			if (!ba.userId) throw new HTTPException(401, { message: 'Invalid session' })
+			return { ownerType: 'user', ownerId: String(ba.userId) }
+		}
 		const tg = c.get('telegramUser')
 		if (!tg) throw new HTTPException(401, { message: 'Missing Telegram authentication' })
 		const user = await runEffectEither(
@@ -112,8 +120,34 @@ const agentDeps: BankRouteDeps = {
 }
 
 export const bankWebappRoutes: BankRouteApp = new Hono()
-bankWebappRoutes.use('*', telegramAuth())
+bankWebappRoutes.use('*', bankAuth())
 bankWebappRoutes.use('*', failureScrubber)
+
+// Session info for the web UI (both auth sources). Unauthenticated callers never reach it: bankAuth answers 401 {loginRequired:true}.
+bankWebappRoutes.get('/session', async (c) => {
+	const ba = c.get('bankAuth')
+	if (ba.source === 'web') {
+		return c.json({
+			source: 'web',
+			user: { displayName: ba.displayName ?? 'Suwappu user', ...(ba.handle ? { handle: ba.handle } : {}) },
+			approvalsRequired: true,
+			sessionExpiresAt: ba.sessionExpiresAt ? new Date(ba.sessionExpiresAt).toISOString() : undefined,
+		})
+	}
+	const tg = c.get('telegramUser')
+	return c.json({
+		source: 'miniapp',
+		user: { displayName: [tg?.first_name, tg?.last_name].filter(Boolean).join(' ') || (tg?.username ? `@${tg.username}` : 'Suwappu user'), ...(tg?.username ? { handle: tg.username } : {}) },
+		approvalsRequired: false,
+	})
+})
+
+// Safe for both sources (listed in WEB_SAFE). Same attributes Python sets; see clearSessionCookies.
+bankWebappRoutes.post('/session/logout', async (c) => {
+	const env = await runEffectEither(EnvService)
+	clearSessionCookies(c, Either.isRight(env) ? env.right.SESSION_COOKIE_DOMAIN : undefined)
+	return c.json({ success: true })
+})
 registerAll(bankWebappRoutes, webappDeps)
 
 export const bankAgentRoutes: BankRouteApp = new Hono()
