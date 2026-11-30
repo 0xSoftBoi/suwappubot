@@ -20,7 +20,9 @@ const ROLES: Array<{ id: string; blurb: string }> = [
   { id: 'viewer', blurb: 'Can look, not change' },
 ]
 const arr = (v: unknown): Array<Record<string, any>> => (Array.isArray(v) ? v : []) // eslint-disable-line @typescript-eslint/no-explicit-any
-const rd = (v: unknown): number => (typeof v === 'number' ? v : 6)
+/** Reporting-currency minor decimals; mirrors api-ts currencyDecimals (the FX/runway responses carry the currency but not the decimals). */
+const curDecimals = (cur: string): number => ({ JPY: 0, KRW: 0, CLP: 0, BHD: 3, KWD: 3 } as Record<string, number>)[cur.toUpperCase()] ?? 2
+const rd = (v: unknown, cur: string): number => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : curDecimals(cur))
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null)
 const minorOf = (v: unknown): string | null => (typeof v === 'string' && isMinor(v) ? v : null)
 
@@ -73,8 +75,10 @@ function Treasury({ orgId }: { orgId: string }) {
   const x = useOrgData('fx', orgId, bank.fxExposure)
   const [open, setOpen] = useState<string | null>(null)
   const td = t.data as Json | undefined
-  const rdec = rd(td?.reportingDecimals)
-  const cur = String(td?.reportingCurrency ?? 'USD')
+  // Each query is independent: take the reporting currency from whichever response carries it, never assume a default.
+  const curRaw = td?.reportingCurrency ?? (r.data as Json | undefined)?.reportingCurrency ?? (x.data as Json | undefined)?.reportingCurrency
+  const cur = typeof curRaw === 'string' && curRaw ? curRaw : ''
+  const rdec = rd(td?.reportingDecimals, cur)
   return (
     <>
       {t.isLoading && <BalanceHero label="Total across the business" loading />}
@@ -88,7 +92,7 @@ function Treasury({ orgId }: { orgId: string }) {
           <>
             <BalanceHero label={`Total across the business in ${cur}`} minor={minorOf(String(t.data.totalReportingMinor))} decimals={rdec} asset={cur} meta={`${hold.length} ${hold.length === 1 ? 'account' : 'accounts'}`} />
             <div className="mt-6" />
-            <RunwayLine q={r} rdec={rdec} cur={cur} />
+            {cur && <RunwayLine q={r} rdec={rdec} cur={cur} />}
             <Section title="Where it is held">
               {hold.length === 0 && <EmptyState icon="bank" title="No money held yet" body="Add money to a business account and its balance shows here." />}
               {[...groups.entries()].map(([asset, hs]) => {
@@ -112,7 +116,7 @@ function Treasury({ orgId }: { orgId: string }) {
           </>
         )
       })()}
-      <Fx q={x} rdec={rdec} cur={cur} />
+      {cur ? <Fx q={x} rdec={rdec} cur={cur} /> : x.isError ? <Fx q={x} rdec={rdec} cur="" /> : null}
     </>
   )
 }

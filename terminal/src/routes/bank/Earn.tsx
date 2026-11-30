@@ -21,6 +21,15 @@ const trimNum = (minor: string, dec: number) => formatMinor(minor, dec, { minFra
 
 type Mode = 'deposit' | 'withdraw'
 
+/** Server (BankEarnService) accepts only checking/treasury source accounts. */
+const isEarnSource = (a: { kind: string }) => a.kind === 'checking' || a.kind === 'treasury'
+
+/** Signed money text: yield can be negative (value below principal). `plus` prefixes gains with "+". */
+function signedMoney(minor: string, dec: number | null | undefined, asset?: string | null, plus = false): string {
+  if (minor.startsWith('-')) return `-${moneyText(minor.slice(1), dec, asset)}`
+  return `${plus ? '+' : ''}${moneyText(minor, dec, asset)}`
+}
+
 /** Enter amount, review (MoneyAction), result. Same requests as before; idempotency intent is the explicit fingerprint ['earn', mode, accountId, vault.address, chain, asset, all ? 'all' : minor] restored from the pre-redesign code. */
 function MoveFlow({ mode, vault, accountId, position, onClose }: { mode: Mode; vault: Vault; accountId: string; position?: EarnPosition; onClose: () => void }) {
   const accounts = useBankAccounts()
@@ -88,7 +97,7 @@ function VaultSheet({ vault, position, onMove, onClose }: { vault: Vault; positi
       <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-1">a year, after the vault takes {vault.feePct}%. Paid by borrowers, so it can go down. Not guaranteed.</p>
       <div className="mt-4">
         {position && <ReviewRow label="Your balance" value={<AmountDisplay minor={position.valueMinor} decimals={d} asset={vault.asset} />} strong />}
-        {position && <ReviewRow label="Earned so far" value={<span className="text-[var(--bk-in)]"><AmountDisplay minor={position.yieldMinor} decimals={d} asset={vault.asset} /></span>} />}
+        {position && <ReviewRow label="Earned so far" value={<span className={position.yieldMinor.startsWith('-') ? undefined : 'text-[var(--bk-in)]'}>{signedMoney(position.yieldMinor, d, vault.asset)}</span>} />}
         {position && <ReviewRow label="You put in" value={<AmountDisplay minor={position.principalMinor} decimals={d} asset={vault.asset} />} />}
         <ReviewRow label="Gross rate" value={`${pct(vault.apy)} a year`} />
         <ReviewRow label="Vault fee" value={`${vault.feePct}%`} />
@@ -128,10 +137,12 @@ export function Earn() {
   const [sweepVault, setSweepVault] = useState('')
   const [floor, setFloor] = useState('')
 
-  // First account is preselected so Earn never opens on a dead end.
+  // Only checking/treasury accounts can fund Earn (the API rejects savings, credit, pool, escrow).
+  const earnable = useMemo(() => (accounts.data ?? []).filter(isEarnSource), [accounts.data])
+  // First usable account is preselected so Earn never opens on a dead end; none usable leaves it unset.
   useEffect(() => {
-    if (!accountId && accounts.data?.length) setAccountId((accounts.data.find((a) => a.kind !== 'savings') ?? accounts.data[0]).id)
-  }, [accounts.data, accountId])
+    if (!accountId && earnable.length) setAccountId(earnable[0].id)
+  }, [earnable, accountId])
   // The vault list is per account (asset + chain): a vault chosen for another account must not be submitted for this one.
   useEffect(() => {
     const s = settings.data?.find((x) => x.accountId === accountId)
@@ -157,7 +168,7 @@ export function Earn() {
     const g = new Map<string, { asset: string; dec: number; value: bigint; yld: bigint; weighted: number }>()
     for (const p of positions.data ?? []) {
       const dec = posDec(p)
-      if (dec === null || dec === undefined || !/^\d+$/.test(p.valueMinor) || !/^\d+$/.test(p.yieldMinor)) continue
+      if (dec === null || dec === undefined || !/^\d+$/.test(p.valueMinor) || !/^-?\d+$/.test(p.yieldMinor)) continue
       const e = g.get(p.asset) ?? { asset: p.asset, dec, value: 0n, yld: 0n, weighted: 0 }
       e.value += BigInt(p.valueMinor); e.yld += BigInt(p.yieldMinor)
       if (p.apy != null) e.weighted += p.apy * Number(p.valueMinor)
@@ -175,7 +186,7 @@ export function Earn() {
           <div key={t.asset} className="pt-2 pb-3">
             <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">Earning now</p>
             <AmountDisplay size="hero" minor={t.value.toString()} decimals={t.dec} asset={t.asset} hidden={hidden} />
-            <p className="mt-1 text-[13px] leading-[18px]"><span className="text-[var(--bk-in)] font-medium">+{moneyText(t.yld.toString(), t.dec, t.asset)} earned so far</span>{t.value > 0n && t.weighted > 0 && <span className="text-[var(--bk-ink-2)]"> · {(t.weighted / Number(t.value)).toFixed(2)}% a year</span>}</p>
+            <p className="mt-1 text-[13px] leading-[18px]"><span className={t.yld < 0n ? 'text-[var(--bk-ink-2)] font-medium' : 'text-[var(--bk-in)] font-medium'}>{signedMoney(t.yld.toString(), t.dec, t.asset, true)} {t.yld < 0n ? 'so far' : 'earned so far'}</span>{t.value > 0n && t.weighted > 0 && <span className="text-[var(--bk-ink-2)]"> · {(t.weighted / Number(t.value)).toFixed(2)}% a year</span>}</p>
           </div>
         ))}
         {positions.isSuccess && totals.length === 0 && (
@@ -188,7 +199,7 @@ export function Earn() {
 
       <div className="px-4 pb-4">
         {accounts.isLoading ? <Skeleton className="h-12 w-full !rounded-[12px]" /> : (
-          <AccountSelect label="Earn from" accounts={accounts.data ?? []} value={accountId} onChange={setAccountId} hideBalance={hidden} />
+          <AccountSelect label="Earn from" accounts={earnable} value={accountId} onChange={setAccountId} hideBalance={hidden} />
         )}
         {accounts.isError && <ErrorBox error={accounts.error} onRetry={() => void accounts.refetch()} />}
       </div>
@@ -220,7 +231,7 @@ export function Earn() {
                 return (
                   <ListRow key={p.savingsAccountId + p.vault} onClick={v ? () => setSel({ vault: v, position: p }) : undefined} chevron={false}
                     leading={<Avatar icon="earn" />} title={nameOf(p.vault)}
-                    meta={<>Earned <span className="text-[var(--bk-in)]">{moneyText(p.yieldMinor, dec, p.asset)}</span> · {pct(p.apy)} a year</>}
+                    meta={<>Earned <span className={p.yieldMinor.startsWith('-') ? undefined : 'text-[var(--bk-in)]'}>{signedMoney(p.yieldMinor, dec, p.asset)}</span> · {pct(p.apy)} a year</>}
                     trailing={<AmountDisplay minor={p.valueMinor} decimals={dec} asset={p.asset} hidden={hidden} />} />
                 )
               })}</>}

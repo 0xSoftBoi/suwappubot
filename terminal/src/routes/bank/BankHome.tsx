@@ -78,7 +78,7 @@ function AccountRow({ a, s, hidden, onOpen }: { a: SummaryAccount; s: BankSummar
         <span className="flex-1 min-w-0">
           <span className="block truncate text-[15px] leading-5 font-medium text-[var(--bk-ink)]">{a.displayName || a.name}</span>
           <span className="block text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-0.5">{a.asset} on {chainName(a.chain)}</span>
-          {hold && <span className="block text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{moneyText(a.availableMinor, a.decimals, a.asset)} available · {moneyText(a.holdsMinor, a.decimals, a.asset)} on hold</span>}
+          {hold && <span className="block text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{hidden ? '•••• available · •••• on hold' : `${moneyText(a.availableMinor, a.decimals, a.asset)} available · ${moneyText(a.holdsMinor, a.decimals, a.asset)} on hold`}</span>}
           {warn && <span className="block text-[13px] leading-[18px] text-[var(--bk-pending)]">{sync.state === 'drift' ? "May not match the network. We're checking this." : 'Settling'}</span>}
           {a.gas?.lowForSend && <span className="block text-[12px] leading-4 text-[var(--bk-ink-3)]">Needs {a.gas.nativeAsset} to send</span>}
           {a.reporting?.assumedPeg && <span className="block text-[12px] leading-4 text-[var(--bk-ink-3)]">Valued 1:1 with the dollar</span>}
@@ -117,7 +117,7 @@ export function BankHome() {
       {s.total.assumedPegAssets.length > 0 && <span className="block text-[var(--bk-ink-2)]">{s.total.assumedPegAssets.join(', ')} valued 1:1 with the dollar (assumed)</span>}
       {excluded && <span className="block text-[var(--bk-ink-2)]">{excluded}</span>}
       {earned
-        ? <span className="block text-[var(--bk-ink-2)]"><span className="text-[var(--bk-in)] font-medium">+{usd(month)}</span> yield accrued this month · not cash</span>
+        ? <span className="block text-[var(--bk-ink-2)]"><span className="text-[var(--bk-in)] font-medium">{hidden ? '+••••' : `+${usd(month)}`}</span> yield accrued this month · not cash</span>
         : s.earn.positions > 0 && month === null && s.earn.monthReason ? <span className="block text-[var(--bk-ink-3)]">Yield this month: {MONTH_REASON[s.earn.monthReason] ?? s.earn.monthReason}</span> : null}
       <UpdatedLine asOf={s.freshness.asOf} dataUpdatedAt={sum.dataUpdatedAt} fetching={sum.isFetching} />
     </>

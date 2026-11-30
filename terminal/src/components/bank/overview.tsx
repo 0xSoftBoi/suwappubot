@@ -195,7 +195,7 @@ export function HoldBreakdown({ holds, decimals, asset }: { holds?: SummaryAccou
 
 // ---------------------------------------------------------------- held money
 
-function HeldRow({ h, s, compact = false }: { h: HeldItem; s: BankSummary; compact?: boolean }) {
+function HeldRow({ h, s, compact = false, hidden = false }: { h: HeldItem; s: BankSummary; compact?: boolean; hidden?: boolean }) {
   const acct = s.accounts.find((a) => a.id === h.accountId)
   const dec = acct?.decimals ?? null
   return (
@@ -205,8 +205,8 @@ function HeldRow({ h, s, compact = false }: { h: HeldItem; s: BankSummary; compa
         <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-0.5">{h.releaseCondition}</p>
       </div>
       <div className="shrink-0 text-right">
-        {h.reporting ? <AmountDisplay minor={h.reporting.valueMinor} decimals={2} asset="USD" /> : <span className="text-[13px] text-[var(--bk-ink-3)]">No price</span>}
-        <p className="text-[12px] leading-4 text-[var(--bk-ink-2)]"><AmountDisplay minor={h.balanceMinor} decimals={dec} asset={h.asset} className="!text-[12px] !font-normal !text-[var(--bk-ink-2)]" />{h.reporting?.assumedPeg ? ' · valued 1:1' : ''}</p>
+        {h.reporting ? <AmountDisplay minor={h.reporting.valueMinor} decimals={2} asset="USD" hidden={hidden} /> : <span className="text-[13px] text-[var(--bk-ink-3)]">No price</span>}
+        <p className="text-[12px] leading-4 text-[var(--bk-ink-2)]"><AmountDisplay minor={h.balanceMinor} decimals={dec} asset={h.asset} hidden={hidden} className="!text-[12px] !font-normal !text-[var(--bk-ink-2)]" />{h.reporting?.assumedPeg ? ' · valued 1:1' : ''}</p>
       </div>
     </div>
   )
@@ -218,7 +218,7 @@ export function HeldSection({ s, hidden }: { s: BankSummary; hidden?: boolean })
   if (!h || h.items.length === 0) return null
   return (
     <Section title="Held, not in your total" action={<span className="bk-num text-[13px] font-semibold text-[var(--bk-ink-2)]">{hidden ? '$••••' : usd(h.totalMinor)}</span>}>
-      {h.items.map((i) => <HeldRow key={i.accountId} h={i} s={s} />)}
+      {h.items.map((i) => <HeldRow key={i.accountId} h={i} s={s} hidden={hidden} />)}
       {h.excluded.length > 0 && <p className="px-4 pt-2 text-[12px] leading-4 text-[var(--bk-ink-3)]">{h.excluded.length} held {h.excluded.length === 1 ? 'amount has' : 'amounts have'} no price and {h.excluded.length === 1 ? "isn't" : "aren't"} in this subtotal.</p>}
     </Section>
   )

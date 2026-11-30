@@ -10,7 +10,7 @@ import { agoText } from '../../hooks/bank/useBankQuery'
 import { BankShell } from '../../components/bank/BankShell'
 import { ErrorBox } from '../../components/bank/BankUI'
 import { FeedList } from '../../components/bank/activity'
-import { ActionRow, AmountDisplay, BalanceHero, Button, ErrorState, Icon, ReviewRow, Section, Sheet, chainName, shortAddress } from '../../components/bank/ui'
+import { ActionRow, AmountDisplay, BalanceHero, Button, ErrorState, Icon, ReviewRow, Section, Sheet, chainName, shortAddress, useHideBalances } from '../../components/bank/ui'
 import { a11yToast } from '@/lib/a11yToast'
 
 const KIND: Record<string, string> = { checking: 'Spending', savings: 'Savings', treasury: 'Treasury', escrow: 'Escrow', pool: 'Pool', credit: 'Credit' }
@@ -41,6 +41,7 @@ export function AccountDetail() {
   const nav = useNavigate()
   const qc = useQueryClient()
   const acct = useBankAccount(id)
+  const [hiddenBal] = useHideBalances()
   const rec = useReconcile(id)
   const [exact, setExact] = useState(false)
   const sync = useMutation({ mutationFn: () => bank.syncDeposit(id as string) })
@@ -98,7 +99,7 @@ export function AccountDetail() {
             <BalanceHero label={held ? 'Available' : 'Balance'} minor={held ? sa?.availableMinor : a.balanceMinor} decimals={dec} asset={a.asset} meta={
               <>
                 <span className="block">{a.asset} on {chainName(a.chain)} · {KIND[a.kind] ?? 'Account'}</span>
-                {held && sa && <button type="button" onClick={() => setHoldOpen(true)} className="bk-focus block min-h-[28px] text-left text-[var(--bk-pending)] font-medium">{moneyText(sa.holdsMinor, dec, a.asset)} on hold · balance {moneyText(sa.balanceMinor, dec, a.asset)} <span className="underline">Why?</span></button>}
+                {held && sa && <button type="button" onClick={() => setHoldOpen(true)} className="bk-focus block min-h-[28px] text-left text-[var(--bk-pending)] font-medium">{hiddenBal ? '•••• on hold · balance ••••' : `${moneyText(sa.holdsMinor, dec, a.asset)} on hold · balance ${moneyText(sa.balanceMinor, dec, a.asset)}`} <span className="underline">Why?</span></button>}
                 {sa?.reporting?.assumedPeg && <span className="block">Valued 1:1 with the dollar</span>}
               </>
             } />
@@ -111,7 +112,7 @@ export function AccountDetail() {
             </div>
             <div className="mt-4">
               <ActionRow actions={[
-                { label: 'Send', icon: 'send', onClick: () => nav('/bank/send') },
+                { label: 'Send', icon: 'send', onClick: () => nav(`/bank/send?from=${encodeURIComponent(a.id)}`) },
                 { label: 'Receive', icon: 'receive', onClick: () => nav('/bank/receive') },
               ]} />
             </div>

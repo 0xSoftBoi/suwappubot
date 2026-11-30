@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { QRCodeSVG } from '../../lib/QRCodeSVG'
 import { BankApiError, bank, formatMinor, parseToMinor, cmpMinor, str, transferIdOf, type BankAccount, type BoundRecipient, type GasPreflight } from '../../lib/bankApi'
@@ -142,8 +142,10 @@ function GasBlockSheet({ g, acct, onClose }: { g: GasPreflight; acct: BankAccoun
 
 export function Send() {
   const nav = useNavigate()
+  const [params] = useSearchParams()
   const accounts = useBankAccounts()
   const list = accounts.data ?? []
+  const preferred = params.get('from') // set by Account detail; only honoured if it is one of the user's accounts
   const [step, setStep] = useState<Step>('who')
   const [target, setTarget] = useState<Target | null>(null)
   const [query, setQuery] = useState('')
@@ -162,7 +164,7 @@ export function Send() {
   const summary = useSummary()
   useEffect(() => { track({ e: 'bank_send_started' }) }, [])
 
-  const from = fromSel || (list.find((x) => cmpMinor(x.balanceMinor, '0') > 0) ?? list[0])?.id || ''
+  const from = fromSel || list.find((x) => x.id === preferred)?.id || (list.find((x) => cmpMinor(x.balanceMinor, '0') > 0) ?? list[0])?.id || ''
   const acct: BankAccount | undefined = list.find((a) => a.id === from)
   const amountMinor = acct?.decimals != null ? parseToMinor(amount, acct.decimals) : null
   // MONEY-PATH (amount selection): Max is the server's availableMinor for this account (/summary), never balance. The remittance send has no fee leg
