@@ -1,3 +1,4 @@
+import { parsePastedAmount } from '../../lib/bankValidate'
 import { useEffect, useState } from 'react'
 import { track } from '../../components/bank/track'
 import { useSearchParams } from 'react-router-dom'
@@ -184,7 +185,7 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
                   <input aria-label={`Item ${idx + 1} description`} className={inputClass} placeholder="Description" maxLength={200} value={it.d} onChange={(e) => setItems(items.map((x, k) => (k === idx ? { ...x, d: e.target.value } : x)))} />
                   <div className="flex gap-2">
                     <input aria-label={`Item ${idx + 1} quantity`} inputMode="numeric" className={`${inputClass} !w-20 bk-num`} placeholder="Qty" value={it.q} onChange={(e) => setItems(items.map((x, k) => (k === idx ? { ...x, q: e.target.value.replace(/\D/g, '') } : x)))} />
-                    <input aria-label={`Item ${idx + 1} price each`} inputMode="decimal" className={`${inputClass} bk-num`} placeholder={`Price each${a ? ` (${a.asset})` : ''}`} value={it.u} onChange={(e) => setItems(items.map((x, k) => (k === idx ? { ...x, u: e.target.value.replace(',', '.') } : x)))} />
+                    <input aria-label={`Item ${idx + 1} price each`} inputMode="decimal" className={`${inputClass} bk-num`} placeholder={`Price each${a ? ` (${a.asset})` : ''}`} value={it.u} onChange={(e) => setItems(items.map((x, k) => (k === idx ? { ...x, u: e.target.value.length - (x.u ?? '').length > 1 ? (parsePastedAmount(e.target.value) ?? x.u) : e.target.value.replace(',', '.') } : x)))} />
                   </div>
                 </div>
               ))}

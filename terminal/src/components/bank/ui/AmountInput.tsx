@@ -1,8 +1,8 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Icon } from './Icon'
 import { amountParts, fiatSymbol } from './money'
 import { telegramSelectionHaptic } from '../../../lib/telegramHaptics'
-import { isDecimalInput } from '../../../lib/bankValidate'
+import { isDecimalInput, parsePastedAmount } from '../../../lib/bankValidate'
 import { useTypingPointer } from './layout'
 import { triggerPrimary } from './telegram'
 
@@ -54,6 +54,8 @@ export function AmountInput({ value, onChange, asset, decimals, account, availab
   const sym = fiatSymbol(asset)
   const typing = useTypingPointer()
   const field = useRef<HTMLInputElement>(null)
+  const [pasteErr, setPasteErr] = useState(false)
+  useEffect(() => { setPasteErr(false) }, [value])
   useEffect(() => { const a = document.activeElement; if (typing && (!a || a === document.body)) field.current?.focus({ preventScroll: true }) }, [typing])
   // Desktop typing goes through applyKey, the same function the keypad uses: exact digit strings, never a float.
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -65,14 +67,17 @@ export function AmountInput({ value, onChange, asset, decimals, account, availab
   const onPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
     e.preventDefault()
     const t = e.clipboardData.getData('text').trim()
+    // Never guess: "1,234" is ambiguous, so it is rejected instead of silently becoming 1.234.
+    const norm = parsePastedAmount(t)
     let v = ''
-    for (const ch of t.includes('.') ? t.replace(/,/g, '') : t.replace(',', '.')) if (/[\d.]/.test(ch)) v = applyKey(v, ch, decimals)
-    onChange(v)
+    if (norm !== null) for (const ch of norm) v = applyKey(v, ch, decimals)
+    if (norm === null || v !== norm) { setPasteErr(true); return }
+    setPasteErr(false); onChange(v)
   }
   const over = availableMinor != null && value !== '' && toMinor(value, decimals) > BigInt(availableMinor)
   const maxOnly = availableMinor != null && over ? <button type="button" className="ml-2 text-[var(--bk-accent)] font-semibold" onClick={() => onChange(trimMax(availableMinor, decimals, decimals))}>Use max</button> : null
   const avail = availableMinor != null ? amountParts(availableMinor, decimals, asset) : null
-  const msg = error ?? (over ? <>{`More than is available${account ? ` in ${account.label}` : ''}`}{maxOnly}</> : null)
+  const msg = error ?? (pasteErr ? 'Type the amount' : null) ?? (over ? <>{`More than is available${account ? ` in ${account.label}` : ''}`}{maxOnly}</> : null)
   return (
     <div className={`flex flex-col ${compact ? 'gap-3' : 'gap-4'}`}>
       {account && (

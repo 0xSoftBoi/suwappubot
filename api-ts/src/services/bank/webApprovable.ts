@@ -259,11 +259,25 @@ async function loadInvoice(db: DbClient, b: { invoiceId?: string | undefined; sl
 	const [r] = await db.select().from(bankInvoices).where(b.invoiceId ? eq(bankInvoices.id, b.invoiceId) : eq(bankInvoices.slug, b.slug ?? '')).limit(1)
 	return r ?? null
 }
+/**
+ * MONEY-PATH: the binding pins EVERYTHING the debit depends on: invoice, payee account, asset/chain, the amount due AT APPROVAL and the exact
+ * amount to debit (`pay:`). Format `inv:<id>:<payee>:<asset>:<chain>:due:<remaining>:pay:<minor>`; at execution bindingPayMinor() hands `pay`
+ * to the route as the explicit amount, so a derived "pay whatever is due" can never run. Not payable (state/amount) -> a distinct string -> APPROVAL_CHANGED.
+ */
+function invoiceBinding(inv: NonNullable<Awaited<ReturnType<typeof loadInvoice>>>, requested: string | undefined): string {
+	if (!LIVE.includes(inv.status)) return `inv:${inv.id}:notpayable:${inv.status}`
+	const remaining = BigInt(inv.amountMinor) - BigInt(inv.paidMinor)
+	if (remaining <= 0n) return `inv:${inv.id}:notpayable:settled`
+	const pay = requested ? BigInt(requested) : remaining
+	return `inv:${inv.id}:${inv.payeeAccountId}:${inv.asset}:${inv.chain}:due:${remaining}:pay:${pay}`
+}
+/** The exact minor amount an invoice-pay binding authorises, or null. */
+export const bindingPayMinor = (binding: string | undefined): string | null => /^inv:[^:]+:[^:]+:[^:]+:[^:]+:due:\d+:pay:([1-9]\d*)$/.exec(binding ?? '')?.[1] ?? null
 const invoicePay: Approvable = {
 	schema: InvoicePayStrict,
 	async bind(db, _o, b: z.infer<typeof InvoicePayStrict>) {
 		const inv = await loadInvoice(db, b)
-		return inv ? `inv:${inv.id}:${inv.payeeAccountId}:${inv.amountMinor}:${inv.asset}:${inv.chain}` : 'missing'
+		return inv ? invoiceBinding(inv, b.amountMinor) : 'missing'
 	},
 	async build(db, o, b: z.infer<typeof InvoicePayStrict>) {
 		const inv = await loadInvoice(db, b)
@@ -307,7 +321,7 @@ const invoicePay: Approvable = {
 			{ label: 'Network fee', value: 'None (internal transfer)' },
 		]
 		const who = issuer ?? payee
-		return { title: 'Pay an invoice', lines, risk: 'money', amount: { minor: pay.toString(), asset: a.symbol, decimals: a.decimals }, fromAccount: acctName(from.acct), to: { kind: 'invoice', display: `${who} - ${inv.slug}`, telegram: `${who}${verified ? '' : ' (unverified)'} - invoice ${inv.slug}` }, binding: `inv:${inv.id}:${inv.payeeAccountId}:${inv.amountMinor}:${inv.asset}:${inv.chain}` }
+		return { title: 'Pay an invoice', lines, risk: 'money', amount: { minor: pay.toString(), asset: a.symbol, decimals: a.decimals }, fromAccount: acctName(from.acct), to: { kind: 'invoice', display: `${who} - ${inv.slug}`, telegram: `${who}${verified ? '' : ' (unverified)'} - invoice ${inv.slug}` }, binding: invoiceBinding(inv, b.amountMinor) }
 	},
 }
 
