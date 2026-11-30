@@ -8,6 +8,7 @@ import { DEFAULT_SLIPPAGE } from '../config/constants'
 import { logger } from '../lib/logger'
 import { DrizzleService, requireDb, wallets } from '../db'
 import { mapErrorToResponse, NotFoundError, UnauthorizedError, ValidationError } from '../errors'
+import { assertQuoteReceiverMatchesWallet } from '../lib/quoteReceiver'
 import { fetchWithRetry } from '../lib/retry'
 import { withSigningFallback } from '../services/FallbackSigningService'
 import { type AuthUser, flexAuth } from '../middleware/flexAuth'
@@ -124,19 +125,7 @@ const deleteCachedQuote = (
  * without spinning up the Effect/DB/Turnkey stack (same pattern as
  * resolveSwapExecuteDecimals in routes/agent.ts).
  */
-export function assertQuoteReceiverMatchesWallet(
-	quote: { _rawQuote?: { action?: { toAddress?: string } } },
-	walletAddress: string,
-): { ok: true } | { ok: false; reason: string } {
-	const receiver = quote._rawQuote?.action?.toAddress
-	if (!receiver || !walletAddress || receiver.toLowerCase() !== walletAddress.toLowerCase()) {
-		return {
-			ok: false,
-			reason: 'Quote receiver does not match the executing wallet. Please request a new quote.',
-		}
-	}
-	return { ok: true }
-}
+export { assertQuoteReceiverMatchesWallet }
 
 /**
  * Human-readable amount -> base units, in integer math.
@@ -783,6 +772,16 @@ publicSwapRoutes.post('/execute', flexAuth(), async (c) => {
 				bridgeFee: parseFloat(quote.bridgeFeeUsd) || null,
 				idempotencyKey,
 			})
+
+			// Idempotency replay: this key already has a live (pending/completed)
+			// swap. Signing again would send a second transaction, so stop here.
+			if (swapRecord.replayed) {
+				return yield* Effect.fail(
+					new ValidationError({
+						message: `This swap was already submitted (status: ${swapRecord.status}${swapRecord.txHash ? `, tx ${swapRecord.txHash}` : ''}). Check its status instead of retrying, or use a new idempotency key for a new swap.`,
+					}),
+				)
+			}
 
 			if (
 				!env.TURNKEY_API_PUBLIC_KEY ||

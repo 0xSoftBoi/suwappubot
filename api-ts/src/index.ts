@@ -6,6 +6,7 @@ import { arbiterEnabled, initHackathonEnv, trustLayerEnabled, worldIdEnabled } f
 import { isWorldIdConfigured } from './hackathon/tokyo2026/world-id/config'
 import { flushDataUsage, stopDataUsageFlusher } from './lib/dataUsage'
 import { logger } from './lib/logger'
+import { runWalletIntegrityCheck } from './lib/walletIntegrityCheck'
 import { initOtel, shutdownOtel } from './lib/otel'
 import { initSentry } from './lib/sentry'
 import { stopA2aCleanup } from './routes/a2a'
@@ -86,6 +87,9 @@ async function main() {
 	logger.info(`Suwappu API (TypeScript) running at http://localhost:${server.port}`)
 	logger.info(`Environment: ${env.NODE_ENV}`)
 	logger.info(`Database: ${env.DATABASE_URL ? 'configured' : 'not configured'}`)
+
+	// Read-only boot check; logs counts only and never blocks or fails startup.
+	void runWalletIntegrityCheck(env.DATABASE_URL).catch(() => {})
 
 	// Seed the paper agent this environment declares, if it is missing. Paper
 	// only, and never modifies an agent that already exists. If the schema is not
