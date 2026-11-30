@@ -1631,11 +1631,16 @@ export interface BankApprovalSummary {
   lines: { label: string; value: string }[];
   amount?: { minor: string; asset: string; decimals: number };
   risk: "money" | "config";
+  to?: { kind: "user" | "address" | "own_account" | "account" | "invoice"; display: string; telegram: string; chain?: string };
+  fromAccount?: string;
+  binding?: string;
   requestedFrom: { ua: string; ipMasked: string; at: string };
 }
 /** HTTP 202 for a gated web request sent without `X-Bank-Approval`. */
 export interface BankApprovalRequired {
   approvalRequired: true;
+  /** true when an identical pending request already existed (no new prompt was sent). */
+  reused?: boolean;
   approvalId: string;
   expiresAt: string;
   summary: BankApprovalSummary;

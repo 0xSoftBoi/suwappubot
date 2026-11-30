@@ -44,3 +44,24 @@ export async function notifyApproval(userId: number, approvalId: string, summary
 		return false
 	}
 }
+
+/** After a successful browser sign-in. Never throws. */
+export async function notifyWebSignIn(userId: number, browser: string, ipMasked: string): Promise<boolean> {
+	try {
+		const env = await runEffectEither(EnvService)
+		if (Either.isLeft(env) || !env.right.TELEGRAM_BOT_TOKEN) return false
+		const db = await getDb()
+		const [u] = await db.select({ tg: users.telegramId }).from(users).where(eq(users.id, userId)).limit(1)
+		if (!u?.tg) return false
+		const res = await fetch(`https://api.telegram.org/bot${env.right.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+			method: 'POST',
+			headers: { 'content-type': 'application/json' },
+			signal: AbortSignal.timeout(5000),
+			body: JSON.stringify({ chat_id: u.tg, text: `A browser just signed in to your Suwappu Bank (${browser}, ${ipMasked}). If this wasn't you, open Settings → Signed-in browsers and sign it out.` }),
+		})
+		return res.ok
+	} catch (e) {
+		logger.warn({ err: String(e).replace(/bot\d+:[\w-]+/g, 'bot<redacted>') }, '[bank] sign-in notification failed')
+		return false
+	}
+}

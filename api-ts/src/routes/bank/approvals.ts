@@ -4,9 +4,9 @@
  */
 import type { Context, Next } from 'hono'
 import type { BankRouteApp, BankRouteDeps } from './index'
-import { and, eq, gt, lt, sql } from 'drizzle-orm'
+import { and, eq, gt, isNull, lt, sql } from 'drizzle-orm'
 import { bankWebApprovals } from '../../db/schema'
-import { getDb, getOwned, decide, listPending, toView, MAX_CODE_ATTEMPTS, normaliseLoginCode, safeEqualText, sha256, type Owner } from '../../services/bank/webApprovals'
+import { getDb, loginCodeHash, safeEqualHex, getOwned, decide, listPending, toView, MAX_CODE_ATTEMPTS, normaliseLoginCode, safeEqualText, sha256, type Owner } from '../../services/bank/webApprovals'
 import { ownerRateLimit } from '../../services/bank/ownerRateLimit'
 import { listActive, revokeAll, revokeOne, toSessionView } from '../../services/bank/webSessions'
 
@@ -34,7 +34,7 @@ export function registerApprovals(app: BankRouteApp, deps: BankRouteDeps): void 
 
 	// ---- Browser sign-in approvals (Mini App only). The approver must TYPE the code the browser shows; the code is never returned.
 	const WARNINGS: { key: string; text: string }[] = [
-		{ key: 'LOGIN_WARN_TYPE_CODE', text: 'Type the code shown in your browser. If you cannot see a code in a browser you opened yourself, decline.' },
+		{ key: 'LOGIN_WARN_TYPE_CODE', text: 'Only type a code that is showing in your own browser right now. Suwappu staff will never ask you for it.' },
 		{ key: 'LOGIN_WARN_ONLY_IF_STARTED', text: 'Only continue if YOU just started this sign-in. Never approve a sign-in someone sent you a link for.' },
 		{ key: 'LOGIN_WARN_READ_ACCESS', text: 'Approving signs that browser in to your Suwappu Bank with read access.' },
 		{ key: 'LOGIN_WARN_MONEY_NEEDS_APPROVAL', text: 'Moving money from that browser still needs your approval in Telegram for each action.' },
@@ -58,10 +58,17 @@ export function registerApprovals(app: BankRouteApp, deps: BankRouteDeps): void 
 		return false
 	}
 
+	/** Binds the first Mini App user who opens a sign-in; returns the row only for that user (anyone else: null -> 404). */
+	const viewerRow = async (id: string, uid: string) => {
+		const db = await getDb()
+		await db.update(bankWebApprovals).set({ viewerId: uid }).where(and(eq(bankWebApprovals.id, id), eq(bankWebApprovals.kind, 'login'), isNull(bankWebApprovals.viewerId)))
+		const [r] = await db.select().from(bankWebApprovals).where(and(eq(bankWebApprovals.id, id), eq(bankWebApprovals.kind, 'login'))).limit(1)
+		return r && r.viewerId === uid ? r : null
+	}
+
 	app.get('/approvals/login/:loginId', async (c) => {
 		if (!isMiniapp(c)) return err(c, 403, 'APPROVAL_MINIAPP_ONLY', 'Open Telegram to review this sign-in')
-		await owner(c)
-		const [r] = await (await getDb()).select().from(bankWebApprovals).where(and(eq(bankWebApprovals.id, c.req.param('loginId')), eq(bankWebApprovals.kind, 'login'))).limit(1)
+		const r = await viewerRow(c.req.param('loginId'), (await owner(c)).ownerId)
 		if (!r) return err(c, 404, 'APPROVAL_NOT_FOUND', 'Sign-in not found')
 		return c.json({ success: true, ...toView(r), warnings: WARNINGS, warning: WARNING })
 	})
@@ -77,25 +84,26 @@ export function registerApprovals(app: BankRouteApp, deps: BankRouteDeps): void 
 		const db = await getDb()
 		const id = c.req.param('loginId')
 		const now = new Date()
+		if (!(await viewerRow(id, o.ownerId))) return err(c, 404, 'APPROVAL_NOT_FOUND', 'Sign-in not found')
 		// Count the attempt FIRST (atomic, capped): concurrent guesses can never exceed MAX_CODE_ATTEMPTS in total.
 		const tried = await db
 			.update(bankWebApprovals)
 			.set({ codeAttempts: sql`${bankWebApprovals.codeAttempts} + 1` })
 			.where(and(eq(bankWebApprovals.id, id), eq(bankWebApprovals.kind, 'login'), eq(bankWebApprovals.status, 'pending'), gt(bankWebApprovals.expiresAt, now), lt(bankWebApprovals.codeAttempts, MAX_CODE_ATTEMPTS)))
-			.returning({ code: bankWebApprovals.code, attempts: bankWebApprovals.codeAttempts })
+			.returning({ codeHash: bankWebApprovals.codeHash, attempts: bankWebApprovals.codeAttempts })
 		if (tried.length !== 1) {
 			const [r] = await db.select().from(bankWebApprovals).where(and(eq(bankWebApprovals.id, id), eq(bankWebApprovals.kind, 'login'))).limit(1)
 			if (!r) return err(c, 404, 'APPROVAL_NOT_FOUND', 'Sign-in not found')
 			if (r.codeAttempts >= MAX_CODE_ATTEMPTS && (r.status === 'declined' || r.status === 'pending')) {
-				await db.update(bankWebApprovals).set({ status: 'declined', decidedAt: now, code: null }).where(and(eq(bankWebApprovals.id, id), eq(bankWebApprovals.status, 'pending')))
+				await db.update(bankWebApprovals).set({ status: 'declined', decidedAt: now, code: null, codeHash: null }).where(and(eq(bankWebApprovals.id, id), eq(bankWebApprovals.status, 'pending')))
 				return c.json({ success: false, error: 'LOGIN_CODE_LOCKED', error_code: 'LOGIN_CODE_LOCKED', message: 'Too many wrong codes; start the sign-in again in your browser' }, 403)
 			}
 			return err(c, 409, 'APPROVAL_NOT_PENDING', `Sign-in is ${toView(r).status}`)
 		}
-		const { code, attempts } = tried[0]!
-		if (!typedCode || !code || !safeEqualText(typedCode, code)) {
+		const { codeHash, attempts } = tried[0]!
+		if (!typedCode || !codeHash || !safeEqualHex(await loginCodeHash(typedCode), codeHash)) {
 			if (attempts >= MAX_CODE_ATTEMPTS) {
-				await db.update(bankWebApprovals).set({ status: 'declined', decidedAt: now, code: null }).where(and(eq(bankWebApprovals.id, id), eq(bankWebApprovals.status, 'pending')))
+				await db.update(bankWebApprovals).set({ status: 'declined', decidedAt: now, code: null, codeHash: null }).where(and(eq(bankWebApprovals.id, id), eq(bankWebApprovals.status, 'pending')))
 				return c.json({ success: false, error: 'LOGIN_CODE_LOCKED', error_code: 'LOGIN_CODE_LOCKED', message: 'Too many wrong codes; start the sign-in again in your browser' }, 403)
 			}
 			return c.json({ success: false, error: 'LOGIN_CODE_INVALID', error_code: 'LOGIN_CODE_INVALID', message: 'That code does not match', attemptsLeft: MAX_CODE_ATTEMPTS - attempts }, 400)
@@ -122,10 +130,11 @@ export function registerApprovals(app: BankRouteApp, deps: BankRouteDeps): void 
 		const db = await getDb()
 		const id = c.req.param('loginId')
 		const now = new Date()
+		if (!(await viewerRow(id, o.ownerId))) return err(c, 404, 'APPROVAL_NOT_FOUND', 'Sign-in not found')
 		try {
 			const rows = await db
 				.update(bankWebApprovals)
-				.set({ status: 'declined', decidedAt: now, code: null, ownerType: o.ownerType, ownerId: o.ownerId, ...(fresh.hash ? { initDataHash: fresh.hash } : {}) })
+				.set({ status: 'declined', decidedAt: now, code: null, codeHash: null, ownerType: o.ownerType, ownerId: o.ownerId, ...(fresh.hash ? { initDataHash: fresh.hash } : {}) })
 				.where(and(eq(bankWebApprovals.id, id), eq(bankWebApprovals.kind, 'login'), eq(bankWebApprovals.status, 'pending'), gt(bankWebApprovals.expiresAt, now)))
 				.returning()
 			if (rows.length !== 1) {

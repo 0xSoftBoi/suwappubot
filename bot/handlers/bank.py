@@ -108,8 +108,9 @@ async def handle_bank_start_payload(update: Update, payload: Optional[str]) -> b
         text = (
             "🔑 *Browser sign-in*\n\n"
             "A browser is asking to sign in to your Suwappu Bank. "
-            "Open it and check the code matches the one your browser shows. "
-            "Only approve if you started this sign-in."
+            "Open it only if you started this sign-in yourself. "
+            "Only type a code that is showing in your own browser right now. "
+            "Suwappu staff will never ask you for it."
         )
         button = _app_button("🔑 Review sign-in", f"/bank/approve/login/{quote(value, safe='')}")
     elif kind == "claim":

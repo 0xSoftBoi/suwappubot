@@ -2,19 +2,19 @@
  * Bank web approvals store (WP-B). MONEY-PATH + SECURITY: every state transition is ONE conditional UPDATE
  * (status/owner/expiry/request-fingerprint in the WHERE clause); a row count of exactly 1 is the only success signal.
  */
-import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, hkdfSync, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { and, eq, gt, inArray, isNull, lt, or, sql } from 'drizzle-orm'
 import { Effect } from 'effect'
 import { type DbClient, requireDb } from '../../db'
 import { type BankWebApproval, bankTransfers, bankWebApprovals, type WebApprovalStatus } from '../../db/schema'
 import { logger } from '../../lib/logger'
 import { runEffectEither } from '../../runtime'
+import { EnvService } from '../../config/EnvService'
 import { Either } from 'effect'
 import { type ApprovalSummary } from './approvalSummary'
 import { registerBankJob } from './jobs'
 
 export const APPROVAL_TTL_MS = 5 * 60_000
-export const MAX_PENDING_PER_OWNER = 5
 /** Terminal/expired rows are deleted this long after expiry (bodies are never stored). */
 export const KEEP_HOURS = 24
 export const MAX_CODE_ATTEMPTS = 5
@@ -65,7 +65,20 @@ export const toView = (r: BankWebApproval, now = new Date()): ApprovalView => ({
 	...(r.kind === 'login' ? { attemptsLeft: Math.max(0, MAX_CODE_ATTEMPTS - r.codeAttempts) } : {}),
 })
 
-export async function createActionApproval(db: DbClient, a: {
+export const MAX_PENDING = 3
+export const MAX_PER_10_MIN = 6
+export const MAX_PER_DAY = 30
+
+export class ApprovalLimitError extends Error {
+	constructor(public code: 'TOO_MANY_PENDING' | 'APPROVAL_RATE_LIMITED', message: string) { super(message) }
+}
+
+/**
+ * Creates a pending action approval, or returns the identical pending one (same method/path/body hash/idempotency key).
+ * Limits per owner are DB-backed and serialised by a per-owner advisory lock: <= 3 pending, <= 6 created / 10 min, <= 30 / day.
+ * A refused request NEVER expires older pending approvals.
+ */
+export async function createOrReuseApproval(db: DbClient, a: {
 	owner: Owner
 	method: string
 	route: string
@@ -75,41 +88,39 @@ export async function createActionApproval(db: DbClient, a: {
 	summary: ApprovalSummary
 	ip: string | null
 	ua: string | null
-}): Promise<BankWebApproval> {
-	const now = new Date()
-	// Keep at most MAX_PENDING_PER_OWNER-1 older pending rows: expire the oldest surplus first.
-	const pend = await db
-		.select({ id: bankWebApprovals.id })
-		.from(bankWebApprovals)
-		.where(and(eq(bankWebApprovals.ownerType, a.owner.ownerType), eq(bankWebApprovals.ownerId, a.owner.ownerId), eq(bankWebApprovals.kind, 'action'), eq(bankWebApprovals.status, 'pending'), gt(bankWebApprovals.expiresAt, now)))
-		.orderBy(bankWebApprovals.createdAt)
-	const surplus = pend.length - (MAX_PENDING_PER_OWNER - 1)
-	if (surplus > 0) {
-		await db
-			.update(bankWebApprovals)
-			.set({ status: 'expired', decidedAt: now })
-			.where(and(inArray(bankWebApprovals.id, pend.slice(0, surplus).map((p) => p.id)), eq(bankWebApprovals.status, 'pending')))
-	}
-	const [row] = await db
-		.insert(bankWebApprovals)
-		.values({
-			id: newApprovalId('apr'),
-			ownerType: a.owner.ownerType,
-			ownerId: a.owner.ownerId,
-			kind: 'action',
-			method: a.method,
-			route: a.route,
-			path: a.path,
-			bodyHash: a.bodyHash,
-			idempotencyKey: a.idempotencyKey,
-			summary: a.summary as unknown as Record<string, unknown>,
-			status: 'pending',
-			expiresAt: new Date(now.getTime() + APPROVAL_TTL_MS),
-			requesterIp: a.ip?.slice(0, 64) ?? null,
-			requesterUa: a.ua?.slice(0, 400) ?? null,
-		})
-		.returning()
-	return row!
+}): Promise<{ row: BankWebApproval; reused: boolean }> {
+	return db.transaction(async (tx) => {
+		await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`bank-web-approval:${a.owner.ownerType}:${a.owner.ownerId}`}))`)
+		const now = new Date()
+		const own = and(eq(bankWebApprovals.ownerType, a.owner.ownerType), eq(bankWebApprovals.ownerId, a.owner.ownerId), eq(bankWebApprovals.kind, 'action'))
+		const pend = await tx.select().from(bankWebApprovals).where(and(own, eq(bankWebApprovals.status, 'pending'), gt(bankWebApprovals.expiresAt, now)))
+		const same = pend.find((p) => p.method === a.method && p.path === a.path && p.bodyHash === a.bodyHash && (p.idempotencyKey ?? null) === a.idempotencyKey)
+		if (same) return { row: same, reused: true }
+		if (pend.length >= MAX_PENDING) throw new ApprovalLimitError('TOO_MANY_PENDING', `You already have ${MAX_PENDING} approvals waiting in Telegram. Decide or cancel one first.`)
+		const since = (ms: number) => sql<number>`count(*) filter (where ${bankWebApprovals.createdAt} > ${new Date(now.getTime() - ms)})`
+		const [cnt] = await tx.select({ d: since(86_400_000), m: since(600_000) }).from(bankWebApprovals).where(own)
+		if (Number(cnt?.m ?? 0) >= MAX_PER_10_MIN || Number(cnt?.d ?? 0) >= MAX_PER_DAY) throw new ApprovalLimitError('APPROVAL_RATE_LIMITED', 'Too many approval requests; try again later')
+		const [row] = await tx
+			.insert(bankWebApprovals)
+			.values({
+				id: newApprovalId('apr'),
+				ownerType: a.owner.ownerType,
+				ownerId: a.owner.ownerId,
+				kind: 'action',
+				method: a.method,
+				route: a.route,
+				path: a.path,
+				bodyHash: a.bodyHash,
+				idempotencyKey: a.idempotencyKey,
+				summary: a.summary as unknown as Record<string, unknown>,
+				status: 'pending',
+				expiresAt: new Date(now.getTime() + APPROVAL_TTL_MS),
+				requesterIp: a.ip?.slice(0, 64) ?? null,
+				requesterUa: a.ua?.slice(0, 400) ?? null,
+			})
+			.returning()
+		return { row: row!, reused: false }
+	})
 }
 
 export async function getOwned(db: DbClient, id: string, owner: Owner): Promise<BankWebApproval | null> {
@@ -224,13 +235,21 @@ export const safeEqualHex = (a: string, b: string): boolean => {
 	return x.length === y.length && x.length > 0 && timingSafeEqual(x, y)
 }
 
+/** HMAC-SHA256(HKDF(JWT_SECRET, 'suwappu-bank-login-code-v1'), normalised code) as hex. Only this hash is stored; compare with safeEqualHex. */
+export async function loginCodeHash(code: string): Promise<string> {
+	const env = await runEffectEither(EnvService)
+	if (Either.isLeft(env) || !env.right.JWT_SECRET) throw new Error('JWT_SECRET not configured')
+	const key = Buffer.from(hkdfSync('sha256', env.right.JWT_SECRET, 'suwappu-bank-web', 'suwappu-bank-login-code-v1', 32))
+	return createHmac('sha256', key).update(normaliseLoginCode(code)).digest('hex')
+}
+
 // ---------------------------------------------------------------- expiry job
 export async function expireSweep(): Promise<{ expired: number; pruned: number }> {
 	const db = await getDb()
 	const now = new Date()
 	const e = await db
 		.update(bankWebApprovals)
-		.set({ status: 'expired', body: null, code: null })
+		.set({ status: 'expired', body: null, code: null, codeHash: null })
 		.where(and(inArray(bankWebApprovals.status, ['pending', 'approved']), lt(bankWebApprovals.expiresAt, now)))
 		.returning({ id: bankWebApprovals.id })
 	// Scrub any leftover body / login code on rows that reached a terminal state, then delete rows KEEP_HOURS after expiry.

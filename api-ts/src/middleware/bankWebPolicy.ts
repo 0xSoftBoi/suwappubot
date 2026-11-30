@@ -38,6 +38,8 @@ export const MINIAPP_ONLY: readonly string[] = [
 	'/ramps/kyc', // KYC document submission
 	'/web-sessions', // manage signed-in browsers
 	'/web-sessions/*',
+	// Round 2 (item 7): full bank account numbers / IBANs / CSV exports are never served to a browser session.
+	'/ramps/external-accounts', '/ramps/virtual-accounts', '/payroll/payees', '/orgs/:orgId/books/export.csv',
 ]
 
 /** Reviewed GET routes a browser may read. Keep sorted by area. */
@@ -54,14 +56,14 @@ export const WEB_OK_GET: readonly string[] = [
 	'/credit/markets', '/credit/lines', '/credit/lines/:id', '/credit/events', '/credit/refunds/pending', '/credit/score',
 	'/earn/vaults', '/earn/positions', '/earn/history', '/earn/settings',
 	'/payments/invoices', '/payments/invoices/:id', '/payments/request/parse', '/escrows', '/escrows/:id', '/streams', '/streams/:id',
-	'/payroll/payees', '/payroll/runs', '/payroll/runs/:id', '/payroll/runs/:id/receipts', '/payroll/my-payouts', '/payroll/schedules',
+	'/payroll/runs', '/payroll/runs/:id', '/payroll/runs/:id/receipts', '/payroll/my-payouts', '/payroll/schedules',
 	'/payroll/ewa/schedules/:id/:payeeId', '/payroll/pools', '/payroll/pools/receivables', '/payroll/pools/:id',
 	'/network/address/:handle', '/network/.well-known/suwappu-pay/:handle',
-	'/ramps/rails', '/ramps/providers', '/ramps/external-accounts', '/ramps/virtual-accounts', '/ramps/transfers', '/ramps/transfers/:id',
+	'/ramps/rails', '/ramps/providers', '/ramps/transfers', '/ramps/transfers/:id',
 	'/remittance', '/remittance/identity', '/remittance/corridors', '/remittance/:id',
 	'/segments', '/segments/:segment',
 	// business (org) reads: books, members, treasury views; no key material
-	'/orgs', '/orgs/:orgId', '/orgs/:orgId/accounts', '/orgs/:orgId/approval-policies', '/orgs/:orgId/approval-requests', '/orgs/:orgId/audit', '/orgs/:orgId/bills', '/orgs/:orgId/books/categories', '/orgs/:orgId/books/entries', '/orgs/:orgId/books/export.csv', '/orgs/:orgId/books/journal', '/orgs/:orgId/card-budgets', '/orgs/:orgId/collections/ageing', '/orgs/:orgId/collections/dunning', '/orgs/:orgId/members', '/orgs/:orgId/treasury', '/orgs/:orgId/treasury/fx-exposure', '/orgs/:orgId/treasury/policies', '/orgs/:orgId/treasury/runway', '/orgs/:orgId/treasury/sweep-plan', '/orgs/:orgId/vendors',
+	'/orgs', '/orgs/:orgId', '/orgs/:orgId/accounts', '/orgs/:orgId/approval-policies', '/orgs/:orgId/approval-requests', '/orgs/:orgId/audit', '/orgs/:orgId/bills', '/orgs/:orgId/books/categories', '/orgs/:orgId/books/entries', '/orgs/:orgId/books/journal', '/orgs/:orgId/card-budgets', '/orgs/:orgId/collections/ageing', '/orgs/:orgId/collections/dunning', '/orgs/:orgId/members', '/orgs/:orgId/treasury', '/orgs/:orgId/treasury/fx-exposure', '/orgs/:orgId/treasury/policies', '/orgs/:orgId/treasury/runway', '/orgs/:orgId/treasury/sweep-plan', '/orgs/:orgId/vendors',
 ]
 
 const toRegex = (p: string): RegExp => {

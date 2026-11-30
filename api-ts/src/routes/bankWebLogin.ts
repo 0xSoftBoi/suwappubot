@@ -15,12 +15,13 @@ import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import { EnvService } from '../config/EnvService'
 import { bankWebApprovals, users } from '../db/schema'
 import { BANK_WEB_COOKIE, BANK_WEB_COOKIE_PATH, BANK_WEB_SESSION_SECONDS, signBankWebToken } from '../lib/bankWebToken'
+import { isBankWebHost } from '../lib/bankWebHost'
 import { logger } from '../lib/logger'
 import { resolveRequestIp } from '../middleware/ipRateLimit'
 import { runEffectEither } from '../runtime'
-import { deepLinkFor } from '../services/bank/approvalNotify'
+import { deepLinkFor, notifyWebSignIn } from '../services/bank/approvalNotify'
 import { maskIp, parseUa } from '../services/bank/approvalSummary'
-import { APPROVAL_TTL_MS, MAX_CODE_ATTEMPTS, formatLoginCode, getDb, newApprovalId, newLoginCode, safeEqualHex, sha256 } from '../services/bank/webApprovals'
+import { APPROVAL_TTL_MS, MAX_CODE_ATTEMPTS, formatLoginCode, getDb, newApprovalId, loginCodeHash, newLoginCode, safeEqualHex, sha256 } from '../services/bank/webApprovals'
 import { createSession } from '../services/bank/webSessions'
 
 export const BINDING_COOKIE = 'suwappu_wl'
@@ -28,6 +29,12 @@ const BINDING_PATH = '/bank/web-login'
 const MAX_PENDING_PER_IP = 10
 
 export const bankWebLoginRoutes = new Hono()
+
+// Round 2: web login exists ONLY on the terminal host(s) (BANK_WEB_HOSTS). Anywhere else (e.g. api.suwappu.bot) it does not exist.
+bankWebLoginRoutes.use('*', async (c, next) => {
+	if (!(await isBankWebHost(c))) return c.json({ success: false, error: 'NOT_FOUND', error_code: 'NOT_FOUND', message: 'Not found' }, 404)
+	await next()
+})
 
 const err = (c: any, status: 400 | 401 | 403 | 404 | 429 | 500, code: string, message: string) => {
 	c.header('Cache-Control', 'no-store')
@@ -61,11 +68,12 @@ bankWebLoginRoutes.post('/start', async (c) => {
 			// The code is deliberately NOT in the summary: the Mini App must type it, never read it.
 			summary: {
 				title: 'Sign a browser in to your Suwappu Bank',
-				lines: [{ label: 'Check', value: 'Approve only if you started this sign-in and can read the code in your browser. Moving money still needs your approval for each action.' }],
+				lines: [{ label: 'Warning', value: 'Only type a code that is showing in your own browser right now. Suwappu staff will never ask you for it.' }],
 				risk: 'config',
 				requestedFrom: { ua: parseUa(ua), ipMasked: maskIp(ip), at: now.toISOString() },
 			},
-			code,
+			// Round 2: only an HMAC of the code is stored (the plaintext `code` column stays null).
+			codeHash: await loginCodeHash(code),
 			bindingHash: sha256(secret),
 			status: 'pending',
 			expiresAt: new Date(now.getTime() + APPROVAL_TTL_MS),
@@ -111,7 +119,7 @@ bankWebLoginRoutes.post('/complete', async (c) => {
 	// ONE atomic conditional UPDATE: binding matches, approved, unexpired, unconsumed -> consumed (the code is wiped).
 	const rows = await db
 		.update(bankWebApprovals)
-		.set({ status: 'consumed', consumedAt: now, code: null })
+		.set({ status: 'consumed', consumedAt: now, code: null, codeHash: null })
 		.where(and(eq(bankWebApprovals.id, loginId), eq(bankWebApprovals.kind, 'login'), eq(bankWebApprovals.status, 'approved'), eq(bankWebApprovals.bindingHash, sha256(secret)), gt(bankWebApprovals.expiresAt, now)))
 		.returning({ ownerId: bankWebApprovals.ownerId })
 	if (rows.length !== 1) {
@@ -134,5 +142,7 @@ bankWebLoginRoutes.post('/complete', async (c) => {
 	setCookie(c, BANK_WEB_COOKIE, token, { httpOnly: true, secure: true, sameSite: 'Strict', path: BANK_WEB_COOKIE_PATH, maxAge: BANK_WEB_SESSION_SECONDS })
 	deleteCookie(c, BINDING_COOKIE, { path: BINDING_PATH, httpOnly: true, secure: true, sameSite: 'Strict' })
 	c.header('Cache-Control', 'no-store')
+	// Best effort: tell the user in Telegram that a browser just signed in. A failure never blocks the login.
+	void notifyWebSignIn(userId, ua ? parseUa(ua) : 'Unknown browser', maskIp(resolveRequestIp(c))).catch(() => undefined)
 	return c.json({ success: true, sessionExpiresAt: new Date(exp * 1000).toISOString() })
 })

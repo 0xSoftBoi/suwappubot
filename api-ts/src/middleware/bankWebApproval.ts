@@ -1,12 +1,13 @@
 import type { Context } from 'hono'
-import type { ZodTypeAny } from 'zod'
-import { FxExecuteSchema, OpenAccountSchema, TransferSchema } from '../routes/bank/schemas'
+import { eq } from 'drizzle-orm'
+import { bankAccounts } from '../db/schema'
 import { formatZodErrors } from '../routes/validators'
 import { resolveRequestIp } from './ipRateLimit'
-import { buildApprovalSummary } from '../services/bank/approvalSummary'
 import { deepLinkFor, notifyApproval } from '../services/bank/approvalNotify'
+import { buildSummaryFor } from '../services/bank/webApprovalSummary'
 import { ownerRateLimit } from '../services/bank/ownerRateLimit'
-import { REPLAY_GATES, canonicalJson, consume, createActionApproval, getDb, sha256 } from '../services/bank/webApprovals'
+import { MINIAPP_ONLY_REFUSAL, WEB_APPROVABLE, isRefusal } from '../services/bank/webApprovable'
+import { ApprovalLimitError, REPLAY_GATES, canonicalJson, consume, createOrReuseApproval, getDb, getOwned, sha256 } from '../services/bank/webApprovals'
 
 /**
  * MONEY-PATH hook for the web bank (WP-A). Browser sessions (`authSource === 'web'`) may READ everything but may
@@ -43,20 +44,6 @@ export function isWebSafe(method: string, path: string): boolean {
 	return rel !== null && WEB_SAFE.has(`${method.toUpperCase()} ${rel}`)
 }
 
-/** Route-level body schemas reachable without importing handlers: garbage is rejected before it is ever sent for approval. */
-const ROUTE_SCHEMAS: Record<string, ZodTypeAny> = {
-	'POST /transfers': TransferSchema,
-	'POST /fx/execute': FxExecuteSchema,
-	'POST /accounts': OpenAccountSchema,
-}
-
-/** Normalised routes whose handler needs an idempotency key (body `idempotencyKey` or `Idempotency-Key` header). */
-const KEYED_ROUTES: ReadonlySet<string> = new Set([
-	'/transfers', '/orgs/:id/transfers', '/fx/execute', '/credit/draw', '/credit/repay', '/credit/withdraw-collateral', '/credit/unsecured',
-	'/credit/receivables/finance', '/earn/deposit', '/earn/withdraw', '/escrows', '/payments/invoices/pay', '/streams', '/streams/:id/usage',
-	'/ramps/offramp', '/remittance/send', '/payroll/ewa/schedules/:id/:id/advance', '/payroll/ewa/streams/:id/advance',
-])
-
 /** Column widths of bank_web_approvals (path 400, route 200, idempotency_key 160). */
 const MAX_PATH = 400
 const MAX_ROUTE = 200
@@ -69,7 +56,7 @@ const CANCEL_RE = /^\/approvals\/[^/]+\/cancel$/
 export const normaliseRoute = (rel: string): string =>
 	rel.split('/').map((seg, i) => (i > 0 && seg && (/\d/.test(seg) || seg.length > 20) ? ':id' : seg)).join('/')
 
-const fail = (c: Context, status: 400 | 403 | 429, code: string, message: string, extra: Record<string, unknown> = {}) =>
+const fail = (c: Context, status: 400 | 403 | 409 | 429, code: string, message: string, extra: Record<string, unknown> = {}) =>
 	c.json({ success: false, error: code, error_code: code, message, ...extra }, status)
 
 const REFUSALS: Record<string, string> = {
@@ -82,67 +69,106 @@ const REFUSALS: Record<string, string> = {
 
 /**
  * Returns a Response to short-circuit with, or null to let the request through to the normal handler.
- * Only called for authSource==='web', non-GET, after the CSRF checks and the MINIAPP_ONLY policy (bankWebPolicy.ts).
- * The request body is hashed and summarised but NEVER stored (the client re-submits it with X-Bank-Approval; only the hash must match).
+ * Only called for authSource==='web', non-GET, after the CSRF checks and the MINIAPP_ONLY policy (bankWebPolicy.ts), which already denied
+ * every mutating route that is neither WEB_SAFE nor WEB_APPROVABLE. Round 2: the body is parsed STRICTLY, hashed in canonical PARSED form, and
+ * summarised from the parsed object + server lookups only. It is never stored; the client re-submits it with X-Bank-Approval.
  */
+async function getOwned2(accountId: string) {
+	const db = await getDb()
+	const [a] = await db.select({ ownerType: bankAccounts.ownerType, ownerId: bankAccounts.ownerId }).from(bankAccounts).where(eq(bankAccounts.id, accountId)).limit(1)
+	return a ?? null
+}
+
 export async function requireWebApproval(c: Context): Promise<Response | null> {
-	if (isWebSafe(c.req.method, c.req.path)) return null
 	const method = c.req.method.toUpperCase()
 	const rel = bankRelativePath(c.req.path)
 	if (rel === null) return fail(c, 403, 'WEB_APPROVAL_REQUIRED', 'Approve this in Telegram')
+	const relC = rel.length > 1 ? rel.replace(/\/+$/, '') : rel
+	if (method === 'POST' && relC === '/payments/invoices') {
+		// Round 2: stays allowed (it only creates a request to be paid INTO the user's own account) but the receiving account must be the owner's, and it is rate limited.
+		const uid = c.get('bankAuth')?.userId
+		if (!uid) return fail(c, 403, 'WEB_APPROVAL_REQUIRED', 'Approve this in Telegram')
+		const ownerI = { ownerType: 'user', ownerId: String(uid) }
+		try { ownerRateLimit('web-invoice-create', ownerI as never, 10) } catch { return fail(c, 429, 'RATE_LIMITED', 'Too many invoices; retry in a minute') }
+		let b: { payeeAccountId?: unknown } | null = null
+		try { b = JSON.parse(await c.req.text()) } catch { return fail(c, 400, 'INVALID_JSON', 'Body must be JSON') }
+		const pid = typeof b?.payeeAccountId === 'string' ? b.payeeAccountId : ''
+		const acct = pid ? await getOwned2(pid) : null
+		if (!acct || acct.ownerType !== ownerI.ownerType || acct.ownerId !== ownerI.ownerId) return fail(c, 403, 'FORBIDDEN', 'The receiving account must be one of your own accounts')
+		return null
+	}
+	if (WEB_SAFE.has(`${method} ${relC}`)) return null
 	// Decisions are Mini App only: a browser session can never approve anything (and cannot create an approval for it).
 	if (method === 'POST' && DECIDE_RE.test(rel)) return fail(c, 403, 'APPROVAL_MINIAPP_ONLY', 'Approvals can only be decided inside Telegram')
 	if (method === 'POST' && CANCEL_RE.test(rel)) return null // handler: owner-scoped cancel of the session's own pending approval
+	const entry = WEB_APPROVABLE[`${method} ${relC}`]
+	if (!entry) return c.json({ success: false, error: MINIAPP_ONLY_REFUSAL.refuse.code, error_code: 'MINIAPP_ONLY', message: MINIAPP_ONLY_REFUSAL.refuse.message }, 403)
 	const userId = c.get('bankAuth')?.userId
 	if (!userId) return fail(c, 403, 'WEB_APPROVAL_REQUIRED', 'Approve this in Telegram')
 	const owner = { ownerType: 'user', ownerId: String(userId) }
 
+	const search = new URL(c.req.url).search
+	if (search) return fail(c, 400, 'UNKNOWN_FIELD', 'Query parameters are not accepted on this route', { fields: { query: 'not allowed' } })
 	let raw = ''
 	try { raw = await c.req.text() } catch { return fail(c, 400, 'INVALID_BODY', 'Unreadable body') }
-	let body: unknown = null
-	if (raw.trim()) {
-		try { body = JSON.parse(raw) } catch { return fail(c, 400, 'INVALID_JSON', 'Body must be JSON') }
+	let json: unknown = null
+	try { json = JSON.parse(raw) } catch { return fail(c, 400, 'INVALID_JSON', 'Body must be JSON') }
+	// STRICT parse: unknown keys at ANY depth are refused before anything is hashed, stored or shown.
+	const parsedR = entry.schema.safeParse(json)
+	if (!parsedR.success) {
+		const unknown = parsedR.error.issues.filter((i) => i.code === 'unrecognized_keys')
+		if (unknown.length) {
+			const fields: Record<string, string> = {}
+			for (const i of unknown) for (const k of (i as { keys: string[] }).keys) fields[[...i.path, k].join('.')] = 'unknown field'
+			return fail(c, 400, 'UNKNOWN_FIELD', 'Unknown field in request', { fields })
+		}
+		return c.json({ error: 'Validation Error', error_code: 'VALIDATION_ERROR', fields: formatZodErrors(parsedR.error) }, 400)
 	}
-	const route = normaliseRoute(rel)
-	const search = new URL(c.req.url).search
-	const path = `${rel}${search}`
-	const bodyHash = sha256(canonicalJson(body))
-	const obj = body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {}
+	const parsed = parsedR.data as Record<string, unknown>
+	const route = normaliseRoute(relC)
+	const path = relC
+	const bodyHash = sha256(canonicalJson(parsed))
 	const headerKey = c.req.header('Idempotency-Key')?.trim() || null
-	const idempotencyKey = (typeof obj.idempotencyKey === 'string' && obj.idempotencyKey ? obj.idempotencyKey : null) ?? headerKey
+	const idempotencyKey = (typeof parsed.idempotencyKey === 'string' && parsed.idempotencyKey ? parsed.idempotencyKey : null) ?? headerKey
 	const approvalId = c.req.header('X-Bank-Approval')?.trim()
-	// Over-long inputs are refused up front (never silently truncated into an approval that could not be consumed or would 500 on insert).
-	if (path.length > MAX_PATH || route.length > MAX_ROUTE) return fail(c, 400, 'REQUEST_TOO_LONG', 'Request path or query is too long')
 	if (idempotencyKey && idempotencyKey.length > MAX_KEY) return fail(c, 400, 'REQUEST_TOO_LONG', 'Idempotency key is too long (max 160 characters)')
+	if (!idempotencyKey) return fail(c, 400, 'IDEMPOTENCY_KEY_REQUIRED', 'idempotencyKey required (body field or Idempotency-Key header)', { fields: { idempotencyKey: 'required' } })
+	if (!/^[A-Za-z0-9_.:-]{8,128}$/.test(idempotencyKey)) return fail(c, 400, 'VALIDATION_ERROR', 'Invalid idempotency key', { fields: { idempotencyKey: '8-128 chars of A-Za-z0-9_.:-' } })
 	const db = await getDb()
 
 	if (approvalId) {
+		// Re-check what the handler will resolve again at execution (recipient user, invoice terms) against what the user approved.
+		const prior = await getOwned(db, approvalId, owner)
+		const bound = (prior?.summary as { binding?: string } | undefined)?.binding
+		if (prior && bound && entry.bind) {
+			const now = await entry.bind(db, owner, parsed)
+			if (now !== bound) return fail(c, 409, 'APPROVAL_CHANGED', 'The recipient or invoice changed since you approved this; request a new approval')
+		}
 		const fp = { method, path, bodyHash, idempotencyKey }
 		const r = await consume(db, approvalId, owner, fp)
 		if (r.ok) return null
 		if (r.code === 'APPROVAL_USED' && idempotencyKey) {
 			const gate = REPLAY_GATES[`${method} ${rel}`]
-			// Same approval, same request, and the stored result already exists: the idempotency layer answers it, nothing executes anew.
 			if (gate && (await gate(db, owner, idempotencyKey))) return null
 		}
 		return fail(c, 403, r.code, REFUSALS[r.code] ?? 'Approval refused')
 	}
 
-	const schema = ROUTE_SCHEMAS[`${method} ${rel}`]
-	if (schema) {
-		const parsed = schema.safeParse(body)
-		if (!parsed.success) return c.json({ error: 'Validation Error', error_code: 'VALIDATION_ERROR', fields: formatZodErrors(parsed.error) }, 400)
-	}
-	if (KEYED_ROUTES.has(route) && !idempotencyKey) return fail(c, 400, 'IDEMPOTENCY_KEY_REQUIRED', 'idempotencyKey required (body field or Idempotency-Key header)', { fields: { idempotencyKey: 'required' } })
-	try { ownerRateLimit('approval-create', owner as never, 20) } catch { return fail(c, 429, 'RATE_LIMITED', 'Too many approval requests; retry in a minute') }
-
 	const ip = resolveRequestIp(c)
 	const ua = c.req.header('User-Agent') ?? null
-	const summary = await buildApprovalSummary(db, { method, route, path, body, owner, ip, ua, at: new Date() })
-	const row = await createActionApproval(db, { owner, method, route, path, bodyHash, idempotencyKey, summary, ip, ua })
-	const notified = await notifyApproval(userId, row.id, summary)
+	const built = await buildSummaryFor(db, entry, owner, parsed, { ip, ua })
+	if (isRefusal(built)) return c.json({ success: false, error: built.refuse.code, error_code: built.refuse.code, message: built.refuse.message }, built.refuse.status)
+	let created
+	try {
+		created = await createOrReuseApproval(db, { owner, method, route, path, bodyHash, idempotencyKey, summary: built, ip, ua })
+	} catch (e) {
+		if (e instanceof ApprovalLimitError) return fail(c, 429, e.code, e.message)
+		throw e
+	}
+	const { row, reused } = created
+	const notified = reused ? false : await notifyApproval(userId, row.id, built)
 	return c.json(
-		{ approvalRequired: true, approvalId: row.id, expiresAt: row.expiresAt.toISOString(), summary, telegramDeepLink: await deepLinkFor('approve', row.id), notified },
+		{ approvalRequired: true, approvalId: row.id, expiresAt: row.expiresAt.toISOString(), summary: row.summary, telegramDeepLink: await deepLinkFor('approve', row.id), notified, reused },
 		202,
 	)
 }
