@@ -208,7 +208,7 @@ async function run(id: string, desc: string, expect: "success" | "revert", match
   let pass = (expect === "success") === ok;
   if (pass && expect === "revert" && match && !match.test(reason)) pass = false;
   if (pass && paid && !paid(to)) pass = false;
-  lines.push(`| ${id} | ${desc} | ${expect}${match ? ` (${match.source.replace(/\|/g, "\\|")})` : ""} | ${ok ? "success" : "revert"}: ${reason.replace(/\|/g, "/")}${to.length ? ` ; USDC -> ${to.join(",")}` : ""} | ${pass ? "PASS" : "**FAIL**"} |`);
+  lines.push(`| ${id} | ${desc} | ${expect}${match ? ` (${match.source.replace(/\\/g, "\\\\").replace(/\|/g, "\\|")})` : ""} | ${ok ? "success" : "revert"}: ${reason.replace(/\|/g, "/")}${to.length ? ` ; USDC -> ${to.join(",")}` : ""} | ${pass ? "PASS" : "**FAIL**"} |`);
   console.log(`[${pass ? "PASS" : "FAIL"}] ${id} ${desc}\n   status=${c.status} reason=${reason} usdc->${to.join(",") || "none"}`);
   if (!pass) failures.push(id);
 }
