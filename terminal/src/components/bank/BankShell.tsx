@@ -122,7 +122,6 @@ function RailLink({ it, pathname, search, small = false }: { it: NavItem; pathna
       >
         <Icon name={it.icon} size={small ? 18 : 20} className={on ? 'text-[var(--bk-accent)]' : ''} />
         <span className="truncate">{it.title}</span>
-        {isWeb() && isTelegramOnlyTarget(it.to) && <span className="ml-auto shrink-0 text-[10px] leading-4 font-medium text-[var(--bk-ink-2)] opacity-80">In Telegram</span>}
         {external && <span className="sr-only">(leaves the bank)</span>}
       </Link>
     </li>
@@ -136,7 +135,22 @@ function Rail({ pathname }: { pathname: string }) {
     <nav aria-label="Bank" className="hidden min-[900px]:flex flex-col w-[216px] shrink-0 overflow-y-auto border-r border-[var(--bk-line)] px-3 py-4">
       <ul className="flex flex-col gap-0.5">{RAIL_MAIN.map((it) => <RailLink key={it.to} it={it} pathname={pathname} search={search} />)}</ul>
       <p className="mt-6 mb-1 px-3 text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]" id="bk-rail-more">More</p>
-      <ul aria-labelledby="bk-rail-more" className="flex flex-col">{RAIL_MORE.map((it) => <RailLink key={it.to} it={it} pathname={pathname} search={search} small />)}</ul>
+      {(() => {
+        const web = isWeb()
+        const here = web ? RAIL_MORE.filter((it) => !isTelegramOnlyTarget(it.to)) : RAIL_MORE
+        const tg = web ? RAIL_MORE.filter((it) => isTelegramOnlyTarget(it.to)) : []
+        return (
+          <>
+            <ul aria-labelledby="bk-rail-more" className="flex flex-col">{here.map((it) => <RailLink key={it.to} it={it} pathname={pathname} search={search} small />)}</ul>
+            {tg.length > 0 && (
+              <>
+                <p className="mt-5 mb-1 px-3 text-[12px] leading-4 font-semibold text-[var(--bk-ink-2)]" id="bk-rail-tg">In Telegram</p>
+                <ul aria-labelledby="bk-rail-tg" className="flex flex-col opacity-75">{tg.map((it) => <RailLink key={it.to} it={it} pathname={pathname} search={search} small />)}</ul>
+              </>
+            )}
+          </>
+        )
+      })()}
     </nav>
   )
 }

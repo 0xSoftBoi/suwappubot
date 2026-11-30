@@ -48,7 +48,9 @@ export function SummaryParties({ s }: { s: ApprovalSummary }) {
 }
 
 export function SummaryLines({ s }: { s: ApprovalSummary }) {
-  return <div>{s.lines.map((l, i) => <ReviewRow key={`${l.label}-${i}`} label={l.label} value={l.value} />)}</div>
+  // The parties block already shows who is paid and from which account; do not repeat those two rows.
+  const dup = (label: string) => (!!s.to && label === 'To') || (!!s.fromAccount && label === 'From account')
+  return <div>{s.lines.filter((l) => !dup(l.label)).map((l, i) => <ReviewRow key={`${l.label}-${i}`} label={l.label} value={l.value} />)}</div>
 }
 
 /** Body of the "Approve in Telegram" state. It shows the SERVER's summary: that, not the review screen, is what will be approved. */
