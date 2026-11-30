@@ -13,13 +13,14 @@ export const OLD_MINUTES = 5
 export const usd = (minor: string | null | undefined): string => (isMinor(minor) ? `$${formatMinor(minor, 2, { minFrac: 2, maxFrac: 2 })}` : '--')
 
 /** Quiet "Updated 2 min ago" under the hero. Turns amber once the number is older than 5 minutes. */
-export function UpdatedLine({ asOf, dataUpdatedAt, fetching }: { asOf: string | null | undefined; dataUpdatedAt?: number; fetching?: boolean }) {
+export function UpdatedLine({ asOf, dataUpdatedAt, fetching, onlyOld = false }: { asOf: string | null | undefined; dataUpdatedAt?: number; fetching?: boolean; onlyOld?: boolean }) {
   // The server timestamp is when the numbers were computed; the client cache time only matters if it is older.
   const age = useDataAgeMinutes(asOf ? Date.parse(asOf) : dataUpdatedAt)
   if (age === null) return null
   const old = age >= OLD_MINUTES
+  if (onlyOld && !old) return null
   return (
-    <span className={`block ${old ? 'text-[var(--bk-pending)]' : 'text-[var(--bk-ink-3)]'}`} aria-live="polite">
+    <span className={`block ${onlyOld ? 'px-4 pt-2 text-[13px] leading-[18px] ' : ''}${old ? 'text-[var(--bk-pending)]' : 'text-[var(--bk-ink-3)]'}`} aria-live="polite">
       {fetching ? 'Refreshing… ' : ''}Updated {agoText(asOf ?? new Date(dataUpdatedAt ?? Date.now()).toISOString())}
     </span>
   )

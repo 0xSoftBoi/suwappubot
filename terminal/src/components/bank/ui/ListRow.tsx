@@ -32,7 +32,7 @@ export function ListRow({ leading, title, meta, trailing, onClick, chevron = fal
 
 export function TransactionRow({ title, meta, minor, decimals, asset, direction, status, avatar, icon, onClick }: {
   title: ReactNode; meta?: ReactNode; minor: string | null | undefined; decimals: number | null | undefined; asset?: string | null
-  direction: Direction; status?: string | null; avatar?: string; icon?: IconName; onClick?: () => void
+  direction?: Direction; status?: string | null; avatar?: string; icon?: IconName; onClick?: () => void
 }) {
   const who = typeof title === 'string' ? title.replace(/^(To|From)\s+/, '') : '?'
   return (

@@ -6,6 +6,7 @@ import { Send, Claim, heldClaimToken } from './Send'
 import { Convert } from './Convert'
 import { More } from './More'
 import { Activity } from './Activity'
+import { NeedsYou } from './NeedsYou'
 import { Receive } from './Receive'
 import { Skeleton } from '../../components/bank/ui'
 
@@ -45,6 +46,7 @@ export function BankRoutes() {
         <Route path="accounts/:id" element={<AccountDetail />} />
         <Route path="more" element={<More />} />
         <Route path="activity" element={<Activity />} />
+        <Route path="needs-you" element={<NeedsYou />} />
         <Route path="receive" element={<Receive />} />
         <Route path="send" element={<Send />} />
         <Route path="claim/:token" element={<ClaimGate />} />
