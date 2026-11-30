@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { bank, cmpMinor, invoicePayLink, transferIdOf, isMinor, parseToMinor, type BankAccount, type CreateInvoiceBody, type Escrow, type Invoice } from '../../lib/bankApi'
+import { bank, cmpMinor, invoicePayLink, transferIdOf, isMinor, parseToMinor, type BankAccount, type RecipientAccountPublic, type CreateInvoiceBody, type Escrow, type Invoice } from '../../lib/bankApi'
 import { useBankAccounts } from '../../hooks/bank/useBankCore'
 import { useEscrows, useInvoices } from '../../hooks/bank/useBankDomains'
 import { clearIntentKey, intentKey } from '../../hooks/bank/intentKey'
@@ -14,7 +14,8 @@ import { StreamsPanel } from '../../components/bank/StreamsPanel'
 import { EscrowDetail } from '../../components/bank/EscrowDetail'
 import { escrowLine, FlowScreen, LinkQR, useDecimals } from '../../components/bank/getPaidKit'
 import { accountName, longDate, networkLine, shortDate } from '../../components/bank/format'
-import { Details, Meter } from '../../components/bank/ui'
+import { Avatar, Button as UiButton, Details, Icon, ListRow as UiListRow, Meter, chainName as uiChainName } from '../../components/bank/ui'
+import { RecipientSearch } from '../../components/bank/RecipientSearch'
 import { AccountSelect } from '../../components/bank/AccountSelect'
 import {
   AmountDisplay, AmountInput, Avatar, Button, EmptyState, ErrorState, Icon, ListRow, Section, Segmented, Sheet, SkeletonList, StatusPill, TabBar, ReviewRow,
@@ -464,6 +465,8 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
   const [payerSel, setPayer] = useState('')
   const [payeeAcct, setPayeeAcct] = useState('')
   const [payeeId, setPayeeId] = useState('')
+  const [seller, setSeller] = useState<{ name: string; handle: string; accounts: RecipientAccountPublic[] } | null>(null)
+  const [search, setSearch] = useState('')
   const [amount, setAmount] = useState('')
   const [desc, setDesc] = useState('')
   const payer = payerSel || bestAccount(accounts)?.id || ''
@@ -479,8 +482,27 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
       <FlowScreen step={step} total={3} stepTitle={['Who gets paid', 'Amount', 'Review'][step - 1]} heading={step === 1 ? 'Who is this for?' : step === 2 ? 'How much to hold?' : 'Check the escrow'} onBack={back} action={review ? null : action}>
         {step === 1 && (
           <div className="space-y-3">
-            <p className="px-4 text-[15px] leading-5 text-[var(--bk-ink-2)]">Escrow holds your money until the seller delivers. Ask the seller for the two details below.</p>
-            <Details title="Advanced: seller details" defaultOpen><div className="space-y-5 pt-2">
+            <p className="px-4 text-[15px] leading-5 text-[var(--bk-ink-2)]">Escrow holds your money until the seller delivers. Search for the seller's Suwappu username.</p>
+            {!seller ? (
+              <RecipientSearch
+                label="Seller" allowAddress={false} placeholder="Seller's @username" value={search} onChange={setSearch}
+                onPick={(r) => {
+                  if (r.kind !== 'user') return
+                  if (r.accounts.length === 0) { setSearch(r.handle); return } // a recent: look it up again to get receiving accounts
+                  setSeller({ name: r.displayName, handle: r.handle, accounts: r.accounts })
+                  setPayeeId(r.userId ?? '')
+                  setPayeeAcct(r.accounts[0].id)
+                }}
+              />
+            ) : (
+              <>
+                <ListRow leading={<Avatar text={seller.name} />} title={seller.name} meta={`@${seller.handle}`} trailing={<Button variant="text" onClick={() => { setSeller(null); setPayeeId(''); setPayeeAcct('') }}>Change</Button>} />
+                <p className="px-4 pt-3 text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">Paid into</p>
+                {seller.accounts.map((x) => <ListRow key={x.id} onClick={() => setPayeeAcct(x.id)} leading={<Avatar icon="bank" />} title={`${x.asset} on ${chainName(x.chain)}`} trailing={payeeAcct === x.id ? <Icon name="check" size={18} className="text-[var(--bk-accent)]" /> : undefined} />)}
+                {!payeeId && <p className="px-4 pt-2 text-[13px] leading-[18px] text-[var(--bk-pending)]">We couldn't get this seller's ID automatically. Enter it under Advanced.</p>}
+              </>
+            )}
+            <Details title="Advanced: enter seller details manually" defaultOpen={false}><div className="space-y-5 pt-2">
             <label className="block"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Seller's Suwappu ID (a number)</span><input className={`${inputClass} bk-num`} inputMode="numeric" value={payeeId} onChange={(e) => setPayeeId(e.target.value)} autoComplete="off" /></label>
             <label className="block"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Seller's receiving account ID</span><input className={`${inputClass} bk-mono`} value={payeeAcct} onChange={(e) => setPayeeAcct(e.target.value)} autoComplete="off" spellCheck={false} /><span className="block text-[12px] leading-4 mt-1.5 text-[var(--bk-ink-2)]">The account that receives the money when you release it.</span></label>
             </div></Details>
@@ -499,7 +521,7 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
             <label className="block mt-5"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">What is it for?</span><input className={inputClass} value={desc} maxLength={140} placeholder="Logo design" onChange={(e) => setDesc(e.target.value)} autoComplete="off" /></label>
             <div className="mt-4">
               <ReviewRow label="Held from" value={`${accountName(a)}, ${networkLine(a.asset, a.chain)}`} />
-              <ReviewRow label="Seller" value={`User ${payeeId}`} />
+              <ReviewRow label="Seller" value={seller ? `${seller.name} (@${seller.handle})` : `User ${payeeId}`} />
             </div>
             <p className="mt-3 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">The money leaves your account now and stays in escrow. It reaches the seller only when you release it.</p>
           </div>
@@ -511,7 +533,7 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
           title="Confirm escrow funding"
           lead="You put in escrow"
           amount={<AmountDisplay size="lg" minor={minor} decimals={d} asset={a.asset} />}
-          rows={[{ label: 'Seller', value: `User ${payeeId}` }, { label: 'For', value: desc || 'No description' }, { label: 'From', value: `${accountName(a)}, ${networkLine(a.asset, a.chain)}` }, { label: 'Fee', value: 'None' }]}
+          rows={[{ label: 'Seller', value: seller ? `${seller.name} (@${seller.handle})` : `User ${payeeId}` }, { label: 'For', value: desc || 'No description' }, { label: 'From', value: `${accountName(a)}, ${networkLine(a.asset, a.chain)}` }, { label: 'Fee', value: 'None' }]}
           confirmLabel="Fund escrow"
           successText="Funded. The money is held until you release it."
           trackId={transferIdOf.escrowFunding}

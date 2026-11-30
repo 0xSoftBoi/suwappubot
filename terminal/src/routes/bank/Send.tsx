@@ -17,7 +17,7 @@ import { exactMoneyText, moneyText } from '../../components/bank/format'
 import { copyText, shareToTelegram } from '../../components/bank/share'
 import {
   AmountDisplay, AmountInput, Avatar, Button, EmptyState, ErrorState, Field, Icon, ListRow, Segmented, Sheet, Skeleton, StickyAction,
-  chainName, detectRecipient, inputClass, shortAddress, useClosingConfirmation, useMainButton,
+  chainName, inputClass, shortAddress, useClosingConfirmation, useMainButton,
 } from '../../components/bank/ui'
 
 type Step = 'who' | 'claim' | 'amount'
