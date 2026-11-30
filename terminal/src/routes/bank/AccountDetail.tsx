@@ -1,8 +1,12 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { bank, formatSignedMinor, type BankAccount, type ReconcileReport } from '../../lib/bankApi'
 import { useBankAccount, useReconcile } from '../../hooks/bank/useBankCore'
+import { useSummary } from '../../hooks/bank/useBankData'
+import { SyncNote, syncOf, UpdatedLine } from '../../components/bank/overview'
+import { moneyText } from '../../components/bank/format'
+import { agoText } from '../../hooks/bank/useBankQuery'
 import { BankShell } from '../../components/bank/BankShell'
 import { ErrorBox } from '../../components/bank/BankUI'
 import { FeedList } from '../../components/bank/activity'
@@ -41,12 +45,29 @@ export function AccountDetail() {
   const [exact, setExact] = useState(false)
   const sync = useMutation({
     mutationFn: () => bank.syncDeposit(id as string),
-    onSuccess: () => { void qc.invalidateQueries({ queryKey: ['bank'] }); a11yToast.info('Deposit check finished') },
+    onSuccess: () => { setCheckedAt(new Date().toISOString()); void qc.invalidateQueries({ queryKey: ['bank'] }) },
   })
+  const [checkedAt, setCheckedAt] = useState<string | null>(null)
+  const [holdOpen, setHoldOpen] = useState(false)
+  const sum = useSummary()
+  const sa = sum.data?.accounts.find((x) => x.id === id)
+  // Deposits are picked up automatically while this screen is open (and again when the app returns to the foreground).
+  const { mutate: syncNow, isPending: syncing } = sync
+  useEffect(() => {
+    if (!id) return
+    const run = () => { if (document.visibilityState === 'visible' && !syncing) syncNow() }
+    run()
+    const t = setInterval(run, 45_000)
+    document.addEventListener('visibilitychange', run)
+    return () => { clearInterval(t); document.removeEventListener('visibilitychange', run) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id])
   const copy = async (t: string) => { try { await navigator.clipboard.writeText(t); a11yToast.success('Copied') } catch { a11yToast.error('Could not copy. Select the address and copy it manually.') } }
   const a: BankAccount | undefined = acct.data
   const dec = a && typeof a.decimals === 'number' ? a.decimals : null
   const r = rec.data && typeof rec.data.status === 'string' ? rec.data : undefined
+  const sa0 = sum.data?.accounts.find((x) => x.id === id)
+  const held = !!sa0 && sa0.holdsMinor !== '0' && sa0.availableMinor !== sa0.balanceMinor
   return (
     <BankShell title={a?.label || (a ? KIND[a.kind] ?? 'Account' : 'Account')}>
       <div className="pb-24 max-w-xl mx-auto w-full pt-2">
@@ -54,16 +75,23 @@ export function AccountDetail() {
         {acct.isError && <><BalanceHero label="Balance" error={<span>Couldn't load this account.</span>} /><ErrorState what="Couldn't load this account." error={acct.error} onRetry={() => void acct.refetch()} /></>}
         {a && (
           <>
-            <BalanceHero label="Balance" minor={a.balanceMinor} decimals={dec} asset={a.asset} meta={`${a.asset} on ${chainName(a.chain)} · ${KIND[a.kind] ?? 'Account'}`} />
+            <BalanceHero label={held ? 'Available' : 'Balance'} minor={held ? sa?.availableMinor : a.balanceMinor} decimals={dec} asset={a.asset} meta={
+              <>
+                <span className="block">{a.asset} on {chainName(a.chain)} · {KIND[a.kind] ?? 'Account'}</span>
+                {held && sa && <button type="button" onClick={() => setHoldOpen(true)} className="bk-focus block min-h-[28px] text-left text-[var(--bk-pending)] font-medium">{moneyText(sa.holdsMinor, dec, a.asset)} on hold · balance {moneyText(sa.balanceMinor, dec, a.asset)} <span className="underline">Why?</span></button>}
+                {sa?.reporting?.assumedPeg && <span className="block">Valued 1:1 with the dollar</span>}
+              </>
+            } />
+            {sum.isSuccess && <UpdatedLine asOf={sum.data.freshness.asOf} dataUpdatedAt={sum.dataUpdatedAt} onlyOld />}
+            {sum.data && <SyncNote info={syncOf(sum.data, a.id)} report={r} asset={a.asset} decimals={dec} />}
             <div className="px-5 pt-1">
               <Button variant="text" onClick={() => setExact((x) => !x)} className="!-ml-2 !text-[13px] !font-medium !text-[var(--bk-ink-2)]">{exact ? 'Hide exact amount' : 'Show exact amount'}</Button>
-              {exact && <p className="bk-num text-[15px] -mt-1"><AmountDisplay minor={a.balanceMinor} decimals={dec} asset={a.asset} full /></p>}
+              {exact && <p className="bk-num text-[15px] -mt-1"><AmountDisplay minor={held ? sa?.availableMinor : a.balanceMinor} decimals={dec} asset={a.asset} full /></p>}
             </div>
             <div className="mt-4">
               <ActionRow actions={[
                 { label: 'Send', icon: 'send', onClick: () => nav('/bank/send') },
                 { label: 'Receive', icon: 'receive', onClick: () => nav('/bank/receive') },
-                { label: 'Activity', icon: 'activity', onClick: () => nav('/bank/activity') },
               ]} />
             </div>
             <Section title="Deposit address">
@@ -74,15 +102,23 @@ export function AccountDetail() {
                     <Button variant="secondary" className="!h-11 shrink-0" icon={<Icon name="copy" size={18} />} onClick={() => void copy(a.address as string)}>Copy</Button>
                   </div>
                   <p className="px-4 pt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Only send {a.asset} on {chainName(a.chain)} to this address.</p>
-                  <div className="px-2"><Button variant="text" loading={sync.isPending} onClick={() => sync.mutate()} className="!text-[13px] !font-medium !text-[var(--bk-ink-2)]">Check for a new deposit</Button></div>
+                  <p className="px-4 pt-1 text-[12px] leading-4 text-[var(--bk-ink-3)]" aria-live="polite">{sync.isPending ? 'Checking for deposits…' : checkedAt ? `New deposits are picked up automatically. Last checked ${agoText(checkedAt)}.` : 'New deposits are picked up automatically.'}</p>
                   {sync.isError && <div className="px-4"><ErrorBox error={sync.error} /></div>}
                 </>
               ) : <p className="px-4 text-[15px] text-[var(--bk-ink-2)]">This account has no deposit address.</p>}
             </Section>
             {r && <Section><BalanceCheck r={r} decimals={dec} asset={a.asset} /></Section>}
-            <Section title="Activity">
+            <Section title="Activity" action={<Button variant="text" onClick={() => nav('/bank/activity')}>All activity</Button>}>
               <FeedList filter={{ accountId: a.id }} emptyBody="Money in and out of this account will appear here." />
             </Section>
+            {holdOpen && sa && (
+              <Sheet title="Money on hold" onClose={() => setHoldOpen(false)}>
+                <ReviewRow label="Balance" value={<AmountDisplay minor={sa.balanceMinor} decimals={dec} asset={a.asset} full />} />
+                <ReviewRow label="On hold" value={<AmountDisplay minor={sa.holdsMinor} decimals={dec} asset={a.asset} full />} />
+                <ReviewRow label="Available to use" strong value={<AmountDisplay minor={sa.availableMinor} decimals={dec} asset={a.asset} full />} />
+                <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] pt-3">Held money is still yours but is committed (for example as loan collateral or a pending payment), so it can't be sent until it's released.</p>
+              </Sheet>
+            )}
           </>
         )}
       </div>

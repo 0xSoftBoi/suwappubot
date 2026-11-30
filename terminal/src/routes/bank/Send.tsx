@@ -4,6 +4,7 @@ import { useMutation } from '@tanstack/react-query'
 import { QRCodeSVG } from '../../lib/QRCodeSVG'
 import { BankApiError, bank, parseToMinor, cmpMinor, str, transferIdOf, type BankAccount } from '../../lib/bankApi'
 import { useBankAccounts, useBankAssets } from '../../hooks/bank/useBankCore'
+import { useSummary } from '../../hooks/bank/useBankData'
 import { useClaimPreview, useExternalAccounts } from '../../hooks/bank/useBankDomains'
 import { isTelegramId, isTelegramUsername } from '../../lib/bankValidate'
 import { BankShell } from '../../components/bank/BankShell'
@@ -21,9 +22,11 @@ import {
 } from '../../components/bank/ui'
 
 type Step = 'who' | 'claim' | 'amount'
-type Target = { kind: 'user'; username: string } | { kind: 'address'; address: string } | { kind: 'claim' }
+type Target = { kind: 'user'; username: string; name?: string } | { kind: 'address'; address: string } | { kind: 'claim' }
 
 const dayMonth = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
+/** Expiry from the server. Inside 48 hours the time is part of the answer. */
+const expiryText = (iso: string) => { const d = new Date(iso); const soon = d.getTime() - Date.now() < 48 * 3600e3; return soon ? d.toLocaleString(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : dayMonth(iso) }
 
 // --------------------------------------------------------------------------- Send
 
@@ -45,8 +48,8 @@ function RecipientBlock({ target, claimLabel }: { target: Target; claimLabel: st
     <div className="flex items-center gap-3 py-2 min-h-[44px]">
       <Avatar text={target.kind === 'user' ? target.username : undefined} icon={target.kind === 'claim' ? 'link' : undefined} />
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-[15px] leading-5 font-medium">{target.kind === 'user' ? `@${target.username}` : 'Claim link'}</span>
-        <span className="block text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{target.kind === 'user' ? 'Suwappu user on Telegram' : claimLabel}</span>
+        <span className="block truncate text-[15px] leading-5 font-medium">{target.kind === 'user' ? (target.name && target.name !== `@${target.username}` ? target.name : `@${target.username}`) : 'Claim link'}</span>
+        <span className="block text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{target.kind === 'user' ? (target.name && target.name !== `@${target.username}` ? `@${target.username} · Suwappu user` : 'Suwappu user on Telegram') : claimLabel}</span>
       </span>
     </div>
   )
@@ -54,18 +57,20 @@ function RecipientBlock({ target, claimLabel }: { target: Target; claimLabel: st
 
 /** Result block for a claim link: QR, expiry, who can claim, Copy and Share. Shown in the ResultView tracker slot. */
 function ClaimLinkResult({ link, bound, who, expires, amountText }: { link: string; bound: boolean; who: string; expires?: string | null; amountText: string }) {
+  const [qr, setQr] = useState(false)
   return (
-    <div className="flex flex-col gap-4">
-      <div className="rounded-[var(--bk-r-surface)] bg-[var(--bk-cream)] p-3 self-start"><QRCodeSVG value={link} size={140} /></div>
+    <div className="flex flex-col gap-3">
       <div className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">
         <p className={bound ? '' : 'text-[var(--bk-pending)]'}>{bound ? `Only ${who} can claim it.` : 'Anyone who has this link can claim the money. Share it only with the person you mean.'}</p>
-        {expires && <p className="mt-1">Expires {dayMonth(expires)}. Unclaimed money comes back to you.</p>}
+        {expires ? <p className="mt-1">Expires {expiryText(expires)}. Unclaimed money comes back to you.</p> : <p className="mt-1">Unclaimed money comes back to you.</p>}
       </div>
       <p className="bk-mono text-[12px] leading-4 text-[var(--bk-ink-2)] break-all line-clamp-2" aria-label="Claim link">{link}</p>
       <div className="flex gap-2">
-        <Button variant="secondary" className="flex-1 !px-3" icon={<Icon name="share" size={18} />} onClick={() => shareToTelegram(`I sent you ${amountText} on Suwappu. Open this link to claim it.`, link)}>Share to chat</Button>
         <Button variant="secondary" className="flex-1 !px-3" icon={<Icon name="copy" size={18} />} onClick={() => void copyText(link, 'Link copied')}>Copy link</Button>
+        <Button variant="secondary" className="flex-1 !px-3" onClick={() => setQr((v) => !v)} aria-expanded={qr}>{qr ? 'Hide QR' : 'Show QR'}</Button>
       </div>
+      {qr && <div className="rounded-[var(--bk-r-surface)] bg-[var(--bk-cream)] p-3 self-start"><QRCodeSVG value={link} size={140} /></div>}
+      <span className="sr-only">{amountText}</span>
     </div>
   )
 }
@@ -88,10 +93,14 @@ export function Send() {
   const [notFound, setNotFound] = useState(false)
   const [resolvedFirst, setResolvedFirst] = useState<boolean | null>(null)
   const sent = useRef(false)
+  const summary = useSummary()
 
   const from = fromSel || (list.find((x) => cmpMinor(x.balanceMinor, '0') > 0) ?? list[0])?.id || ''
   const acct: BankAccount | undefined = list.find((a) => a.id === from)
   const amountMinor = acct?.decimals != null ? parseToMinor(amount, acct.decimals) : null
+  // MONEY-PATH (amount selection): Max is the server's availableMinor for this account (/summary), never balance. The remittance send has no fee leg
+  // (BankRemittanceService.send) and the quote fee is 0 for every non-rail send, so nothing else is taken from this asset. Unknown => no Max.
+  const availableMinor = summary.data?.accounts.find((x) => x.id === from)?.availableMinor ?? null
 
   // Claim links: default to a named claimant (server binds the link to that Telegram identity); an open bearer link is an explicit opt-in.
   const claimRaw = claimTo.trim().replace(/^@/, '')
@@ -110,7 +119,7 @@ export function Send() {
   useClosingConfirmation(amount !== '' || query !== '')
 
   const quote = useMutation({ mutationFn: () => bank.remitQuote({ fromAccountId: from, amountMinor: amountMinor as string }) })
-  const q = quote.data as Record<string, unknown> | undefined
+  const q = (quote.data as { quote?: Record<string, unknown> } | undefined)?.quote
   const canReview = !!acct && !!amountMinor && recipientOk && !quote.isPending
   const doReview = () => quote.mutate(undefined, { onSuccess: () => { setNotFound(false); setReview(true) } })
 
@@ -126,12 +135,11 @@ export function Send() {
 
   const pick = (r: PickedRecipient) => {
     setResolvedFirst(r.firstTime)
-    if (r.kind === 'user') { setTarget({ kind: 'user', username: r.handle.replace(/^@/, '').trim() }); setNotFound(false) } else setTarget({ kind: 'address', address: r.address.trim() })
+    if (r.kind === 'user') { setTarget({ kind: 'user', username: r.handle.replace(/^@/, '').trim(), name: r.displayName }); setNotFound(false) } else setTarget({ kind: 'address', address: r.address.trim() })
     setStep('amount')
   }
-  const startClaim = (prefill?: string) => { setTarget({ kind: 'claim' }); if (prefill) { setClaimTo(prefill); setOpenLink(false) } setStep('claim') }
-
-  const kindOfQuery = query.trim() === '' ? 'empty' : 'typed'
+  // Not-found handoff: the searched handle is already the bound claimant, so go straight to the amount (no second setup screen).
+  const startClaim = (prefill?: string) => { setTarget({ kind: 'claim' }); if (prefill) { setClaimTo(prefill); setOpenLink(false); setStep('amount') } else setStep('claim') }
 
   // Telegram's MainButton drives the step's primary action; the in-page button is the fallback outside Telegram.
   const primary = step === 'amount'
@@ -146,19 +154,21 @@ export function Send() {
   const rows = useMemo(() => {
     if (!acct) return []
     const dec = acct.decimals
-    const fee = q && str(q.feeMinor) !== undefined ? moneyText(str(q.feeMinor), dec, acct.asset) : null
-    const gets = q && str(q.receiveAmountMinor) ? moneyText(str(q.receiveAmountMinor), dec, acct.asset) : null
-    const eta = str(q?.eta)
+    // The quote is only trusted when it is for the amount on screen. "They get" shows only when the server states it AND it differs from the amount,
+    // in which case the fee line must explain the gap exactly (receive + fee === amount); otherwise both are omitted rather than shown unreconciled.
+    const fresh = !!q && str(q.sendAmountMinor) === amountMinor && str(q.asset) === acct.asset
+    const feeM = fresh ? str(q?.feeMinor) : undefined
+    const getM = fresh ? str(q?.receiveAmountMinor) : undefined
+    const ok = !!amountMinor && feeM !== undefined && /^\d+$/.test(feeM) && !!getM && /^\d+$/.test(getM) && BigInt(getM) + BigInt(feeM) === BigInt(amountMinor)
+    const showGap = ok && getM !== amountMinor
     return [
       { label: 'From', value: `${accountName(acct)} · ${acct.asset} on ${chainName(acct.chain)}` },
-      ...(fee ? [{ label: 'Fee', value: fee }] : []),
-      ...(gets ? [{ label: kind === 'claim' ? 'Claimer gets' : 'They get', value: gets }] : []),
-      ...(eta && !/_/.test(eta) ? [{ label: 'Arrives', value: eta }] : []),
-      { label: 'Network', value: chainName(acct.chain) },
+      ...(showGap ? [{ label: 'Fee', value: moneyText(feeM, dec, acct.asset) }, { label: kind === 'claim' ? 'Claimer gets' : 'They get', value: moneyText(getM, dec, acct.asset) }] : []),
+      ...(kind === 'address' ? [{ label: 'Network', value: chainName(acct.chain) }] : []),
       ...(kind === 'claim' ? [{ label: 'If unclaimed', value: 'Returned to you' }] : []),
       ...(memo.trim() ? [{ label: 'Note', value: memo.trim() }] : []),
     ]
-  }, [acct, q, kind, memo])
+  }, [acct, q, kind, memo, amountMinor])
 
   const warning = firstTime
     ? target?.kind === 'address'
@@ -176,11 +186,11 @@ export function Send() {
     if (step === 'who') {
       return (
         <div>
-          <RecipientSearch value={query} onChange={setQuery} onPick={pick} onClaim={(h) => startClaim(h)} />
-          <div className="mt-4 border-t border-[var(--bk-line)]">
-            {list.length > 1 && kindOfQuery === 'empty' && <ListRow onClick={() => nav('/bank/convert')} leading={<Avatar icon="convert" />} title="Between your accounts" meta={`${list.length} accounts. Move or convert money.`} chevron />}
-            <ListRow onClick={() => startClaim()} leading={<Avatar icon="link" />} title="Send as a claim link" meta="Share it in any chat. Bind it to a username for safety." chevron />
-          </div>
+          <RecipientSearch value={query} onChange={setQuery} onPick={pick} onClaim={(h) => startClaim(h)}>
+            <div className="mt-4 border-t border-[var(--bk-line)]">
+              <ListRow onClick={() => startClaim()} leading={<Avatar icon="link" />} title="Send as a claim link" meta="Share it in any chat. Bind it to a username for safety." chevron />
+            </div>
+          </RecipientSearch>
         </div>
       )
     }
@@ -211,7 +221,7 @@ export function Send() {
           <Avatar text={target?.kind === 'user' ? target.username : undefined} icon={target?.kind === 'user' ? undefined : target?.kind === 'address' ? 'link' : 'link'} />
           <span className="min-w-0 flex-1">
             <span className="block text-[13px] leading-[18px] text-[var(--bk-ink-2)]">To</span>
-            <span className="block truncate text-[15px] leading-5 font-medium">{target?.kind === 'user' ? `@${target.username}` : target?.kind === 'address' ? <span className="bk-mono text-[14px]">{shortAddress(target.address)}</span> : `Claim link · ${claimLabel}`}</span>
+            <span className="block truncate text-[15px] leading-5 font-medium">{target?.kind === 'user' ? (target.name && target.name !== `@${target.username}` ? `${target.name} · @${target.username}` : `@${target.username}`) : target?.kind === 'address' ? <span className="bk-mono text-[14px]">{shortAddress(target.address)}</span> : `Claim link · ${claimLabel}`}</span>
           </span>
           <button type="button" onClick={goBack} className="bk-focus min-h-11 px-3 -mr-3 text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)]">Change</button>
         </div>
@@ -234,7 +244,7 @@ export function Send() {
             onChange={(v) => { setAmount(v); quote.reset() }}
             asset={acct?.asset ?? 'USDC'}
             decimals={acct?.decimals ?? 6}
-            availableMinor={acct?.balanceMinor ?? null}
+            availableMinor={availableMinor}
             account={acct ? { label: accountName(acct).length > 16 ? accountName(acct).slice(0, 15) + '…' : accountName(acct), onPick: () => setPicking(true) } : undefined}
             error={quote.isError ? humanError(quote.error) : null}
           />
@@ -272,12 +282,16 @@ export function Send() {
             }
           }}
           trackId={kind === 'claim' ? undefined : transferIdOf.remittance}
-          successText={kind === 'claim' ? 'Your link is ready. The money is held until it is claimed.' : target.kind === 'user' ? `Sent to @${username}.` : `Sent to ${shortAddress(address)}. It arrives once the network confirms.`}
+          successText={kind === 'claim' ? 'Your link is ready. The money is held until it is claimed.' : target.kind === 'user' ? `Sent to ${target.name && target.name !== `@${username}` ? target.name : '@' + username}.` : `Sent to ${shortAddress(address)}. It arrives once the network confirms.`}
           renderResult={(res: { remittance?: { claimExpiresAt?: string | null }; claimLink?: string; claimToken?: string }) => {
             const link = res?.claimLink ?? (res?.claimToken ? `${window.location.origin}/bank/claim/${encodeURIComponent(res.claimToken)}` : undefined)
             return link ? <ClaimLinkResult link={link} bound={claimBound} who={who} expires={res.remittance?.claimExpiresAt} amountText={amountText} /> : null
           }}
-          secondary={kind === 'claim' ? undefined : <Button variant="text" icon={<Icon name="share" size={18} />} onClick={() => shareToTelegram(`I sent ${target.kind === 'user' ? '@' + username + ' ' : ''}${amountText} on Suwappu.`)} className="self-center">Share receipt</Button>}
+          // Receipt sharing only once the money has landed; a pending or failed send offers nothing to share.
+          secondary={kind === 'claim' ? undefined : (o) => o === 'done' ? <Button variant="text" icon={<Icon name="share" size={18} />} onClick={() => shareToTelegram(`I sent ${target.kind === 'user' ? '@' + username + ' ' : ''}${amountText} on Suwappu.`)} className="self-center">Share receipt</Button> : null}
+          resultPrimary={kind === 'claim' ? (res: { claimLink?: string; claimToken?: string }) => { const l = res?.claimLink ?? (res?.claimToken ? `${window.location.origin}/bank/claim/${encodeURIComponent(res.claimToken)}` : undefined); return l ? { label: 'Share', onClick: () => shareToTelegram(`I sent you ${amountText} on Suwappu. Open this link to claim it.`, l) } : undefined } : undefined}
+          onRetry={() => { sent.current = false; setReview(false); quote.reset(); doReview() }}
+          onEdit={() => { sent.current = false; setReview(false); quote.reset() }}
           onClose={() => { if (sent.current) done(); else setReview(false) }}
         />
       )}

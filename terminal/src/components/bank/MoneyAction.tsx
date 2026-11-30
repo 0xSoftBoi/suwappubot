@@ -59,7 +59,7 @@ export function MoneyAction({ intent, conflictIsDefinitive, title, rows, confirm
   successText?: string
   secondary?: ReactNode | ((o: Outcome) => ReactNode)
   /** Replaces Done as the primary on a done result (e.g. Share). */
-  resultPrimary?: { label: string; onClick: () => void }
+  resultPrimary?: { label: string; onClick: () => void } | ((res: any) => { label: string; onClick: () => void } | undefined) // eslint-disable-line @typescript-eslint/no-explicit-any
   /** Failed result: Try again / Edit return to the caller's form instead of closing. */
   onRetry?: () => void
   onEdit?: () => void
@@ -70,15 +70,16 @@ export function MoneyAction({ intent, conflictIsDefinitive, title, rows, confirm
   const [done, setDone] = useState(false)
   const m = useMutation({ mutationFn: () => run(key.current()), onSuccess: () => { key.reset(); setDone(true); void qc.invalidateQueries({ queryKey: ['bank'] }) }, onError: (e) => { if (conflictIsDefinitive && e instanceof BankApiError && e.status === 409) key.reset(); else key.settle(e) } })
   useEffect(() => { if (m.isError) telegramErrorHaptic() }, [m.isError])
+  const rp = typeof resultPrimary === 'function' ? (m.data ? resultPrimary(m.data) : undefined) : resultPrimary
   const tid = m.data && trackId ? trackId(m.data) : null
   const rec = (m.data ?? {}) as Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
   const status = m.data ? str(rec.status) ?? str(rec.transferStatus) ?? str((rec.run ?? rec.escrow ?? rec.stream ?? rec.invoice ?? rec.operation ?? {}).status) : undefined
-  if (done && tid) return <LiveResult tid={tid} amount={amount} sentence={successText} secondary={secondary} onClose={onClose} initial={status} primary={resultPrimary} onRetry={onRetry} onEdit={onEdit} />
+  if (done && tid) return <LiveResult tid={tid} amount={amount} sentence={successText} secondary={secondary} onClose={onClose} initial={status} primary={rp} onRetry={onRetry} onEdit={onEdit} />
   if (done) {
     const st = moneyState(status)
     const outcome: Outcome = st === 'failed' ? 'failed' : st === 'done' ? 'done' : 'pending'
     const text = outcome === 'failed' ? "This didn't go through." : outcome === 'done' ? successText ?? 'Done.' : 'On its way. It will update here when it settles.'
-    return <Overlay><ResultView outcome={outcome} amount={amount} sentence={text} tracker={renderResult ? renderResult(m.data) : undefined} onDone={onClose} secondary={typeof secondary === 'function' ? secondary(outcome) : secondary} primary={outcome === 'done' ? resultPrimary : undefined} onRetry={onRetry} onEdit={onEdit} /></Overlay>
+    return <Overlay><ResultView outcome={outcome} amount={amount} sentence={text} tracker={renderResult ? renderResult(m.data) : undefined} onDone={onClose} secondary={typeof secondary === 'function' ? secondary(outcome) : secondary} primary={outcome === 'done' ? rp : undefined} onRetry={onRetry} onEdit={onEdit} /></Overlay>
   }
   return (
     <ConfirmSheet

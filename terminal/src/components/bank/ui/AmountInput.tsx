@@ -50,7 +50,6 @@ export function AmountInput({ value, onChange, asset, decimals, account, availab
   compact?: boolean
 }) {
   const sym = fiatSymbol(asset)
-  const display = Math.min(decimals, sym ? 2 : decimals)
   const over = availableMinor != null && value !== '' && toMinor(value, decimals) > BigInt(availableMinor)
   const maxOnly = availableMinor != null && over ? <button type="button" className="ml-2 text-[var(--bk-accent)] font-semibold" onClick={() => onChange(trimMax(availableMinor, decimals, decimals))}>Use max</button> : null
   const avail = availableMinor != null ? amountParts(availableMinor, decimals, asset) : null

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { a11yToast } from '@/lib/a11yToast'
 import type { FeedItem, FeedItemType, LedgerEntry } from '../../lib/bankApi'
 import { useFeed, type FeedFilter } from '../../hooks/bank/useBankData'
@@ -49,7 +50,11 @@ export function FeedDetail({ item, accountName, onClose }: { item: FeedItem; acc
   const [exact, setExact] = useState(false)
   const cp = item.counterparty
   const copy = async (s: string) => { try { await navigator.clipboard.writeText(s); a11yToast.success('Copied') } catch { a11yToast.error('Could not copy. Select the text and copy it manually.') } }
-  const state = item.status === 'pending' ? 'On its way' : item.status === 'failed' ? "Didn't go through" : item.status === 'reversed' ? 'Reversed. The money was returned.' : 'Complete'
+  const card = item.type === 'card_authorization' || item.type === 'card_settlement' || item.type === 'card_refund'
+  const hold = item.type === 'card_authorization' && item.status === 'pending'
+  const state = hold ? 'Pending. The merchant has not taken it yet' : item.status === 'pending' ? 'On its way' : item.status === 'failed' ? "Didn't go through" : item.status === 'reversed' ? 'Reversed. The money was returned.' : 'Complete'
+  const fee = item.status !== 'failed' && item.feeMinor && item.feeMinor !== '0' ? exactMoneyText(item.feeMinor, item.decimals, item.asset) : null
+  const nav = useNavigate()
   return (
     <Sheet title={item.title} onClose={onClose}>
       <div className="pb-3 flex flex-col items-start gap-1">
@@ -57,14 +62,16 @@ export function FeedDetail({ item, accountName, onClose }: { item: FeedItem; acc
         <Button variant="text" onClick={() => setExact((x) => !x)} className="!-ml-2 !min-h-[36px]">{exact ? 'Show rounded amount' : 'Show exact amount'}</Button>
       </div>
       <ReviewRow label="Status" value={state} />
+      {hold && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] pb-2">The final amount can change when the merchant completes the payment.</p>}
+      {item.status === 'pending' && !hold && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] pb-2">This is still going through. You can close this; it keeps going and updates here.</p>}
+      {item.status === 'failed' && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] pb-2">This didn't go through. A reason isn't available yet. Check your balance, and if anything looks wrong contact support with the reference below.</p>}
       <ReviewRow label="Date" value={when(item.occurredAt)} />
       {cp.kind !== 'unknown' && cp.kind !== 'self' && <ReviewRow label={item.direction === 'in' ? 'From' : 'To'} value={<span>{cp.name}{cp.handle && cp.name !== `@${cp.handle}` ? <span className="block text-[13px] font-normal text-[var(--bk-ink-2)]">@{cp.handle}</span> : null}</span>} />}
       {cp.address && <ReviewRow label="Address" value={<span className="bk-mono text-[13px] break-all">{cp.address}</span>} />}
       {accountName && <ReviewRow label="Account" value={accountName} />}
-      <ReviewRow label="Network" value={chainName(item.chain)} />
-      {item.feeMinor && item.feeMinor !== '0' && <ReviewRow label="Fee" value={exactMoneyText(item.feeMinor, item.decimals, item.asset)} />}
+      {!card && <ReviewRow label="Network" value={chainName(item.chain)} />}
+      {fee && <ReviewRow label="Fee" value={<span className="bk-num">{fee}</span>} />}
       {item.memo && <ReviewRow label="Note" value={item.memo} />}
-      <ReviewRow label="Exact amount" value={<span className="bk-num">{exactMoneyText(item.amountMinor, item.decimals, item.asset)}</span>} />
       {item.txHash && (
         <ReviewRow label="Transaction" value={
           <span className="flex flex-col items-end">
@@ -73,6 +80,8 @@ export function FeedDetail({ item, accountName, onClose }: { item: FeedItem; acc
           </span>
         } />
       )}
+      {item.status === 'failed' && item.direction === 'out' && cp.kind === 'user' && <div className="pt-3"><Button block variant="secondary" onClick={() => nav('/bank/send')}>Try again</Button></div>}
+      <p className="text-[11px] leading-4 text-[var(--bk-ink-3)] pt-3 break-all">Reference {item.id}</p>
     </Sheet>
   )
 }
@@ -113,7 +122,7 @@ export function FeedList({ filter, accountNames, preview = 0, emptyBody }: { fil
       {q.isError && items.length === 0 && <ErrorState what="Couldn't load your activity." error={q.error} onRetry={() => void q.refetch()} />}
       {q.isSuccess && items.length === 0 && !partial && <EmptyState icon="activity" title="Nothing here yet" body={emptyBody ?? 'Money you send, receive or spend will show up here, newest first.'} />}
       {!preview && <UpdatedLine asOf={asOf} dataUpdatedAt={q.dataUpdatedAt} fetching={q.isFetching && !q.isFetchingNextPage} onlyOld />}
-      {q.isError && items.length > 0 && <PartialRow what="Couldn't refresh your activity" onRetry={() => void q.refetch()} busy={q.isFetching} />}
+      {q.isError && items.length > 0 && !q.isFetchNextPageError && <PartialRow what="Couldn't refresh your activity. What's shown may be out of date." onRetry={() => void q.refetch()} busy={q.isFetching} />}
       {groupByDate(items, (t) => t.occurredAt).map((g) => (
         <div key={g.label}>
           <DateHeader>{g.label}</DateHeader>
