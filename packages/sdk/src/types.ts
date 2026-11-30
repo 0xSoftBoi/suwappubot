@@ -1199,7 +1199,13 @@ export interface BankRampOfframpArgs {
 }
 
 // ---- remittance ----
-export type BankRemitQuoteArgs = BankAmountInput & { fromAccountId: string; rail?: BankRail; currency?: string };
+export type BankRemitQuoteArgs = BankAmountInput & { fromAccountId: string; rail?: BankRail; currency?: string; recipientKind?: "user" | "address" | "claim" | "payout" };
+/** Extra truth fields on the /remittance/quote `quote` object (additive). */
+export interface BankRemitQuoteTruth {
+  feeAsset: string; feePayer: "sender" | "recipient" | "none"; networkFee: "paid_by_suwappu" | "deducted" | "none";
+  /** Only when recipientKind === "claim": same TTL the send path applies. */
+  claimExpiresAt?: string;
+}
 export type BankRemitRecipient =
   | { kind: "user"; telegramId?: number; username?: string }
   | { kind: "address"; address: string }
@@ -1484,6 +1490,10 @@ export interface BankRateInfo { rate: string; rateSource: string; rateAsOf: stri
 export interface BankSummaryAccount {
   id: string; name: string; kind: string; status: string; asset: string; chain: string; decimals: number | null;
   balanceMinor: string; availableMinor: string; holdsMinor: string;
+  /** Per-provider breakdown of `holdsMinor` (non-zero only; sums to holdsMinor). */
+  holds: Array<{ kind: string; amountMinor: string; releaseCondition: string }>;
+  /** Human label for system-named accounts; `name` is unchanged. */
+  displayName: string;
   /** 'spendable' accounts make up `total`; 'held' (escrow / claim-link / pool) only appear in `held`. */
   bucket: "spendable" | "held";
   /** Savings with an earn position are valued at the current vault asset value ("current_value"), everything else at ledger balance. */
@@ -1516,7 +1526,7 @@ export interface BankSummary {
   freshness: {
     asOf: string; stale: boolean; staleReason: string | null; ratesAsOf: string | null;
     reconcile: Array<{ accountId: string; status: "in_sync" | "drift" | "unknown"; lastCheckedAt: string | null; deltaMinor: string | null; basis: "ledger_entries" | "none";
-      onchain: { status: "in_sync" | "settling" | "drift" | "unknown"; overdue?: boolean; checkedAt: string | null; reason: string | null } }>;
+      onchain: { status: "in_sync" | "settling" | "drift" | "unknown"; overdue?: boolean; checkedAt: string | null; reason: string | null; inFlightInMinor: string; inFlightOutMinor: string } }>;
   };
   partial: boolean;
   failedSources: string[];
@@ -1549,6 +1559,12 @@ export interface BankFeedItem {
   amountMinor: string; asset: string; decimals: number | null; chain: string; accountId: string | null;
   occurredAt: string; counterparty: BankFeedCounterparty; title: string; memo?: string; feeMinor?: string;
   txHash?: string; explorerUrl?: string; href: string; ref: { table: string; id: string };
+  /** Failed transfer items: stable code + fixed safe text (raw provider text is never returned). */
+  failureReason?: { code: "INSUFFICIENT_FUNDS" | "REVERTED" | "EXPIRED" | "REJECTED" | "UNKNOWN"; message: string };
+  /** `fx` items: the received leg. `final` false = quoted, not yet settled. */
+  fx?: { toAmountMinor: string; toAsset: string; toDecimals: number | null; rate: string; final: boolean };
+  /** `earn_yield` items: exact `amountMinor` is worth less than one cent. */
+  subCent?: boolean;
 }
 export interface BankFeed {
   items: BankFeedItem[]; nextCursor: string | null; hasMore: boolean; partial: boolean; failedSources: string[]; asOf: string;

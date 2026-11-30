@@ -310,3 +310,34 @@ None found between raw-derived and API figures (0 of 233). Observations that are
 | invoice | GAhdl_DcjFMSZyvt amountDueMinor = total - confirmed | 9000000 | 9000000 | MATCH | status db=overdue api=overdue |
 | invoice | GAhdl_DcjFMSZyvt payAmountMinor = amount+tag | 9000864 | 9000864 | MATCH |  |
 | invoice | GAhdl_DcjFMSZyvt invoice token in URI == on-chain USDC | 0x833589fcd6edb6e08f4c7c32d4f71b54bda02913 | 0x833589fcd6edb6e08f4c7c32d4f71b54bda02913 | MATCH |  |
+
+---
+
+## Confirm path (blocks mined)
+
+Run started 2026-11-30 17:12 UTC, LOCAL only (PG :5433, api-ts :8123, fork :8545). Script: `scratchpad/proof/proof.py` (reused; extended by `proof_ext.py` = snapshot/diff helpers importing proof.py). Raw snapshots: `scratchpad/proof/snap_before.json`, `snap_after.json`.
+
+### Step 1: BEFORE (fork tip 64326134, 17:14 UTC)
+Note: the stack had evolved since the first proof run (tip 64326127 -> 64326134; 8 submitted transfers instead of 2; two invoice payments; a remittance claim). Confirm depth for Base is `MIN_CONFIRMATIONS.base = 10n` (`api-ts/src/services/bank/BankTransferService.ts:114,564`); invoice scanner uses `confirmationsFor(chain)=1` for non-ethereum (`BankPaymentsService.ts:37-38,287`).
+
+proof.py adjustments needed before the BEFORE run (script bugs, not app bugs): (a) unposted-pending-inbound was subtracted wallet-wide from every checking account of that wallet; now per account; (b) held-items list ignored that zero-balance escrow accounts are omitted by the API; (c) classify() now mirrors the receipt-based `explained/unexplained` rule (delta == Σ mined-ok inbound + Σ unmined outbound => settling). Before those fixes the run was 332 compared / 328 match / 4 mismatch (all four traced to (a),(b),(c)); after: **332 / 332 / 0**.
+
+Non-terminal transfers:
+
+| id | type | status | tx | amount | from -> to |
+|---|---|---|---|---|---|
+| xfer_c39e815f..f461 | internal | submitted | 0x62a5fc4b.. | 1,000,000 | A USDC -> B USDC |
+| xfer_f8c90374..9b | internal | submitted | 0x427c6a84.. | 1,000,000 | A -> B |
+| xfer_e225830a..c8bb | internal | submitted | 0x26fa76f9.. | 1,000,000 | A -> B |
+| xfer_69edc4c1..f26c71 | internal | submitted | 0x66eaedbb.. | 1,000,000 | A -> B |
+| xfer_65c56e38..8bad | remittance | submitted | 0xc1d81ac1.. | 1,500,000 | A -> acct_952829f4 (B 2nd checking, same wallet) |
+| xfer_046d1e35..e9036de9c | remittance (claim) | submitted | 0x9161b726.. | 3,000,000 | A claim escrow acct_014fd2bb -> C USDC |
+| xfer_709d9962..1ce | internal (invoice 7srQpmcbMiKQcQqc) | submitted | 0xb9ceb91e.. | 12,500,000 | A -> B |
+| xfer_34882f2c..c67ca8 | internal (invoice oQa1F-aKnP1MdbW_) | submitted | 0xdfe9ea27.. | 12,500,000 | A -> B |
+
+Invoices: 7srQpmcbMiKQcQqc open, payment `ipay_c37b4524..` pending (xfer_709d..); oQa1F-aKnP1MdbW_ open, payment `ipay_bfaf3e7e..` pending (xfer_3488..); 2KNNHTPhipxQcyxV open 40,000,000 and GAhdl_DcjFMSZyvt overdue 9,000,000 untouched.
+
+Reconcile state (`bank_reconcile_state`): Bob wallet 0x73c7..aC9E USDC `settling_overdue` ledger 211,750,000 on-chain 242,250,000 delta 30,500,000 explained 30,500,000; wallet C 0x66ba..Ff6C USDC `drift` ledger 65,000,000 on-chain 67,999,999 (in-flight inbound 3,000,000 minus the deliberate 1-unit leak) delta 2,999,999 explained 3,000,000 unexplained -1, consecutive_drift 18; A wallet 0x7afe.. USDC in_sync 439,750,000 (on-chain 439,750,377: unrealised yield), EURC in_sync 80,000,000; 0x00d1.. USDC in_sync 100,000,000.
+Open alerts: `invariant:stuck_transfers` (high, since 16:40:10), `overdue:0x73c7..|base|USDC` (warning, since 16:49:19), `drift:0x66ba..|base|USDC` (critical, since 16:45:10).
+
+Summaries (USD cents; per-account balance = available, holds 0 everywhere): A total 48243 (held 4395) accounts USDC main 295,750,000, EURC 80,000,000, savings 100,000,000, claim/escrow subs 15,000,000 / 5,000,000 / 20,000,000 / 2,000,000 / 2,000,000 / 0; B total 15167 (e331 151,750,000; 952829f4 0); C total 6496 (65,000,000).

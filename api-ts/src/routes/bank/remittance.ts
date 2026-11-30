@@ -16,7 +16,7 @@ const idem = z.string().regex(/^[A-Za-z0-9_.:-]{8,128}$/, '8-128 chars of A-Za-z
 const amountRefine = <T extends { amountMinor?: string | undefined; amount?: string | undefined }>(v: T) => (v.amountMinor ? 1 : 0) + (v.amount ? 1 : 0) === 1
 
 const QuoteSchema = z
-	.object({ fromAccountId: z.string().min(1).max(64), amountMinor: minor.optional(), amount: human.optional(), rail: z.enum(RAILS).optional(), currency: z.string().min(3).max(8).optional() })
+	.object({ fromAccountId: z.string().min(1).max(64), amountMinor: minor.optional(), amount: human.optional(), rail: z.enum(RAILS).optional(), currency: z.string().min(3).max(8).optional(), recipientKind: z.enum(['user', 'address', 'claim', 'payout']).optional() })
 	.refine(amountRefine, { message: 'provide exactly one of amountMinor or amount' })
 
 const SendSchema = z
@@ -58,7 +58,7 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 		const b = parsed.data
 		return run(c, Effect.gen(function* () {
 			const amountMinor = yield* amountOf(owner, b)
-			return { quote: yield* (yield* BankRemittanceService).quote(owner, { fromAccountId: b.fromAccountId, amountMinor, rail: b.rail, currency: b.currency }) }
+			return { quote: yield* (yield* BankRemittanceService).quote(owner, { fromAccountId: b.fromAccountId, amountMinor, rail: b.rail, currency: b.currency, recipientKind: b.recipientKind }) }
 		}))
 	})
 

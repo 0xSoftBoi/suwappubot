@@ -61,7 +61,7 @@ const KEY_OK = /^[A-Za-z0-9_.:-]{8,128}$/
 const POS_INT = /^[1-9][0-9]{0,77}$/
 
 export interface BankRemittanceServiceInterface {
-	readonly quote: (owner: BankOwner, i: { fromAccountId: string; amountMinor: string; rail?: Rail | undefined; currency?: string | undefined }) => Fx<Record<string, unknown>>
+	readonly quote: (owner: BankOwner, i: { fromAccountId: string; amountMinor: string; rail?: Rail | undefined; currency?: string | undefined; recipientKind?: 'user' | 'address' | 'claim' | 'payout' | undefined }) => Fx<Record<string, unknown>>
 	readonly send: (owner: BankOwner, i: SendInput) => Fx<{ remittance: BankRemittance; claimToken?: string; claimLink?: string; claimPath?: string; quote?: unknown }>
 	readonly claimPreview: (token: string) => Fx<Record<string, unknown>>
 	readonly claim: (claimer: BankOwner, i: ClaimInput) => Fx<{ remittance: BankRemittance; cashout?: { rampTransferId?: string; error?: string } }>
@@ -140,6 +140,16 @@ const claimLinkFor = (base: string, token: string) => (base.includes('{token}') 
 
 export const BankRemittanceServiceLive = Layer.sync(BankRemittanceService, () => impl)
 
+/** Single source of the claim-link TTL: used by quote (claimExpiresAt) and send (claim_expires_at) so they cannot diverge. */
+const claimExpiryFrom = (env: { BANK_REMIT_CLAIM_TTL_HOURS: number }, nowMs = Date.now()): Date => new Date(nowMs + env.BANK_REMIT_CLAIM_TTL_HOURS * 3_600_000)
+
+/**
+ * What the transfer executor does about network gas (BankTransferService.advance): same-wallet moves (incl. funding a claim-link escrow, which
+ * shares the sender's custody wallet) are ledger-only -> 'none'. Everything else is an on-chain ERC-20/SPL transfer signed by the SENDER's custody
+ * wallet; its native gas comes out of that wallet's native balance (not sponsored by Suwappu, not subtracted from the sent amount) -> 'deducted'.
+ */
+const networkFeeFor = (kind: 'user' | 'address' | 'claim' | 'payout' | undefined): 'paid_by_suwappu' | 'deducted' | 'none' => (kind === 'claim' ? 'none' : 'deducted')
+
 const impl: BankRemittanceServiceInterface = {
 	quote: (owner, i) =>
 		Effect.gen(function* () {
@@ -147,11 +157,13 @@ const impl: BankRemittanceServiceInterface = {
 			const acct = yield* ledger.getAccount(owner, i.fromAccountId)
 			{ const sysErr = assertSpendable(acct); if (sysErr) return yield* Effect.fail(sysErr) } // MONEY-PATH
 			if (!POS_INT.test(i.amountMinor)) return yield* Effect.fail(bankErr('VALIDATION', 'amountMinor must be a positive integer string'))
-			if (!i.rail) return { sendAmountMinor: i.amountMinor, receiveAmountMinor: i.amountMinor, feeMinor: '0', rate: '1', asset: acct.asset, currency: acct.currency, route: ['internal'], eta: 'immediate' }
+			const env = yield* EnvService
+			const truth = { feeAsset: acct.asset, networkFee: networkFeeFor(i.recipientKind), ...(i.recipientKind === 'claim' ? { claimExpiresAt: claimExpiryFrom(env).toISOString() } : {}) }
+			if (!i.rail) return { sendAmountMinor: i.amountMinor, receiveAmountMinor: i.amountMinor, feeMinor: '0', feePayer: 'none' as const, rate: '1', asset: acct.asset, currency: acct.currency, route: ['internal'], eta: 'immediate', ...truth }
 			const ramp = yield* BankRampService
 			const r = yield* ramp.quote({ direction: 'offramp', rail: i.rail, asset: acct.asset, amountMinor: i.amountMinor, currency: i.currency } satisfies QuoteInput)
 			const info = RAIL_INFO[i.rail]
-			return { ...r.best, allQuotes: r.quotes, failures: r.failures, eta: info.instant ? 'instant rail (minutes once the provider receives funds)' : 'non-instant rail (typically 1-3 business days)', note: r.best.indicative ? 'indicative: provider offers no locked quote' : 'locked until expiresAt' }
+			return { ...r.best, ...truth, feePayer: r.best.feeMinor && r.best.feeMinor !== '0' ? ('sender' as const) : ('none' as const), allQuotes: r.quotes, failures: r.failures, eta: info.instant ? 'instant rail (minutes once the provider receives funds)' : 'non-instant rail (typically 1-3 business days)', note: r.best.indicative ? 'indicative: provider offers no locked quote' : 'locked until expiresAt' }
 		}),
 
 	// MONEY-PATH
@@ -179,7 +191,7 @@ const impl: BankRemittanceServiceInterface = {
 			const id = newId('xfer').replace('xfer_', 'rem_')
 			const rec = i.recipient
 			const token = rec.kind === 'claim' ? randomBytes(24).toString('base64url') : null
-			const expires = token ? new Date(Date.now() + env.BANK_REMIT_CLAIM_TTL_HOURS * 3_600_000) : null
+			const expires = token ? claimExpiryFrom(env) : null
 			const base = { id, senderType: owner.ownerType, senderId: owner.ownerId, mode: rec.kind === 'user' ? ('internal' as const) : rec.kind === 'address' ? ('address' as const) : rec.kind === 'claim' ? ('claim' as const) : ('payout' as const), corridor: `${from.currency}->${from.currency}`, sendAsset: from.asset, sendChain: from.chain, sendCurrency: from.currency, amountMinor: i.amountMinor, fromAccountId: from.id, idempotencyKey: i.idempotencyKey, memo: i.memo ?? null, autoEarn: i.autoEarn ? 'true' : 'false', claimTokenHash: token ? sha(token) : null, claimExpiresAt: expires }
 
 			const insert = (extra: Partial<typeof bankRemittances.$inferInsert>) =>

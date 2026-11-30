@@ -20,6 +20,7 @@ import {
 	type InvoiceLineItem,
 	type InvoiceStatus,
 } from '../../db'
+import { getExplorerUrl } from '../../config/chains'
 import { logger } from '../../lib/logger'
 import { type BankAsset, findAsset } from './assets'
 import { BankLedgerService } from './BankLedgerService'
@@ -110,6 +111,10 @@ export interface PublicInvoiceView {
 	/** Remaining balance; "0" when the invoice is not payable (void/paid). amountMinor stays the invoice total. */
 	amountDueMinor: string
 	walletCheckout?: 'available' | 'unavailable_after_partial' | 'unavailable'
+	/** Present for paid / partially paid invoices. */
+	paidAt?: string | null
+	/** Present for paid / partially paid invoices: confirmed payments only, no payer identity. */
+	payments?: Array<{ amountMinor: string; confirmedAt: string; txHash?: string; explorerUrl?: string }>
 }
 
 export interface BankPaymentsServiceInterface {
@@ -498,7 +503,17 @@ export const BankPaymentsServiceLive = Layer.succeed(BankPaymentsService, {
 			const paymentRequest = !payable || partial ? null : yield* guard(() => buildPaymentRequest(inv, payTo))
 			const remaining = BigInt(inv.amountMinor) - BigInt(inv.paidMinor)
 			const walletCheckout = !payable ? ('unavailable' as const) : partial ? ('unavailable_after_partial' as const) : ('available' as const)
+			const showPaid = inv.status === 'paid' || BigInt(inv.paidMinor) > 0n
+			const paidRows = showPaid
+				? yield* bankDb((db) => db.select().from(bankInvoicePayments).where(and(eq(bankInvoicePayments.invoiceId, inv.id), eq(bankInvoicePayments.status, 'confirmed'))).orderBy(bankInvoicePayments.confirmedAt).limit(100))
+				: []
+			const invAsset = assetOf(inv.asset, inv.chain)
+			const payments = paidRows.map((p) => {
+				const url = p.txHash ? (invAsset.family === 'solana' ? `https://solscan.io/tx/${p.txHash}` : invAsset.chainId != null ? getExplorerUrl(invAsset.chainId, p.txHash) : null) : null
+				return { amountMinor: p.amountMinor, confirmedAt: (p.confirmedAt ?? p.createdAt).toISOString(), ...(p.txHash ? { txHash: p.txHash } : {}), ...(url ? { explorerUrl: url } : {}) }
+			})
 			return {
+				...(showPaid ? { paidAt: inv.paidAt ? inv.paidAt.toISOString() : null, payments } : {}),
 				slug: inv.slug,
 				status: inv.status,
 				amountMinor: inv.amountMinor,

@@ -85,6 +85,7 @@ import type {
   BankRecord,
   BankRemitClaimArgs,
   BankRemitQuoteArgs,
+  BankRemitQuoteTruth,
   BankRemitSendArgs,
   BankStatementArgs,
   BankStatementPage,
@@ -253,7 +254,7 @@ class BankAssetsNamespace extends Sub {
 // ---------------------------------------------------------------------- fx
 class BankFxNamespace extends Sub {
   /** POST /fx/quote */
-  quote(args: BankFxQuoteArgs) { return this.b._call<BankRecord>("POST", "/fx/quote", { json: args }); }
+  quote(args: BankFxQuoteArgs) { return this.b._call<{ quote: BankRecord }>("POST", "/fx/quote", { json: args }); }
   /** POST /fx/execute — `idempotencyKey` REQUIRED. */
   execute(args: BankFxExecuteArgs) {
     return this.b._call<BankRecord>("POST", "/fx/execute", { json: args, idempotencyKey: this.b._key(args.idempotencyKey) });
@@ -359,7 +360,7 @@ class BankRampsNamespace extends Sub {
 // -------------------------------------------------------------- remittance
 class BankRemittanceNamespace extends Sub {
   /** POST /remittance/quote */
-  quote(args: BankRemitQuoteArgs) { return this.b._call<BankRecord>("POST", "/remittance/quote", { json: args }); }
+  quote(args: BankRemitQuoteArgs) { return this.b._call<{ quote: BankRecord & Partial<BankRemitQuoteTruth> }>("POST", "/remittance/quote", { json: args }); }
   /** POST /remittance/send — `idempotencyKey` REQUIRED. */
   send(args: BankRemitSendArgs) {
     return this.b._call<BankRecord>("POST", "/remittance/send", { json: args, idempotencyKey: this.b._key(args.idempotencyKey) });
