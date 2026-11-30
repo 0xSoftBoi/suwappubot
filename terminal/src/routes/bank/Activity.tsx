@@ -16,7 +16,7 @@ export function Activity() {
   return (
     <BankShell title="Activity">
       <div className="pb-24 max-w-xl min-[900px]:max-w-none mx-auto w-full">
-        <div className="pt-2 flex items-center gap-2 overflow-x-auto pl-4 pr-10 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [mask-image:linear-gradient(to_right,#000_calc(100%-40px),transparent)]" role="group" aria-label="Filter activity">
+        <div className="pt-2 flex items-center gap-2 overflow-x-auto pl-4 pr-10 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [mask-image:linear-gradient(to_right,#000_calc(100%-40px),transparent)] min-[900px]:flex-wrap min-[900px]:overflow-visible min-[900px]:[mask-image:none] min-[900px]:px-3" role="group" aria-label="Filter activity">
           {(accounts.data?.length ?? 0) > 1 && (
             <button type="button" onClick={() => setPicking(true)} className="bk-press bk-focus shrink-0 inline-flex items-center gap-2 h-11 pl-3.5 pr-3 rounded-[12px] border border-[var(--bk-line-strong)] bg-[var(--bk-sunk)] text-[13px]">
               <span className="font-medium">{current ? current.label || current.kind : 'All accounts'}</span><Icon name="down" size={14} className="text-[var(--bk-ink-3)]" />
