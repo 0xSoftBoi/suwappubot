@@ -573,7 +573,7 @@ export type OnchainStatus = 'in_sync' | 'settling' | 'drift' | 'unknown'
 export interface ReconcileStatus {
   accountId: string; status: 'in_sync' | 'drift' | 'unknown'; lastCheckedAt: string | null; deltaMinor: string | null; basis: 'ledger_entries' | 'none'
   /** Real on-chain check of the account's wallet. Absent only on an older server (treat as unknown). */
-  onchain?: { status: OnchainStatus; checkedAt: string | null; reason: string | null }
+  onchain?: { status: OnchainStatus; overdue?: boolean; checkedAt: string | null; reason: string | null }
 }
 export interface HeldItem {
   accountId: string; kind: 'escrow' | 'claim_link' | 'pool'; asset: string; chain: string; balanceMinor: string

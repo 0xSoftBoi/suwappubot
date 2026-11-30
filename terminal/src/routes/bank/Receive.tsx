@@ -35,6 +35,18 @@ export function Receive() {
         )}
         {a && (
           <>
+            {handle && (
+              <div className="px-4 mb-6">
+                <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">Your Suwappu handle</p>
+                <p className="mt-1 text-[28px] leading-9 font-medium tracking-[-0.02em] break-all">{handle}</p>
+                <p className="mt-1 text-[15px] leading-[22px] text-[var(--bk-ink-2)]">Anyone on Telegram can pay you here. No address needed.</p>
+                <div className="mt-3 flex gap-2">
+                  <Button variant="secondary" className="flex-1" icon={<Icon name="share" size={18} />} onClick={() => shareToTelegram(`Send to ${handle} on Suwappu`)}>Share</Button>
+                  <Button variant="secondary" className="flex-1" icon={<Icon name="copy" size={18} />} onClick={() => void copyText(handle, 'Handle copied')}>Copy</Button>
+                </div>
+              </div>
+            )}
+            <p className="px-4 mb-3 text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">{handle ? `From another wallet (${net})` : `Deposit address (${net})`}</p>
             <div className="flex justify-center">
               <button type="button" onClick={() => setPicking(true)} disabled={list.length < 2} className="bk-focus inline-flex max-w-full items-center gap-2 h-11 pl-4 pr-3 rounded-[12px] bg-[var(--bk-raised)] border border-[var(--bk-line-strong)] text-[13px] font-medium disabled:pr-4">
                 <span className="shrink-0 text-[var(--bk-ink-2)]">Into</span><span className="min-w-0 truncate">{accountName(a)}</span>
@@ -51,7 +63,6 @@ export function Receive() {
               />
             </div>
             <div className="mt-8 border-t border-[var(--bk-line)]">
-              {handle && <ListRow onClick={() => void copyText(handle, 'Handle copied')} leading={<span className="shrink-0 w-10 h-10 rounded-[12px] bg-[var(--bk-sunk)] border border-[var(--bk-line)] grid place-items-center text-[var(--bk-ink-2)]"><Icon name="user" size={20} /></span>} title={`Your Suwappu handle ${handle}`} meta="Anyone on Telegram can send to it. Tap to copy." trailing={<Icon name="copy" size={18} className="text-[var(--bk-ink-3)]" />} />}
               <ListRow onClick={() => nav('/bank/payments')} leading={<span className="shrink-0 w-10 h-10 rounded-[12px] bg-[var(--bk-sunk)] border border-[var(--bk-line)] grid place-items-center text-[var(--bk-ink-2)]"><Icon name="invoice" size={20} /></span>} title="Request an amount" meta="Make a payment link and share it in any chat." chevron />
               <ListRow onClick={() => nav('/bank/add')} leading={<span className="shrink-0 w-10 h-10 rounded-[12px] bg-[var(--bk-sunk)] border border-[var(--bk-line)] grid place-items-center text-[var(--bk-ink-2)]"><Icon name="bank" size={20} /></span>} title="Receiving from a bank?" meta="Get account details for transfers." chevron />
             </div>

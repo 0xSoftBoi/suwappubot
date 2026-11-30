@@ -120,3 +120,6 @@ Remaining / null-with-reason decisions:
 - `freshness.reconcile` uses the ledger-internal check (sum of ledger entries vs `balance_minor`); no persisted on-chain reconcile state exists, so on-chain drift is not covered (`basis`). Call `GET /accounts/:id/reconcile` for on-chain.
 - `earn.earnedThisMonthMinor` is null with `monthReason` when a position predates the month and no snapshot exists before month start.
 - `rateAsOf` is the fetch time (lib/prices has a 60s cache; no per-quote timestamp).
+
+## CHANGED: on-chain sync status gains `overdue`
+`freshness.reconcile[].onchain` (and `/integrity` accounts) map internal `settling_overdue` to `status: 'settling'` plus optional `overdue: true` (omitted in `/summary` when false; always present in `/integrity`). The `status` union is unchanged; SDK `BankSummary` and terminal `ReconcileStatus.onchain` gain optional `overdue?: boolean`. Source: `syncStatusForAccounts` in `api-ts/src/services/bank/integrity.ts`.

@@ -106,7 +106,7 @@ export interface BankSummary {
 		staleReason: string | null
 		ratesAsOf: string | null
 		/** status/deltaMinor/basis = ledger-internal check (balance vs ledger entries). `onchain` = real on-chain reconcile of the account's wallet (integrity.ts). */
-		reconcile: Array<{ accountId: string; status: 'in_sync' | 'drift' | 'unknown'; lastCheckedAt: string | null; deltaMinor: string | null; basis: 'ledger_entries' | 'none'; onchain: { status: 'in_sync' | 'settling' | 'drift' | 'unknown'; checkedAt: string | null; reason: string | null } }>
+		reconcile: Array<{ accountId: string; status: 'in_sync' | 'drift' | 'unknown'; lastCheckedAt: string | null; deltaMinor: string | null; basis: 'ledger_entries' | 'none'; onchain: { status: 'in_sync' | 'settling' | 'drift' | 'unknown'; overdue?: boolean; checkedAt: string | null; reason: string | null } }>
 	}
 	partial: boolean
 	failedSources: string[]
@@ -405,7 +405,7 @@ const summary = (owner: BankOwner): Fx<BankSummary> =>
 						lastCheckedAt: now.toISOString(),
 						deltaMinor: delta.toString(),
 						basis: 'ledger_entries' as const,
-						onchain: { status: oc?.status ?? ('unknown' as const), checkedAt: oc?.checkedAt ?? null, reason: oc ? oc.reason : 'on-chain status unavailable' },
+						onchain: { status: oc?.status ?? ('unknown' as const), ...(oc?.overdue ? { overdue: true } : {}), checkedAt: oc?.checkedAt ?? null, reason: oc ? oc.reason : 'on-chain status unavailable' },
 					}
 				}),
 			},

@@ -109,7 +109,6 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
   const accounts = useBankAccounts()
   const [step, setStep] = useState(1)
   const [acctSel, setAcctSel] = useState('')
-  const [picking, setPicking] = useState(false)
   const [issuer, setIssuer] = useState(readIssuer)
   const [memo, setMemo] = useState('')
   const [mode, setMode] = useState<'single' | 'items'>('single')

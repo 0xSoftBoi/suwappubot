@@ -26,3 +26,10 @@
 - `/ops/integrity` reads ADMIN_API_KEY from process.env (not EnvService) and sits under the bank app's owner auth, so callers need both; confirm mount before relying on it.
 - Entries/balance invariants scan full tables: add indexes/sampling if the ledger grows large. Holds check scans max 2000 accounts per run.
 - Summary endpoint integration (`syncStatusForAccounts`) left to the other agent.
+
+## CHANGED: exact settling (replaces the amount band)
+- `classify()` no longer uses `-inn <= delta <= out+inn`. Per in-flight transfer, receipts are fetched (batched `eth_getTransactionReceipt`, mined only if at/below the pinned block) and each transfer's effect on `delta = onchain - ledger` is computed: inbound mined+success = +amount (ledger credit deferred); outbound with submit-phase ledger debit and not yet mined = +amount (ledger ahead of chain), mined = 0; no hash / not mined / reverted (anomaly, noted in `last_error`) = 0. `settling` iff `delta == Σ explained` exactly and Σ != 0; delta == Σ == 0 is `in_sync`; anything else `drift` (2-run rule for the alert unchanged).
+- Any explaining row past the `stuck_transfers` SLA gives `settling_overdue` (warn alert `overdue:<wallet>|chain|asset`). Receipt RPC failure => `unknown` + last_error.
+- `bank_reconcile_state` gains `explained_minor`, `unexplained_minor`, `explained_transfer_ids` and `status` widened to varchar(24): drizzle `0050_bank_reconcile_exact.sql` (+journal), `database/bank_ddl/integrity.py` (additive/idempotent), applied to `suwappu_data_live`.
+- Live: Bob's wallet 0x73c7... `settling_overdue`, delta 3,000,000 == explained 3,000,000 (the two seeded mined-but-unconfirmed transfers + a third mined internal transfer created later by UI driving), unexplained 0; wallet C `drift` delta -1, explained 0, unexplained -1 (alert still open). A's wallet in_sync (its outbound is mined).
+- `bun run check`, `check:openapi` green.

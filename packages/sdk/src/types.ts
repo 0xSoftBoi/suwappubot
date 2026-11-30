@@ -1516,7 +1516,7 @@ export interface BankSummary {
   freshness: {
     asOf: string; stale: boolean; staleReason: string | null; ratesAsOf: string | null;
     reconcile: Array<{ accountId: string; status: "in_sync" | "drift" | "unknown"; lastCheckedAt: string | null; deltaMinor: string | null; basis: "ledger_entries" | "none";
-      onchain: { status: "in_sync" | "settling" | "drift" | "unknown"; checkedAt: string | null; reason: string | null } }>;
+      onchain: { status: "in_sync" | "settling" | "drift" | "unknown"; overdue?: boolean; checkedAt: string | null; reason: string | null } }>;
   };
   partial: boolean;
   failedSources: string[];

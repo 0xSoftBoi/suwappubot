@@ -7,7 +7,7 @@ import { index, integer, jsonb, numeric, pgTable, text, timestamp, uniqueIndex, 
 
 const num = (name: string) => numeric(name, { precision: 78, scale: 0 })
 
-export type ReconcileStatus = 'in_sync' | 'settling' | 'drift' | 'unknown'
+export type ReconcileStatus = 'in_sync' | 'settling' | 'settling_overdue' | 'drift' | 'unknown'
 
 /** One row per (wallet address lowercased, chain, asset): latest on-chain vs ledger comparison. */
 export const bankReconcileState = pgTable(
@@ -22,7 +22,11 @@ export const bankReconcileState = pgTable(
 		inFlightInMinor: num('in_flight_in_minor').notNull().default('0'),
 		deltaMinor: num('delta_minor'),
 		unrealizedYieldMinor: num('unrealized_yield_minor').notNull().default('0'),
-		status: varchar('status', { length: 12 }).$type<ReconcileStatus>().notNull().default('unknown'),
+		status: varchar('status', { length: 24 }).$type<ReconcileStatus>().notNull().default('unknown'),
+		/** Σ of per-transfer explained effects at the pinned block; unexplained = delta - explained. Null before first run of the exact-explanation reconciler. */
+		explainedMinor: num('explained_minor'),
+		unexplainedMinor: num('unexplained_minor'),
+		explainedTransferIds: jsonb('explained_transfer_ids').$type<string[]>(),
 		blockNumber: num('block_number'),
 		checkedAt: timestamp('checked_at'),
 		firstDriftAt: timestamp('first_drift_at'),

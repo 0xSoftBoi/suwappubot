@@ -7,7 +7,8 @@ import { TELEGRAM_BOT_URL } from '../../lib/botLink'
 import { BankShell } from '../../components/bank/BankShell'
 import { PersimmonMark } from '../../components/brand/PersimmonLogo'
 import { useBankAccounts } from '../../hooks/bank/useBankCore'
-import { exactMoneyText } from '../../components/bank/format'
+import { exactMoneyText, moneyText } from '../../components/bank/format'
+import { useSummary } from '../../hooks/bank/useBankData'
 import { AccountSelect } from '../../components/bank/AccountSelect'
 import { MoneyAction } from '../../components/bank/MoneyAction'
 import { ErrorBox } from '../../components/bank/BankUI'
@@ -42,6 +43,8 @@ function Brand() {
 
 function PayFromAccount({ inv, due, onPaid }: { inv: PublicInvoice; due: string; onPaid: () => void }) {
   const accounts = useBankAccounts()
+  const summary = useSummary()
+  const availOf = (id: string) => summary.data?.accounts.find((x) => x.id === id)?.availableMinor ?? null
   const [from, setFrom] = useState('')
   const [open, setOpen] = useState(false)
   const eligible = (accounts.data ?? []).filter((a) => a.asset === inv.asset && a.chain === inv.chain && a.status === 'active')
@@ -50,14 +53,18 @@ function PayFromAccount({ inv, due, onPaid }: { inv: PublicInvoice; due: string;
   const sel = eligible.some((a) => a.id === from) ? from : best?.id ?? ''
   const acct = eligible.find((a) => a.id === sel)
   const label = `Pay ${exactMoneyText(due, inv.decimals, inv.asset)}`
-  const native = useMainButton(accounts.data && eligible.length > 0 ? { text: label, enabled: !!acct && !open, onClick: () => setOpen(true) } : null)
+  const avail = acct ? availOf(acct.id) : null
+  // MONEY-PATH (display): the pay-from figure is the server's availableMinor, and Pay is refused up front when it cannot cover the amount due.
+  const short = avail !== null && isMinor(due) && BigInt(avail) < BigInt(due)
+  const native = useMainButton(accounts.data && eligible.length > 0 ? { text: label, enabled: !!acct && !open && !short, onClick: () => setOpen(true) } : null)
   if (accounts.isLoading) return <Skeleton className="h-12 w-full rounded-[12px]" />
   if (accounts.isError) return <ErrorBox error={accounts.error} onRetry={() => void accounts.refetch()} />
   if (eligible.length === 0) return <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">You have no active {inv.symbol} account on {chainName(inv.chain)}. Pay from a wallet instead.</p>
   return (
     <div className="space-y-3">
       <AccountSelect label="Pay from" accounts={eligible} value={sel} onChange={setFrom} />
-      {!native && <Button block disabled={!acct} onClick={() => setOpen(true)}>{label}</Button>}
+      {avail !== null && <p className={`text-[13px] leading-[18px] ${short ? 'text-[var(--bk-fail)]' : 'text-[var(--bk-ink-2)]'}`}>{short ? `Not enough available in ${acct?.label || 'this account'}: ${exactMoneyText(avail, inv.decimals, inv.asset)}.` : `Available ${exactMoneyText(avail, inv.decimals, inv.asset)}`}</p>}
+      {!native && <Button block disabled={!acct || short} onClick={() => setOpen(true)}>{label}</Button>}
       {open && acct && (
         <MoneyAction
           intent={['payinv', inv.slug, acct.id, due]}
@@ -192,7 +199,7 @@ function Hero({ inv, due, overdue, partial }: { inv: PublicInvoice; due: string;
           {partial && (
             <>
               <p className="mt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">
-                of <span className="bk-num">{formatMinor(inv.amountMinor, inv.decimals)} {inv.symbol}</span> · <span className="bk-num text-[var(--bk-in)]">{formatMinor(inv.paidMinor, inv.decimals)} {inv.symbol}</span> paid
+                of <span className="bk-num">{moneyText(inv.amountMinor, inv.decimals, inv.asset)}</span> · <span className="bk-num text-[var(--bk-in)]">{moneyText(inv.paidMinor, inv.decimals, inv.asset)}</span> paid
               </p>
               <div role="progressbar" aria-label="Paid so far" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} className="mt-3 h-1.5 rounded-full bg-[var(--bk-sunk)] overflow-hidden">
                 <div className="h-full rounded-full bg-[var(--bk-in)]" style={{ width: `${Math.max(2, pct)}%` }} />
@@ -206,17 +213,21 @@ function Hero({ inv, due, overdue, partial }: { inv: PublicInvoice; due: string;
   )
 }
 
-function Details({ inv }: { inv: PublicInvoice }) {
-  const [all, setAll] = useState(false)
+function Details({ inv, due }: { inv: PublicInvoice; due: string }) {
   const items = inv.lineItems ?? []
-  const shown = all ? items : items.slice(0, 3)
   const mk = (n: number, unit: string) => (BigInt(unit) * BigInt(n)).toString()
+  const sum = items.reduce((t, l) => t + BigInt(mk(l.quantity, l.unitAmountMinor)), 0n)
+  const total = isMinor(inv.amountMinor) ? BigInt(inv.amountMinor) : null
+  const paid = isMinor(inv.paidMinor) ? BigInt(inv.paidMinor) : 0n
+  const gap = total === null ? 0n : total - sum
+  const m = (v: bigint) => moneyText(v.toString(), inv.decimals, inv.asset)
+  const row = (label: string, value: string, strong = false) => <div className={`flex justify-between gap-3 py-1.5 ${strong ? 'font-semibold border-t border-[var(--bk-line-strong)] mt-1 pt-2.5' : ''}`}><span className={strong ? '' : 'text-[var(--bk-ink-2)]'}>{label}</span><span className="bk-num">{value}</span></div>
   return (
     <div className="mt-8">
       {items.length > 0 && <h2 className="px-4 mb-1 text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">Items</h2>}
       {items.length > 0 && (
         <ul className="px-4">
-          {shown.map((l, i) => (
+          {items.map((l, i) => (
             <li key={i} className="flex justify-between gap-3 py-2.5 border-b border-[var(--bk-line)] last:border-b-0 text-[15px] leading-5">
               <span className="min-w-0 break-words">{l.quantity > 1 && <span className="text-[var(--bk-ink-2)]">{l.quantity} × </span>}{l.description}</span>
               <AmountDisplay size="row" minor={mk(l.quantity, l.unitAmountMinor)} decimals={inv.decimals} asset={inv.asset} className="shrink-0" />
@@ -224,10 +235,17 @@ function Details({ inv }: { inv: PublicInvoice }) {
           ))}
         </ul>
       )}
-      {items.length > 0 && (
-        <div className="mx-4 mt-1 flex justify-between gap-3 pt-2.5 border-t border-[var(--bk-line-strong)] text-[15px] leading-5 font-semibold"><span>Total</span><AmountDisplay size="row" minor={items.reduce((t, l) => t + BigInt(mk(l.quantity, l.unitAmountMinor)), 0n).toString()} decimals={inv.decimals} asset={inv.asset} /></div>
+      {items.length > 0 && total !== null && (
+        <div className="mx-4 mt-1 pt-2 border-t border-[var(--bk-line-strong)] text-[15px] leading-5">
+          {/* Items, what is already paid and what is due must reconcile on screen. All figures are the server's; the adjustment is shown, never hidden. */}
+          {row('Items subtotal', m(sum))}
+          {gap !== 0n && row(gap > 0n ? 'Other charges' : 'Adjustment', `${gap > 0n ? '' : '-'}${m(gap < 0n ? -gap : gap)}`)}
+          {(gap !== 0n || paid > 0n) && row('Invoice total', m(total))}
+          {paid > 0n && row('Already paid', `-${m(paid)}`)}
+          {(gap !== 0n || paid > 0n) && inv.status !== 'void' && row('Amount due', moneyText(due, inv.decimals, inv.asset), true)}
+          {gap === 0n && paid === 0n && row('Total', m(total), true)}
+        </div>
       )}
-      {items.length > 3 && <div className="px-2"><Button variant="text" onClick={() => setAll((v) => !v)}>{all ? 'Show fewer items' : `${items.length - 3} more ${items.length - 3 === 1 ? 'item' : 'items'}`}</Button></div>}
       <dl className="mt-4 px-4 text-[13px] leading-[18px]">
         <div className="flex justify-between gap-3 py-2 border-t border-[var(--bk-line)]"><dt className="text-[var(--bk-ink-2)]">Network</dt><dd className="font-medium">{inv.chainName || chainName(inv.chain)}</dd></div>
         <div className="flex justify-between gap-3 py-2 border-t border-[var(--bk-line)]"><dt className="text-[var(--bk-ink-2)]">Paid in</dt><dd className="font-medium">{inv.symbol}</dd></div>
@@ -258,6 +276,10 @@ export function PayInvoice() {
   const walletOk = payable && !!req && (!paidSoFar || req.remainingMinor === due)
   const partial = payable && paidSoFar
   const overdue = payable && (inv?.status === 'overdue' || (!!inv?.dueAt && new Date(inv.dueAt).getTime() < Date.now()))
+  const accountsQ = useBankAccounts()
+  const summaryQ = useSummary()
+  const fundedSuwappu = isAuthenticated && !!inv && payable && (accountsQ.data ?? []).some((a) => a.asset === inv.asset && a.chain === inv.chain && a.status === 'active' && (summaryQ.data?.accounts.find((x) => x.id === a.id)?.availableMinor ?? '0') !== '0' && BigInt(summaryQ.data?.accounts.find((x) => x.id === a.id)?.availableMinor ?? '0') >= BigInt(isMinor(due) ? due : '0'))
+  const [walletOpen, setWalletOpen] = useState(false)
   const needsAccept = isAuthenticated && !!inv?.acceptance?.required && !inv.acceptance.acceptedAt
 
   const suwappu = inv && payable && (
@@ -268,7 +290,7 @@ export function PayInvoice() {
           <PayFromAccount inv={inv} due={due} onPaid={() => void q.refetch()} />
         ) : (
           <>
-            <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mb-3">{partial ? 'The rest can be paid from a Suwappu account. Open this link in Telegram to pay it.' : 'Already on Suwappu? Open this link in Telegram to pay from your bank account.'}</p>
+            <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mb-3">{partial ? 'The rest can be paid from a Suwappu account. Open this link in Telegram to pay it.' : 'Have Telegram? Open this link there and pay in one tap from your Suwappu account.'}</p>
             <a href={TELEGRAM_BOT_URL} className="bk-press bk-focus flex h-[52px] w-full items-center justify-center rounded-[var(--bk-r-control)] border border-[var(--bk-line-strong)] bg-[var(--bk-raised)] text-[15px] font-semibold">Open in Telegram</a>
           </>
         )}
@@ -298,7 +320,7 @@ export function PayInvoice() {
       <div className="max-w-xl mx-auto w-full" style={{ paddingTop: 'max(16px, env(safe-area-inset-top))', paddingBottom: 'max(72px, calc(env(safe-area-inset-bottom) + 72px))' }}>
         <header className="px-4 flex items-center justify-between">
           <Brand />
-          {!inv?.issuerName && <span className="bk-display text-[17px] leading-6 text-[var(--bk-ink-2)]">Payment request</span>}
+          {!inv?.issuerName && <span className="text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)]">Payment request</span>}
         </header>
 
         {q.isLoading && <Loading />}
@@ -316,14 +338,14 @@ export function PayInvoice() {
         {inv && (
           <>
             {(inv.issuerName || inv.memo) && <div className="px-4 pt-8">
-              {inv.issuerName && <p className="bk-display text-[22px] leading-7 text-[var(--bk-ink-2)] break-words">Request from {inv.issuerName}</p>}
+              {inv.issuerName && <p className="text-[17px] leading-6 font-medium text-[var(--bk-ink-2)] break-words">Request from {inv.issuerName}</p>}
               {inv.memo && <h1 className={`${inv.issuerName ? 'mt-1' : ''} text-[17px] leading-6 font-semibold break-words`}>{inv.memo}</h1>}
             </div>}
             <Hero inv={inv} due={due} overdue={overdue} partial={partial} />
             {needsAccept && <AcceptBanner slug={inv.slug} amount={`${formatMinor(inv.amountMinor, inv.decimals)} ${inv.symbol}`} />}
-            {!payable && <Details inv={inv} />}
-            {isAuthenticated || partial ? <>{suwappu}{wallet}</> : <>{wallet}{suwappu}</>}
-            {payable && <Details inv={inv} />}
+            {!payable && <Details inv={inv} due={due} />}
+            {fundedSuwappu ? <>{suwappu}{!walletOpen ? <div className="px-4 mt-6"><Button variant="text" onClick={() => setWalletOpen(true)}>Pay from another wallet instead</Button></div> : wallet}</> : <>{suwappu}{wallet}</>}
+            {payable && <Details inv={inv} due={due} />}
             <footer className="mt-12 px-4 flex items-center gap-2 text-[12px] leading-4 text-[var(--bk-ink-2)]">
               <Icon name="lock" size={14} />
               <span>Payment page by Suwappu Bank</span>
