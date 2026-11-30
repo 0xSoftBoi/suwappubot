@@ -21,7 +21,7 @@ from bot.models.subscription import (
     ConsumedPayment,
 )
 from bot.services.fee_service import TIER_FEE_RATES
-from bot.utils.tx_hash import canonical_tx_hash, tx_hash_variants
+from bot.utils.tx_hash import canonical_tx_hash, looks_like_evm_tx_hash, tx_hash_variants
 from bot.services.wallet import WalletService
 from bot.services.x402_protocol import (
     ExpectedPayment,
@@ -864,6 +864,11 @@ class X402Service:
         # CHECK every spelling: ledger rows consumed before canonicalization hold the
         # bare form, and a canonical-only read would re-open the replay.
         norm_tx = canonical_tx_hash((tx_hash or "").strip(), "evm")
+        if not looks_like_evm_tx_hash(norm_tx):
+            # Not hex: canonical_tx_hash passes it through in its original
+            # case. Keep the previous lowercase key so this ledger and api-ts
+            # (which lowercases) still agree on one spelling.
+            norm_tx = (norm_tx or "").lower()
         variants = set(tx_hash_variants(norm_tx)) | {v.lower() for v in tx_hash_variants(tx_hash)}
         if variants:
             prior = (

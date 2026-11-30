@@ -9,7 +9,7 @@ from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, or_, func
 
 from bot.models.swap import SwapTransaction, SwapStatus
 from bot.config.chains import get_chain_by_name, ChainType
@@ -909,8 +909,13 @@ class TransactionPoller:
                     session.query(SwapTransaction.id)
                     .filter(
                         or_(
-                            SwapTransaction.tx_hash.in_(variants),
-                            SwapTransaction.intended_tx_hash.in_(variants),
+                            # Lowercased on the column side too: the
+                            # variants are lowercase, and rows written before
+                            # canonicalization can hold a mixed-case hash,
+                            # which an exact IN would miss — failing this
+                            # ownership guard open.
+                            func.lower(SwapTransaction.tx_hash).in_(variants),
+                            func.lower(SwapTransaction.intended_tx_hash).in_(variants),
                         ),
                         SwapTransaction.id != swap_id,
                     )

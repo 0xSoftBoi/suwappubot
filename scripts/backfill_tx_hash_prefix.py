@@ -45,7 +45,8 @@ convention) are skipped by chain, never by shape.
                           belongs to is not recorded. Conservative on purpose.
 
 Idempotent: a second run finds nothing to do. Safe to interrupt -- it commits
-per batch, and re-running resumes from the next id.
+per batch, and it is idempotent: re-running starts from the first row and skips
+rows that are already canonical.
 
 IT TOUCHES ONLY `swap_transactions`
 -----------------------------------
@@ -298,13 +299,29 @@ def main() -> int:
 
 def _flush(session, pending: List[Tuple[int, Dict[str, str]]]) -> None:
     """Apply one batch of per-row column updates and commit."""
+    from sqlalchemy import func
+
     from bot.models.swap import SwapTransaction
 
     for row_id, updates in pending:
-        session.query(SwapTransaction).filter(SwapTransaction.id == row_id).update(
-            updates, synchronize_session=False
-        )
+        # One UPDATE per column, each guarded on the value still being a
+        # spelling of the hash we planned to write. The poller writes these
+        # columns concurrently; an unguarded UPDATE ... WHERE id = ? could
+        # overwrite a hash it stored after this batch was read.
+        for column, new_value in updates.items():
+            col = getattr(SwapTransaction, column)
+            session.query(SwapTransaction).filter(
+                SwapTransaction.id == row_id,
+                func.lower(col).in_(_spellings(new_value)),
+            ).update({column: new_value}, synchronize_session=False)
     session.commit()
+
+
+def _spellings(canonical: str) -> List[str]:
+    """Lowercase bare and 0x-prefixed spellings of one hash."""
+    low = str(canonical).lower()
+    bare = low[2:] if low.startswith("0x") else low
+    return [bare, "0x" + bare]
 
 
 if __name__ == "__main__":
