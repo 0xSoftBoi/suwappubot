@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { bankMode } from '../../lib/bankAuth'
 import { OpenInTelegram } from '../../components/bank/ui'
+import { BankShell } from '../../components/bank/BankShell'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { bank } from '../../lib/bankApi'
 import { useBankAccounts } from '../../hooks/bank/useBankCore'

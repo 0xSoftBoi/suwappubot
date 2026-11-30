@@ -53,7 +53,7 @@ function Decision({ kind }: { kind: 'action' | 'login' }) {
   })
   const normalized = code.replace(/[\s-]/g, '').toUpperCase()
   const pending = v?.status === 'pending' && left > 0 && !done
-  const ready = kind === 'action' || normalized.length >= 6
+  const ready = kind === 'action' || normalized.length >= 8
   const primary = usePrimary(pending ? { text: kind === 'login' ? 'Approve sign-in' : 'Approve', onClick: () => decide.mutate(true), enabled: ready && !decide.isPending, loading: decide.isPending } : null)
   useEffect(() => { if (done === 'declined') telegramErrorHaptic() }, [done])
   if (bankMode() !== 'miniapp') return <WebBlock />
@@ -64,13 +64,13 @@ function Decision({ kind }: { kind: 'action' | 'login' }) {
     return <Frame title={title}><Note title={missing ? "We couldn't find this request" : "Couldn't load this request"} body={missing ? 'It may belong to a different account, or it was removed. Nothing was sent.' : humanError(q.error)} /></Frame>
   }
   if (done) return <Frame title={title}><Note title={done === 'approved' ? 'Approved' : 'Declined'} body={done === 'approved' ? (kind === 'login' ? 'Your browser is signing in now. You can close this.' : 'Go back to your browser. It will carry this out now.') : 'Nothing was sent.'} /></Frame>
+  const err = decide.error
+  const errText = !err ? '' : humanError(err)
+  const locked = err instanceof BankApiError && err.code === 'LOGIN_CODE_LOCKED'
   if (v.status === 'declined' && kind === 'login' || locked) return <Frame title={title}><Note title="This sign-in was cancelled" body="Start again in your browser." /></Frame>
   const sn = stateNote(v)
   if (sn) return <Frame title={title}><Note {...sn} /></Frame>
   if (left === 0) return <Frame title={title}><Note title="This request expired" body="Nothing was sent. Start it again in your browser if you still want it." /></Frame>
-  const err = decide.error
-  const errText = !err ? '' : humanError(err)
-  const locked = err instanceof BankApiError && err.code === 'LOGIN_CODE_LOCKED'
   return (
     <Frame title={title}>
       {kind === 'login' ? (
