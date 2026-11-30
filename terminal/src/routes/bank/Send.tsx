@@ -4,10 +4,11 @@ import { useMutation } from '@tanstack/react-query'
 import { QRCodeSVG } from '../../lib/QRCodeSVG'
 import { BankApiError, bank, parseToMinor, cmpMinor, str, transferIdOf, type BankAccount } from '../../lib/bankApi'
 import { useBankAccounts, useBankAssets } from '../../hooks/bank/useBankCore'
-import { useClaimPreview, useExternalAccounts, useRemittances } from '../../hooks/bank/useBankDomains'
+import { useClaimPreview, useExternalAccounts } from '../../hooks/bank/useBankDomains'
 import { isTelegramId, isTelegramUsername } from '../../lib/bankValidate'
 import { BankShell } from '../../components/bank/BankShell'
 import { AccountPickerSheet, AccountSelect, accountName } from '../../components/bank/AccountSelect'
+import { RecipientSearch, type PickedRecipient } from '../../components/bank/RecipientSearch'
 import { CheapestChainHint } from '../../components/bank/CheapestChainHint'
 import { MoneyAction } from '../../components/bank/MoneyAction'
 import { humanError, humanizeKey } from '../../components/bank/humanError'
@@ -21,17 +22,6 @@ import {
 
 type Step = 'who' | 'claim' | 'amount'
 type Target = { kind: 'user'; username: string } | { kind: 'address'; address: string } | { kind: 'claim' }
-
-const HANDLE = /^@?\w{1,64}$/
-/** Classifies what was typed in the one recipient field. Wallet addresses keep the old rule: no spaces and 20+ characters. */
-function classify(raw: string): 'empty' | 'phone' | 'address' | 'username' | 'unknown' {
-  const s = raw.trim()
-  if (!s) return 'empty'
-  if (detectRecipient(s) === 'phone' && s.replace(/\D/g, '').length <= 15) return 'phone'
-  if (!/\s/.test(s) && !s.startsWith('@') && s.length >= 20) return 'address'
-  if (HANDLE.test(s)) return 'username'
-  return 'unknown'
-}
 
 const dayMonth = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
 
@@ -83,7 +73,6 @@ function ClaimLinkResult({ link, bound, who, expires, amountText }: { link: stri
 export function Send() {
   const nav = useNavigate()
   const accounts = useBankAccounts()
-  const history = useRemittances()
   const list = accounts.data ?? []
   const [step, setStep] = useState<Step>('who')
   const [target, setTarget] = useState<Target | null>(null)
@@ -97,6 +86,7 @@ export function Send() {
   const [review, setReview] = useState(false)
   const [picking, setPicking] = useState(false)
   const [notFound, setNotFound] = useState(false)
+  const [resolvedFirst, setResolvedFirst] = useState<boolean | null>(null)
   const sent = useRef(false)
 
   const from = fromSel || (list.find((x) => cmpMinor(x.balanceMinor, '0') > 0) ?? list[0])?.id || ''
@@ -131,31 +121,17 @@ export function Send() {
   }
   const done = () => { sent.current = false; setReview(false); quote.reset(); setAmount(''); nav('/bank') }
 
-  // Recent recipients from past sends (username-like references only).
-  const recent = useMemo(() => {
-    const seen = new Set<string>()
-    const out: Array<{ ref: string; at: string; kind: 'user' | 'address' }> = []
-    for (const r of history.data?.sent ?? []) {
-      const ref = (r.recipientRef ?? '').replace(/^@/, '')
-      if (!ref || seen.has(ref.toLowerCase())) continue
-      if (r.recipientType === 'user' && HANDLE.test(ref) && !/^\d+$/.test(ref)) { seen.add(ref.toLowerCase()); out.push({ ref, at: r.createdAt, kind: 'user' }) }
-      else if (r.recipientType === 'address' && ref.length >= 20) { seen.add(ref.toLowerCase()); out.push({ ref, at: r.createdAt, kind: 'address' }) }
-    }
-    return out.slice(0, 4)
-  }, [history.data])
-  const seenBefore = (t: Target | null) => {
-    const refs = (history.data?.sent ?? []).map((r) => (r.recipientRef ?? '').replace(/^@/, '').toLowerCase())
-    if (t?.kind === 'user') return refs.includes(t.username.toLowerCase())
-    if (t?.kind === 'address') return refs.includes(t.address.trim().toLowerCase())
-    return true
-  }
-  const firstTime = target?.kind === 'address' ? !seenBefore(target) : target?.kind === 'user' ? history.isSuccess && !seenBefore(target) : false
+  // First-time flag comes from the server's resolve (the caller has not sent to this recipient before).
+  const firstTime = target?.kind === 'claim' ? false : resolvedFirst === true
 
-  const pickUser = (u: string) => { setTarget({ kind: 'user', username: u.replace(/^@/, '').trim() }); setNotFound(false); setStep('amount') }
-  const pickAddress = (a: string) => { setTarget({ kind: 'address', address: a.trim() }); setStep('amount') }
+  const pick = (r: PickedRecipient) => {
+    setResolvedFirst(r.firstTime)
+    if (r.kind === 'user') { setTarget({ kind: 'user', username: r.handle.replace(/^@/, '').trim() }); setNotFound(false) } else setTarget({ kind: 'address', address: r.address.trim() })
+    setStep('amount')
+  }
   const startClaim = (prefill?: string) => { setTarget({ kind: 'claim' }); if (prefill) { setClaimTo(prefill); setOpenLink(false) } setStep('claim') }
 
-  const kindOfQuery = classify(query)
+  const kindOfQuery = query.trim() === '' ? 'empty' : 'typed'
 
   // Telegram's MainButton drives the step's primary action; the in-page button is the fallback outside Telegram.
   const primary = step === 'amount'
@@ -200,26 +176,7 @@ export function Send() {
     if (step === 'who') {
       return (
         <div>
-          <div className="px-4 relative">
-            <Icon name="search" size={18} className="absolute left-7 top-1/2 -translate-y-1/2 text-[var(--bk-ink-3)]" />
-            <input
-              aria-label="Recipient" autoFocus={false} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Name, @username, phone or address"
-              className={`${inputClass} pl-10`} autoComplete="off" autoCapitalize="off" spellCheck={false} enterKeyHint="go"
-              onKeyDown={(e) => { if (e.key === 'Enter') { if (kindOfQuery === 'username') pickUser(query); else if (kindOfQuery === 'address') pickAddress(query) } }}
-            />
-          </div>
-          {kindOfQuery === 'username' && <ListRow onClick={() => pickUser(query)} leading={<Avatar text={query} />} title={`@${query.trim().replace(/^@/, '')}`} meta="Send to this Telegram user" chevron />}
-          {kindOfQuery === 'address' && <ListRow onClick={() => pickAddress(query)} leading={<Avatar icon="link" />} title={shortAddress(query.trim())} meta="Send to this wallet address" chevron />}
-          {kindOfQuery === 'phone' && <ListRow onClick={() => startClaim()} leading={<Avatar icon="user" />} title="Phone numbers can't receive money directly" meta="Send a claim link and share it with them" chevron />}
-          {kindOfQuery === 'unknown' && <p className="px-4 pt-3 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Enter a Telegram @username or a wallet address.</p>}
-          {recent.length > 0 && kindOfQuery === 'empty' && (
-            <>
-              <p className="px-4 pt-6 pb-1 text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">Recent</p>
-              {recent.map((r) => (
-                <ListRow key={r.ref} onClick={() => (r.kind === 'user' ? pickUser(r.ref) : pickAddress(r.ref))} leading={<Avatar text={r.ref} icon={r.kind === 'address' ? 'link' : undefined} />} title={r.kind === 'user' ? `@${r.ref}` : shortAddress(r.ref)} meta={`Last sent ${dayMonth(r.at)}`} />
-              ))}
-            </>
-          )}
+          <RecipientSearch value={query} onChange={setQuery} onPick={pick} onClaim={(h) => startClaim(h)} />
           <div className="mt-4 border-t border-[var(--bk-line)]">
             {list.length > 1 && kindOfQuery === 'empty' && <ListRow onClick={() => nav('/bank/convert')} leading={<Avatar icon="convert" />} title="Between your accounts" meta={`${list.length} accounts. Move or convert money.`} chevron />}
             <ListRow onClick={() => startClaim()} leading={<Avatar icon="link" />} title="Send as a claim link" meta="Share it in any chat. Bind it to a username for safety." chevron />
