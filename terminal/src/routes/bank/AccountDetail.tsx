@@ -2,34 +2,14 @@ import { useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { bank, formatSignedMinor, type BankAccount, type ReconcileReport } from '../../lib/bankApi'
-import { useBankAccount, useBankAccounts, useBankTransfers, useReconcile, useStatement } from '../../hooks/bank/useBankCore'
+import { useBankAccount, useReconcile } from '../../hooks/bank/useBankCore'
 import { BankShell } from '../../components/bank/BankShell'
 import { ErrorBox } from '../../components/bank/BankUI'
-import { LedgerRow, describeTransfer } from '../../components/bank/activity'
-import { ActionRow, AmountDisplay, BalanceHero, Button, DateHeader, EmptyState, ErrorState, Icon, ReviewRow, Section, Sheet, SkeletonList, chainName, groupByDate, shortAddress } from '../../components/bank/ui'
+import { FeedList } from '../../components/bank/activity'
+import { ActionRow, AmountDisplay, BalanceHero, Button, ErrorState, Icon, ReviewRow, Section, Sheet, chainName, shortAddress } from '../../components/bank/ui'
 import { a11yToast } from '@/lib/a11yToast'
 
 const KIND: Record<string, string> = { checking: 'Spending', savings: 'Savings', treasury: 'Treasury', escrow: 'Escrow', pool: 'Pool', credit: 'Credit' }
-
-function StatementPage({ id, cursor, decimals, isLast, onMore, titles }: { id: string; cursor?: string; decimals: number | null; isLast: boolean; onMore: (c: string) => void; titles: Map<string, string> }) {
-  const q = useStatement(id, cursor)
-  // The response is untrusted shape-wise: tolerate a missing entries array.
-  const entries = Array.isArray(q.data?.entries) ? q.data.entries : []
-  return (
-    <>
-      {q.isLoading && <SkeletonList rows={4} />}
-      {q.isError && <ErrorState what="Couldn't load this account's activity." error={q.error} onRetry={() => void q.refetch()} />}
-      {q.data && entries.length === 0 && !cursor && <EmptyState icon="activity" title="No activity yet" body="Money in and out of this account will appear here." />}
-      {groupByDate(entries, (e) => e.createdAt).map((g) => (
-        <div key={g.label}>
-          <DateHeader>{g.label}</DateHeader>
-          {g.items.map((e) => <LedgerRow key={e.id} e={e} decimals={decimals} title0={titles.get(e.transferId)} />)}
-        </div>
-      ))}
-      {isLast && q.data?.nextCursor && <div className="px-4 pt-3"><Button block variant="secondary" onClick={() => onMore(q.data!.nextCursor as string)}>Show older</Button></div>}
-    </>
-  )
-}
 
 function BalanceCheck({ r, decimals, asset }: { r: ReconcileReport; decimals: number | null; asset: string }) {
   const [open, setOpen] = useState(false)
@@ -58,11 +38,6 @@ export function AccountDetail() {
   const qc = useQueryClient()
   const acct = useBankAccount(id)
   const rec = useReconcile(id)
-  const all = useBankAccounts()
-  const recent = useBankTransfers(id, 100)
-  const mine = new Set((all.data ?? []).map((x) => x.id))
-  const titles = new Map((recent.data ?? []).map((t) => [t.id, describeTransfer(t, mine, all.data).title] as const))
-  const [cursors, setCursors] = useState<Array<string | undefined>>([undefined])
   const [exact, setExact] = useState(false)
   const sync = useMutation({
     mutationFn: () => bank.syncDeposit(id as string),
@@ -106,7 +81,7 @@ export function AccountDetail() {
             </Section>
             {r && <Section><BalanceCheck r={r} decimals={dec} asset={a.asset} /></Section>}
             <Section title="Activity">
-              {cursors.map((c, i) => <StatementPage key={c ?? 'first'} titles={titles} id={a.id} cursor={c} decimals={dec} isLast={i === cursors.length - 1} onMore={(n) => setCursors((x) => [...x, n])} />)}
+              <FeedList filter={{ accountId: a.id }} emptyBody="Money in and out of this account will appear here." />
             </Section>
           </>
         )}
