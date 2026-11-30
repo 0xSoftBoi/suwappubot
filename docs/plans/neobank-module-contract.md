@@ -65,3 +65,6 @@ api-ts `start.sh` runs `drizzle-kit migrate` in production (committed SQL in `ap
 - Transfer `type` is free-form per module ('earn', 'card', ...); module-specific data goes in `metadata`. The reconciler (`confirmPending`, every `BANK_RECONCILE_SECONDS`, default 30, 0 disables) settles `internal|onchain|agent|fx` transfers generically; modules needing custom settlement should add a branch in `settle()` keyed on `type`.
 - Per-account limits: `bank_accounts.metadata.limits = { perTxMinor, dailyMinor }`.
 - Custody wallets: `BankLedgerService.resolveCustodyWallet(owner, 'evm'|'solana')` supports user + agent; org/partner owners must pass an explicit `wallet` to `openAccount` (M9/M11).
+
+## Response envelope (round 3)
+`deps.run()` wraps the returned object as `{ success: true, ...obj }`: return a FLAT object for list/read endpoints (`{ accounts }`, `{ items, ... }`) or a single named key (`{ quote }`, `{ recipient }`, `{ invoice }`) for one entity. The shape is per endpoint and must be stated in the module's contract doc; clients (webapp `bankApi.ts`, SDK `_call<T>`) read the envelope as returned and never unwrap implicitly. Errors: `{ success:false, error, error_code, message }`.

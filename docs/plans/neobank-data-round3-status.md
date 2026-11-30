@@ -1,35 +1,7 @@
 # Neobank data round 3 status (additive truth fields)
 
-Additive only. No existing field changes meaning. No money-movement logic touched.
+All 5 items DONE in code; `bun run check`, `check:openapi`, `check:mcp` green; sdk `bun run typecheck` green. api-ts restarted via live restart.sh and called as A/B/public.
 
-## 2. /summary (BankOverviewService.ts) - code DONE, live check remaining
-```ts
-SummaryAccount += {
-  holds: Array<{ kind: string; amountMinor: string; releaseCondition: string }>  // kind = holds-registry provider name; non-zero only; sum == holdsMinor
-  displayName: string                                                            // `name` untouched
-}
-freshness.reconcile[].onchain += { inFlightInMinor: string; inFlightOutMinor: string } // caller's own accounts only, pending|submitted
-```
-Registry change: `holdBreakdown()` added to holds.ts (calls the registered providers; no duplicated SQL).
+Field names, exact TS types, file locations and real examples are in the "CHANGED (round 3)" sections at the top of `neobank-data-overview-status.md` (items 2) and `neobank-data-feed-status.md` (items 1, 3, 4). Envelope notes: end of `neobank-webapp-contract.md` and `neobank-module-contract.md`.
 
-## 1. /feed (BankFeedService.ts) - code DONE, live check remaining
-```ts
-type FeedFailureCode = 'INSUFFICIENT_FUNDS' | 'REVERTED' | 'EXPIRED' | 'REJECTED' | 'UNKNOWN'
-FeedItem += {
-  failureReason?: { code: FeedFailureCode; message: string }   // failed transfer items; raw text never returned
-  fx?: { toAmountMinor: string; toAsset: string; toDecimals: number | null; rate: string; final: boolean }
-  subCent?: boolean                                            // earn_yield items
-}
-```
-
-## 3. Transfer quote - REMAINING
-Planned: `claimExpiresAt`, `feeMinor`, `feeAsset`, `feePayer`, `networkFee: 'paid_by_suwappu' | 'deducted' | 'none'` (read from the executor per transfer type).
-
-## 4. Public invoice - REMAINING
-Planned: `paidAt?: string`, `payments?: Array<{ amountMinor: string; confirmedAt: string; txHash?: string; explorerUrl?: string }>`.
-
-## 5. Contract docs + SDK - REMAINING
-Envelope per endpoint in both contract docs; SDK unwrap check in packages/sdk/src/bank.ts.
-
-## Verification
-Pending: restart.sh, A/B calls, check:openapi, check:mcp. `bun run check` is green after items 1 and 2.
+Not observed live (no such data, reseed forbidden): non-empty `holds`, non-zero in-flight amounts, a failed feed item `failureReason`, an `fx` feed item, a payment with `txHash`. `classifyFailure` was run directly on real executor strings. Earn-op failures lack `failureReason`. Money-movement code untouched; MONEY-PATH tag not required, but holds.ts (holdBreakdown, read-only) and BankRemittanceService (claim TTL helper now shared by quote and send) are on money paths: reviewer pass advised.

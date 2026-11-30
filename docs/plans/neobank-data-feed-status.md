@@ -1,5 +1,42 @@
 # Neobank data feed: GET /feed, GET /recipients/resolve, GET /recipients/recent
 
+## CHANGED (round 3) - additive only
+
+Envelope: `GET /feed` -> `{ success: true, items, nextCursor, hasMore, partial, failedSources, asOf }` (flat). `GET /recipients/resolve` -> `{ success: true, recipient: {...} }` (WRAPPED, unchanged). `GET /recipients/recent` -> `{ success: true, recipients: [...] }`.
+
+```ts
+type FeedFailureCode = 'INSUFFICIENT_FUNDS' | 'REVERTED' | 'EXPIRED' | 'REJECTED' | 'UNKNOWN'
+// FeedItem +=
+failureReason?: { code: FeedFailureCode; message: string }  // status==='failed' transfer items only; message is a fixed safe string, raw provider/RPC text is never returned
+fx?: { toAmountMinor: string; toAsset: string; toDecimals: number | null; rate: string; final: boolean } // type==='fx'; final=false means quoted amount (not yet settled); rate = to per 1 from, 8dp trimmed
+subCent?: boolean // type==='earn_yield': true when exact amountMinor < 1 cent (USD stablecoins); show amountMinor exactly, not "+$0.00"
+```
+Source: `BankFeedService.ts` (`classifyFailure`, enrich()). Earn-op failures (`bank_earn_ops`) do not carry failureReason yet.
+
+Live examples: user A yield item `{"type":"earn_yield","status":"confirmed","amountMinor":"11","asset":"USDC","subCent":true}`. `classifyFailure` run directly on real executor strings: "Insufficient available balance (1 < 2)" -> `{"code":"INSUFFICIENT_FUNDS","message":"Not enough available funds to complete this transfer."}`; "Transaction reverted on-chain" -> REVERTED; "blockhash expired before inclusion" -> EXPIRED; "Broadcast rejected: nonce too low https://rpc.x/key" -> REJECTED (URL dropped); unknown text -> UNKNOWN. NOT observed live: a failed feed item and an fx feed item (none exist in the live DB; no reseeding allowed).
+
+### Transfer quote (POST /remittance/quote -> `{ success, quote }`, WRAPPED)
+```ts
+// request += recipientKind?: 'user'|'address'|'claim'|'payout'
+// quote +=
+feeMinor: string          // '0' for internal quotes; for rail quotes the provider value (may be null = unknown)
+feeAsset: string          // the source account asset
+feePayer: 'sender' | 'recipient' | 'none'
+networkFee: 'paid_by_suwappu' | 'deducted' | 'none'
+claimExpiresAt?: string   // only when recipientKind==='claim'; same claimExpiryFrom(env.BANK_REMIT_CLAIM_TTL_HOURS) the send path uses
+```
+Live (user A, 1 USDC): claim -> `{"feeMinor":"0","feePayer":"none","feeAsset":"USDC","networkFee":"none","claimExpiresAt":"2026-12-07T17:16:28.861Z"}`; user -> `{"feeMinor":"0","feePayer":"none","feeAsset":"USDC","networkFee":"deducted"}`.
+Executor truth (BankTransferService.advance): same-wallet moves (account to account on one custody address, incl. funding a claim-link escrow) are ledger-only -> `none`. All other sends are on-chain transfers signed by the SENDER's custody wallet; native gas is taken from that wallet's native balance (GasShortfallError -> WALLET_UNAVAILABLE if empty). Suwappu does NOT sponsor gas; nothing is subtracted from the sent amount -> `deducted`. `paid_by_suwappu` is never returned today. Gas for the later claim payout is also paid from the sender's wallet.
+
+### Public invoice (GET /public/bank/invoices/:slug -> `{ success, invoice }`, WRAPPED)
+```ts
+// invoice += (only when status==='paid' or paidMinor>0)
+paidAt?: string | null
+payments?: Array<{ amountMinor: string; confirmedAt: string; txHash?: string; explorerUrl?: string }> // confirmed only, no payer identity
+```
+Live: `{"paidAt":"2026-11-30T17:15:29.231Z","payments":[{"amountMinor":"12500000","confirmedAt":"2026-11-30T17:15:29.231Z"}],"status":"paid", ...}` (bank-transfer payment: no txHash). Open invoices carry neither field.
+
+
 ## CHANGED (security-review round; supersedes anything below that conflicts)
 
 - **`GET /recipients/resolve` accepts ONLY an `@handle`/handle (letter first, 3-32 chars `[A-Za-z0-9_]`) or an on-chain address (0x EVM / Solana).** Numeric Telegram ids and anything else -> `400 VALIDATION`. A valid but unknown handle still returns `200 {found:false}`.

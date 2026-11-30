@@ -1,5 +1,22 @@
 # Neobank data overview: GET /summary and GET /inbox
 
+## CHANGED (round 3) - additive only
+
+Envelope: `GET /summary` returns `{ success: true, ...BankSummary }` (flat, NOT wrapped). SDK `bank.overview.summary()` returns that envelope.
+
+```ts
+// SummaryAccount += 
+holds: Array<{ kind: string; amountMinor: string; releaseCondition: string }> // kind = holds-registry provider name ('pending-transfer'|'card'|'card_shortfall'|'escrow'|'agent-pay'|'stream'|'collateral'|'receivable_collection'); non-zero only; amounts sum to holdsMinor
+displayName: string // `name` unchanged. earn:<id> -> "Savings · <vault name>" (or "Savings" if the vault name lookup fails/times out 1.5s); escrow:* -> "Escrow"; remit:* -> "Claim link"; pool -> "Payout pool"; else = name
+// freshness.reconcile[].onchain +=
+inFlightInMinor: string  // sum of pending|submitted transfers INTO this account (caller's own accounts only)
+inFlightOutMinor: string // sum of pending|submitted transfers OUT of this account
+```
+Source: `holds.ts holdBreakdown()` (calls the registered providers; no duplicated hold SQL); `BankOverviewService.ts` (holdsFor, displayNameFor, facts.flight).
+
+Live example (user A, real response): `{"id":"acct_...168121","name":"earn:ee8f4ec567","displayName":"Savings · Gauntlet USDC Prime", ...}` and `{"name":"remit:rem_25ff97f6...","displayName":"Claim link"}`, `{"name":"escrow:esc_fbd7ab5875ea459cbef0f95a01f02768","displayName":"Escrow"}`; `onchain.inFlightInMinor:"0"`, `inFlightOutMinor:"0"`; `holds: []` (no active holds in the live data; a non-empty holds array was NOT observed live).
+
+
 ## CHANGED (security-review round; supersedes anything below that conflicts)
 
 - `GET /summary` now also returns, per account: `bucket: 'spendable'|'held'`, `valueBasis: 'ledger_balance'|'current_value'`, `valueAsOf: Iso`.
