@@ -27,6 +27,7 @@ export type BankErrorCode =
 	| 'INSUFFICIENT_AVAILABLE'
 	| 'LOCK_BUSY'
 	| 'RATE_LIMITED'
+	| 'SOURCE_UNAVAILABLE'
 
 const STATUS: Record<BankErrorCode, number> = {
 	VALIDATION: 400,
@@ -53,6 +54,7 @@ const STATUS: Record<BankErrorCode, number> = {
 	RAIL_NO_PROVIDER: 422,
 	ISSUER_NOT_CONFIGURED: 503,
 	INSUFFICIENT_AVAILABLE: 422,
+	SOURCE_UNAVAILABLE: 503, // retryable: a read source failed; the same request can be retried (never skipped silently)
 	RATE_LIMITED: 429, // per-owner read-endpoint limiter; retry after the window
 	LOCK_BUSY: 503, // retryable (Retry-After set by routes/bank.ts): a per-wallet lock could not be acquired in time; retry with the SAME idempotency key
 }

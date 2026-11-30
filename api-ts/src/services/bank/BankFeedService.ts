@@ -4,16 +4,21 @@
  * Owner scoping: every query is bound to the owner's own account ids (owner_type + owner_id) or, for orgs,
  * to an org the caller is a member of (authorize 'transfer.view'). No writes, no fund movement.
  */
+import { createHmac, timingSafeEqual } from 'node:crypto'
 import { Context, Effect, Layer } from 'effect'
 import { type SQL, sql } from 'drizzle-orm'
 import { getExplorerUrl } from '../../config/chains'
+import type { EnvService } from '../../config/EnvService'
 import type { DbClient, DrizzleService } from '../../db'
+import { logger } from '../../lib/logger'
 import { findAsset } from './assets'
-import { authorize } from './BankOrgService'
+import { authorize, orgSecret } from './BankOrgService'
 import { type BankOwner, bankDb } from './db'
+import { ownerRateLimit } from './ownerRateLimit'
 import { type BankError, bankErr } from './errors'
 
 type Fx<A> = Effect.Effect<A, BankError, DrizzleService>
+type FxE<A> = Effect.Effect<A, BankError, DrizzleService | EnvService>
 
 export type FeedItemType =
 	| 'transfer' | 'fx' | 'earn_deposit' | 'earn_withdrawal' | 'earn_yield' | 'credit_draw' | 'credit_repayment'
@@ -69,15 +74,19 @@ export interface FeedQuery {
 	limit?: number | undefined
 	cursor?: string | undefined
 }
+/**
+ * Minimal pay-to hint. Deliberately NO internal user id, NO first name (displayName is the @handle the caller already typed, or a shortened
+ * address) and NEVER balances. `recipientRef` is an opaque, caller-bound, 15-minute HMAC reference that escrow-create accepts as `payeeRef`.
+ */
 export interface RecipientResolution {
 	found: boolean
 	kind: 'user' | 'address' | 'unknown'
-	userId?: string
 	displayName: string
 	handle?: string
-	accounts?: Array<{ id: string; asset: string; chain: string }>
-	firstTime: boolean
 	address?: string
+	firstTime: boolean
+	accounts: Array<{ id: string; asset: string; chain: string }>
+	recipientRef?: string
 }
 export interface RecentRecipient {
 	kind: 'user' | 'address'
@@ -85,6 +94,7 @@ export interface RecentRecipient {
 	handle?: string
 	address?: string
 	userId?: string
+	recipientRef?: string
 	lastSentAt: string
 	count: number
 }
@@ -129,7 +139,7 @@ const scopeOwner = (owner: BankOwner, orgId: string | undefined): Fx<BankOwner> 
 	orgId ? authorize(owner, orgId, 'transfer.view').pipe(Effect.map(() => ({ ownerType: 'org', ownerId: orgId }) as BankOwner)) : Effect.succeed(owner)
 
 // ---- sources ---------------------------------------------------------------------------------------------------
-interface Ctx { db: DbClient; owner: BankOwner; mine: Map<string, Acct>; ids: string[]; accountId: string | undefined; c: { ts: string; id: string } | null; n: number }
+interface Ctx { db: DbClient; owner: BankOwner; mine: Map<string, Acct>; ids: string[]; accountId: string | undefined; c: { ts: string; id: string } | null; n: number; floors: string[] }
 type Source = { name: string; run: (x: Ctx) => Promise<Raw[]> }
 
 const SOURCES: Source[] = [
@@ -219,16 +229,36 @@ const SOURCES: Source[] = [
 		run: async (x) => {
 			const sav = [...x.mine.values()].filter((a) => a.kind === 'savings' && (!x.accountId || a.id === x.accountId)).map((a) => a.id)
 			if (sav.length === 0) return []
+			// Bound the scan to this page's time window: floor = ts of the (n+1)th newest snapshot below the cursor. The page is later cut at the
+			// highest floor so every source is complete down to it. The previous snapshot (for the yield delta) is a point lookup on the index.
+			const fl = await rows(x.db, sql`select ${TS('s.taken_at')} as ts from bank_earn_snapshots s where s.savings_account_id in (${inList(sav)}) ${cur('s.taken_at', `'eyld:' || s.id`, x.c)} order by s.taken_at desc offset ${x.n} limit 1`)
+			const floor = (fl[0]?.ts as string | undefined) ?? null
+			if (floor) x.floors.push(floor)
 			return (
 				await rows(
 					x.db,
 					sql`select * from (select 'eyld:' || s.id as id, ${TS('s.taken_at')} as ts, s.taken_at, s.savings_account_id, s.vault,
-							((s.value_minor - s.principal_minor) - coalesce(lag(s.value_minor - s.principal_minor) over (partition by s.savings_account_id, s.vault order by s.taken_at), 0))::text as amount_minor
-						from bank_earn_snapshots s where s.savings_account_id in (${inList(sav)})) q
-						where q.amount_minor::numeric > 0 ${cur('q.taken_at', 'q.id', x.c)} order by q.taken_at desc, q.id collate "C" desc limit ${x.n + 1}`,
+							((s.value_minor - s.principal_minor) - coalesce((select p.value_minor - p.principal_minor from bank_earn_snapshots p where p.savings_account_id = s.savings_account_id and p.vault = s.vault and p.taken_at < s.taken_at order by p.taken_at desc limit 1), 0))::text as amount_minor
+						from bank_earn_snapshots s where s.savings_account_id in (${inList(sav)}) ${floor ? sql`and s.taken_at >= ${floor}::timestamp` : sql``} ${cur('s.taken_at', `'eyld:' || s.id`, x.c)}) q
+						where q.amount_minor::numeric > 0 order by q.taken_at desc, q.id collate "C" desc limit ${x.n + 1}`,
 				)
 			).map((row) => ({ src: 'earn_yield', id: row.id as string, ts: row.ts as string, row }))
 		},
+	},
+	{
+		name: 'invoice_payments_payer',
+		run: async (x) =>
+			x.accountId
+				? []
+				: (
+						await rows(
+							x.db,
+							sql`select 'ipayp:' || p.id as id, ${TS('p.created_at')} as ts, p.amount_minor::text as amount_minor, p.status, p.tx_hash, i.id as invoice_id, i.slug, i.memo, i.asset, i.chain, i.payee_owner_type, i.payee_owner_id
+								from bank_invoice_payments p join bank_invoices i on i.id = p.invoice_id
+								where i.payer_owner_type = ${x.owner.ownerType} and i.payer_owner_id = ${x.owner.ownerId} and p.transfer_id is null
+								${cur('p.created_at', `'ipayp:' || p.id`, x.c)} order by p.created_at desc, ('ipayp:' || p.id) collate "C" desc limit ${x.n + 1}`,
+						)
+					).map((row) => ({ src: 'invoice_payments_payer', id: row.id as string, ts: row.ts as string, row })),
 	},
 ]
 // ---- classification --------------------------------------------------------------------------------------------
@@ -273,28 +303,39 @@ const buildFeed = async (db: DbClient, owner: BankOwner, q: FeedQuery): Promise<
 	const BATCH = Math.min(100, limit + 20)
 
 	for (let round = 0; round < 6; round++) {
-		const ctx: Ctx = { db, owner, mine, ids, accountId: q.accountId, c: cursor, n: BATCH }
+		const ctx: Ctx = { db, owner, mine, ids, accountId: q.accountId, c: cursor, n: BATCH, floors: [] }
 		const results = await Promise.all(
 			SOURCES.map(async (s) => {
 				if (s.name === 'transfers' && ids.length === 0) return { s, r: [] as Raw[] }
 				try {
 					return { s, r: await s.run(ctx) }
-				} catch {
-					failed.add(s.name)
-					return { s, r: [] as Raw[] }
-				}
-			}),
-		)
-		let srcMore = false
+} catch (e) {
+failed.add(s.name)
+logger.error({ source: s.name, err: String(e) }, '[bank] feed source failed')
+return { s, r: [] as Raw[] }
+}
+}),
+)
+// A failed source must never be silently skipped: the cursor would move past its window and the client would never see those items.
+if (failed.size) throw bankErr('SOURCE_UNAVAILABLE', `Activity temporarily unavailable (${[...failed].sort().join(', ')}); retry the same request`, { reason: 'feed_source_unavailable' })
+let srcMore = false
 		const merged: Raw[] = []
 		for (const { r } of results) {
 			if (r.length > BATCH) srcMore = true
 			merged.push(...r.slice(0, BATCH))
 		}
-		merged.sort((a, b) => (a.ts === b.ts ? (a.id < b.id ? 1 : a.id > b.id ? -1 : 0) : a.ts < b.ts ? 1 : -1))
-		const page = merged.slice(0, BATCH)
-		if (merged.length > BATCH) srcMore = true
-		if (page.length === 0) { more = false; break }
+merged.sort((a, b) => (a.ts === b.ts ? (a.id < b.id ? 1 : a.id > b.id ? -1 : 0) : a.ts < b.ts ? 1 : -1))
+// A windowed source (earn_yield) is complete only down to its floor: cut the page there; the rest comes from the next round / page.
+const floor = ctx.floors.length ? [...ctx.floors].sort().pop()! : null
+const bounded = floor ? merged.filter((r) => r.ts >= floor) : merged
+if (floor) srcMore = true
+const page = bounded.slice(0, BATCH)
+if (bounded.length > BATCH) srcMore = true
+if (page.length === 0) {
+if (floor) { cursor = { ts: floor, id: '' }; more = true; continue }
+more = false
+break
+}
 
 		// Batch-fetch the non-owned counterparty accounts of this page's transfers.
 		const need = new Set<string>()
@@ -314,8 +355,8 @@ const buildFeed = async (db: DbClient, owner: BankOwner, q: FeedQuery): Promise<
 	const pageItems = out.slice(0, limit)
 	const lastP = pageItems[pageItems.length - 1]
 	await enrich(db, pageItems, accts)
-	const nextCursor = more && lastP ? encodeCursor(lastP.raw.ts, lastP.raw.id) : null
-	return { items: pageItems.map((p) => p.item), nextCursor, hasMore: more, partial: failed.size > 0, failedSources: [...failed].sort(), asOf: new Date().toISOString() }
+	const nextCursor = !more ? null : out.length > limit && lastP ? encodeCursor(lastP.raw.ts, lastP.raw.id) : cursor ? encodeCursor(cursor.ts, cursor.id) : null
+	return { items: pageItems.map((p) => p.item), nextCursor, hasMore: more, partial: false, failedSources: [], asOf: new Date().toISOString() }
 }
 
 const base = (raw: Raw, o: { type: FeedItemType; direction: FeedItem['direction']; status: FeedItem['status']; amountMinor: string; asset: string; chain: string; accountId: string | null; table: string; id: string; title: string; counterparty: FeedCounterparty; memo?: string | null; txHash?: string | null }): FeedItem => ({
@@ -383,6 +424,10 @@ const toItem = (raw: Raw, accts: Map<string, Acct>, mine: Map<string, Acct>, acc
 		case 'invoice_payments': {
 			const item = base(raw, { type: 'invoice_received', direction: 'in', status: tStatus(r.status as string), amountMinor: r.amount_minor as string, asset: r.asset as string, chain: r.chain as string, accountId: r.account_id as string, table: 'bank_invoice_payments', id: (r.id as string).slice(5), title: `Invoice ${r.slug as string} paid`, counterparty: { kind: 'address', name: 'On-chain payer' }, memo: r.memo as string | null, txHash: r.tx_hash as string | null })
 			return { raw, item, meta: {}, other: null, ownerKey: r.payer_owner_type && r.payer_owner_id ? `${r.payer_owner_type as string}:${r.payer_owner_id as string}` : null }
+		}
+		case 'invoice_payments_payer': {
+			const item = base(raw, { type: 'invoice_paid', direction: 'out', status: tStatus(r.status as string), amountMinor: r.amount_minor as string, asset: r.asset as string, chain: r.chain as string, accountId: null, table: 'bank_invoice_payments', id: (r.id as string).slice(6), title: '', counterparty: { kind: 'address', name: 'On-chain payment' }, memo: r.memo as string | null, txHash: r.tx_hash as string | null })
+			return { raw, item, meta: { invoiceId: r.invoice_id }, other: null, ownerKey: r.payee_owner_type && r.payee_owner_id ? `${r.payee_owner_type as string}:${r.payee_owner_id as string}` : null }
 		}
 		case 'ramp_transfers': {
 			const dep = r.direction !== 'offramp'
@@ -531,62 +576,65 @@ const enrich = async (db: DbClient, pre: Pre[], _accts: Map<string, Acct>): Prom
 }
 
 // ---- recipients ------------------------------------------------------------------------------------------------
-const windows = new Map<string, number[]>()
 const RESOLVE_PER_MIN = 20
-const ownerLimit = (o: BankOwner): void => {
-	const k = `${o.ownerType}:${o.ownerId}`
-	const now = Date.now()
-	const w = (windows.get(k) ?? []).filter((t) => t > now - 60_000)
-	if (w.length >= RESOLVE_PER_MIN) throw bankErr('LIMIT_EXCEEDED', 'Too many recipient lookups; retry in a minute')
-	w.push(now)
-	windows.set(k, w)
-	if (windows.size > 5_000) for (const [kk, v] of windows) if (!v.some((t) => t > now - 60_000)) windows.delete(kk)
-}
 
 const EVM_RE = /^0x[0-9a-fA-F]{40}$/
 const SOL_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/
-const HANDLE_RE = /^[A-Za-z0-9_]{3,32}$/
+const HANDLE_RE = /^[A-Za-z][A-Za-z0-9_]{2,31}$/
 
-const resolveRecipient = async (db: DbClient, owner: BankOwner, qRaw: string): Promise<RecipientResolution> => {
-	ownerLimit(owner)
-	const q = qRaw.trim()
-	if (!q || q.length > 128) throw bankErr('VALIDATION', 'q is required (<=128 chars)')
-	const notFound: RecipientResolution = { found: false, kind: 'unknown', displayName: q.startsWith('@') ? q.slice(0, 33) : short(q), firstTime: true }
-	const isAddr = EVM_RE.test(q) || (!q.startsWith('@') && SOL_RE.test(q))
-	if (isAddr) {
-		const addr = q
-		const seen = await rows(db, sql`select 1 as x from bank_transfers where owner_type = ${owner.ownerType} and owner_id = ${owner.ownerId} and lower(to_external->>'address') = ${addr.toLowerCase()} and status <> 'failed' limit 1`)
-		return { found: true, kind: 'address', displayName: short(addr), address: addr, firstTime: seen.length === 0 }
-	}
-	const handle = q.replace(/^@/, '')
-	const tg = /^\d{5,15}$/.test(handle) ? Number(handle) : null
-	if (tg == null && !HANDLE_RE.test(handle)) {
-		await rows(db, sql`select 1 as x from users where id = -1`) // keep timing close to the lookup path
-		return notFound
-	}
-	const found = tg != null
-		? await rows(db, sql`select id, username, first_name from users where telegram_id = ${tg} limit 2`)
-		: await rows(db, sql`select id, username, first_name from users where lower(username) = ${handle.toLowerCase()} limit 2`)
-	const u = found.length === 1 ? found[0]! : null
-	const uid = u ? String(u.id) : '-1'
-	const accts = await rows(db, sql`select id, asset, chain from bank_accounts where owner_type = 'user' and owner_id = ${uid} and kind = 'checking' and status = 'active' order by created_at`)
-	const prior = u ? await rows(db, sql`select 1 as x from bank_transfers t join bank_accounts a on a.id = t.to_account where t.owner_type = ${owner.ownerType} and t.owner_id = ${owner.ownerId} and a.owner_type = 'user' and a.owner_id = ${uid} and t.status <> 'failed' limit 1`) : await rows(db, sql`select 1 as x from bank_transfers where id = '' limit 1`)
-	if (!u) return notFound
-	if (String(u.id) === owner.ownerId && owner.ownerType === 'user') {
-		// Resolving yourself is allowed; it is not a counterparty, so report first-time = true.
-	}
-	return {
-		found: true,
-		kind: 'user',
-		userId: uid,
-		displayName: (u.first_name as string | null) || (u.username ? `@${u.username as string}` : 'Suwappu user'),
-		...(u.username ? { handle: u.username as string } : {}),
-		accounts: accts.map((a) => ({ id: a.id as string, asset: a.asset as string, chain: a.chain as string })),
-		firstTime: prior.length === 0,
+// Opaque caller-bound recipient reference: base64url({o: caller, u: target user id, e: expiry}) + '.' + HMAC-SHA256 (key derived from the
+// server signing secret, domain-separated). Only the server can mint/verify it; it is useless to any other caller and expires in 15 minutes.
+const refKey = (secret: string) => createHmac('sha256', secret).update('suwappu:recipient-ref:v1').digest()
+const mac = (secret: string, body: string) => createHmac('sha256', refKey(secret)).update(body).digest('base64url')
+export const signRecipientRef = (secret: string, caller: BankOwner, targetUserId: string, ttlSeconds = 900): string => {
+	const body = Buffer.from(JSON.stringify({ o: `${caller.ownerType}:${caller.ownerId}`, u: targetUserId, e: Math.floor(Date.now() / 1000) + ttlSeconds })).toString('base64url')
+	return `${body}.${mac(secret, body)}`
+}
+export const verifyRecipientRef = (secret: string, caller: BankOwner, ref: string): BankOwner | null => {
+	const [body, tag, extra] = ref.split('.')
+	if (!body || !tag || extra !== undefined) return null
+	const want = Buffer.from(mac(secret, body))
+	const got = Buffer.from(tag)
+	if (want.length !== got.length || !timingSafeEqual(want, got)) return null
+	try {
+		const j = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as { o?: unknown; u?: unknown; e?: unknown }
+		if (j.o !== `${caller.ownerType}:${caller.ownerId}` || typeof j.u !== 'string' || !/^\d+$/.test(j.u) || typeof j.e !== 'number' || j.e < Date.now() / 1000) return null
+		return { ownerType: 'user', ownerId: j.u }
+	} catch {
+		return null
 	}
 }
 
-const recentRecipients = async (db: DbClient, owner: BankOwner, limit: number): Promise<RecentRecipient[]> => {
+/** ONLY @username / Suwappu handle and on-chain addresses. Numeric Telegram ids and anything else are rejected (VALIDATION, 400). */
+const resolveRecipient = async (db: DbClient, owner: BankOwner, qRaw: string, secret: string | null): Promise<RecipientResolution> => {
+	ownerRateLimit('resolve', owner, RESOLVE_PER_MIN)
+	const q = qRaw.trim()
+	if (!q || q.length > 128) throw bankErr('VALIDATION', 'q is required (<=128 chars)')
+	if (EVM_RE.test(q) || (!q.startsWith('@') && SOL_RE.test(q) && !HANDLE_RE.test(q))) {
+		const seen = await rows(db, sql`select 1 as x from bank_transfers where owner_type = ${owner.ownerType} and owner_id = ${owner.ownerId} and lower(to_external->>'address') = ${q.toLowerCase()} and status <> 'failed' limit 1`)
+		return { found: true, kind: 'address', displayName: short(q), address: q, firstTime: seen.length === 0, accounts: [] }
+	}
+	const handle = q.replace(/^@/, '')
+	if (!HANDLE_RE.test(handle)) throw bankErr('VALIDATION', 'q must be an @username / Suwappu handle or an on-chain address')
+	const notFound: RecipientResolution = { found: false, kind: 'unknown', displayName: `@${handle}`, firstTime: true, accounts: [] }
+	const found = await rows(db, sql`select id, username from users where lower(username) = ${handle.toLowerCase()} limit 2`)
+	const u = found.length === 1 ? found[0]! : null
+	if (!u) return notFound
+	const uid = String(u.id)
+	const accts = await rows(db, sql`select id, asset, chain from bank_accounts where owner_type = 'user' and owner_id = ${uid} and kind = 'checking' and status = 'active' order by created_at`)
+	const prior = await rows(db, sql`select 1 as x from bank_transfers t join bank_accounts a on a.id = t.to_account where t.owner_type = ${owner.ownerType} and t.owner_id = ${owner.ownerId} and a.owner_type = 'user' and a.owner_id = ${uid} and t.status <> 'failed' limit 1`)
+	return {
+		found: true,
+		kind: 'user',
+		displayName: `@${u.username as string}`,
+		handle: u.username as string,
+		accounts: accts.map((a) => ({ id: a.id as string, asset: a.asset as string, chain: a.chain as string })),
+		firstTime: prior.length === 0,
+		...(secret && !(owner.ownerType === 'user' && owner.ownerId === uid) ? { recipientRef: signRecipientRef(secret, owner, uid) } : {}),
+	}
+}
+
+const recentRecipients = async (db: DbClient, owner: BankOwner, limit: number, secret: string | null): Promise<RecentRecipient[]> => {
 	const lim = Math.min(Math.max(limit, 1), 50)
 	const [users, addrs] = await Promise.all([
 		rows(db, sql`select a.owner_id as uid, max(t.created_at) as last, ${TS('max(t.created_at)')} as ts, count(*)::int as c
@@ -605,7 +653,7 @@ const recentRecipients = async (db: DbClient, owner: BankOwner, limit: number): 
 	for (const u of users) {
 		const p = pm.get(String(u.uid))
 		if (!p) continue
-		list.push({ kind: 'user', userId: String(u.uid), name: (p.first_name as string | null) || (p.username ? `@${p.username as string}` : 'Suwappu user'), ...(p.username ? { handle: p.username as string } : {}), lastSentAt: iso(u.ts as string), count: Number(u.c) })
+		list.push({ kind: 'user', userId: String(u.uid), ...(secret ? { recipientRef: signRecipientRef(secret, owner, String(u.uid)) } : {}), name: (p.first_name as string | null) || (p.username ? `@${p.username as string}` : 'Suwappu user'), ...(p.username ? { handle: p.username as string } : {}), lastSentAt: iso(u.ts as string), count: Number(u.c) })
 	}
 	for (const a of addrs) list.push({ kind: 'address', name: short(a.raw as string), address: a.raw as string, lastSentAt: iso(a.ts as string), count: Number(a.c) })
 	return list.sort((a, b) => (a.lastSentAt < b.lastSentAt ? 1 : -1)).slice(0, lim)
@@ -616,8 +664,9 @@ export class BankFeedService extends Context.Tag('BankFeedService')<
 	BankFeedService,
 	{
 		readonly feed: (owner: BankOwner, q: FeedQuery) => Fx<FeedResponse>
-		readonly resolveRecipient: (owner: BankOwner, q: string) => Fx<RecipientResolution>
-		readonly recentRecipients: (owner: BankOwner, limit?: number) => Fx<{ recipients: RecentRecipient[] }>
+		readonly resolveRecipient: (owner: BankOwner, q: string) => FxE<RecipientResolution>
+		readonly resolvePayeeRef: (caller: BankOwner, ref: string) => FxE<BankOwner>
+		readonly recentRecipients: (owner: BankOwner, limit?: number) => FxE<{ recipients: RecentRecipient[] }>
 	}
 >() {}
 
@@ -627,6 +676,21 @@ export const BankFeedServiceLive = Layer.succeed(BankFeedService, {
 			const scope = yield* scopeOwner(owner, q.orgId)
 			return yield* bankDb((db) => buildFeed(db, scope, q))
 		}),
-	resolveRecipient: (owner, q) => bankDb((db) => resolveRecipient(db, owner, q)),
-	recentRecipients: (owner, limit) => bankDb(async (db) => ({ recipients: await recentRecipients(db, owner, limit ?? 10) })),
+	resolveRecipient: (owner, q) =>
+		Effect.gen(function* () {
+			const secret = yield* Effect.orElseSucceed(orgSecret, () => null)
+			return yield* bankDb((db) => resolveRecipient(db, owner, q, secret))
+		}),
+	resolvePayeeRef: (caller, ref) =>
+		Effect.gen(function* () {
+			const secret = yield* orgSecret
+			const payee = verifyRecipientRef(secret, caller, ref)
+			if (!payee) return yield* Effect.fail(bankErr('VALIDATION', 'Invalid or expired payeeRef; resolve the recipient again'))
+			return payee
+		}),
+	recentRecipients: (owner, limit) =>
+		Effect.gen(function* () {
+			const secret = yield* Effect.orElseSucceed(orgSecret, () => null)
+			return yield* bankDb(async (db) => ({ recipients: await recentRecipients(db, owner, limit ?? 10, secret) }))
+		}),
 })
