@@ -3,6 +3,7 @@
  * api-ts/src/middleware/bankWebPolicy.ts (WEB_APPROVABLE_ROUTES, default-deny MINIAPP_ONLY). Mini App mode ignores all of this.
  * Web can: read the core screens, and request approval for exactly four money actions:
  *   send to a Suwappu user or an address, move between own accounts, convert, pay an invoice.
+ * Plus (no approval): create and publish/share your OWN invoice; accept and void stay Telegram-only.
  * Everything else is Telegram-only and renders a designed "Do this in Telegram" state BEFORE any form.
  */
 import { bankMode } from './bankAuth'

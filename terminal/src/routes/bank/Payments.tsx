@@ -372,7 +372,7 @@ function Invoices({ showRoles }: { showRoles: boolean }) {
           onClose={() => setOpenId(null)}
           onPay={() => { setFrom(''); setPaying(open) }}
           onAccept={() => (isWeb() ? setTgOnly(true) : setAccepting(open))}
-          onPublish={() => (isWeb() ? setTgOnly(true) : act.mutate({ id: open.id, a: 'publish' }))}
+          onPublish={() => act.mutate({ id: open.id, a: 'publish' })}
           onVoid={() => { if (isWeb()) { setTgOnly(true); return } act.reset(); setVoiding(open) }}
         />
       )}
@@ -385,7 +385,7 @@ function Invoices({ showRoles }: { showRoles: boolean }) {
           onConfirm={() => act.mutate({ id: voiding.id, a: 'void' })} onClose={() => { act.reset(); setVoiding(null) }}
         />
       )}
-      {tgOnly && <TelegramOnlySheet name="Publishing, accepting or cancelling a payment link" why="Publishing, accepting and cancelling payment links" onClose={() => setTgOnly(false)} />}
+      {tgOnly && <TelegramOnlySheet name="Accepting or cancelling a payment link" why="Accepting and cancelling payment links" onClose={() => setTgOnly(false)} />}
       {accepting && <AcceptInvoice invoice={accepting} onClose={() => setAccepting(null)} />}
       {paying && !fromAcct && (
         <Sheet title="Pay from" onClose={() => setPaying(null)}>
