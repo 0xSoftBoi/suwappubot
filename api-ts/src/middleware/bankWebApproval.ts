@@ -146,7 +146,12 @@ export async function requireWebApproval(c: Context): Promise<Response | null> {
 		}
 		const fp = { method, path, bodyHash, idempotencyKey }
 		const r = await consume(db, approvalId, owner, fp)
-		if (r.ok) return null
+		if (r.ok) {
+			// MONEY-PATH: hash check above ran on the ORIGINAL body. Hand the bound recipient user id to the handler so the service pays exactly that user instead of re-resolving the username.
+			const m = /^user:(\d+)$/.exec(bound ?? '')
+			if (m && prior) c.set('approvalBoundUserId' as never, Number(m[1]) as never)
+			return null
+		}
 		if (r.code === 'APPROVAL_USED' && idempotencyKey) {
 			const gate = REPLAY_GATES[`${method} ${rel}`]
 			if (gate && (await gate(db, owner, idempotencyKey))) return null

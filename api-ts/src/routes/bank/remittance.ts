@@ -69,9 +69,12 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 		const b = parsed.data
 		const idempotencyKey = b.idempotencyKey ?? c.req.header('Idempotency-Key')?.trim()
 		if (!idempotencyKey) return bad(c, { idempotencyKey: 'required (body field or Idempotency-Key header)' })
+		// Set ONLY by bankWebApproval after consuming a web approval bound to a recipient user id (never from the body).
+		const boundUserId = c.get('approvalBoundUserId' as never) as number | undefined
+		const recipient = boundUserId != null && b.recipient.kind === 'user' ? { ...b.recipient, boundUserId } : b.recipient
 		return run(c, Effect.gen(function* () {
 			const amountMinor = yield* amountOf(owner, b)
-			return yield* (yield* BankRemittanceService).send(owner, { idempotencyKey, fromAccountId: b.fromAccountId, amountMinor, recipient: b.recipient, memo: b.memo, autoEarn: b.autoEarn })
+			return yield* (yield* BankRemittanceService).send(owner, { idempotencyKey, fromAccountId: b.fromAccountId, amountMinor, recipient, memo: b.memo, autoEarn: b.autoEarn })
 		}))
 	})
 
