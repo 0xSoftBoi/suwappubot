@@ -509,11 +509,21 @@ export async function chargeAgentForCall(params: {
 	// Free tools (cost 0) are always allowed even for metered tiers.
 	if (cost <= 0) return { kind: 'skip', reason: 'free', tier }
 
-	const deductResult = await runEffectEither(deductCredits(agent.id, cost))
+	// A keyless (ephemeral, negative-id) caller is identified only by a payer
+	// address read from an unverified payment header, and never has credits.
+	// It must not reach the fail-open below: on a DB fault that would serve
+	// the resource to anyone who can send a decodable header, with no payment
+	// and no auth. Go straight to verify-and-settle instead.
+	const isEphemeralAgent = agent.id < 0
+	const deductResult = isEphemeralAgent
+		? null
+		: await runEffectEither(deductCredits(agent.id, cost))
 	// On a DB error, fail open rather than block a paying agent.
-	if (Either.isLeft(deductResult)) return { kind: 'skip', reason: 'disabled', tier }
+	if (deductResult && Either.isLeft(deductResult)) {
+		return { kind: 'skip', reason: 'disabled', tier }
+	}
 
-	const newBalance = deductResult.right
+	const newBalance = deductResult && Either.isRight(deductResult) ? deductResult.right : null
 	if (newBalance === null) {
 		const challenge = buildX402Challenge(env.right, { cost, resource, description })
 		const svcEnv = env.right as unknown as X402ServiceEnv
