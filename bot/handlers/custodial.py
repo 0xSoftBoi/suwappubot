@@ -437,8 +437,11 @@ async def deposit_qr_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     info = get_chain_by_name(chain)
     emoji = info.logo_emoji if info else "💎"
-    display_name = info.display_name if info else chain.title()
-    tokens = ", ".join(creditable_tokens(chain))
+    # Escaped: both go into MarkdownV2 text, and a symbol like "USDC.e" or a
+    # display name with "." / "(" / "-" would make Telegram reject the message,
+    # leaving the user with no address at all.
+    display_name = _md2(info.display_name if info else chain.title())
+    tokens = _md2(", ".join(creditable_tokens(chain)))
     confirmations = CONFIRMATIONS[chain]
     # min_deposit_summary is empty when no creditable token on this chain has a
     # floor, so the clause is built conditionally rather than interpolated —

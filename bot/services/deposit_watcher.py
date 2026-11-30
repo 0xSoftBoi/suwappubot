@@ -276,7 +276,9 @@ def creditable_tokens(chain: Optional[str] = None) -> Tuple[str, ...]:
     """Symbols credited on ``chain``, or across every chain when None."""
     if chain is not None:
         return tuple(sorted(ALLOWLIST.get(chain, ())))
-    return tuple(sorted({sym for syms in ALLOWLIST.values() for sym in syms}))
+    # Across creditable chains only: a token allowlisted solely on a chain that
+    # is never scanned must not be advertised as creditable.
+    return tuple(sorted({sym for c in creditable_chains() for sym in ALLOWLIST.get(c, ())}))
 
 
 def is_chain_creditable(chain: str) -> bool:
