@@ -190,6 +190,36 @@ _PREMATURE_FAILURE_SENTINEL = "[unstarted]"
 _PREMATURE_REEXAMINE_WINDOW = timedelta(hours=24)
 
 
+def _unresolved_legacy_dca_attempt(session, order):
+    """An in-flight or unverified attempt for this plan under the OLD key format.
+
+    The DCA counterpart of _unresolved_attempt, which cannot be used as-is for
+    a plan: a DCA key carries the tranche index, so the plan's own earlier
+    tranches share the `dca:{id}:` prefix. _unresolved_attempt returns any row
+    that is not FAILED/CANCELLED-without-a-hash, which includes every
+    COMPLETED tranche — so from the second tranche on it handed back tranche
+    one, the caller saw a key different from the current one, and paused the
+    plan. Every DCA plan stopped after its first successful buy.
+
+    So this excludes rows in the current key format outright (they belong to
+    this plan's own tranches; the exact-key guard in SwapEngine and
+    executions_completed govern those), and of the legacy-format rows it
+    returns only one that could still broadcast or has an unknown outcome.
+    Legacy rows that are COMPLETED, SUBMITTED or FAILED are history: under the
+    old format the plan had already moved past them.
+    """
+    current_format = f"dca:{order.id}:{_created_stamp(order)}:"
+    return (
+        session.query(SwapTransaction)
+        .filter(
+            SwapTransaction.idempotency_key.like(f"dca:{order.id}:%"),
+            ~SwapTransaction.idempotency_key.like(f"{current_format}%"),
+            SwapTransaction.status.in_(_IN_FLIGHT_STATUSES + (SwapStatus.UNKNOWN.value,)),
+        )
+        .first()
+    )
+
+
 def _truncate_reason(reason: str) -> str:
     reason = " ".join(str(reason).split())
     if len(reason) <= _ERROR_MESSAGE_MAX:
@@ -624,6 +654,9 @@ class OrderService:
                     session.query(SwapTransaction)
                     .filter(
                         SwapTransaction.idempotency_key.like(f"dca:{order.id}:%"),
+                        ~SwapTransaction.idempotency_key.like(
+                            f"dca:{order.id}:{_created_stamp(order)}:%"
+                        ),
                         SwapTransaction.status == SwapStatus.UNKNOWN.value,
                     )
                     .first()
@@ -1784,7 +1817,7 @@ class OrderService:
             idempotency_key = _dca_order_key(order)
 
             with get_session() as session:
-                stale = _unresolved_attempt(session, f"dca:{order.id}:")
+                stale = _unresolved_legacy_dca_attempt(session, order)
                 if stale is not None and stale.idempotency_key != idempotency_key:
                     logger.error(
                         "DCA order %d paused: an earlier attempt (swap %s, key %s, status %s) "

@@ -6188,7 +6188,18 @@ class SwapEngine:
                         access_key=access_key,
                     )
                     # Tempo gas is sub-$0.001; record against the daily budget.
-                    tempo_fee_sponsor.record_sponsored_tx(user_id, fee_usd=0.001)
+                    # Guarded on its own: the sponsored tx is already
+                    # broadcast, so a bookkeeping error here must not reach the
+                    # except below and fall back to a second, user-paid swap.
+                    try:
+                        tempo_fee_sponsor.record_sponsored_tx(user_id, fee_usd=0.001)
+                    except Exception as budget_exc:
+                        logger.error(
+                            "Tempo sponsored swap %s sent, but recording it against the "
+                            "sponsor budget failed: %s",
+                            tx_hash,
+                            budget_exc,
+                        )
                     return tx_hash
                 except SwapBroadcastUnknown:
                     # The sponsored tx may be live. Falling back to the
@@ -6510,7 +6521,9 @@ class SwapEngine:
             text = str(send_exc).lower()
             if "already known" in text or "already in the pool" in text:
                 tx_hash = precomputed_hash
-            elif self._is_definitive_node_rejection(send_exc) and "nonce too low" not in text:
+            elif self._is_definitive_node_rejection(send_exc) and not any(
+                m in text for m in ("nonce too low", "replacement transaction underpriced")
+            ):
                 # The node answered and refused it: nothing was accepted, so the
                 # caller's user-paid fallback is safe.
                 raise
@@ -6943,10 +6956,31 @@ class SwapEngine:
                 burn_hex,
                 e,
             )
-            raise SwapError(
-                f"CCTP burn broadcast failed ({e}). If it actually landed on-chain (tx "
-                f"{burn_hex}), it will still be detected and relayed automatically -- do "
-                "NOT retry without checking that hash first."
+            _send_text = str(e).lower()
+            if self._is_definitive_node_rejection(e) and not any(
+                m in _send_text
+                for m in (
+                    "already known",
+                    "nonce too low",
+                    "replacement transaction underpriced",
+                )
+            ):
+                # The node answered and refused it: nothing was burned. Marked
+                # so the retry loop never re-signs after a send attempt.
+                e._broadcast_attempted = True  # type: ignore[attr-defined]
+                raise SwapError(
+                    f"CCTP burn broadcast failed ({e}). If it actually landed on-chain (tx "
+                    f"{burn_hex}), it will still be detected and relayed automatically -- do "
+                    "NOT retry without checking that hash first."
+                ) from e
+            # Outcome unknown. A plain SwapError here left the row FAILED with
+            # tx_hash NULL, which the idempotency guard reads as safe to retry:
+            # the message said "do NOT retry", but DCA and limit orders do not
+            # read messages, and a retry signs a second depositForBurn under a
+            # new nonce while the first is mining. Carrying the hash makes the
+            # row UNKNOWN + hash, reconciled from the chain instead.
+            raise SwapBroadcastUnknown(
+                burn_hex, f"CCTP burn broadcast failed ambiguously: {str(e)[:200]}", leg="swap"
             ) from e
 
         broadcast_hex = burn_hash.hex()

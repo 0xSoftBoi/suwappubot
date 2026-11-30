@@ -392,6 +392,8 @@ class TransactionPoller:
                 for r in rows
             ]
 
+        await self._reopen_failed_rows_that_landed(cutoff, settle_after)
+
         if not candidates:
             return
 
@@ -633,6 +635,112 @@ class TransactionPoller:
             result.tx_hash,
         )
         return True
+
+    async def _reopen_failed_rows_that_landed(self, cutoff, settle_after) -> None:
+        """Catch FAILED rows whose swap transaction is in fact on chain.
+
+        FAILED with tx_hash NULL is exactly what SwapEngine's idempotency
+        guard — and the DCA / limit-order retry built on it — reads as "nothing
+        was broadcast, safe to retry". That is false for a row whose send
+        raised after the node had the transaction (older rows written before
+        every swap-leg send carried its hash on the exception, or an executor
+        that raised between the send returning and the dispatch returning).
+        Such a row still has the hash recorded at signing.
+
+        Only a SWAP-leg hash is consulted, and only a receipt changes
+        anything: the hash is adopted, which alone moves the row to the
+        guard's non-retryable side. A successful receipt additionally moves it
+        to UNKNOWN so the ordinary pass applies the provider rules; a revert
+        leaves it FAILED, now with the hash that proves it. No receipt leaves
+        the row untouched — it may genuinely never have been sent, and then
+        the retry is correct. This pass never writes FAILED.
+        """
+        from bot.services import swap_nonce
+
+        with get_db_session() as session:
+            rows = (
+                session.query(
+                    SwapTransaction.id,
+                    SwapTransaction.from_chain,
+                    SwapTransaction.intended_tx_hash,
+                    SwapTransaction.sender_address,
+                )
+                .filter(
+                    SwapTransaction.tx_hash.is_(None),
+                    SwapTransaction.status == SwapStatus.FAILED.value,
+                    SwapTransaction.intended_tx_hash.isnot(None),
+                    SwapTransaction.intended_tx_leg == swap_nonce.SWAP_LEG,
+                    SwapTransaction.created_at >= cutoff,
+                    SwapTransaction.created_at <= settle_after,
+                )
+                .limit(self.HASHLESS_RESOLVE_BATCH)
+                .all()
+            )
+            failed_rows = [tuple(r) for r in rows]
+
+        for swap_id, from_chain, intended, sender in failed_rows:
+            chain = get_chain_by_name(from_chain)
+            if not chain or chain.chain_type != ChainType.EVM:
+                continue
+            try:
+                result = await swap_nonce.resolve_tx_by_intended_hash(from_chain, intended, sender)
+            except Exception as e:
+                logger.warning("Recorded-hash check failed for FAILED swap %s: %s", swap_id, e)
+                continue
+            if result.verdict != swap_nonce.HASH_RESOLVED:
+                continue
+            if await self._hash_claimed_elsewhere(result.tx_hash, swap_id):
+                continue
+            landed_ok = result.status != SwapStatus.FAILED.value
+            logger.error(
+                "Swap %s was recorded FAILED with no hash, but its swap transaction %s is "
+                "on chain (%s). Adopting the hash so it is not retried.",
+                swap_id,
+                result.tx_hash,
+                "succeeded" if landed_ok else "reverted",
+            )
+
+            def _work(swap_id=swap_id, tx_hash=result.tx_hash, landed_ok=landed_ok):
+                with get_db_session() as session:
+                    db_tx = (
+                        session.query(SwapTransaction)
+                        .filter(
+                            SwapTransaction.id == swap_id,
+                            SwapTransaction.tx_hash.is_(None),
+                            SwapTransaction.status == SwapStatus.FAILED.value,
+                        )
+                        .with_for_update()
+                        .first()
+                    )
+                    if not db_tx:
+                        return
+                    db_tx.tx_hash = tx_hash
+                    if landed_ok:
+                        db_tx.status = SwapStatus.UNKNOWN.value
+                        db_tx.error_message = (
+                            "Recorded as failed, but the swap transaction was found on "
+                            "chain. Outcome is being verified."
+                        )
+                    # The legacy row is what the retry guards read, so its
+                    # write must land even if the canonical projection refuses
+                    # to leave a terminal state. Savepoint: a refusal rolls
+                    # back the projection only.
+                    try:
+                        with session.begin_nested():
+                            project_legacy_swap(session, db_tx)
+                    except Exception as proj_exc:
+                        logger.error(
+                            "Swap %s: canonical projection refused the reopened row (%s); "
+                            "legacy status written regardless.",
+                            swap_id,
+                            proj_exc,
+                        )
+                    session.commit()
+
+            try:
+                await run_in_db(_work)
+            except Exception as e:
+                logger.error("Could not reopen FAILED swap %s: %s", swap_id, e)
 
     async def _adopt_resolved_hash(self, swap_id: int, tx_hash: str) -> None:
         """Write a nonce-resolved hash onto the row, if it still has none.
