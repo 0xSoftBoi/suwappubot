@@ -239,9 +239,10 @@ function Runs() {
       <Section title="Payroll runs">
         <QueryState query={runs} rows={4} isEmpty={(d) => d.length === 0} empty={<EmptyState icon="people" title="No payroll runs yet" body="A run pays everyone in one go: choose who, set the amounts, review, then pay. You can also set a repeating schedule." action={<Button variant="text" onClick={() => setCreating(true)}>Start a run</Button>} />}>
           {(l) => <>{l.map((r) => {
-            const t = (r as PayrollRunExt).totalMinor
+            const x = r as PayrollRunExt
+            const t = x.totalMinor
             const p = runPill(r.status)
-            return <ListRow key={r.id} onClick={() => setOpen(r.id)} leading={<Avatar icon="people" />} title={r.label || 'Payroll run'} meta={r.executedAt ? `Paid ${shortDate(r.executedAt)}` : r.createdAt ? `Created ${shortDate(r.createdAt)}` : `${r.asset} on ${chainName(r.chain)}`} trailing={<>{isMinor(t) && <AmountDisplay minor={t} decimals={dec(r)} asset={r.asset} />}{p && <StatusPill status={p.status} label={p.label} />}</>} chevron={!isMinor(t)} />
+            return <ListRow key={r.id} onClick={() => setOpen(r.id)} leading={<Avatar icon="people" />} title={r.label || 'Payroll run'} meta={x.executedAt ? `Paid ${shortDate(x.executedAt)}` : r.createdAt ? `Created ${shortDate(r.createdAt)}` : `${r.asset} on ${chainName(r.chain)}`} trailing={<>{isMinor(t) && <AmountDisplay minor={t} decimals={dec(r)} asset={r.asset} />}{p && <StatusPill status={p.status} label={p.label} />}</>} chevron={!isMinor(t)} />
           })}</>}
         </QueryState>
       </Section>

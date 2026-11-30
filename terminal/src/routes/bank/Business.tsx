@@ -139,15 +139,17 @@ function Fx({ q, rdec, cur }: { q: { isLoading: boolean; isError: boolean; error
   if (rows.length === 0) return null
   const amt = (e: Record<string, any>) => minorOf(e.reportingMinor) ?? minorOf(e.minor) // eslint-disable-line @typescript-eslint/no-explicit-any
   const total = rows.reduce((s, e) => s + (amt(e) ? BigInt(amt(e) as string) : 0n), 0n)
+  const shown = rows.filter((e) => { const v = amt(e); return !v || BigInt(v) > 0n })
+  if (shown.length === 0) return null
   return (
     <Section title="Currency mix">
-      {rows.map((e, i) => {
+      {shown.map((e, i) => {
         const a = amt(e)
         const pct = typeof e.shareBps === 'number' ? e.shareBps / 100 : a && total > 0n ? Number((BigInt(a) * 10000n) / total) / 100 : 0
         return (
           <div key={`${e.currency}${i}`} className="px-4 py-2.5">
             <div className="flex items-baseline justify-between gap-3"><span className="text-[15px] font-medium">{String(e.currency ?? e.key ?? '')}</span><span className="flex items-baseline gap-2"><span className="text-[13px] text-[var(--bk-ink-2)] bk-num">{pct.toFixed(pct < 10 ? 1 : 0)}%</span>{a && <AmountDisplay minor={a} decimals={rdec} asset={cur} />}</span></div>
-            <div className="mt-2 h-1.5 rounded-full bg-[var(--bk-sunk)] overflow-hidden" aria-hidden><div className="h-full rounded-full bg-[var(--bk-ink-3)]" style={{ width: `${Math.min(100, Math.max(1, pct))}%` }} /></div>
+            <div className="mt-2 h-1 rounded-full bg-[var(--bk-sunk)] overflow-hidden" aria-hidden><div className="h-full rounded-full bg-[var(--bk-ink-2)]" style={{ width: `${Math.min(100, Math.max(1, pct))}%` }} /></div>
           </div>
         )
       })}
@@ -185,9 +187,9 @@ export function Business() {
       {list.length > 0 && (
         <>
           <div className="px-4 pt-1 pb-3">
-            <button type="button" disabled={list.length < 2} onClick={() => setSwitching(true)} aria-haspopup="dialog" className="bk-focus bk-press inline-flex items-center gap-2.5 min-h-[44px] max-w-full pl-1.5 pr-3 rounded-[var(--bk-r-control)] bg-[var(--bk-sunk)] border border-[var(--bk-line)]">
-              <Avatar text={String(org?.name ?? '?')} />
-              <span className="min-w-0 text-left"><span className="block truncate text-[15px] leading-5 font-semibold">{String(org?.name)}</span><span className="block text-[12px] leading-4 text-[var(--bk-ink-2)]">{humanizeKey(String(org?.role ?? 'member'))}</span></span>
+            <button type="button" disabled={list.length < 2} onClick={() => setSwitching(true)} aria-haspopup="dialog" className="bk-focus bk-press inline-flex items-baseline gap-2 min-h-[44px] max-w-full items-center -ml-1 px-1">
+              <span className="min-w-0 truncate text-[15px] leading-5 font-semibold">{String(org?.name)}</span>
+              <span className="shrink-0 text-[13px] text-[var(--bk-ink-2)]">{humanizeKey(String(org?.role ?? 'member'))}</span>
               {list.length > 1 && <Icon name="down" size={16} className="shrink-0 text-[var(--bk-ink-3)]" />}
             </button>
           </div>

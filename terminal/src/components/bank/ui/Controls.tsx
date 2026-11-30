@@ -20,7 +20,7 @@ export function Segmented<T extends string>({ options, value, onChange, label }:
 /** 5+ sections: text tabs with an accent underline, horizontally scrollable. Never pills. */
 export function TabBar<T extends string>({ tabs, value, onChange, label }: { tabs: Array<{ id: T; label: string }>; value: T; onChange: (v: T) => void; label: string }) {
   return (
-    <div role="tablist" aria-label={label} className="flex gap-5 px-4 overflow-x-auto border-b border-[var(--bk-line)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+    <div role="tablist" aria-label={label} className="flex gap-5 pl-4 pr-8 overflow-x-auto border-b border-[var(--bk-line)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden [mask-image:linear-gradient(to_right,#000_calc(100%_-_24px),transparent)]">
       {tabs.map((t) => (
         <button key={t.id} role="tab" type="button" aria-selected={t.id === value} onClick={() => { if (t.id !== value) { telegramSelectionHaptic(); onChange(t.id) } }} className={`bk-focus relative shrink-0 h-11 text-[15px] font-medium whitespace-nowrap ${t.id === value ? 'text-[var(--bk-ink)]' : 'text-[var(--bk-ink-2)]'}`}>
           {t.label}
