@@ -1,9 +1,9 @@
 import { useNavigate } from 'react-router-dom'
-import type { BankInbox, BankSummary, InboxItem, InboxType, SummaryAccount } from '../../lib/bankApi'
+import type { BankInbox, BankSummary, HeldItem, InboxItem, InboxType, OnchainStatus, ReconcileReport, SummaryAccount } from '../../lib/bankApi'
 import { formatMinor, isMinor } from '../../lib/bankApi'
 import { useDataAgeMinutes, agoText } from '../../hooks/bank/useBankQuery'
 import { useInbox } from '../../hooks/bank/useBankData'
-import { shortDate } from './format'
+import { moneyText, shortDate } from './format'
 import { AmountDisplay, Avatar, Button, ErrorState, Icon, ListRow, ReviewRow, Section, Sheet, SkeletonList, StatusPill, chainName, type IconName } from './ui'
 
 /** Anything cached longer than this must show its age (and warn). */
@@ -40,54 +40,114 @@ export function StaleBanner({ reason, onRetry, busy }: { reason?: string | null;
   )
 }
 
-/** Account-level reconcile mark: only drift is flagged. */
-export const driftIds = (s: BankSummary): Set<string> => new Set(s.freshness.reconcile.filter((r) => r.status === 'drift').map((r) => r.accountId))
+// ---------------------------------------------------------------- on-chain sync (never shows a state the server did not assert)
 
-const SOURCE: Record<string, string> = { 'prices.ts:usd': 'live market price', assumed_peg: 'assumed 1:1 peg' }
-const rateText = (a: SummaryAccount) => {
-  const r = a.reporting
-  if (!r) return 'No price available'
-  return r.assumedPeg ? 'Valued 1:1 with the US dollar' : `1 ${a.asset} = $${r.rate}`
+export interface SyncInfo { state: OnchainStatus; checkedAt: string | null }
+
+/** Per-account on-chain status from /summary. Missing data is "unknown", never "in sync". A ledger-internal drift also counts as drift. */
+export function syncOf(s: BankSummary, id: string): SyncInfo {
+  const r = s.freshness.reconcile.find((x) => x.accountId === id)
+  if (!r) return { state: 'unknown', checkedAt: null }
+  if (r.status === 'drift') return { state: 'drift', checkedAt: r.lastCheckedAt }
+  if (!r.onchain) return { state: 'unknown', checkedAt: null }
+  return { state: r.onchain.status, checkedAt: r.onchain.checkedAt }
 }
 
-/** "Show exact amount / how this is calculated": each account's value with rate, source and as-of time. */
+const SYNC_SHORT: Record<OnchainStatus, string> = { in_sync: 'Matches the network', settling: 'Settling', drift: 'May not match the network', unknown: "Can't verify right now" }
+export const syncShort = (i: SyncInfo) => SYNC_SHORT[i.state]
+const checked = (i: SyncInfo) => (i.checkedAt ? `checked ${agoText(i.checkedAt)}` : 'not checked yet')
+
+/** Plain amount for a signed minor string ("1.00 USDC"), bigint only. */
+const absAmount = (minor: string | null | undefined, decimals: number | null, asset: string) => {
+  if (typeof minor !== 'string') return null
+  const m = minor.startsWith('-') ? minor.slice(1) : minor
+  return isMinor(m) ? moneyText(m, decimals, asset) : null
+}
+
+/** Account detail: the on-chain status in words. In sync is a quiet line; everything else is a visible note. */
+export function SyncNote({ info, report, asset, decimals }: { info: SyncInfo; report?: ReconcileReport; asset: string; decimals: number | null }) {
+  const gap = absAmount(report?.deltaMinor, decimals, asset)
+  if (info.state === 'in_sync') {
+    return <p className="px-5 pt-3 text-[13px] leading-[18px] text-[var(--bk-ink-2)] flex items-center gap-1.5"><Icon name="check" size={14} className="shrink-0" />Matches the network · {checked(info)}</p>
+  }
+  const settling = info.state === 'settling'
+  const inflight = report?.inFlightTransfers ?? 0
+  return (
+    <div role="status" className="mx-4 mt-3 rounded-[var(--bk-r-control)] bg-[var(--bk-pending-wash)] px-3.5 py-3 flex items-start gap-3">
+      <Icon name={info.state === 'drift' ? 'alert' : 'clock'} size={18} className="shrink-0 mt-0.5 text-[var(--bk-pending)]" />
+      <div className="min-w-0">
+        <p className="text-[15px] leading-5 font-medium text-[var(--bk-ink)]">{settling ? 'Settling' : info.state === 'drift' ? 'Balance may not match the network' : "Can't verify right now"}</p>
+        <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-0.5">
+          {settling && <>{gap && gap !== moneyText('0', decimals, asset) ? `${gap} is still in flight` : 'A transfer is still finishing'}{inflight > 0 ? ` (${inflight} transfer${inflight === 1 ? '' : 's'})` : ''}. Your balance already counts it.</>}
+          {info.state === 'drift' && <>We're checking this. Your money is safe.{gap ? ` The difference is ${gap}.` : ''}</>}
+          {info.state === 'unknown' && "We couldn't read this account on the network, so we won't call it matched."}
+        </p>
+        <p className="text-[12px] leading-4 text-[var(--bk-ink-3)] mt-1">Last {checked(info)}</p>
+      </div>
+    </div>
+  )
+}
+
+const SOURCE: Record<string, string> = { 'prices.ts:usd': 'live market price', assumed_peg: 'assumed 1:1 peg' }
+const whenText = (iso: string) => new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', month: 'short', day: 'numeric' }).format(new Date(iso))
+const rateText = (reporting: SummaryAccount['reporting'], asset: string) => {
+  if (!reporting) return 'No price available'
+  return reporting.assumedPeg ? `${asset} valued 1:1 with the US dollar (assumed, no live price)` : `1 ${asset} = $${reporting.rate}`
+}
+const EXCLUDED_REASON: Record<string, string> = { no_rate: 'No price available', unsupported_asset: "We can't price this asset yet" }
+const excludedWhy = (r: string) => EXCLUDED_REASON[r] ?? (r && !/_/.test(r) ? r : 'No price available')
+const KIND_HELD: Record<HeldItem['kind'], string> = { escrow: 'Escrow', claim_link: 'Unclaimed link', pool: 'Payout pool' }
+
+/** One account block in the sheet: ledger balance, on-chain status + checked-at, rate + source + as-of. */
+function SheetAccount({ a, sync }: { a: SummaryAccount; sync: SyncInfo }) {
+  const r = a.reporting
+  return (
+    <div className="py-3 border-b border-[var(--bk-line)] last:border-b-0">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-[15px] leading-5 font-medium truncate">{a.name}</p>
+          <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{a.asset} on {chainName(a.chain)}</p>
+        </div>
+        {r ? <AmountDisplay minor={r.valueMinor} decimals={2} asset="USD" full /> : <span className="text-[15px] text-[var(--bk-ink-3)]">Not counted</span>}
+      </div>
+      <dl className="mt-1.5 text-[12px] leading-4 text-[var(--bk-ink-2)] space-y-0.5">
+        <div className="flex justify-between gap-3"><dt>{a.valueBasis === 'current_value' ? 'Ledger balance (value read live)' : 'Ledger balance'}</dt><dd className="bk-num text-right"><AmountDisplay minor={a.balanceMinor} decimals={a.decimals} asset={a.asset} full className="!text-[12px] !font-normal !text-[var(--bk-ink-2)]" /></dd></div>
+        <div className="flex justify-between gap-3"><dt>On the network</dt><dd className="text-right">{syncShort(sync)} · {checked(sync)}</dd></div>
+        <div className="flex justify-between gap-3"><dt>Price</dt><dd className="text-right">{rateText(r, a.asset)}</dd></div>
+        {r && <div className="flex justify-between gap-3"><dt>Source</dt><dd className="text-right">{SOURCE[r.rateSource] ?? r.rateSource} · as of {whenText(r.rateAsOf)}</dd></div>}
+      </dl>
+    </div>
+  )
+}
+
+/** "Show exact amount / how this is calculated": the spendable total, then each account, then Held (never in the total), then what is left out. */
 export function HowCalculatedSheet({ s, onClose }: { s: BankSummary; onClose: () => void }) {
-  const when = (iso: string) => new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', month: 'short', day: 'numeric' }).format(new Date(iso))
+  const spendable = s.accounts.filter((a) => a.bucket !== 'held')
+  const held = s.held
   return (
     <Sheet title="How this is calculated" onClose={onClose}>
       <div className="pb-2">
         <AmountDisplay size="lg" minor={s.total.totalMinor} decimals={2} asset="USD" full />
-        <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-1">Each account is valued in US dollars at the price below. The total adds up only the accounts that have a price.</p>
+        <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-1">Only money you can spend. Each account is valued in US dollars at the price below and rounded down to the cent. Held money is not in this total.</p>
       </div>
-      {s.accounts.map((a) => (
-        <div key={a.id} className="py-3 border-b border-[var(--bk-line)] last:border-b-0">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <p className="text-[15px] leading-5 font-medium truncate">{a.name}</p>
-              <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{a.asset} on {chainName(a.chain)}</p>
-            </div>
-            <div className="text-right shrink-0">
-              {a.reporting ? <AmountDisplay minor={a.reporting.valueMinor} decimals={2} asset="USD" full /> : <span className="text-[15px] text-[var(--bk-ink-3)]">Not counted</span>}
-              <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]"><AmountDisplay minor={a.balanceMinor} decimals={a.decimals} asset={a.asset} full className="!text-[13px] !font-normal !text-[var(--bk-ink-2)]" /></p>
-            </div>
-          </div>
-          <p className="text-[12px] leading-4 text-[var(--bk-ink-2)] mt-1.5">
-            {rateText(a)}
-            {a.reporting && <> · {SOURCE[a.reporting.rateSource] ?? a.reporting.rateSource} · {when(a.reporting.rateAsOf)}</>}
-          </p>
-        </div>
-      ))}
+      {spendable.map((a) => <SheetAccount key={a.id} a={a} sync={syncOf(s, a.id)} />)}
       {s.accountsTruncated && <p className="text-[13px] text-[var(--bk-ink-2)] pt-2">Only your first {s.accounts.length} accounts are listed here.</p>}
+      {held && held.items.length > 0 && (
+        <div className="pt-3">
+          <div className="flex items-baseline justify-between"><p className="text-[13px] font-semibold text-[var(--bk-ink-2)]">Held, not in the total</p><AmountDisplay minor={held.totalMinor} decimals={2} asset="USD" full className="!text-[13px]" /></div>
+          {held.items.map((h) => <HeldRow key={h.accountId} h={h} s={s} compact />)}
+        </div>
+      )}
       {s.total.excluded.length > 0 && (
         <div className="pt-3">
           <p className="text-[13px] font-semibold text-[var(--bk-ink-2)]">Not included</p>
           {s.total.excluded.map((x) => {
             const acct = s.accounts.find((a) => a.id === x.accountId)
-            return <ReviewRow key={x.accountId} label={x.asset} value={<span><AmountDisplay minor={x.balanceMinor} decimals={acct?.decimals ?? null} asset={x.asset} full /><span className="block text-[12px] font-normal text-[var(--bk-ink-2)]">{x.reason || 'No price available'}</span></span>} />
+            return <ReviewRow key={x.accountId} label={x.asset} value={<span><AmountDisplay minor={x.balanceMinor} decimals={acct?.decimals ?? null} asset={x.asset} full /><span className="block text-[12px] font-normal text-[var(--bk-ink-2)]">{excludedWhy(x.reason)}</span></span>} />
           })}
         </div>
       )}
-      {s.freshness.ratesAsOf && <p className="text-[12px] leading-4 text-[var(--bk-ink-3)] pt-3">Prices as of {when(s.freshness.ratesAsOf)}. Balances as of {when(s.freshness.asOf)}.</p>}
+      {s.freshness.ratesAsOf && <p className="text-[12px] leading-4 text-[var(--bk-ink-3)] pt-3">Prices as of {whenText(s.freshness.ratesAsOf)}. Balances as of {whenText(s.freshness.asOf)}.</p>}
     </Sheet>
   )
 }
@@ -100,6 +160,37 @@ export function excludedLine(s: BankSummary): string | null {
     return `${formatMinor(x.balanceMinor, a?.decimals ?? null, { minFrac: 2, maxFrac: 2 })} ${x.asset}`
   })
   return `Not included: ${parts.slice(0, 2).join(', ')}${parts.length > 2 ? ` and ${parts.length - 2} more` : ''} — no price available`
+}
+
+// ---------------------------------------------------------------- held money
+
+function HeldRow({ h, s, compact = false }: { h: HeldItem; s: BankSummary; compact?: boolean }) {
+  const acct = s.accounts.find((a) => a.id === h.accountId)
+  const dec = acct?.decimals ?? null
+  return (
+    <div className={`flex items-start justify-between gap-3 ${compact ? 'py-2.5' : 'px-4 py-3'} border-b border-[var(--bk-line)] last:border-b-0`}>
+      <div className="min-w-0">
+        <p className="text-[15px] leading-5 font-medium">{KIND_HELD[h.kind] ?? 'Held'}</p>
+        <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-0.5">{h.releaseCondition}</p>
+      </div>
+      <div className="shrink-0 text-right">
+        {h.reporting ? <AmountDisplay minor={h.reporting.valueMinor} decimals={2} asset="USD" /> : <span className="text-[13px] text-[var(--bk-ink-3)]">No price</span>}
+        <p className="text-[12px] leading-4 text-[var(--bk-ink-2)]"><AmountDisplay minor={h.balanceMinor} decimals={dec} asset={h.asset} className="!text-[12px] !font-normal !text-[var(--bk-ink-2)]" />{h.reporting?.assumedPeg ? ' · valued 1:1' : ''}</p>
+      </div>
+    </div>
+  )
+}
+
+/** Home: money that is in escrow / unclaimed links. Own subtotal, each item says when (and whether) it comes back. Never folded into the total. */
+export function HeldSection({ s, hidden }: { s: BankSummary; hidden?: boolean }) {
+  const h = s.held
+  if (!h || h.items.length === 0) return null
+  return (
+    <Section title="Held, not in your total" action={<span className="bk-num text-[13px] font-semibold text-[var(--bk-ink-2)]">{hidden ? '$••••' : usd(h.totalMinor)}</span>}>
+      {h.items.map((i) => <HeldRow key={i.accountId} h={i} s={s} />)}
+      {h.excluded.length > 0 && <p className="px-4 pt-2 text-[12px] leading-4 text-[var(--bk-ink-3)]">{h.excluded.length} held {h.excluded.length === 1 ? 'amount has' : 'amounts have'} no price and {h.excluded.length === 1 ? "isn't" : "aren't"} in this subtotal.</p>}
+    </Section>
+  )
 }
 
 // ---------------------------------------------------------------- inbox
@@ -146,14 +237,20 @@ export function PartialRow({ what, onRetry, busy }: { what: string; onRetry: () 
 
 export const inboxCount = (b: BankInbox | undefined) => b?.items.length ?? 0
 
-/** Home "Needs you": top three from /inbox. Renders nothing when there is nothing to do and nothing failed. */
-export function NeedsYou({ limit = 3 }: { limit?: number }) {
+/**
+ * Home "Needs you". `critical` renders only when the top item is urgent (above Accounts); `rest` renders otherwise (below Accounts).
+ * One row plus a count, so the work queue never pushes the accounts off the first screen.
+ */
+export function NeedsYou({ limit = 1, mode = 'rest' }: { limit?: number; mode?: 'critical' | 'rest' }) {
   const nav = useNavigate()
   const q = useInbox()
   const b = q.data
   const items = b?.items ?? []
-  if (q.isLoading) return <Section title="Needs you"><SkeletonList rows={2} /></Section>
-  if (q.isError && !b) return <Section title="Needs you"><ErrorState what="Couldn't check what needs you." error={q.error} onRetry={() => void q.refetch()} /></Section>
+  const urgent = items[0]?.severity === 'critical'
+  if (mode === 'critical' && !urgent) return null
+  if (mode === 'rest' && urgent) return null
+  if (q.isLoading) return mode === 'rest' ? <Section title="Needs you"><SkeletonList rows={1} /></Section> : null
+  if (q.isError && !b) return mode === 'rest' ? <Section title="Needs you"><ErrorState what="Couldn't check what needs you." error={q.error} onRetry={() => void q.refetch()} /></Section> : null
   if (items.length === 0 && !b?.partial) return null
   return (
     <Section title="Needs you" action={items.length > limit ? <Button variant="text" onClick={() => nav('/bank/needs-you')}>{`See all ${items.length}`}</Button> : undefined}>

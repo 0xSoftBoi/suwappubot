@@ -36,6 +36,11 @@ export function EmptyState({ icon = 'inbox', title, body, action }: { icon?: Ico
 
 /** Maps any bank error to a person-readable cause. The raw message never renders. */
 export function errorCause(error: unknown): string {
+  if (error instanceof BankApiError) {
+    if (error.code === 'RATE_LIMITED') return 'Too many requests. Wait a few seconds and try again.'
+    if (error.code === 'SOURCE_UNAVAILABLE') return "Part of this couldn't be loaded just now. Nothing is lost. Try again."
+    if (error.code === 'INTERNAL') return 'We hit a problem on our side. Your money is safe. Try again in a moment.'
+  }
   const down = error instanceof BankApiError && error.status === 503 && !/NOT_[A-Z]|[A-Z]_UNAVAILABLE|CONFIGURED/.test(error.code)
   if (isNotAvailable(error) && !down) return "This isn't switched on for your account yet."
   if (error instanceof BankApiError) {
@@ -55,6 +60,7 @@ export function ErrorState({ what, error, onRetry }: { what: string; error: unkn
       <div className="min-w-0">
         <p className="text-[15px] leading-5 font-medium text-[var(--bk-ink)]">{what}</p>
         <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-0.5">{errorCause(error)}</p>
+        {error instanceof BankApiError && error.correlationId && <p className="text-[11px] leading-4 text-[var(--bk-ink-3)] mt-0.5 break-all">Reference {error.correlationId}</p>}
         {onRetry && <button type="button" onClick={onRetry} className="bk-focus min-h-[44px] -ml-2 px-2 text-[15px] font-semibold text-[var(--bk-accent)]">Try again</button>}
       </div>
     </div>

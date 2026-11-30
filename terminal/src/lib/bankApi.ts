@@ -40,7 +40,11 @@ export class BankApiError extends Error {
   readonly fields?: Record<string, string>
   /** Stable machine-readable refusal reason from the server (e.g. EXPOSURE_CAP, NOT_ACCEPTED). */
   readonly reason?: string
-  constructor(message: string, status: number, code: string, extra?: { missing?: string; fields?: Record<string, string>; reason?: string }) {
+  /** Server correlation id on INTERNAL errors, for support. */
+  readonly correlationId?: string
+  /** Seconds from Retry-After (429 / 503). */
+  readonly retryAfter?: number
+  constructor(message: string, status: number, code: string, extra?: { missing?: string; fields?: Record<string, string>; reason?: string; correlationId?: string; retryAfter?: number }) {
     super(message)
     this.name = 'BankApiError'
     this.status = status
@@ -48,6 +52,8 @@ export class BankApiError extends Error {
     this.missing = extra?.missing
     this.fields = extra?.fields
     this.reason = extra?.reason
+    this.correlationId = extra?.correlationId
+    this.retryAfter = extra?.retryAfter
   }
 }
 
@@ -99,7 +105,8 @@ export const transferIdOf = {
 export const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : undefined)
 
 export function isNotAvailable(e: unknown): boolean {
-  return e instanceof BankApiError && (NOT_AVAILABLE_CODES.has(e.code) || e.status === 503)
+  // SOURCE_UNAVAILABLE is a retryable outage (feed source down), not "not switched on".
+  return e instanceof BankApiError && e.code !== 'SOURCE_UNAVAILABLE' && (NOT_AVAILABLE_CODES.has(e.code) || e.status === 503)
 }
 
 /** Plain-language text for the server's stable credit/receivables refusal reasons (api-ts BankCreditService). */
@@ -148,6 +155,9 @@ export function describeBankError(code: string, message?: string, reason?: strin
     case 'FORBIDDEN': return message || 'You do not have permission to do this.'
     case 'NOT_FOUND': return message || 'We could not find that.'
     case 'CONFLICT': return message || 'This conflicts with something that already exists.'
+    case 'RATE_LIMITED': return 'Too many requests. Wait a few seconds and try again.'
+    case 'SOURCE_UNAVAILABLE': return "Part of your activity couldn't be loaded just now. Nothing is lost. Try again."
+    case 'INTERNAL': return 'We hit a problem on our side. Your money is safe. Try again in a moment.'
     case 'UPSTREAM': return 'A partner service did not respond properly. Nothing was lost; try again shortly.'
     default: return message || 'Something went wrong. Try again.'
   }
@@ -203,7 +213,11 @@ function toError(res: Response, body: unknown): BankApiError {
     (typeof b.detail === 'string' && b.detail) ||
     (typeof b.error === 'string' && b.error) ||
     (res.status === 401 ? 'You are signed out. Reopen the app from Telegram.' : `Request failed (${res.status})`)
-  return new BankApiError(message, res.status, code, { missing: typeof b.missing === 'string' ? b.missing : undefined, fields, reason: typeof b.reason === 'string' ? b.reason : undefined })
+  const ra = Number(res.headers.get('Retry-After'))
+  return new BankApiError(message, res.status, code, {
+    missing: typeof b.missing === 'string' ? b.missing : undefined, fields, reason: typeof b.reason === 'string' ? b.reason : undefined,
+    correlationId: typeof b.correlation_id === 'string' ? b.correlation_id : undefined, retryAfter: Number.isFinite(ra) && ra > 0 ? ra : undefined,
+  })
 }
 
 function isTransient(res: Response, body: unknown): boolean {
@@ -549,14 +563,31 @@ export interface RateInfo { rate: string; rateSource: string; rateAsOf: string; 
 export interface SummaryAccount {
   id: string; name: string; kind: string; status: string; asset: string; chain: string; decimals: number | null
   balanceMinor: string; availableMinor: string; holdsMinor: string
+  bucket?: 'spendable' | 'held'
+  valueBasis?: 'ledger_balance' | 'current_value'
+  valueAsOf?: string
   reporting: ({ valueMinor: string } & RateInfo) | null
 }
 export interface SummaryExcluded { asset: string; chain: string; accountId: string; balanceMinor: string; reason: string }
-export interface ReconcileStatus { accountId: string; status: 'in_sync' | 'drift' | 'unknown'; lastCheckedAt: string | null; deltaMinor: string | null; basis: 'ledger_entries' | 'none' }
+export type OnchainStatus = 'in_sync' | 'settling' | 'drift' | 'unknown'
+export interface ReconcileStatus {
+  accountId: string; status: 'in_sync' | 'drift' | 'unknown'; lastCheckedAt: string | null; deltaMinor: string | null; basis: 'ledger_entries' | 'none'
+  /** Real on-chain check of the account's wallet. Absent only on an older server (treat as unknown). */
+  onchain?: { status: OnchainStatus; checkedAt: string | null; reason: string | null }
+}
+export interface HeldItem {
+  accountId: string; kind: 'escrow' | 'claim_link' | 'pool'; asset: string; chain: string; balanceMinor: string
+  reporting: ({ valueMinor: string } & RateInfo) | null
+  /** Display text: when (and whether) this money returns. */
+  releaseCondition: string
+}
 export interface BankSummary {
   accounts: SummaryAccount[]
   accountsTruncated: boolean
+  /** Spendable only. Never includes `held`. */
   total: { currency: 'USD'; decimals: 2; totalMinor: string; excluded: SummaryExcluded[]; assumedPegAssets: string[] }
+  /** Money in escrow / unclaimed links / pools. Its own subtotal; never folded into `total`. */
+  held?: { currency: 'USD'; decimals: 2; totalMinor: string; items: HeldItem[]; excluded: SummaryExcluded[] }
   earn: {
     positions: number; earnedAllTimeMinor: string | null; earnedThisMonthMinor: string | null; blendedApyPct: string | null
     reason: string | null; monthReason: string | null
@@ -594,8 +625,10 @@ export interface RecipientAccountPublic { id: string; asset: string; chain: stri
 export interface RecipientResolution {
   found: boolean; kind: 'user' | 'address' | 'unknown'; userId?: string; displayName: string; handle?: string
   accounts?: RecipientAccountPublic[]; firstTime: boolean; address?: string
+  /** Opaque, caller-bound, valid 15 minutes. Sent as `payeeRef` on POST /escrows (kind 'user', not yourself). */
+  recipientRef?: string
 }
-export interface RecentRecipient { kind: 'user' | 'address'; name: string; handle?: string; address?: string; userId?: string; lastSentAt: string; count: number }
+export interface RecentRecipient { kind: 'user' | 'address'; name: string; handle?: string; address?: string; userId?: string; recipientRef?: string; lastSentAt: string; count: number }
 
 type Ok<T> = T & { success: true }
 

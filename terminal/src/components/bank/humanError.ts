@@ -10,6 +10,7 @@ const TECHNICAL = /_|minor|upstream|undefined|\bnull\b|\[|\{|HTTP|TypeError|Erro
  */
 export function humanError(e: unknown): string {
   if (e instanceof BankApiError) {
+    if (e.code === 'RATE_LIMITED' || e.code === 'SOURCE_UNAVAILABLE' || e.code === 'INTERNAL') return describeBankError(e.code)
     if (e.fields && Object.keys(e.fields).length) {
       const msgs = Object.values(e.fields).filter((v) => typeof v === 'string' && !TECHNICAL.test(v))
       return msgs.length ? msgs.join(' ') : 'Check the details you entered and try again.'

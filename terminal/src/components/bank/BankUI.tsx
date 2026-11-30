@@ -5,6 +5,7 @@
 import type { ReactNode, ButtonHTMLAttributes, InputHTMLAttributes } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { BankShell } from './BankShell'
+import { BankApiError } from '../../lib/bankApi'
 import { humanError } from './humanError'
 import { Button, EmptyState, Icon, Segmented, SkeletonList, StatusPill, TabBar, inputClass, Sheet as UiSheet, statusLabel, moneyState } from './ui'
 
@@ -82,6 +83,7 @@ export function ErrorBox({ error, onRetry }: { error: unknown; onRetry?: () => v
       <Icon name="alert" size={16} className="shrink-0 mt-[3px] text-[var(--bk-fail)]" />
       <div className="min-w-0">
         <p className="text-[15px] leading-5 text-[var(--bk-ink)] break-words">{humanError(error)}</p>
+        {error instanceof BankApiError && error.correlationId && <p className="text-[11px] leading-4 text-[var(--bk-ink-3)] break-all">Reference {error.correlationId}</p>}
         {onRetry && <button type="button" onClick={onRetry} className="bk-focus min-h-[44px] -ml-2 px-2 text-[15px] font-semibold text-[var(--bk-accent)]">Try again</button>}
       </div>
     </div>
