@@ -1,5 +1,8 @@
 # Agent wallet per-tx native-value cap: threat model (read-only audit, 2026-11-30)
 
+> **Snapshot note.** Sections 1–5 describe the code as audited on 2026-11-30 at the commit before PR #1152, and that audit itself made no production calls. Since then PR #1152 changed several of the findings (prediction orders are refused under a cap; managed swaps are pinned to the agent wallet; refusal messages no longer suggest deleting the cap; line numbers have moved), and the conductor separately made live production requests, listed in the Addendum.
+
+
 Question: is the per-transaction native-value spending cap on agent managed wallets a real control?
 Method: code only (no docs or site copy), no prod calls, no source edits. Line numbers are from the current checkout.
 

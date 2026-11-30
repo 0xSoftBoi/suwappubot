@@ -283,7 +283,7 @@ const TOOLS = [
 	},
 	{
 		name: 'list_wallet_policies',
-		description: "List the policies on the agent's managed wallet. Read-only. spending_limit entries are enforced by the API on managed swap execution only, as a per-transaction cap on NATIVE token value (wei) (prediction orders are blocked while one is set); they do not cap ERC-20 amounts, are not time-window limits, and the agent key can delete them. whitelist entries are recorded only (enforced: false). Always reports the authenticated agent's own managed wallet; errors if none exists.",
+		description: "List the policies on the agent's managed wallet. Read-only. spending_limit entries are enforced by the API on managed swap execution, as a per-transaction cap on NATIVE token value (wei). Prediction orders are not capped: they are refused while a spending_limit exists. The entries do not cap ERC-20 amounts, are not time-window limits, and the agent key can delete them. whitelist entries are recorded only (enforced: false). Always reports the authenticated agent's own managed wallet; errors if none exists.",
 		inputSchema: LIST_WALLET_POLICIES_INPUT,
 	},
 	{

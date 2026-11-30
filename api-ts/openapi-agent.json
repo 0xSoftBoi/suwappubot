@@ -2690,11 +2690,31 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "description": "POLICY_VIOLATION: the wallet has a spending_limit policy. A native-value cap cannot be evaluated for prediction orders, so they are refused while one is set.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "429": {
             "$ref": "#/components/responses/RateLimited"
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "description": "POLICY_CHECK_UNAVAILABLE: the wallet policy lookup failed, so the order was not processed. Nothing was signed or sent. Retry shortly.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }

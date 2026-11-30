@@ -11,6 +11,7 @@ import { agentBearerAuth, regionGate } from '../middleware'
 import { runEffectEither } from '../runtime'
 import { PolymarketService } from '../services/PolymarketService'
 import { PolymarketCredentialService } from '../services/PolymarketCredentialService'
+import { writeAuditLog } from '../services/audit'
 import { TurnkeyService } from '../services/TurnkeyService'
 import { formatZodErrors, PlaceOrderSchema } from './validators'
 
@@ -247,6 +248,13 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 				{ event: 'policy_gate_fail_closed', stage: 'predict_wallet_cap', agentId, error: String(looked.left) },
 				'[policy] cap lookup errored for prediction order (fail closed)',
 			)
+			writeAuditLog({
+				userId: 0,
+				orgId: null,
+				agentId: agent.uuid ?? agentId,
+				eventType: 'policy.eval_error',
+				details: { stage: 'predict_wallet_cap', error: String(looked.left).slice(0, 300), failClosed: true },
+			})
 			c.header('Retry-After', '5')
 			return c.json(
 				{
@@ -261,6 +269,13 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 			)
 		}
 		if (looked.right.kind !== 'none') {
+			writeAuditLog({
+				userId: 0,
+				orgId: null,
+				agentId: agent.uuid ?? agentId,
+				eventType: 'policy.wallet_native_cap_blocked',
+				details: { reason: 'prediction_order_blocked_under_cap', capKind: looked.right.kind },
+			})
 			return agentError(
 				c,
 				403,

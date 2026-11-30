@@ -1,6 +1,6 @@
 /**
  * MONEY-PATH. Shared, fail-closed lookup of an agent wallet's native-value cap.
- * Used by POST /v1/agent/swap/execute and POST /v1/predict/order so both read
+ * Used by POST /v1/agent/swap/execute and POST /v1/agent/predict/order so both read
  * the cap identically (cache first, else list Turnkey policies and derive).
  * I/O wrapper around the pure helpers in ./agentWalletCap.
  */
@@ -15,6 +15,14 @@ import {
 	setCachedCap,
 } from './agentWalletCap'
 
+const listPoliciesEither = (subOrgId: string) =>
+	runEffectEither(
+		Effect.gen(function* () {
+			const turnkeyService = yield* TurnkeyService
+			return yield* turnkeyService.listPolicies(subOrgId)
+		}),
+	)
+
 /** Right = the cap (possibly kind 'none'); Left = the lookup failed (caller must fail closed). */
 export async function lookupAgentNativeCap(
 	subOrgId: string,
@@ -26,12 +34,13 @@ export async function lookupAgentNativeCap(
 	// second read is also overtaken, return it without caching (never stale-cache).
 	for (let attempt = 0; ; attempt++) {
 		const gen = capGeneration(subOrgId)
-		const listed = await runEffectEither(
-			Effect.gen(function* () {
-				const turnkeyService = yield* TurnkeyService
-				return yield* turnkeyService.listPolicies(subOrgId)
-			}),
-		)
+		// A thrown defect must also fail closed, not surface as a generic 500.
+		let listed: Awaited<ReturnType<typeof listPoliciesEither>>
+		try {
+			listed = await listPoliciesEither(subOrgId)
+		} catch (err) {
+			return Either.left(err)
+		}
 		if (Either.isLeft(listed)) return Either.left(listed.left)
 		const cap = deriveNativeCap(listed.right)
 		if (capGeneration(subOrgId) === gen) {

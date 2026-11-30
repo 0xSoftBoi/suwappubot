@@ -175,6 +175,13 @@ export function getCachedCap(subOrgId: string, now = Date.now()): NativeCap | nu
 }
 
 export function setCachedCap(subOrgId: string, cap: NativeCap, now = Date.now()): void {
+	// "No cap" is never cached: another replica may have just created one, and
+	// a cached miss would let a swap or order through. A found cap (the safe
+	// direction) is cached.
+	if (cap.kind === 'none') {
+		capCache.delete(subOrgId)
+		return
+	}
 	if (capCache.size > 5000) capCache.clear()
 	capCache.set(subOrgId, { cap, at: now })
 }
