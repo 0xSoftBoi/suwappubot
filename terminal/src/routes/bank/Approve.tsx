@@ -49,7 +49,7 @@ function Decision({ kind }: { kind: 'action' | 'login' }) {
   const decide = useMutation({
     mutationFn: (ok: boolean) => (kind === 'login' ? (ok ? bankApprovals.approveLogin(id, code.replace(/[\s-]/g, '').toUpperCase()) : bankApprovals.declineLogin(id)) : ok ? bankApprovals.approve(id) : bankApprovals.decline(id)),
     onSuccess: (_r, ok) => { setDone(ok ? 'approved' : 'declined'); if (ok) telegramSuccessHaptic(); void qc.invalidateQueries({ queryKey: ['bank', 'inbox'] }) },
-    onError: (e) => { telegramErrorHaptic(); if (e instanceof BankApiError && e.code === 'APPROVAL_NOT_PENDING') void q.refetch() },
+    onError: (e) => { telegramErrorHaptic(); if (e instanceof BankApiError && (e.code === 'APPROVAL_NOT_PENDING' || e.code === 'LOGIN_CODE_LOCKED' || e.code === 'LOGIN_CODE_INVALID')) void q.refetch() },
   })
   const normalized = code.replace(/[\s-]/g, '').toUpperCase()
   const pending = v?.status === 'pending' && left > 0 && !done
@@ -64,11 +64,13 @@ function Decision({ kind }: { kind: 'action' | 'login' }) {
     return <Frame title={title}><Note title={missing ? "We couldn't find this request" : "Couldn't load this request"} body={missing ? 'It may belong to a different account, or it was removed. Nothing was sent.' : humanError(q.error)} /></Frame>
   }
   if (done) return <Frame title={title}><Note title={done === 'approved' ? 'Approved' : 'Declined'} body={done === 'approved' ? (kind === 'login' ? 'Your browser is signing in now. You can close this.' : 'Go back to your browser. It will carry this out now.') : 'Nothing was sent.'} /></Frame>
+  if (v.status === 'declined' && kind === 'login' || locked) return <Frame title={title}><Note title="This sign-in was cancelled" body="Start again in your browser." /></Frame>
   const sn = stateNote(v)
   if (sn) return <Frame title={title}><Note {...sn} /></Frame>
   if (left === 0) return <Frame title={title}><Note title="This request expired" body="Nothing was sent. Start it again in your browser if you still want it." /></Frame>
   const err = decide.error
-  const errText = !err ? '' : err instanceof BankApiError && err.code !== 'LOGIN_CODE_LOCKED' && /code|attempt/i.test(err.message) ? err.message : humanError(err)
+  const errText = !err ? '' : humanError(err)
+  const locked = err instanceof BankApiError && err.code === 'LOGIN_CODE_LOCKED'
   return (
     <Frame title={title}>
       {kind === 'login' ? (
@@ -79,7 +81,10 @@ function Decision({ kind }: { kind: 'action' | 'login' }) {
             className="bk-focus bk-mono mt-2 h-14 w-full rounded-[var(--bk-r-control)] border border-[var(--bk-line-strong)] bg-[var(--bk-raised)] px-4 text-center text-[26px] tracking-[0.12em] uppercase" />
           <p id="bk-login-hint" className="mt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Never type a code someone sent you. Only type what you can see in your own browser right now.</p>
           <p className="mt-5 text-[14px] leading-5 text-[var(--bk-ink-2)]">Requested from {from(v)}</p>
-          <p className="mt-3 rounded-[var(--bk-r-control)] bg-[var(--bk-pending-wash)] px-3 py-2.5 text-[14px] leading-5 text-[var(--bk-pending)]">{v.warning || 'This signs a browser in to your bank. It can see balances and activity. Sending money still needs your approval each time.'}</p>
+          <ul className="mt-3 flex flex-col gap-1.5 rounded-[var(--bk-r-control)] bg-[var(--bk-pending-wash)] px-3 py-2.5 text-[14px] leading-5 text-[var(--bk-pending)]">
+            {(v.warnings?.length ? v.warnings.map((w) => w.text) : ['Type the code showing in your browser. Never type a code someone sent you.', 'This signs a browser in to your bank. It can see balances and activity. Sending money still needs your approval each time.']).map((t) => <li key={t}>{t}</li>)}
+          </ul>
+          {typeof v.attemptsLeft === 'number' && v.attemptsLeft < 5 && <p className="mt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{v.attemptsLeft} {v.attemptsLeft === 1 ? 'try' : 'tries'} left</p>}
         </div>
       ) : (
         <div>
@@ -91,7 +96,7 @@ function Decision({ kind }: { kind: 'action' | 'login' }) {
         </div>
       )}
       <p className="mt-3 text-[13px] leading-[18px] tabular-nums text-[var(--bk-ink-2)]">Expires in {mmss(left)}</p>
-      {errText && <p role="alert" className="mt-3 rounded-[var(--bk-r-control)] bg-[var(--bk-fail-wash)] px-3 py-2.5 text-[14px] leading-5 text-[var(--bk-fail)]">{errText}</p>}
+      {errText && !locked && <p role="alert" className="mt-3 rounded-[var(--bk-r-control)] bg-[var(--bk-fail-wash)] px-3 py-2.5 text-[14px] leading-5 text-[var(--bk-fail)]">{errText}</p>}
       <div className="mt-6 flex flex-col gap-1">
         {primary}
         <Button variant={decide.isPending ? 'text' : 'destructive'} disabled={decide.isPending} onClick={() => decide.mutate(false)} className="self-center">Decline</Button>

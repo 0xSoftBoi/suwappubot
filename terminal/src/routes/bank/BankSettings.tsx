@@ -123,7 +123,7 @@ function WebSessions() {
     <Section title="Signed-in browsers">
       {q.isLoading && <SkeletonList rows={1} />}
       {rows.map((r) => (
-        <ListRow key={r.id} leading={<Avatar icon="user" />} title={r.browser || r.ua || 'Browser'} meta={[r.ipMasked, r.signedInAt || r.createdAt ? `Signed in ${t(r.signedInAt ?? r.createdAt)}` : '', r.lastSeenAt ? `Last seen ${t(r.lastSeenAt)}` : ''].filter(Boolean).join(' · ')}
+        <ListRow key={r.id} leading={<Avatar icon="user" />} title={r.ua || 'Browser'} meta={[r.ipMasked, `Signed in ${t(r.createdAt)}`, `Last seen ${t(r.lastSeenAt)}`].filter(Boolean).join(' · ')}
           trailing={<Button variant="destructive" disabled={revoke.isPending} onClick={() => revoke.mutate(r.id)}>Sign out</Button>} />
       ))}
       {rows.length > 1 && <div className="px-4 pt-2"><Button block variant="secondary" disabled={revoke.isPending} onClick={() => revoke.mutate(null)}>Sign out everywhere</Button></div>}

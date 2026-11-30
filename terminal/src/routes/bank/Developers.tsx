@@ -1,4 +1,6 @@
 import { useState } from 'react'
+import { bankMode } from '../../lib/bankAuth'
+import { OpenInTelegram } from '../../components/bank/ui'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { bank } from '../../lib/bankApi'
 import { useBankAccounts } from '../../hooks/bank/useBankCore'
@@ -103,7 +105,13 @@ function Partner({ orgId }: { orgId: string }) {
   )
 }
 
+/** API keys, webhook secrets and partner config are never shown to a browser session. */
 export function Developers() {
+  if (bankMode() === 'web') return <BankShell title="Developers"><OpenInTelegram what="Developer tools" /></BankShell>
+  return <DevelopersInner />
+}
+
+function DevelopersInner() {
   const orgs = useOrgs()
   const admin = (orgs.data?.orgs ?? []).filter((o) => o.role === 'owner' || o.role === 'admin')
   const [sel, setSel] = useState('')

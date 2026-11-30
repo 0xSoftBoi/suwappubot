@@ -83,7 +83,7 @@ export function SignIn() {
         netFails = 0
         if (stop) return
         if (r.status === 'approved') { void finish(login.loginId); return }
-        if (r.status === 'declined') { setPhase('declined'); return }
+        if (r.status === 'declined') { if (r.locked) { setProblem('Too many wrong codes were typed in Telegram, so this sign-in was cancelled. Get a new code.'); setPhase('error') } else setPhase('declined'); return }
         if (r.status === 'expired' || r.status === 'consumed') { setPhase('expired'); return }
       } catch (e) {
         if (stop) return

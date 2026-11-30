@@ -7,7 +7,7 @@ import { useNavigate } from 'react-router-dom'
 import { BankShell } from './BankShell'
 import { BankApiError } from '../../lib/bankApi'
 import { humanError } from './humanError'
-import { Button, EmptyState, Icon, Segmented, SkeletonList, StatusPill, TabBar, inputClass, Sheet as UiSheet, statusLabel, moneyState } from './ui'
+import { Button, EmptyState, OpenInTelegram, Icon, Segmented, SkeletonList, StatusPill, TabBar, inputClass, Sheet as UiSheet, statusLabel, moneyState } from './ui'
 
 /** `flush` drops the gutter so `ui` primitives (ListRow, Section) can run edge to edge. */
 export function BankPage({ title, back = '/bank', children, flush = false }: { title: string; back?: string | -1; children: ReactNode; flush?: boolean }) {
@@ -78,6 +78,7 @@ export function Empty({ title, hint, action }: { title: string; hint?: string; a
 /** Inline, left-aligned. The raw error never renders; see humanError. */
 export function ErrorBox({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
   if (import.meta.env.DEV && error) console.warn('[bank]', error)
+  if (error instanceof BankApiError && error.code === 'MINIAPP_ONLY') return <OpenInTelegram />
   return (
     <div role="alert" className="flex gap-3 py-2">
       <Icon name="alert" size={16} className="shrink-0 mt-[3px] text-[var(--bk-fail)]" />

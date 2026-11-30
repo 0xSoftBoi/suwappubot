@@ -23,7 +23,11 @@ const APPROVAL_TEXT: Record<string, string> = {
   IDEMPOTENCY_KEY_REQUIRED: "We couldn't submit this safely. Reload the page and try again.",
   MINIAPP_ONLY: 'This is only available inside Telegram. Open it there to continue.',
   LOGIN_CODE_LOCKED: 'This sign-in was cancelled. Start again in your browser.',
-  LOGIN_CODE_WRONG: "That code doesn't match. Check your browser and type it again.",
+  LOGIN_CODE_INVALID: "That code doesn't match. Check your browser and type it again.",
+  INITDATA_STALE: 'Reopen this from Telegram and try again.',
+  INITDATA_REPLAY: 'Reopen this from the Telegram message and try again.',
+  REQUEST_TOO_LONG: "This request is too large to send. Shorten it and try again.",
+  SESSION_REVOKED: "You've been signed out. Sign in again to continue.",
   LOGIN_BINDING_MISSING: 'This sign-in was started in a different browser window. Get a new code.',
   LOGIN_NOT_APPROVED: "That sign-in hasn't been approved in Telegram.",
   LOGIN_EXPIRED: 'That code expired. Get a new one.',
@@ -37,6 +41,7 @@ const APPROVAL_TEXT: Record<string, string> = {
 export function humanError(e: unknown): string {
   if (e instanceof BankApiError) {
     if (e.code === 'RATE_LIMITED' || e.code === 'SOURCE_UNAVAILABLE' || e.code === 'INTERNAL') return describeBankError(e.code)
+    if (e.code === 'LOGIN_CODE_INVALID') return typeof e.attemptsLeft === 'number' ? `That code doesn't match. ${e.attemptsLeft} ${e.attemptsLeft === 1 ? 'try' : 'tries'} left. Check your browser and type it again.` : APPROVAL_TEXT.LOGIN_CODE_INVALID
     const ap = APPROVAL_TEXT[e.code]
     if (ap) return ap
     if (e.code === 'CLAIM_USERNAME_REQUIRED') return 'Set a Telegram username that matches this link in Telegram settings, then open the link again.'

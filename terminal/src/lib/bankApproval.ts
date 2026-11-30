@@ -9,7 +9,7 @@ export interface ApprovalSummary {
   requestedFrom: { ua: string; ipMasked: string; at: string }
 }
 export type ApprovalStatus = 'pending' | 'approved' | 'declined' | 'consumed' | 'expired' | 'cancelled'
-export interface ApprovalView { id: string; kind: 'action' | 'login'; status: ApprovalStatus; expiresAt: string; decidedAt?: string; summary: ApprovalSummary; code?: string; warning?: string }
+export interface ApprovalView { id: string; kind: 'action' | 'login'; status: ApprovalStatus; expiresAt: string; decidedAt?: string; summary: ApprovalSummary; attemptsLeft?: number; warnings?: { key: string; text: string }[]; warning?: string }
 export interface ApprovalRequired202 { approvalRequired: true; approvalId: string; expiresAt: string; summary: ApprovalSummary; telegramDeepLink?: string; notified?: boolean }
 
 /** waiting: pending in Telegram. sending: approved, re-submitting the original request. */

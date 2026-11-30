@@ -9,7 +9,7 @@ export { BalanceHero, ActionRow, useHideBalances, type Action } from './BalanceH
 export { Avatar, ListRow, TransactionRow, DateHeader, Section } from './ListRow'
 export { Sheet, ConfirmSheet, ReviewRow } from './Sheet'
 export { StatusPill } from './StatusPill'
-export { Skeleton, SkeletonRow, SkeletonList, EmptyState, ErrorState, errorCause } from './States'
+export { Skeleton, SkeletonRow, SkeletonList, EmptyState, ErrorState, errorCause, OpenInTelegram } from './States'
 export { Segmented, TabBar, Stepper, Field, inputClass, Toast } from './Controls'
 export { Button } from './Button'
 export { Switch, ToggleRow, CheckRow, CopyRow, SecretRow, Details, Line, Band, TextInput, Meter, Timeline, usePrimary, PagePrimary, type TimelineStep, type MeterTone } from './Rows'

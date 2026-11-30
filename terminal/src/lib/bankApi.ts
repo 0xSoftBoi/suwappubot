@@ -45,10 +45,13 @@ export class BankApiError extends Error {
   readonly reason?: string
   /** Server correlation id on INTERNAL errors, for support. */
   readonly correlationId?: string
+  /** Login approval: wrong-code tries left (LOGIN_CODE_INVALID). */
+  readonly attemptsLeft?: number
   /** Seconds from Retry-After (429 / 503). */
   readonly retryAfter?: number
-  constructor(message: string, status: number, code: string, extra?: { missing?: string; fields?: Record<string, string>; reason?: string; correlationId?: string; retryAfter?: number }) {
+  constructor(message: string, status: number, code: string, extra?: { missing?: string; fields?: Record<string, string>; reason?: string; correlationId?: string; retryAfter?: number; attemptsLeft?: number }) {
     super(message)
+    this.attemptsLeft = extra?.attemptsLeft
     this.name = 'BankApiError'
     this.status = status
     this.code = code
@@ -219,7 +222,7 @@ function toError(res: Response, body: unknown): BankApiError {
   const ra = Number(res.headers.get('Retry-After'))
   return new BankApiError(message, res.status, code, {
     missing: typeof b.missing === 'string' ? b.missing : undefined, fields, reason: typeof b.reason === 'string' ? b.reason : undefined,
-    correlationId: typeof b.correlation_id === 'string' ? b.correlation_id : undefined, retryAfter: Number.isFinite(ra) && ra > 0 ? ra : undefined,
+    correlationId: typeof b.correlation_id === 'string' ? b.correlation_id : undefined, attemptsLeft: typeof b.attemptsLeft === 'number' ? b.attemptsLeft : undefined, retryAfter: Number.isFinite(ra) && ra > 0 ? ra : undefined,
   })
 }
 
@@ -966,7 +969,7 @@ export function invoicePayLink(slug: string): string {
 // ---------------------------------------------------------------- session, approvals, browser sign-in (WP-D)
 
 export interface WebLoginStart { loginId: string; code: string; deepLink: string; expiresAt: string }
-export interface WebLoginPoll { status: 'pending' | 'approved' | 'declined' | 'expired' | 'consumed'; expiresAt: string }
+export interface WebLoginPoll { status: 'pending' | 'approved' | 'declined' | 'expired' | 'consumed'; expiresAt: string; locked?: true }
 
 /** Public web-login endpoints (outside /bank/app, no session yet). Cookie `suwappu_wl` binds the browser, so credentials are included. */
 async function loginReq<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
@@ -1003,10 +1006,10 @@ export const bankApprovals = {
   pending: () => get<{ approvals: ApprovalView[] }>('/approvals', { status: 'pending' }),
 }
 
-export interface WebSessionRow { id: string; browser?: string; ua?: string; ipMasked?: string; createdAt?: string; signedInAt?: string; lastSeenAt?: string; current?: boolean }
+export interface WebSessionRow { id: string; createdAt: string; lastSeenAt: string; expiresAt: string; ua: string | null; ipMasked: string | null }
 /** Mini App only: browsers currently signed in to this bank. */
 export const bankWebSessions = {
   list: () => get<{ sessions?: WebSessionRow[] }>('/web-sessions').then((r) => r.sessions ?? []),
-  revoke: (id: string) => req<unknown>('DELETE', `/web-sessions/${encodeURIComponent(id)}`),
-  revokeAll: () => req<unknown>('DELETE', '/web-sessions'),
+  revoke: (id: string) => post<unknown>(`/web-sessions/${encodeURIComponent(id)}/revoke`, {}),
+  revokeAll: () => post<unknown>('/web-sessions/revoke-all', {}),
 }
