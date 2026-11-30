@@ -14,6 +14,7 @@ import { usePoints } from '../../hooks/usePoints'
 import { cexSymbol, coinbaseProductId } from '../../lib/marketSupport'
 import { metamaskDappUrl, phantomBrowseUrl } from '../../lib/walletLinks'
 import { PersimmonMark } from '../brand/PersimmonLogo'
+import { Bank } from '@phosphor-icons/react'
 
 // Compact "connected" indicator for the live market-data feed backing the
 // current pair. Reflects the real Coinbase WS state (connecting/live/error) —
@@ -62,6 +63,20 @@ function SeasonPointsChip() {
       <span className="tnum font-mono text-terminal-text">
         {profile ? profile.xp.toLocaleString() : '—'} pts
       </span>
+    </Link>
+  )
+}
+
+// Entry point to Suwappu Bank (/bank). Always visible, including on mobile, since the Telegram Mini App is mobile-first.
+function BankLink() {
+  return (
+    <Link
+      to="/bank"
+      className="terminal-theme-control flex h-8 min-w-[44px] items-center justify-center gap-1.5 rounded-[7px] border border-terminal-accent/40 px-2.5 text-xs font-semibold text-terminal-accent transition-colors hover:bg-terminal-accent/10"
+      title="Open Suwappu Bank"
+    >
+      <Bank size={14} weight="regular" aria-hidden />
+      Bank
     </Link>
   )
 }
@@ -279,6 +294,7 @@ export function Header() {
         {menuOpen && (
           <div className="terminal-mobile-header-menu terminal-theme-overlay absolute left-0 right-0 top-[calc(100%+6px)] z-[80] flex flex-col gap-3 overflow-y-auto p-3">
             <ModeSwitch className="terminal-mobile-mode-switch w-full justify-between" />
+            <div className="min-h-[44px] [&>a]:h-11 [&>a]:w-full [&>a]:justify-center" onClick={() => setMenuOpen(false)}><BankLink /></div>
 
             <button
               type="button"
@@ -379,6 +395,7 @@ export function Header() {
         >
           API Keys
         </a>
+        <BankLink />
         <SeasonPointsChip />
         {walletButton}
         {googleButton}

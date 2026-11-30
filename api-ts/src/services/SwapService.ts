@@ -11,7 +11,7 @@ import {
 	swapTransactions,
 } from '../db'
 import { DatabaseError, ValidationError } from '../errors'
-import { getTransactionReceipt, isTxKnown } from '../config/chains'
+import { getTransactionReceipt, txPresence } from '../config/chains'
 
 /** A `submitted` swap whose hash no endpoint knows after this long is settled as failed. */
 const SUBMITTED_DROP_AFTER_MS = 10 * 60 * 1000
@@ -226,7 +226,7 @@ export interface SwapServiceInterface {
 
 	readonly createSwapRecord: (
 		swap: NewSwapTransaction,
-	) => Effect.Effect<SwapTransaction, DatabaseError, DrizzleService>
+	) => Effect.Effect<SwapTransaction & { replayed?: boolean }, DatabaseError, DrizzleService>
 
 	readonly updateSwapStatus: (
 		swapId: number,
@@ -822,7 +822,9 @@ export const SwapServiceLive = Layer.succeed(SwapService, {
 						new DatabaseError({ message: `Idempotency check failed: ${e}`, cause: e }),
 				})
 				const existingRecord = existing[0]
-				if (existingRecord) return existingRecord
+				// `replayed` tells execution routes this row already existed, so they
+				// must return it and NOT sign or broadcast again.
+				if (existingRecord) return { ...existingRecord, replayed: true as const }
 			}
 
 			const result = yield* Effect.tryPromise({
@@ -910,8 +912,12 @@ export const SwapServiceLive = Layer.succeed(SwapService, {
 				// instead of leaving it pending forever.
 				const since = (swap.updatedAt ?? swap.createdAt)?.getTime() ?? Date.now()
 				if (Date.now() - since < SUBMITTED_DROP_AFTER_MS) return swap // Still pending
-				const known = yield* Effect.promise(() => isTxKnown(chainId, swap.txHash!))
-				if (known) return swap // In a mempool somewhere; keep waiting
+				// Only a node's clean "no such tx" settles it. getTransactionReceipt
+				// returns null on an RPC outage too, so if no endpoint could answer
+				// the swap stays `submitted`: a swap that may have landed is never
+				// reported as failed (that invites a second, real swap).
+				const presence = yield* Effect.promise(() => txPresence(chainId, swap.txHash!))
+				if (presence !== 'absent') return swap // In a mempool, mined, or unverifiable; keep waiting
 				const dropped = yield* Effect.tryPromise({
 					try: () =>
 						db
@@ -921,11 +927,12 @@ export const SwapServiceLive = Layer.succeed(SwapService, {
 								errorMessage: 'Transaction never reached the network (dropped)',
 								updatedAt: new Date(),
 							})
-							.where(eq(swapTransactions.id, swapId))
+							// Guarded: never overwrite a status a concurrent poll just wrote.
+							.where(and(eq(swapTransactions.id, swapId), eq(swapTransactions.status, 'submitted')))
 							.returning(),
 					catch: (e) => new DatabaseError({ message: `Failed to update swap: ${e}`, cause: e }),
 				})
-				return dropped[0] || null
+				return dropped[0] || swap
 			}
 
 			const newStatus = receipt.status === 'completed' ? 'completed' : 'failed'
