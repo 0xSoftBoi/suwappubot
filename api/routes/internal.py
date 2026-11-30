@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import logging
 from fastapi import APIRouter, HTTPException, Header
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 
@@ -482,6 +483,24 @@ async def execute_agent_swap(
         raise
     except Exception as e:
         logger.error(f"Agent swap execution failed: {e}")
+        # Outcome-unknown broadcast (tx may be live): 502 so api-ts keeps the
+        # charge for reconciliation instead of refunding on a 4xx.
+        from bot.utils.exceptions import SwapBroadcastUnknown
+
+        seen: set[int] = set()
+        cur: Optional[BaseException] = e
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            if isinstance(cur, SwapBroadcastUnknown):
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "outcome": "unknown",
+                        "tx_hash": cur.tx_hash,
+                        "detail": str(cur),
+                    },
+                )
+            cur = cur.__cause__ or cur.__context__
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 

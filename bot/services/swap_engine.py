@@ -71,7 +71,7 @@ from bot.models.subscription import SubscriptionTier
 from bot.models.user import Wallet
 from bot.models.swap import SwapTransaction, SwapStatus
 from bot.utils.quote_validator import quote_validator
-from bot.utils.exceptions import SwapError
+from bot.utils.exceptions import SwapError, SwapBroadcastUnknown
 from bot.services.event_bus import event_bus
 from database.db import get_session, run_in_db
 
@@ -4695,6 +4695,11 @@ class SwapEngine:
                 # so a nested function referencing `e` directly is unsafe.
                 error_message = str(e)
 
+                # Outcome-unknown broadcast: the tx may be live. Treat it like a
+                # broadcast swap (UNKNOWN + hash, reconciled by tx_poller), never FAILED.
+                if isinstance(e, SwapBroadcastUnknown) and not broadcast_tx_hash:
+                    broadcast_tx_hash = e.tx_hash
+
                 # Mark as failed — but only if nothing was broadcast.
                 #
                 # If the dispatch already returned a hash, the funds have moved
@@ -4752,7 +4757,7 @@ class SwapEngine:
                 # is intentionally never read again).
                 wallet_encrypted_key = None  # noqa: F841
 
-                raise SwapError(f"Swap execution failed: {repr(e)}")
+                raise SwapError(f"Swap execution failed: {repr(e)}") from e
 
     async def _execute_lifi_swap(self, quote: SwapQuote, wallet_data: dict) -> str:
         """Execute a swap via Li.Fi."""
@@ -4979,18 +4984,87 @@ class SwapEngine:
                 current_block = await asyncio.to_thread(lambda: web3.eth.block_number)
             except Exception:
                 current_block = None
-            result = await flashbots_relay.send_private_transaction(
-                signed_tx_hex, chain_id, current_block
-            )
-            if result.submitted and result.tx_hash:
+            try:
+                result = await flashbots_relay.send_private_transaction(
+                    signed_tx_hex, chain_id, current_block
+                )
+            except Exception as relay_exc:
+                # A relay may have accepted the tx before the call failed; the
+                # public fallback below uses the same signed bytes (same nonce),
+                # so it can never produce a second swap. Just log.
+                logger.warning("Private relay raised (%s); falling back to public RPC", relay_exc)
+                result = None
+            if result is not None and result.submitted and result.tx_hash:
                 return result.tx_hash
             logger.warning(
                 "Private routing unavailable (%s); falling back to public RPC",
-                result.error,
+                getattr(result, "error", None),
             )
 
-        tx_hash = await asyncio.to_thread(lambda: web3.eth.send_raw_transaction(raw_bytes))
-        return tx_hash.hex()
+        # Hash is derived locally so it is known even if the node's reply is lost.
+        local_hash = "0x" + Web3.keccak(raw_bytes).hex().removeprefix("0x")
+        try:
+            tx_hash = await asyncio.to_thread(lambda: web3.eth.send_raw_transaction(raw_bytes))
+            return "0x" + tx_hash.hex().removeprefix("0x")
+        except Exception as send_exc:
+            text = str(send_exc).lower()
+            if "already known" in text or "known transaction" in text or "already_exists" in text:
+                return local_hash
+            if self._is_definitive_node_rejection(send_exc):
+                # Node answered with a JSON-RPC error: the tx was not accepted.
+                # Mark it so the outer retry loop never re-signs after a send.
+                send_exc._broadcast_attempted = True  # type: ignore[attr-defined]
+                raise
+            if await self._tx_visible_on_chain(web3, chain, local_hash):
+                return local_hash
+            logger.error("Swap broadcast outcome unknown: %s (%s)", local_hash, send_exc)
+            raise SwapBroadcastUnknown(
+                local_hash, f"Last error: {str(send_exc)[:200]}"
+            ) from send_exc
+
+    @staticmethod
+    def _is_definitive_node_rejection(error: Exception) -> bool:
+        """True if the node replied with a JSON-RPC error (not a transport failure)."""
+        if type(error).__name__ in {"Web3RPCError", "ContractLogicError"}:
+            return True
+        if isinstance(error, ValueError) and error.args and isinstance(error.args[0], dict):
+            err = error.args[0]
+            return "code" in err or "message" in err
+        text = str(error).lower()
+        return any(
+            m in text
+            for m in (
+                "insufficient funds",
+                "nonce too low",
+                "replacement transaction underpriced",
+                "intrinsic gas too low",
+                "max fee per gas less than block base fee",
+                "exceeds block gas limit",
+            )
+        )
+
+    async def _tx_visible_on_chain(self, web3: Web3, chain, tx_hash: str) -> bool:
+        """Poll for tx_hash on the current web3 and one alternate endpoint."""
+        w3s = [web3]
+        try:
+            name = getattr(chain, "name", None) or getattr(chain, "chain_name", None)
+            if name:
+                other = self.wallet_service._get_web3(name)
+                if other is not web3:
+                    w3s.append(other)
+        except Exception:
+            pass
+        for i in range(4):
+            for w3 in w3s:
+                try:
+                    found = await asyncio.to_thread(lambda w=w3: w.eth.get_transaction(tx_hash))
+                    if found:
+                        return True
+                except Exception:
+                    continue
+            if i < 3:
+                await asyncio.sleep(1.0)
+        return False
 
     @staticmethod
     def _is_retryable_rpc_error(error: Exception) -> bool:
@@ -5003,6 +5077,9 @@ class SwapEngine:
         cur: BaseException | None = error
         while cur is not None and id(cur) not in seen:
             seen.add(id(cur))
+            # Never re-sign/re-send once the swap tx broadcast was attempted.
+            if isinstance(cur, SwapBroadcastUnknown) or getattr(cur, "_broadcast_attempted", False):
+                return False
             text = str(cur).lower()
             if (
                 type(cur).__name__ == "TurnkeyAPIError"
