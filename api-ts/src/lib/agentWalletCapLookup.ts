@@ -7,7 +7,13 @@
 import { Effect, Either } from 'effect'
 import { runEffectEither } from '../runtime'
 import { TurnkeyService } from '../services/TurnkeyService'
-import { deriveNativeCap, getCachedCap, type NativeCap, setCachedCap } from './agentWalletCap'
+import {
+	capGeneration,
+	deriveNativeCap,
+	getCachedCap,
+	type NativeCap,
+	setCachedCap,
+} from './agentWalletCap'
 
 /** Right = the cap (possibly kind 'none'); Left = the lookup failed (caller must fail closed). */
 export async function lookupAgentNativeCap(
@@ -15,14 +21,23 @@ export async function lookupAgentNativeCap(
 ): Promise<Either.Either<NativeCap, unknown>> {
 	const cached = getCachedCap(subOrgId)
 	if (cached) return Either.right(cached)
-	const listed = await runEffectEither(
-		Effect.gen(function* () {
-			const turnkeyService = yield* TurnkeyService
-			return yield* turnkeyService.listPolicies(subOrgId)
-		}),
-	)
-	if (Either.isLeft(listed)) return Either.left(listed.left)
-	const cap = deriveNativeCap(listed.right)
-	setCachedCap(subOrgId, cap)
-	return Either.right(cap)
+	// At most two reads: if a policy was created or deleted while the first read
+	// was in flight, its result may predate the write, so read once more. If the
+	// second read is also overtaken, return it without caching (never stale-cache).
+	for (let attempt = 0; ; attempt++) {
+		const gen = capGeneration(subOrgId)
+		const listed = await runEffectEither(
+			Effect.gen(function* () {
+				const turnkeyService = yield* TurnkeyService
+				return yield* turnkeyService.listPolicies(subOrgId)
+			}),
+		)
+		if (Either.isLeft(listed)) return Either.left(listed.left)
+		const cap = deriveNativeCap(listed.right)
+		if (capGeneration(subOrgId) === gen) {
+			setCachedCap(subOrgId, cap)
+			return Either.right(cap)
+		}
+		if (attempt >= 1) return Either.right(cap)
+	}
 }

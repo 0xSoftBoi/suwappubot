@@ -179,6 +179,21 @@ export function setCachedCap(subOrgId: string, cap: NativeCap, now = Date.now())
 	capCache.set(subOrgId, { cap, at: now })
 }
 
+// Policy mutations bump a per-wallet generation. A policy read that was in
+// flight across a create/delete carries the old generation, so its (possibly
+// pre-write) result is neither cached nor returned: the lookup re-reads.
+const capGen = new Map<string, number>()
+let capEpoch = 0
+
+export function capGeneration(subOrgId: string): string {
+	return `${capEpoch}:${capGen.get(subOrgId) ?? 0}`
+}
+
 export function invalidateCachedCap(subOrgId: string): void {
 	capCache.delete(subOrgId)
+	if (capGen.size > 5000) {
+		capGen.clear()
+		capEpoch++
+	}
+	capGen.set(subOrgId, (capGen.get(subOrgId) ?? 0) + 1)
 }

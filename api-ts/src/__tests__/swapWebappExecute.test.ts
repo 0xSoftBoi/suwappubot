@@ -18,6 +18,7 @@ const TEST_WALLET = {
 	id: 200,
 	userId: 100,
 	address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045',
+	chainType: 'evm',
 	walletProvider: 'turnkey',
 	turnkeySubOrgId: 'sub-org-200',
 	isActive: true,
@@ -25,8 +26,8 @@ const TEST_WALLET = {
 const TEST_USER = { id: 100, telegramId: TEST_TELEGRAM_ID, username: 'devuser' } as any
 const TEST_QUOTE = {
 	quoteId: 'quote-valid',
-	fromChain: 'base',
-	toChain: 'base',
+	fromChain: '8453',
+	toChain: '8453',
 	fromToken: {
 		address: '0x0000000000000000000000000000000000000000',
 		symbol: 'ETH',
@@ -44,7 +45,7 @@ const TEST_QUOTE = {
 	slippage: 0.005,
 	estimatedGasUsd: '0.02',
 	bridgeFeeUsd: '0',
-	_rawQuote: { estimate: {}, action: {} },
+	_rawQuote: { estimate: {}, action: { toAddress: TEST_WALLET.address } },
 	transactionRequest: {
 		from: TEST_WALLET.address,
 		to: '0x1111111111111111111111111111111111111111',
@@ -85,6 +86,8 @@ const walletLayer = Layer.succeed(
 const swapLayer = Layer.succeed(
 	SwapService,
 	{
+		// Execute re-quotes for the signing wallet; the fixture echoes the cached quote.
+		getQuote: () => Effect.succeed(TEST_QUOTE),
 		createSwapRecord: () =>
 			Effect.sync(() => {
 				createdSwapRecords += 1
