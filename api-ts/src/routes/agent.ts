@@ -4,9 +4,9 @@ import { and, desc, eq, gte, isNull, or, sql } from 'drizzle-orm'
 import { Effect, Either, Option } from 'effect'
 import { Hono, type Context } from 'hono'
 import { z } from 'zod'
-import { getAddress, isAddress } from 'viem'
+import { createPublicClient, getAddress, http, isAddress } from 'viem'
 import openApiSpec from '../../openapi-agent.json'
-import { isStarknet } from '../config/chains'
+import { getRpcFallbackUrl, getRpcUrl, isStarknet } from '../config/chains'
 import { EnvService } from '../config/EnvService'
 import type { Agent } from '../db'
 import type { DbClient } from '../db/client'
@@ -50,6 +50,9 @@ import { ipRateLimit, resolveRequestIp } from '../middleware/ipRateLimit'
 import { rateLimit } from '../middleware/rateLimit'
 import { BYPASS_TIERS, type ChargeResult, COST_WEIGHTS, CREDIT_USD_VALUE, meteredPayment, refundChargedCall } from '../middleware/x402Payment'
 import { logger } from '../lib/logger'
+import { findActiveSessionDelegation, parseSignedDelegation } from '../lib/agentSessionLookup'
+import { buildRedeemSwapTx, delegationExpiry, SessionDelegationError } from '../lib/sessionDelegation'
+import type { AgentSessionDelegation } from '../db/schema/agentSessionDelegations'
 import { cacheAgentQuote, getCachedQuote } from '../lib/quoteCache'
 import { fetchTokenPrices, SUPPORTED_PRICE_SYMBOLS } from '../lib/prices'
 import { buildEvmSimulationReport, buildSolanaSimulationReport } from '../lib/swapSimulation'
@@ -3014,6 +3017,223 @@ async function refundSwapExecuteCharge(c: Context<AgentContext>, agent: Agent, r
 	}
 }
 
+// MONEY-PATH: STRICT session-key execution (flag AGENT_SESSION_EXECUTION_ENABLED).
+// Once a wallet has an ACTIVE session on the swap's SOURCE chain, the API never signs
+// that wallet's swaps from that chain with the custody signer: the swap either rides the
+// chain-enforced delegation or is refused. Flag off / Solana / no active row => `none`
+// (the unchanged custody path). Never throws; every failure inside is a fail-closed refuse.
+type SessionExecutionPayload = {
+	delegation_id: number
+	session_wallet_id: number
+	tx: { to: string; data: string; value: '0'; chain_id: number }
+}
+type SessionRefusal = {
+	kind: 'refuse'
+	status: 403 | 503
+	code: 'POLICY_VIOLATION' | 'POLICY_CHECK_UNAVAILABLE'
+	message: string
+	hint: string
+	retryAfter?: number
+	audit: Record<string, unknown>
+}
+type SessionOutcome = { kind: 'none' } | { kind: 'session'; session_execution: SessionExecutionPayload } | SessionRefusal
+
+const ENFORCER_REFUSALS: Record<string, string> = {
+	NativeTokenPeriodTransferEnforcer: "This wallet's daily session limit has been reached (it resets every 24h from the session start).",
+	ValueLteEnforcer: "This swap is over the wallet's per-transaction session limit.",
+	TimestampEnforcer: "This wallet's session has expired. Revoke it and create a new session.",
+	CannotUseADisabledDelegation: "This wallet's session was revoked on-chain.",
+}
+
+// Revert text from the on-chain pre-flight -> enforcer name, if any.
+function enforcerNameFromError(e: unknown): string | null {
+	const err = e as { message?: string; shortMessage?: string; details?: string; metaMessages?: string[] }
+	const text = [err?.shortMessage, err?.details, err?.message, ...(err?.metaMessages ?? [])].filter(Boolean).join(' ')
+	if (/CannotUseADisabledDelegation/.test(text)) return 'CannotUseADisabledDelegation'
+	return /\b([A-Za-z0-9]+Enforcer)\b/.exec(text)?.[1] ?? null
+}
+
+// One eth_call of the redeem tx FROM the session key TO the DelegationManager. Returns the
+// enforcer name when the chain's policy would reject it; null for success, transport
+// failure, or a revert that does not name an enforcer (Python re-checks and the swap itself
+// may simply be reverting / underfunded — not a policy matter).
+async function preflightEnforcer(chainId: number, from: string, tx: { to: string; data: string }): Promise<string | null> {
+	const urls = [getRpcUrl(chainId), getRpcFallbackUrl(chainId)].filter((u): u is string => !!u)
+	for (const url of urls) {
+		try {
+			const client = createPublicClient({ transport: http(url, { timeout: 4_000, retryCount: 0 }) })
+			await client.call({ account: from as `0x${string}`, to: tx.to as `0x${string}`, data: tx.data as `0x${string}`, value: 0n })
+			return null
+		} catch (e) {
+			const name = enforcerNameFromError(e)
+			if (name) return name
+			// Revert without an enforcer name: the call reached the node; do not retry or refuse.
+			if (/revert/i.test(String((e as Error)?.message ?? e))) return null
+			// else transport failure: try the fallback RPC, then give up (Python pre-flights too).
+		}
+	}
+	return null
+}
+
+async function maybeSessionExecution(a: {
+	agentId: number
+	walletAddress: string
+	isSolana: boolean
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	quote: any
+	fromChainId: unknown
+	toChainId: unknown
+}): Promise<SessionOutcome> {
+	const none: SessionOutcome = { kind: 'none' }
+	if (a.isSolana) return none
+	let chainId = Number(a.fromChainId)
+	let delegationId: number | undefined
+	const unavailable = (reason: string, extra: Record<string, unknown> = {}): SessionRefusal => ({
+		kind: 'refuse',
+		status: 503,
+		code: 'POLICY_CHECK_UNAVAILABLE',
+		message: "This wallet has an active session whose on-chain limits could not be verified, so the swap was not executed.",
+		hint: 'Retry shortly. If it persists, revoke the session or contact support.',
+		retryAfter: 5,
+		audit: { reason, chainId, delegationId, ...extra },
+	})
+	try {
+		const envResult = await runEffectEither(
+			Effect.gen(function* () {
+				return yield* EnvService
+			}),
+		)
+		if (Either.isLeft(envResult) || String(envResult.right.AGENT_SESSION_EXECUTION_ENABLED).toLowerCase() !== 'true') return none
+
+		if (!Number.isInteger(chainId) || chainId <= 0) return none
+
+		let row: AgentSessionDelegation | null
+		try {
+			row = await findActiveSessionDelegation(a.agentId, chainId)
+		} catch (e) {
+			// Strict mode: a DB hiccup must not bypass the wallet's limits.
+			logger.error(
+				{ event: 'session_execution_lookup_failed', agentId: a.agentId, chainId, error: String(e).slice(0, 200) },
+				'[swap/execute] session delegation lookup failed; refusing (fail closed)',
+			)
+			return unavailable('LOOKUP_FAILED')
+		}
+		if (!row) return none
+		delegationId = row.id
+
+		if (row.ownerAddress.toLowerCase() !== a.walletAddress.toLowerCase()) {
+			logger.error(
+				{ event: 'session_owner_mismatch', agentId: a.agentId, chainId, delegationId },
+				'[swap/execute] active session owner != managed wallet; refusing (data inconsistency)',
+			)
+			return unavailable('OWNER_MISMATCH')
+		}
+
+		if (Number(a.toChainId) !== chainId) {
+			return {
+				kind: 'refuse',
+				status: 403,
+				code: 'POLICY_VIOLATION',
+				message: `This wallet has chain-enforced session limits on chain ${chainId}; bridges are not available while the session is active.`,
+				hint: 'Swap within the same chain, or revoke the session to bridge.',
+				audit: { reason: 'CROSS_CHAIN_WITH_ACTIVE_SESSION', chainId, delegationId, toChainId: Number(a.toChainId) },
+			}
+		}
+
+		const txReq = a.quote?.transactionRequest
+		if (!txReq || typeof txReq.to !== 'string' || typeof txReq.data !== 'string') return unavailable('NO_TX_REQUEST')
+
+		let value: bigint
+		try {
+			value = txReq.value === undefined || txReq.value === null || txReq.value === '' ? 0n : BigInt(txReq.value)
+		} catch {
+			return unavailable('INVALID_VALUE')
+		}
+
+		let delegation
+		try {
+			delegation = parseSignedDelegation(row.swapDelegation)
+		} catch (e) {
+			logger.error({ event: 'session_delegation_parse_failed', agentId: a.agentId, chainId, delegationId, error: String(e).slice(0, 200) }, '[swap/execute] stored delegation unparseable; refusing')
+			return unavailable('DELEGATION_PARSE_ERROR')
+		}
+
+		const expiry = delegationExpiry(delegation)
+		if (expiry !== null && expiry <= Math.floor(Date.now() / 1000)) {
+			return {
+				kind: 'refuse',
+				status: 403,
+				code: 'POLICY_VIOLATION',
+				message: "This wallet's session expired; revoke it and create a new session.",
+				hint: 'Revoke the expired session and create a new one.',
+				audit: { reason: 'SESSION_EXPIRED', chainId, delegationId, expiry },
+			}
+		}
+
+		// Over the chain-enforced cap: REFUSED, never handed to the custody signer.
+		if (value > BigInt(row.perTxCapWei)) {
+			return {
+				kind: 'refuse',
+				status: 403,
+				code: 'POLICY_VIOLATION',
+				message: `Native value ${value.toString()} wei exceeds this wallet's chain-enforced per-transaction limit of ${String(row.perTxCapWei)} wei.`,
+				hint: 'Lower the swap amount. This limit is enforced on-chain for the wallet session.',
+				audit: { reason: 'session_cap_exceeded', chainId, delegationId, valueWei: value.toString(), capWei: String(row.perTxCapWei) },
+			}
+		}
+
+		let built
+		try {
+			built = buildRedeemSwapTx({
+				chainId,
+				signedDelegation: delegation,
+				lifiTx: { to: txReq.to as `0x${string}`, data: txReq.data as `0x${string}`, value },
+			})
+		} catch (e) {
+			if (e instanceof SessionDelegationError) {
+				return {
+					kind: 'refuse',
+					status: 403,
+					code: 'POLICY_VIOLATION',
+					message:
+						'This swap cannot be executed while the wallet session is active: token-in swaps are not available, only native-ETH-in swaps through the supported router functions are (' +
+						`reason: ${e.code}).`,
+					hint: 'Swap native ETH through a supported route, or revoke the session to use other swaps.',
+					audit: { reason: 'NOT_SESSION_ELIGIBLE', chainId, delegationId, errorCode: e.code },
+				}
+			}
+			logger.error({ event: 'session_build_failed', agentId: a.agentId, chainId, delegationId, error: String(e).slice(0, 200) }, '[swap/execute] redeem build errored; refusing')
+			return unavailable('BUILD_ERROR')
+		}
+
+		// Pre-flight against the chain's enforcers (see preflightEnforcer for what is NOT refused).
+		const enforcer = await preflightEnforcer(chainId, row.sessionAddress, built)
+		if (enforcer) {
+			return {
+				kind: 'refuse',
+				status: 403,
+				code: 'POLICY_VIOLATION',
+				message: ENFORCER_REFUSALS[enforcer] ?? `Refused by the wallet's on-chain policy (${enforcer}).`,
+				hint: 'This limit is enforced on-chain for the wallet session.',
+				audit: { reason: 'ENFORCER_PREFLIGHT', chainId, delegationId, enforcer },
+			}
+		}
+
+		logger.info({ event: 'session_execution_used', agentId: a.agentId, chainId, delegationId }, '[swap/execute] session execution selected')
+		return {
+			kind: 'session',
+			session_execution: {
+				delegation_id: delegationId,
+				session_wallet_id: row.sessionWalletId,
+				tx: { to: built.to, data: built.data, value: '0', chain_id: chainId },
+			},
+		}
+	} catch (e) {
+		logger.error({ event: 'session_execution_error', agentId: a.agentId, chainId, delegationId, error: String(e).slice(0, 200) }, '[swap/execute] session execution check errored; refusing (fail closed)')
+		return unavailable('UNEXPECTED_ERROR')
+	}
+}
+
 // POST /v1/agent/swap/execute - Managed swap execution via Python pipeline
 agentRoutes.post('/swap/execute', async (c) => {
 	const agent = c.get('agent')
@@ -3316,6 +3536,42 @@ agentRoutes.post('/swap/execute', async (c) => {
 		? `agent_${agent.id}_${clientIdempotencyKey}_${requestFingerprint}`
 		: `agent_${agent.id}_${quote_id ?? approval_id}`
 
+	// All guards (recipient pin, policy gate, native cap) have passed on both entry paths
+	// (the approval path's fresh re-quote is what `quote` holds). Optional session-key path.
+	const sessionOutcome = await maybeSessionExecution({
+		agentId: agent.id,
+		walletAddress,
+		isSolana,
+		quote,
+		fromChainId: evmFromChainId,
+		toChainId: evmToChainId,
+	})
+	if (sessionOutcome.kind === 'refuse') {
+		// Provably pre-submit: nothing was signed. Same accounting as any other
+		// pre-submit rejection (refund the charge exactly once, free the approval reservation).
+		// KNOWN LIMITATION: on the approval path the approval was already consumed (flipped
+		// before this point to prevent a concurrent-broadcast race), so a session refusal
+		// burns it; the agent must request a fresh approval.
+		await refundSwapExecuteCharge(c, agent, `session policy refusal: ${String(sessionOutcome.audit.reason)}`)
+		if (approvalToFinalize) await releaseApprovalReserve(approvalToFinalize.reserve)
+		writeAuditLog({
+			userId: 0,
+			orgId,
+			agentId: agentIdentifier,
+			eventType: 'policy.session_refused',
+			details: { ...sessionOutcome.audit, code: sessionOutcome.code },
+		})
+		if (sessionOutcome.retryAfter) c.header('Retry-After', String(sessionOutcome.retryAfter))
+		if (sessionOutcome.code === 'POLICY_CHECK_UNAVAILABLE') {
+			return c.json(
+				{ success: false, status: 'error', code: 'POLICY_CHECK_UNAVAILABLE', retryable: true, error: sessionOutcome.message, hint: sessionOutcome.hint },
+				503,
+			)
+		}
+		return agentError(c, 403, 'POLICY_VIOLATION', sessionOutcome.message, { hint: sessionOutcome.hint })
+	}
+	const sessionExecution = sessionOutcome.kind === 'session' ? sessionOutcome.session_execution : undefined
+
 	// Set when a failure leaves the swap's on-chain outcome UNKNOWN (the request may
 	// have been received and broadcast). Such failures must NOT be refunded.
 	let internalOutcomeUnknown = false
@@ -3349,6 +3605,7 @@ agentRoutes.post('/swap/execute', async (c) => {
 							chain_type: isSolana ? 'solana' : 'evm',
 							idempotency_key: idempotencyKey,
 							quote_data: quoteData,
+							...(sessionExecution ? { session_execution: sessionExecution } : {}),
 						}),
 						signal: AbortSignal.timeout(30_000),
 					})
@@ -3448,6 +3705,26 @@ agentRoutes.post('/swap/execute', async (c) => {
 				{ hint: 'Retry later. If it persists, contact support.' },
 			)
 		}
+		// Python's own session pre-flight: `SESSION_LIMIT:<EnforcerName>:...` (400, pre-submit;
+		// charge and reservation were already released above).
+		const sessionLimit = !internalOutcomeUnknown ? /SESSION_LIMIT:([A-Za-z0-9]+)/.exec(result.left.message ?? '') : null
+		if (sessionLimit) {
+			const enforcer = sessionLimit[1]
+			writeAuditLog({
+				userId: 0,
+				orgId,
+				agentId: agentIdentifier,
+				eventType: 'policy.session_refused',
+				details: { reason: 'ENFORCER_PREFLIGHT_PYTHON', enforcer, code: 'POLICY_VIOLATION' },
+			})
+			return agentError(
+				c,
+				403,
+				'POLICY_VIOLATION',
+				ENFORCER_REFUSALS[enforcer] ?? `Refused by the wallet's on-chain policy (${enforcer}).`,
+				{ hint: 'This limit is enforced on-chain for the wallet session.' },
+			)
+		}
 		const { status, body } = mapErrorToResponse(result.left)
 		return c.json(body, status)
 	}
@@ -3469,6 +3746,10 @@ agentRoutes.post('/swap/execute', async (c) => {
 		swap_id: swapResult.swap_id,
 		status: swapResult.status,
 		tx_hash: swapResult.tx_hash,
+		// No replay marker is returned by /internal/agent/execute-swap today, so an idempotent
+		// replay of an earlier custody swap with a session_execution payload would still say
+		// 'session_key'. TODO: gate on a replay marker once Python returns one.
+		execution: sessionExecution ? 'session_key' : 'custody_signer',
 		tracking: {
 			poll_url: `/v1/agent/swap/status/${swapResult.swap_id}`,
 			webhook_note: agent.callbackUrl
