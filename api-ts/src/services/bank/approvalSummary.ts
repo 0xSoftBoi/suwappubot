@@ -1,18 +1,21 @@
 /**
- * Server-built, human-readable summary of a web action awaiting approval in Telegram (WP-B).
- * Built ONLY from the stored request body + DB lookups; no client-supplied display text is ever used.
- * Unknown routes get a generic summary (method, route, any amountMinor/asset fields found).
+ * Server-built, human-readable summary of a web action awaiting approval in Telegram (WP-B, round 2).
+ * Built ONLY from a STRICTLY parsed request body + server lookups (services/bank/webApprovable.ts); no client-supplied display text
+ * (asset label, name, handle) is ever used. Routes without a reviewed builder never reach here (403 MINIAPP_ONLY).
  */
-import { eq } from 'drizzle-orm'
-import type { DbClient } from '../../db'
-import { bankAccounts, users } from '../../db/schema'
-import { findAsset, fromMinor, toMinor } from './assets'
+import { fromMinor } from './assets'
 
 export interface ApprovalSummary {
 	title: string
 	lines: { label: string; value: string }[]
 	amount?: { minor: string; asset: string; decimals: number }
 	risk: 'money' | 'config'
+	/** Round 2: who/what receives, for the Telegram message (first6...last6 for addresses) and the UI header. Lines carry the full detail. */
+	to?: { kind: 'user' | 'address' | 'own_account' | 'account' | 'invoice'; display: string; telegram: string; chain?: string }
+	/** Round 2: name of the paying account (server side). */
+	fromAccount?: string
+	/** Round 2: server-side binding string re-checked at execution (resolved recipient / invoice terms); a change -> 409 APPROVAL_CHANGED. */
+	binding?: string
 	requestedFrom: { ua: string; ipMasked: string; at: string }
 }
 
@@ -41,136 +44,14 @@ export const parseUa = (ua: string | null): string => {
 	return `${browser} on ${os}`
 }
 
+/** first 6 ... last 6 (Telegram message only; the Mini App view shows the FULL address). */
+export const shortAddress = (a: string): string => (a.length > 14 ? `${a.slice(0, 6)}...${a.slice(-6)}` : a)
 export const maskAddress = (a: string): string => (a.length > 12 ? `${a.slice(0, 6)}...${a.slice(-4)}` : a)
 
-const MONEY_ROUTES: [RegExp, string][] = [
-	[/^\/transfers$/, 'Send money'],
-	[/^\/orgs\/:id\/transfers$/, 'Send money from a business account'],
-	[/^\/fx\/execute$/, 'Convert currency'],
-	[/^\/payments\/invoices\/pay$/, 'Pay an invoice'],
-	[/^\/escrows/, 'Escrow'],
-	[/^\/streams/, 'Payment stream'],
-	[/^\/remittance\/send$/, 'Send a claim link'],
-	[/^\/remittance\/:id\/cancel$/, 'Cancel a claim link'],
-	[/^\/ramps\/offramp$/, 'Cash out'],
-	[/^\/earn\/deposit$/, 'Deposit into Earn'],
-	[/^\/earn\/withdraw$/, 'Withdraw from Earn'],
-	[/^\/credit\/draw$/, 'Borrow'],
-	[/^\/credit\/repay$/, 'Repay a loan'],
-	[/^\/credit\/withdraw-collateral$/, 'Withdraw collateral'],
-	[/^\/credit/, 'Credit'],
-	[/^\/payroll\/(runs\/:id\/(execute|retry)|ewa)/, 'Payroll payout'],
-	[/^\/agents\/(pay|streams)/, 'Agent payment'],
-	[/^\/platform\/(transfers|fx|stablecoin)/, 'Platform money movement'],
-	[/^\/orgs\/:id\/(treasury\/sweep|bills\/:id\/schedule)/, 'Business payment'],
-	[/^\/cards\/:id\/reveal-key$/, 'Reveal card key'],
-	[/^\/cards/, 'Card'],
-	[/^\/payments\/invoices\/:id\/void$/, 'Void an invoice'],
-]
-const TITLE_CONFIG: [RegExp, string][] = [
-	[/^\/accounts/, 'Account change'],
-	[/^\/payroll/, 'Payroll change'],
-	[/^\/agents/, 'Agent change'],
-	[/^\/orgs|^\/org-invites|^\/approval-requests/, 'Business change'],
-	[/^\/ramps/, 'Cash in/out setup'],
-	[/^\/earn\/settings$/, 'Earn settings'],
-	[/^\/platform/, 'Platform change'],
-	[/^\/privacy|^\/network/, 'Privacy / payment-network change'],
-	[/^\/payments/, 'Payments change'],
-]
-
-const LABELS: Record<string, string> = {
-	memo: 'Memo',
-	handle: 'Recipient handle',
-	username: 'Recipient username',
-	email: 'Recipient email',
-	name: 'Name',
-	label: 'Label',
-	reference: 'Reference',
-	slug: 'Invoice',
-	chain: 'Network',
-	asset: 'Asset',
-}
-
-const str = (v: unknown, max = 120): string | null => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null)
-
-async function accountLabel(db: DbClient, id: string, owner: { ownerType: string; ownerId: string }, mine: boolean) {
-	const [a] = await db.select().from(bankAccounts).where(eq(bankAccounts.id, id)).limit(1)
-	if (!a) return null
-	const own = a.ownerType === owner.ownerType && a.ownerId === owner.ownerId
-	if (mine && !own) return null
-	let who = ''
-	if (!own && a.ownerType === 'user') {
-		const [u] = await db.select({ f: users.firstName, l: users.lastName, u: users.username }).from(users).where(eq(users.id, Number(a.ownerId))).limit(1)
-		who = u ? [[u.f, u.l].filter(Boolean).join(' ') || 'Suwappu user', u.u ? `@${u.u}` : ''].filter(Boolean).join(' ') : 'Suwappu user'
-	} else if (!own) who = `${a.ownerType} account`
-	return { acct: a, own, text: own ? `${a.label ?? a.kind} ${a.asset} (${a.chain})` : `${who} - ${a.asset} (${a.chain})` }
-}
-
-export async function buildApprovalSummary(db: DbClient, i: SummaryInput): Promise<ApprovalSummary> {
-	const body = (i.body && typeof i.body === 'object' && !Array.isArray(i.body) ? i.body : {}) as Record<string, unknown>
-	const lines: { label: string; value: string }[] = []
-	const money = MONEY_ROUTES.find(([re]) => re.test(i.route))
-	const cfg = TITLE_CONFIG.find(([re]) => re.test(i.route))
-	const title = money?.[1] ?? cfg?.[1] ?? `${i.method} ${i.route}`
-	let amount: ApprovalSummary['amount']
-
-	// Source account (must be the owner's) -> asset/decimals/network.
-	let asset: { symbol: string; decimals: number } | null = null
-	const fromId = str(body.fromAccountId) ?? str(body.accountId) ?? str(body.sourceAccountId)
-	if (fromId) {
-		const f = await accountLabel(db, fromId, i.owner, true)
-		if (f) {
-			lines.push({ label: 'From account', value: f.text })
-			const a = findAsset(f.acct.asset, f.acct.chain)
-			if (a) asset = { symbol: a.symbol, decimals: a.decimals }
-			lines.push({ label: 'Network', value: f.acct.chain })
-		} else lines.push({ label: 'From account', value: 'unknown account (not yours)' })
-	}
-	// Amount
-	try {
-		let minor: string | null = null
-		if (typeof body.amountMinor === 'string' && /^\d+$/.test(body.amountMinor)) minor = body.amountMinor
-		else if (asset && (typeof body.amount === 'string' || typeof body.amount === 'number')) minor = toMinor(String(body.amount), asset.decimals).toString()
-		const sym = asset?.symbol ?? str(body.asset, 16)
-		const dec = asset?.decimals ?? (sym ? (findAsset(sym, str(body.chain, 32) ?? 'base')?.decimals ?? null) : null)
-		if (minor && sym && dec !== null) {
-			amount = { minor, asset: sym, decimals: dec }
-			lines.unshift({ label: 'Amount', value: `${fromMinor(BigInt(minor), dec)} ${sym}` })
-		} else if (minor) lines.unshift({ label: 'Amount (minor units)', value: minor })
-	} catch {
-		/* unparsable amount: the route's own validation rejects it; show nothing */
-	}
-	// Recipient
-	const toId = str(body.toAccountId) ?? str(body.destinationAccountId)
-	if (toId) {
-		const t = await accountLabel(db, toId, i.owner, false)
-		lines.push({ label: 'To', value: t ? t.text : 'unknown account' })
-	}
-	const ext = body.toExternal && typeof body.toExternal === 'object' ? str((body.toExternal as Record<string, unknown>).address, 128) : null
-	if (ext) lines.push({ label: 'To address', value: ext })
-	if (ext || toId) {
-		const internal = !!toId
-		lines.push({ label: 'Network fee', value: internal ? 'None (internal transfer)' : "Paid from your wallet's native gas balance; not deducted from the amount" })
-	}
-	for (const k of ['handle', 'username', 'email', 'memo', 'label', 'name', 'reference', 'slug']) {
-		const v = str(body[k], 140)
-		if (v) lines.push({ label: LABELS[k] ?? k, value: v })
-	}
-	if (!money && !cfg && !amount && lines.length === 0) lines.push({ label: 'Request', value: `${i.method} ${i.route}` })
-	if (!money) lines.unshift({ label: 'Action', value: `${i.method} ${i.route}` })
-
-	return {
-		title,
-		lines,
-		...(amount ? { amount } : {}),
-		risk: money ? 'money' : 'config',
-		requestedFrom: { ua: parseUa(i.ua), ipMasked: maskIp(i.ip), at: i.at.toISOString() },
-	}
-}
-
 /** Short text for the Telegram message: title + amount only (no account numbers / full addresses). */
-export const notificationText = (s: ApprovalSummary, to?: string): string => {
+export const notificationText = (s: ApprovalSummary): string => {
 	const amt = s.amount ? ` - ${fromMinor(BigInt(s.amount.minor), s.amount.decimals)} ${s.amount.asset}` : ''
-	return `Approve in Suwappu Bank: ${s.title}${amt}${to ? ` to ${to}` : ''}\nRequested from ${s.requestedFrom.ua} (${s.requestedFrom.ipMasked}). Only approve if this was you.`
+	const to = s.to ? ` to ${s.to.telegram}${s.to.chain ? ` on ${s.to.chain}` : ''}` : ''
+	const from = s.fromAccount ? ` from ${s.fromAccount}` : ''
+	return `Approve in Suwappu Bank: ${s.title}${amt}${to}${from}\nRequested from ${s.requestedFrom.ua} (${s.requestedFrom.ipMasked}). Only approve if this was you.`
 }

@@ -53,6 +53,9 @@ export const EnvSchema = Schema.Struct({
 			'https://app.suwappu.bot,https://terminal.suwappu.bot,https://www.suwappu.bot,https://suwappu.bot,https://devfront.suwappu.bot,http://localhost:3000,http://localhost:5173',
 	}),
 
+	// Bank web (browser) surface: ONLY these hosts may use /bank/web-login/* and the bank web cookie. Comma list, lower-case, no port.
+	BANK_WEB_HOSTS: Schema.optionalWith(Schema.String, { default: () => 'terminal.suwappu.bot' }),
+
 	// Showcase site base URL — used for web checkout success/cancel redirects
 	SHOWCASE_BASE_URL: Schema.optionalWith(Schema.String, {
 		default: () => 'https://suwappu.bot',

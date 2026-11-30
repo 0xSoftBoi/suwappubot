@@ -2,6 +2,7 @@ import { Effect, Either, Option } from 'effect'
 import type { Context, Next } from 'hono'
 import { getCookie } from 'hono/cookie'
 import { EnvService } from '../config/EnvService'
+import { isBankWebHost } from '../lib/bankWebHost'
 import { logger } from '../lib/logger'
 import { runEffectEither } from '../runtime'
 import { UserService } from '../services'
@@ -105,7 +106,8 @@ export function bankAuth() {
 
 		// 2. Web session: the dedicated bank cookie ONLY, and only on the /bank/app mount.
 		const onWebMount = c.req.path === WEB_MOUNT || c.req.path.startsWith(`${WEB_MOUNT}/`)
-		const cookie = onWebMount ? getCookie(c, BANK_WEB_COOKIE) : undefined
+		// Round 2: the web cookie is honoured ONLY when the request arrived through an allow-listed bank web host (BANK_WEB_HOSTS).
+		const cookie = onWebMount && (await isBankWebHost(c)) ? getCookie(c, BANK_WEB_COOKIE) : undefined
 		if (!cookie) {
 			// No credentials at all: dev bypass (development only) is handled inside telegramAuth(); otherwise a UI-friendly 401.
 			if (process.env.NODE_ENV === 'development' && process.env.DEV_AUTH_ENABLED === 'true' && c.req.header('X-Dev-User-Id')) {

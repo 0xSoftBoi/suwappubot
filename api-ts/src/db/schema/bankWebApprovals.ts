@@ -29,6 +29,10 @@ export const bankWebApprovals = pgTable(
 		/** Login only: 8-char human code (stored normalised, shown XXXX-XXXX) shown in the browser and the Mini App; sha256 of the browser-binding cookie secret. */
 		code: varchar('code', { length: 8 }),
 		bindingHash: varchar('binding_hash', { length: 64 }),
+		/** Login only (round 2): HMAC-SHA256(server key, normalised code). The plaintext `code` column is no longer written. */
+		codeHash: varchar('code_hash', { length: 64 }),
+		/** Login only (round 2): the Mini App user who opened this sign-in first; any other user gets 404. */
+		viewerId: varchar('viewer_id', { length: 64 }),
 		/** Login: wrong-code attempts (5 -> dead). */
 		codeAttempts: integer('code_attempts').notNull().default(0),
 		/** sha256 of the Telegram init data that decided this approval (unique: one init data decides one approval). */
@@ -43,6 +47,7 @@ export const bankWebApprovals = pgTable(
 	(t) => ({
 		ownerIdx: index('ix_bank_web_approvals_owner').on(t.ownerType, t.ownerId, t.status),
 		expiresIdx: index('ix_bank_web_approvals_expires').on(t.status, t.expiresAt),
+		createdIdx: index('ix_bank_web_approvals_created').on(t.ownerType, t.ownerId, t.createdAt),
 		initDataIdx: uniqueIndex('ux_bank_web_approvals_init_data').on(t.initDataHash).where(sql`${t.initDataHash} is not null`),
 	}),
 )
