@@ -31,6 +31,9 @@ export const registerHoldProvider = (name: string, fn: HoldProvider): void => {
 	providers.set(name, fn)
 }
 
+/** Names of the registered providers (read-side callers use it to detect providers they have no candidate pre-filter for). */
+export const holdProviderNames = (): string[] => [...providers.keys()]
+
 /** Shared helper for providers: run a `select coalesce(sum(..),0)::text as s ...` and parse it. */
 export const sumRow = (r: unknown): bigint => BigInt((r as Array<{ s: string | null }>)[0]?.s ?? '0')
 

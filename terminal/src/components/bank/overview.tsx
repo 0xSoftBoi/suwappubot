@@ -128,7 +128,7 @@ export function InboxRow({ i, onOpen }: { i: InboxItem; onOpen: (href: string) =
       chevron={!hasAmount && !sev}
       leading={<Avatar icon={ICON[i.type] ?? 'inbox'} />}
       title={i.title}
-      meta={<>{i.subtitle}{due && <span className={due.late ? 'text-[var(--bk-fail)]' : ''}>{i.subtitle ? ' · ' : ''}{due.text}</span>}</>}
+      meta={<>{due && <span className={due.late ? 'text-[var(--bk-fail)]' : ''}>{due.text}{i.subtitle ? ' · ' : ''}</span>}{i.subtitle}</>}
       trailing={hasAmount || sev ? <>{hasAmount && <AmountDisplay minor={i.amountMinor} decimals={i.decimals} asset={i.asset} />}{sev && <StatusPill status={sev.status} label={sev.label} />}</> : undefined}
     />
   )

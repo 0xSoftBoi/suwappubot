@@ -4,11 +4,13 @@
  *   bankAgentRoutes  -> /v1/agent/bank (agent bearer token, owner = agents.id)
  * Org-API-key-only callers (no agent) are rejected until the M11 partner module adds an owner mapping.
  */
+import { randomUUID } from 'node:crypto'
 import { Effect, Either, Option } from 'effect'
 import type { Context } from 'hono'
 import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { mapErrorToResponse } from '../errors'
+import { logger } from '../lib/logger'
 import type { Agent } from '../db'
 import { agentFlexAuth, rateLimit, telegramAuth } from '../middleware'
 import { runEffectEither } from '../runtime'

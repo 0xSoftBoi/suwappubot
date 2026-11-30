@@ -14,11 +14,13 @@ import { BankLedgerService } from './BankLedgerService'
 import { resolveRate } from './BankBooksService'
 import { resolveActor } from './BankOrgService'
 import { type BankDeps, BankTransferService } from './BankTransferService'
-import { type OrgRole, convertMinor, validateDecision } from './bankOrgPure'
+import { type OrgRole, parseRate, validateDecision } from './bankOrgPure'
 import { BANK_ASSETS, findAsset, fromMinor } from './assets'
 import { type BankOwner, bankDb } from './db'
-import type { BankError } from './errors'
-import { type BankTx, totalHolds } from './holds'
+import { type BankError, bankErr } from './errors'
+import { type BankTx, holdProviderNames, totalHolds } from './holds'
+import { syncStatusForAccounts } from './integrity'
+import { ownerRateLimit } from './ownerRateLimit'
 import { listOpsAlerts } from './opsAlerts'
 
 type Deps = BankDeps | BankTransferService | BankLedgerService | BankEarnService
@@ -43,7 +45,22 @@ export interface SummaryAccount {
 	balanceMinor: string
 	availableMinor: string
 	holdsMinor: string
+	/** 'spendable' accounts make up `total`; 'held' accounts (escrow / claim-link / pool) are reported only in `held`. */
+	bucket: 'spendable' | 'held'
+	/** What `reporting` was computed from: the ledger balance, or (savings with an earn position) the current vault asset value. */
+	valueBasis: 'ledger_balance' | 'current_value'
+	/** ISO time the valued amount is current as of (current_value: the live vault read; ledger_balance: this request). */
+	valueAsOf: string
 	reporting: ({ valueMinor: string } & RateInfo) | null
+}
+export interface HeldItem {
+	accountId: string
+	kind: 'escrow' | 'claim_link' | 'pool'
+	asset: string
+	chain: string
+	balanceMinor: string
+	reporting: ({ valueMinor: string } & RateInfo) | null
+	releaseCondition: string
 }
 export interface EarnPositionSummary {
 	savingsAccountId: string
@@ -58,12 +75,21 @@ export interface EarnPositionSummary {
 export interface BankSummary {
 	accounts: SummaryAccount[]
 	accountsTruncated: boolean
+	/** Spendable accounts only (checking, savings, treasury, credit). Exact sum of those accounts' `reporting.valueMinor`. */
 	total: {
 		currency: 'USD'
 		decimals: 2
 		totalMinor: string
 		excluded: Array<{ asset: string; chain: string; accountId: string; balanceMinor: string; reason: string }>
 		assumedPegAssets: string[]
+	}
+	/** Money the owner has put into escrow / unclaimed claim links / payout pools: NOT spendable, may never return; never part of `total`. */
+	held: {
+		currency: 'USD'
+		decimals: 2
+		totalMinor: string
+		items: HeldItem[]
+		excluded: Array<{ asset: string; chain: string; accountId: string; balanceMinor: string; reason: string }>
 	}
 	earn: {
 		positions: number
@@ -79,7 +105,8 @@ export interface BankSummary {
 		stale: boolean
 		staleReason: string | null
 		ratesAsOf: string | null
-		reconcile: Array<{ accountId: string; status: 'in_sync' | 'drift' | 'unknown'; lastCheckedAt: string | null; deltaMinor: string | null; basis: 'ledger_entries' | 'none' }>
+		/** status/deltaMinor/basis = ledger-internal check (balance vs ledger entries). `onchain` = real on-chain reconcile of the account's wallet (integrity.ts). */
+		reconcile: Array<{ accountId: string; status: 'in_sync' | 'drift' | 'unknown'; lastCheckedAt: string | null; deltaMinor: string | null; basis: 'ledger_entries' | 'none'; onchain: { status: 'in_sync' | 'settling' | 'drift' | 'unknown'; checkedAt: string | null; reason: string | null } }>
 	}
 	partial: boolean
 	failedSources: string[]
@@ -132,6 +159,18 @@ const MAX_INBOX = 100
 const PER_SOURCE = 25
 const STALE_RATE_MS = 15 * 60_000
 const REPORT_DECIMALS = 2
+/**
+ * Asset minor -> USD cents, exact BigInt, rounded DOWN (floor). rate is the price-feed string truncated to 12 decimals (parseRate).
+ * Deterministic: no floats anywhere. Summary `total` is the exact sum of these per-account floors.
+ */
+const convertMinor = (amountMinor: bigint, assetDecimals: number, rate: string, _reportDecimals: number): bigint => {
+	const num = amountMinor * parseRate(rate) * 10n ** BigInt(REPORT_DECIMALS)
+	const den = 10n ** BigInt(assetDecimals) * 10n ** 12n
+	const q = num / den
+	return num < 0n && q * den !== num ? q - 1n : q
+}
+const SPENDABLE_KINDS = new Set(['checking', 'savings', 'treasury', 'credit'])
+const KNOWN_HOLD_PROVIDERS = new Set(['pending-transfer', 'card', 'card_shortfall', 'escrow', 'agent-pay', 'stream', 'collateral', 'receivable_collection'])
 const SEV_RANK = { critical: 2, warn: 1, info: 0 } as const
 
 const rowsOf = async <T>(db: DbClient, q: SQL): Promise<T[]> => {
@@ -235,8 +274,45 @@ const earnSection = (owner: BankOwner, now: Date, rates: Map<string, RateInfo | 
 		}
 	})
 
+/**
+ * Holds for many accounts: ONE grouped candidate query finds the accounts that have ANY row in a hold-producing table, then the
+ * canonical provider sum (holds.ts totalHolds, the same formula every debit path uses) runs only for those. If a provider is
+ * registered that this pre-filter does not know, every account is evaluated (never a false zero).
+ */
+const holdsFor = async (db: DbClient, ids: string[]): Promise<Map<string, bigint>> => {
+	const out = new Map<string, bigint>(ids.map((i) => [i, 0n]))
+	if (ids.length === 0) return out
+	let cand = ids
+	if (holdProviderNames().every((n) => KNOWN_HOLD_PROVIDERS.has(n))) {
+		const l = inList(ids)
+		const r = await rowsOf<{ id: string }>(
+			db,
+			sql`select account_id as id from bank_card_holds where account_id in (${l}) and status = 'active'
+				union select account_id from bank_card_shortfalls where account_id in (${l}) and status = 'open'
+				union select payer_account_id from bank_escrows where payer_account_id in (${l}) and status = 'funding'
+				union select account_id from bank_agent_spend where account_id in (${l}) and status = 'reserved'
+				union select payer_account_id from bank_streams where payer_account_id in (${l}) and pending_minor is not null and ended_at is null
+				union select from_account from bank_transfers where from_account in (${l}) and status = 'pending'
+				union select account_id from bank_credit_lines where account_id in (${l}) and kind = 'receivable' and status = 'active'
+				union select a.id from bank_accounts a join bank_accounts b on b.chain = a.chain and lower(b.address) = lower(a.address)
+					join bank_credit_lines cl on cl.account_id = b.id and cl.kind = 'collateralized' and cl.status = 'active' where a.id in (${l})`,
+		)
+		cand = r.map((x) => x.id)
+	}
+	for (const id of cand) out.set(id, await totalHolds(id, db as unknown as BankTx))
+	return out
+}
+
+const heldInfo = (a: { kind: string; label: string | null; metadata?: unknown }): { kind: HeldItem['kind']; releaseCondition: string } => {
+	const md = (a.metadata ?? {}) as { remittanceId?: unknown }
+	if (a.kind === 'pool') return { kind: 'pool', releaseCondition: 'Payout-pool liquidity: withdrawable only by the pool operator under the pool terms; not available for spending.' }
+	if (typeof md.remittanceId === 'string' || (a.label ?? '').startsWith('remit:')) return { kind: 'claim_link', releaseCondition: 'Goes to the recipient if they claim the link; refunds to you only if the link expires unclaimed or you cancel it.' }
+	return { kind: 'escrow', releaseCondition: 'Released to the payee when milestones are approved or an arbiter decides; refunded to you only on cancellation, expiry or an arbiter ruling. May not return.' }
+}
+
 const summary = (owner: BankOwner): Fx<BankSummary> =>
 	Effect.gen(function* () {
+		yield* Effect.try({ try: () => ownerRateLimit('summary', owner, 60), catch: (e) => e as BankError })
 		const now = new Date()
 		const ledger = yield* BankLedgerService
 		const all = yield* ledger.getAccounts(owner) // owner-scoped by the ledger service
@@ -244,8 +320,7 @@ const summary = (owner: BankOwner): Fx<BankSummary> =>
 		const ids = accts.map((a) => a.id)
 
 		const facts = yield* bankDb(async (db) => {
-			const holds = new Map<string, bigint>()
-			for (const a of accts) holds.set(a.id, await totalHolds(a.id, db as unknown as BankTx))
+			const holds = await holdsFor(db, ids)
 			const sums = new Map<string, { sum: bigint; last: Date | null }>()
 			if (ids.length) {
 				const r = await rowsOf<{ id: string; s: string; last: Date | null }>(db, sql`select account_id as id, coalesce(sum(case when direction = 'credit' then amount_minor else -amount_minor end), 0)::text as s, max(created_at) as last from bank_ledger_entries where account_id in (${inList(ids)}) group by account_id`)
@@ -257,32 +332,45 @@ const summary = (owner: BankOwner): Fx<BankSummary> =>
 		const rates = new Map<string, RateInfo | null>()
 		yield* resolveSymbols([...new Set(accts.map((a) => a.asset.toUpperCase()))], now, rates)
 
-		const excluded: BankSummary['total']['excluded'] = []
-		const pegged = new Set<string>()
-		let total = 0n
-		const outAccts: SummaryAccount[] = accts.map((a) => {
-			const bal = BigInt(a.balanceMinor)
-			const holds = facts.holds.get(a.id) ?? 0n
-			const d = dec(a.asset, a.chain)
-			const rate = rates.get(a.asset.toUpperCase()) ?? null
-			let reporting: SummaryAccount['reporting'] = null
-			if (rate && d !== undefined) {
-				const v = convertMinor(bal, d, rate.rate, REPORT_DECIMALS)
-				reporting = { valueMinor: v.toString(), ...rate }
-				total += v
-				if (rate.assumedPeg) pegged.add(a.asset)
-			} else if (bal !== 0n) excluded.push({ asset: a.asset, chain: a.chain, accountId: a.id, balanceMinor: a.balanceMinor, reason: d === undefined ? 'unsupported_asset' : 'no_rate' })
-			return { id: a.id, name: a.label ?? `${a.asset} ${a.kind}`, kind: a.kind, status: a.status, asset: a.asset, chain: a.chain, decimals: d ?? null, balanceMinor: a.balanceMinor, availableMinor: (bal - holds).toString(), holdsMinor: holds.toString(), reporting }
-		})
-
 		const failedSources: string[] = []
 		const earnR = yield* Effect.either(earnSection(owner, now, rates))
 		let earn: BankSummary['earn']
 		if (earnR._tag === 'Right') earn = earnR.right
 		else {
 			failedSources.push('earn')
-			earn = { positions: 0, earnedAllTimeMinor: null, earnedThisMonthMinor: null, blendedApyPct: null, reason: `earn data unavailable: ${earnR.left.message}`, monthReason: 'earn data unavailable', byPosition: [] }
+			// Machine reason code only: the underlying error text is never put in a success payload.
+			earn = { positions: 0, earnedAllTimeMinor: null, earnedThisMonthMinor: null, blendedApyPct: null, reason: 'earn_unavailable', monthReason: 'earn_unavailable', byPosition: [] }
 		}
+		const posValue = new Map(earn.byPosition.map((p) => [p.savingsAccountId, p.valueMinor]))
+
+		const excluded: BankSummary['total']['excluded'] = []
+		const heldExcluded: BankSummary['held']['excluded'] = []
+		const heldItems: HeldItem[] = []
+		const pegged = new Set<string>()
+		let total = 0n
+		let heldTotal = 0n
+		const outAccts: SummaryAccount[] = accts.map((a) => {
+			const spendable = SPENDABLE_KINDS.has(a.kind)
+			const useValue = a.kind === 'savings' && posValue.has(a.id)
+			const valued = BigInt(useValue ? (posValue.get(a.id) as string) : a.balanceMinor)
+			const bal = BigInt(a.balanceMinor)
+			const holds = facts.holds.get(a.id) ?? 0n
+			const d = dec(a.asset, a.chain)
+			const rate = rates.get(a.asset.toUpperCase()) ?? null
+			let reporting: SummaryAccount['reporting'] = null
+			if (rate && d !== undefined) {
+				const v = convertMinor(valued, d, rate.rate, REPORT_DECIMALS)
+				reporting = { valueMinor: v.toString(), ...rate }
+				if (spendable) total += v
+				else heldTotal += v
+				if (rate.assumedPeg && (spendable || valued !== 0n)) pegged.add(a.asset)
+			} else if (valued !== 0n) (spendable ? excluded : heldExcluded).push({ asset: a.asset, chain: a.chain, accountId: a.id, balanceMinor: valued.toString(), reason: d === undefined ? 'unsupported_asset' : 'no_rate' })
+			if (!spendable) {
+				const h = heldInfo(a as { kind: string; label: string | null; metadata?: unknown })
+				if (valued !== 0n || bal !== 0n) heldItems.push({ accountId: a.id, kind: h.kind, asset: a.asset, chain: a.chain, balanceMinor: a.balanceMinor, reporting, releaseCondition: h.releaseCondition })
+			}
+			return { id: a.id, name: a.label ?? `${a.asset} ${a.kind}`, kind: a.kind, status: a.status, asset: a.asset, chain: a.chain, decimals: d ?? null, balanceMinor: a.balanceMinor, availableMinor: (bal - holds).toString(), holdsMinor: holds.toString(), bucket: spendable ? 'spendable' : 'held', valueBasis: useValue ? 'current_value' : 'ledger_balance', valueAsOf: now.toISOString(), reporting }
+		})
 
 		const rateTimes = [...rates.values()].filter((r): r is RateInfo => !!r && !r.assumedPeg).map((r) => new Date(r.rateAsOf).getTime())
 		const ratesAsOf = rateTimes.length ? new Date(Math.min(...rateTimes)).toISOString() : null
@@ -291,10 +379,16 @@ const summary = (owner: BankOwner): Fx<BankSummary> =>
 		if (ratesAsOf && now.getTime() - new Date(ratesAsOf).getTime() > STALE_RATE_MS) staleReason = 'rates older than 15 minutes'
 		else if (needLive) staleReason = 'live price feed unavailable for some assets'
 
+		// Real on-chain status per account (integrity.ts). Never fatal: a failure leaves every account `unknown` and is flagged.
+		const syncR = yield* Effect.either(Effect.tryPromise({ try: () => syncStatusForAccounts(ids), catch: (e) => bankErr('UPSTREAM', String(e)) }))
+		if (syncR._tag === 'Left') failedSources.push('onchain_status')
+		const sync = syncR._tag === 'Right' ? syncR.right : {}
+
 		return {
 			accounts: outAccts,
 			accountsTruncated: all.length > accts.length,
 			total: { currency: 'USD', decimals: 2, totalMinor: total.toString(), excluded, assumedPegAssets: [...pegged] },
+			held: { currency: 'USD', decimals: 2, totalMinor: heldTotal.toString(), items: heldItems, excluded: heldExcluded },
 			earn,
 			freshness: {
 				asOf: now.toISOString(),
@@ -303,9 +397,16 @@ const summary = (owner: BankOwner): Fx<BankSummary> =>
 				ratesAsOf,
 				reconcile: accts.map((a) => {
 					const s = facts.sums.get(a.id)
-					const sum = s?.sum ?? 0n
-					const delta = BigInt(a.balanceMinor) - sum
-					return { accountId: a.id, status: delta === 0n ? ('in_sync' as const) : ('drift' as const), lastCheckedAt: now.toISOString(), deltaMinor: delta.toString(), basis: 'ledger_entries' as const }
+					const delta = BigInt(a.balanceMinor) - (s?.sum ?? 0n)
+					const oc = sync[a.id]
+					return {
+						accountId: a.id,
+						status: delta === 0n ? ('in_sync' as const) : ('drift' as const),
+						lastCheckedAt: now.toISOString(),
+						deltaMinor: delta.toString(),
+						basis: 'ledger_entries' as const,
+						onchain: { status: oc?.status ?? ('unknown' as const), checkedAt: oc?.checkedAt ?? null, reason: oc ? oc.reason : 'on-chain status unavailable' },
+					}
 				}),
 			},
 			partial: failedSources.length > 0,
@@ -525,7 +626,7 @@ const payrollFunding: Src = (ctx) =>
 			const under = r.bal === null || short > 0n
 			return {
 				id: `payroll_funding:${r.id}`, type: 'payroll_funding',
-				title: under ? 'Payroll run needs funding' : r.status === 'approved' ? 'Payroll run approved, ready to execute' : 'Payroll run ready to execute',
+				title: r.status === 'draft' ? 'Payroll run needs approval' : under ? 'Payroll run needs funding' : 'Payroll run ready to run',
 				subtitle: `${r.label ?? r.id} · ${money(r.total, r.asset, r.chain)}${under && r.bal !== null ? ` · short ${money(short.toString(), r.asset, r.chain)}` : ''}`,
 				amountMinor: under && r.bal !== null ? short.toString() : r.total, asset: r.asset, ...(dec(r.asset, r.chain) !== undefined ? { decimals: dec(r.asset, r.chain)! } : {}),
 				severity: under ? 'warn' : 'info', href: '/bank/payroll', createdAt: iso(r.created_at),
