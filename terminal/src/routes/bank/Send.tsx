@@ -67,13 +67,16 @@ function RecipientBlock({ target, claimLabel }: { target: Target; claimLabel: st
   )
 }
 
+const handleText = (h: string) => `@${h.replace(/^@/, '')}`
+
 /** Result block for a claim link: QR, expiry, who can claim, Copy and Share. Shown in the ResultView tracker slot. */
 function ClaimLinkResult({ link, bound, who, expires, amountText, br }: { br?: BoundRecipient; link: string; bound: boolean; who: string; expires?: string | null; amountText: string }) {
   const [qr, setQr] = useState(false)
   return (
     <div className="flex flex-col gap-3">
       <div className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">
-        <p className={bound || br?.bound ? '' : 'text-[var(--bk-pending)]'}>{br?.basis === 'username_only' ? `Anyone holding @${br.handle ?? who.replace(/^@/, '')} on Telegram can claim this.` : br?.bound && br.displayName ? `Locked to ${br.displayName}.` : bound ? `Only ${who} can claim it.` : 'Anyone who has this link can claim the money. Share it only with the person you mean.'}</p>
+        <p className={bound || br?.bound ? '' : 'text-[var(--bk-pending)]'}>{br?.basis === 'username_only' || br?.basis === 'telegram_username' ? `Only the person who holds ${handleText(br.handle ?? who)} on Telegram when they open it can claim this.` : br?.bound && br.basis === 'telegram_id' && br.displayName && !br.displayNameIsHint ? `Locked to ${br.displayName}.` : bound ? `Only ${who} can claim it.` : 'Anyone who has this link can claim the money. Share it only with the person you mean.'}</p>
+        {br?.displayName && br.displayNameIsHint && <p className="mt-0.5 text-[12px] leading-4">Last seen as {br.displayName}</p>}
         {expires ? <p className="mt-1">Expires {expiryText(expires)}. Unclaimed money comes back to you.</p> : <p className="mt-1">Unclaimed money comes back to you.</p>}
       </div>
       <p className="bk-mono text-[12px] leading-4 text-[var(--bk-ink-2)] break-all line-clamp-2" aria-label="Claim link">{link}</p>
@@ -420,7 +423,7 @@ const humanNote = (n: string) => (/_|\[|\{/.test(n) ? humanizeKey(n) : n)
 
 // --------------------------------------------------------------------------- Claim
 
-type Block = null | 'wrong' | 'taken' | 'own'
+type Block = null | 'wrong' | 'taken' | 'own' | 'username_required' | 'username_mismatch'
 
 /** Left-aligned state screen: mark, headline, one sentence, optional action. Used for every claim state that is not the form. */
 function ClaimNotice({ icon, tone = 'neutral', title, body, children }: { icon: 'check' | 'clock' | 'cross' | 'lock' | 'link'; tone?: 'neutral' | 'good' | 'fail'; title: string; body: string; children?: React.ReactNode }) {
@@ -483,10 +486,10 @@ export function Claim({ token }: { token?: string }) {
   const target = matching.find((a) => a.id === toId)
   const bank_ = extList.find((x) => x.id === ext)
   const amountText = exactMoneyText(str(p?.amountMinor), dec, asset)
-  const canClaim = status === 'awaiting_claim' && block === null && (choice === 'keep' ? true : !!ext)
+  const canClaim = status === 'awaiting_claim' && block === null && p?.eligible !== false && (choice === 'keep' ? true : !!ext)
   const label = dec !== null ? `Claim ${amountText}` : 'Claim'
   const open = () => setReview(true)
-  const showForm = !!token && !preview.isLoading && !preview.isError && status === 'awaiting_claim' && block === null
+  const showForm = !!token && !preview.isLoading && !preview.isError && status === 'awaiting_claim' && block === null && p?.eligible !== false
   const native = useMainButton(showForm ? { text: label, onClick: open, enabled: canClaim } : null)
 
   const claim = async () => {
@@ -498,7 +501,7 @@ export function Claim({ token }: { token?: string }) {
       return r
     } catch (e) {
       if (e instanceof BankApiError) {
-        const b: Block = e.code === 'FORBIDDEN' ? 'wrong' : e.code === 'CONFLICT' ? 'taken' : e.code === 'VALIDATION' && /own remittance/i.test(e.message) ? 'own' : null
+        const b: Block = e.code === 'CLAIM_USERNAME_REQUIRED' ? 'username_required' : e.code === 'CLAIM_USERNAME_MISMATCH' || e.code === 'CLAIM_NOT_BOUND_TO_YOU' || e.code === 'USERNAME_MISMATCH' ? 'username_mismatch' : e.code === 'FORBIDDEN' ? 'wrong' : e.code === 'CONFLICT' ? 'taken' : e.code === 'VALIDATION' && /own remittance/i.test(e.message) ? 'own' : null
         if (b) { setBlock(b); setReview(false); void preview.refetch() }
       }
       throw e
@@ -525,6 +528,9 @@ export function Claim({ token }: { token?: string }) {
         ? <ClaimNotice icon="link" title="This link isn't valid" body="We couldn't find money for this link. Check that you opened the whole link, or ask the sender for a new one.">{home}</ClaimNotice>
         : <ErrorState what="Couldn't open this claim link." error={preview.error} onRetry={() => void preview.refetch()} />
     }
+    if (block === 'username_required' || (status === 'awaiting_claim' && p?.eligible === false && p?.reason === 'username_required')) return <ClaimNotice icon="lock" tone="fail" title="Set a Telegram username" body="Set a Telegram username that matches this link in Telegram settings, then open the link again. Nothing was claimed.">{home}</ClaimNotice>
+    if (block === 'username_mismatch' || (status === 'awaiting_claim' && p?.eligible === false && (p?.reason === 'username_mismatch' || p?.reason === 'not_bound_to_you'))) return <ClaimNotice icon="lock" tone="fail" title="This link is for a different Telegram username" body="Open it from the Telegram account it was sent to. Nothing was claimed.">{home}</ClaimNotice>
+    if (status === 'awaiting_claim' && p?.eligible === false) return <ClaimNotice icon="lock" tone="fail" title="You can't claim this link" body="It isn't available to this account. Nothing was claimed.">{home}</ClaimNotice>
     if (block === 'wrong') return <ClaimNotice icon="lock" tone="fail" title="This link is for someone else" body="It was sent to a different Telegram account. Open it from the account it was sent to. Nothing was claimed.">{home}</ClaimNotice>
     if (block === 'own') return <ClaimNotice icon="link" title="This is your own link" body="You can't claim money you sent. Share the link with the person it is for.">{home}</ClaimNotice>
     if (block === 'taken') return <ClaimNotice icon="clock" title="Too late" body="Someone claimed this first, or the link just expired. Ask the sender if you were expecting it.">{home}</ClaimNotice>

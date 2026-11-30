@@ -11,6 +11,8 @@ const TECHNICAL = /_|minor|upstream|undefined|\bnull\b|\[|\{|HTTP|TypeError|Erro
 export function humanError(e: unknown): string {
   if (e instanceof BankApiError) {
     if (e.code === 'RATE_LIMITED' || e.code === 'SOURCE_UNAVAILABLE' || e.code === 'INTERNAL') return describeBankError(e.code)
+    if (e.code === 'CLAIM_USERNAME_REQUIRED') return 'Set a Telegram username that matches this link in Telegram settings, then open the link again.'
+    if (e.code === 'CLAIM_USERNAME_MISMATCH' || e.code === 'CLAIM_NOT_BOUND_TO_YOU' || e.code === 'USERNAME_MISMATCH') return 'This link is for a different Telegram username. Nothing was claimed.'
     if (e.fields && Object.keys(e.fields).length) {
       const msgs = Object.values(e.fields).filter((v) => typeof v === 'string' && !TECHNICAL.test(v))
       return msgs.length ? msgs.join(' ') : 'Check the details you entered and try again.'

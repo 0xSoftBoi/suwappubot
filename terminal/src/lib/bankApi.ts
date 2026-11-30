@@ -469,7 +469,7 @@ export interface VirtualAccount { id: string; provider: string; sourceCurrency: 
 export interface RampTransfer { id: string; provider: string; direction: string; status: string; providerState?: string | null; sourceCurrency?: string; destCurrency?: string; amountMinor?: string; receiveMinor?: string | null; feeMinor?: string | null; bankTransferId?: string | null; createdAt: string }
 export interface PayoutRequest { rail: string; currency: string; destination: string; amountMinor: string | null; payeeName: string | null; reference: string | null; brCode?: string }
 /** Optional (newer servers): who a claim link is locked to. */
-export interface BoundRecipient { bound: boolean; displayName?: string; handle?: string; basis?: 'telegram_id' | 'username_only' }
+export interface BoundRecipient { bound: boolean; displayName?: string; displayNameIsHint?: boolean; handle?: string; basis?: 'telegram_id' | 'telegram_username' | 'username_only' }
 export interface Remittance {
   id: string; status: string; mode: string; corridor?: string | null; sendAsset: string; sendChain: string; sendCurrency?: string | null
   amountMinor: string; receiveCurrency?: string | null; receiveMinor?: string | null; feeMinor?: string | null
