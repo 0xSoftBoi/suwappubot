@@ -101,6 +101,12 @@ logger = logging.getLogger(__name__)
 # usdt0 IS executable (_execute_usdt0_swap), but note it stays unreachable in
 # practice until USDT0_BRIDGE_ENABLED is flipped: _is_usdt0_route gates on the
 # provider's own `enabled` flag, so no usdt0 quote is produced while it is off.
+# MetaMask Delegation Framework DelegationManager per chain id. Session-key
+# execution refuses any other `to` — independent of what api-ts sends.
+SESSION_DELEGATION_MANAGERS = {
+    8453: "0xdb9B1e94B5b69Df7e401DDbedE43491141047dB3",
+}
+
 EXECUTABLE_PROVIDERS = frozenset(
     {
         "usdt0",
@@ -4106,9 +4112,14 @@ class SwapEngine:
         automated: bool = False,
         agent_id: Optional[int] = None,
         agent_uuid: Optional[str] = None,
+        session_execution: Optional[dict] = None,
     ) -> SwapTransaction:
         """
         Execute a swap based on a quote.
+
+        ``session_execution`` (agent path only): {delegation_id, session_wallet_id,
+        tx:{to,data,value,chain_id}}. The OWNER wallet (``wallet_id``) funds and
+        owns the swap; the SESSION key signs a DelegationManager redeem tx.
 
         Args:
             quote: SwapQuote from get_quote
@@ -4260,6 +4271,14 @@ class SwapEngine:
             wallet_chain_type = wallet["chain_type"]
             wallet_encrypted_key = wallet["encrypted_private_key"]
 
+            # Session execution: validate EVERYTHING before any DB row, lock-free
+            # side effect or signature. Any mismatch raises SwapError (-> 400).
+            session_ctx = None
+            if session_execution is not None:
+                session_ctx = await self._load_session_context(
+                    quote, wallet, user_id, agent_id, session_execution
+                )
+
             # Spending limits: enforced here at the engine — the single choke
             # point every swap entry path (Telegram, WhatsApp, agent API,
             # orders, copy trading) funnels through. Price lookups are
@@ -4322,6 +4341,21 @@ class SwapEngine:
             # Gas check removed — providers (Li.Fi, Stargate) handle gas
             # in cross-chain routes. On-chain failures are caught below.
 
+            # Audit marker so a session-key execution is identifiable in history.
+            session_route_data = (
+                json.dumps(
+                    {
+                        "session_execution": {
+                            "delegation_id": session_ctx["delegation_id"],
+                            "session_wallet_id": session_ctx["session_wallet"].id,
+                            "session_address": session_ctx["session_address"],
+                        }
+                    }
+                )
+                if session_ctx
+                else None
+            )
+
             # Create transaction record
             def _create_swap_record():
                 savings_already_recorded = getattr(quote, "_savings_recorded", False)
@@ -4341,7 +4375,7 @@ class SwapEngine:
                         route_data=(
                             json.dumps({"quote_id": quote.raw_quote.get("quote_id")})
                             if quote.provider == "0x_crosschain"
-                            else None
+                            else session_route_data
                         ),
                         gas_fee=quote.gas_cost_usd,
                         bridge_fee=quote.fee_cost_usd,
@@ -4406,6 +4440,8 @@ class SwapEngine:
                             prior.error_message = None
                             prior.error_category = None
                             prior.route_provider = quote.provider
+                            if session_route_data:
+                                prior.route_data = session_route_data
                             session.flush()
                             quote._savings_recorded = True
                             return prior.id
@@ -4513,7 +4549,10 @@ class SwapEngine:
 
             try:
                 # Route to appropriate execution method based on provider
-                if quote.provider == "tempo_dex":
+                if session_ctx is not None:
+                    # Session mode: validated as provider=lifi / EVM / native-in.
+                    tx_hash = await self._execute_session_redeem(quote, wallet, session_ctx)
+                elif quote.provider == "tempo_dex":
                     tx_hash = await self._execute_tempo_dex_swap(quote, wallet, user_id, automated)
                 elif quote.provider == "cow":
                     tx_hash = await self._execute_cow_swap(quote, wallet)
@@ -4825,6 +4864,302 @@ class SwapEngine:
                 # sweep, a relayer) must go back to being a no-op rather than
                 # stamping its nonce onto this swap's row.
                 exit_swap_nonce_scope(nonce_scope_token)
+
+    # ── Session-key execution (EIP-7702 owner + DelegationManager redeem) ──────────
+
+    @staticmethod
+    def _redeem_selector() -> bytes:
+        return Web3.keccak(text="redeemDelegations(bytes[],bytes32[],bytes[])")[:4]
+
+    @staticmethod
+    def _check_permission_context(
+        ctx_bytes: bytes, stored_json: str, session_address: str, owner_address: str
+    ) -> None:
+        """Require the redeem permission context to be exactly the stored delegation."""
+        import json as _json
+        from eth_abi import decode as abi_decode
+
+        def _hex(v) -> bytes:
+            s = str(v or "")
+            s = s[2:] if s.lower().startswith("0x") else s
+            return bytes.fromhex(s)
+
+        def _args_ok(b: bytes) -> bool:  # args are not part of the signed hash
+            return b in (b"", b"\x00")
+
+        try:
+            decoded = abi_decode(
+                ["(address,address,bytes32,(address,bytes,bytes)[],uint256,bytes)[]"],
+                bytes(ctx_bytes),
+            )[0]
+            if len(decoded) != 1:
+                raise ValueError("expected exactly one delegation in the permission context")
+            delegate, delegator, authority, caveats, salt, signature = decoded[0]
+            stored = _json.loads(stored_json)
+            ok = (
+                str(delegate).lower() == str(stored["delegate"]).lower()
+                and str(delegator).lower() == str(stored["delegator"]).lower()
+                and str(delegate).lower() == str(session_address).lower()
+                and str(delegator).lower() == str(owner_address).lower()
+                and bytes(authority) == _hex(stored["authority"])
+                and int(salt) == int(str(stored["salt"]))
+                and bytes(signature) == _hex(stored["signature"])
+                and len(caveats) == len(stored["caveats"])
+            )
+            if ok:
+                for (enf, terms, args), sc in zip(caveats, stored["caveats"]):
+                    if (
+                        str(enf).lower() != str(sc["enforcer"]).lower()
+                        or bytes(terms) != _hex(sc["terms"])
+                        or not _args_ok(bytes(args))
+                        or not _args_ok(_hex(sc.get("args")))
+                    ):
+                        ok = False
+                        break
+        except SwapError:
+            raise
+        except Exception as e:
+            raise SwapError(f"cannot verify session permission context: {e}") from e
+        if not ok:
+            raise SwapError("redeem permission context does not match the stored delegation")
+
+    async def _load_session_context(
+        self,
+        quote: SwapQuote,
+        owner_wallet: dict,
+        user_id: int,
+        agent_id: Optional[int],
+        session_execution: dict,
+    ) -> dict:
+        """Validate a session_execution request. Raises SwapError on ANY mismatch.
+
+        Independent of api-ts: re-derives every property that matters for safety
+        (target, value, selector, chain, native-in, delegation/row bindings).
+        Nothing is signed or recorded before this returns.
+        """
+        if not settings.agent_session_execution_enabled:
+            raise SwapError("session execution disabled")
+        if agent_id is None:
+            raise SwapError("session execution requires an agent_id")
+        if quote.provider != "lifi":
+            raise SwapError("session execution supports only the lifi provider")
+
+        chain = get_chain_by_name(quote.from_chain)
+        if chain is None or chain.chain_type != ChainType.EVM:
+            raise SwapError("session execution supports only EVM chains")
+        to_chain_cfg = get_chain_by_name(quote.to_chain)
+        if to_chain_cfg is None or to_chain_cfg.chain_id != chain.chain_id:
+            raise SwapError("session execution supports only same-chain swaps")
+
+        try:
+            delegation_id = int(session_execution["delegation_id"])
+            session_wallet_id = int(session_execution["session_wallet_id"])
+            tx = session_execution["tx"]
+            tx_to, tx_data = str(tx["to"]), str(tx["data"])
+            tx_chain_id = int(tx["chain_id"])
+            tx_value = _parse_int(tx.get("value"), 0) if tx.get("value") not in (None, "") else 0
+        except (KeyError, TypeError, ValueError) as e:
+            raise SwapError(f"malformed session_execution: {e}") from e
+
+        # Tx shape.
+        dm = SESSION_DELEGATION_MANAGERS.get(tx_chain_id)
+        if dm is None:
+            raise SwapError(f"session execution unsupported on chain_id {tx_chain_id}")
+        if tx_chain_id != chain.chain_id:
+            raise SwapError("session tx chain_id does not match the quote chain")
+        if not Web3.is_address(tx_to) or tx_to.lower() != dm.lower():
+            raise SwapError("session tx target is not the DelegationManager")
+        if tx_value != 0:
+            raise SwapError("session tx value must be 0")
+        try:
+            data_bytes = bytes.fromhex(tx_data[2:] if tx_data.startswith("0x") else tx_data)
+        except ValueError as e:
+            raise SwapError("session tx data is not hex") from e
+        if data_bytes[:4] != self._redeem_selector():
+            raise SwapError("session tx is not a redeemDelegations call")
+
+        # Native-in only (no approval step in session mode).
+        from_addr = get_token_address(quote.from_token, quote.from_chain)
+        if (from_addr and from_addr != NATIVE_TOKEN_ADDRESS) or (
+            str(quote.from_token).upper() != str(chain.native_token).upper()
+        ):
+            raise SwapError("session execution requires a native-token input")
+
+        # The single execution inside the redeem must be the Li.Fi call we quoted.
+        lifi_tx = (quote.raw_quote or {}).get("transactionRequest") or {}
+        if not lifi_tx.get("to"):
+            raise SwapError("No transaction request in quote")
+        try:
+            from eth_abi import decode as abi_decode
+
+            _ctxs, _modes, executions = abi_decode(
+                ["bytes[]", "bytes32[]", "bytes[]"], data_bytes[4:]
+            )
+            if len(_modes) != 1 or bytes(_modes[0]) != b"\x00" * 32:
+                raise ValueError("execution mode must be single/default (32 zero bytes)")
+            if len(_ctxs) != 1:
+                raise ValueError("expected exactly one permission context")
+            if len(executions) != 1 or len(executions[0]) < 52:
+                raise ValueError("expected exactly one single-mode execution")
+            ex = executions[0]
+            ex_target = Web3.to_checksum_address(ex[:20])
+            ex_value = int.from_bytes(ex[20:52], "big")
+        except Exception as e:
+            raise SwapError(f"cannot decode redeem execution: {e}") from e
+        if ex_target != Web3.to_checksum_address(lifi_tx["to"]):
+            raise SwapError("redeem execution target does not match the Li.Fi route")
+        if ex_value != _parse_int(lifi_tx.get("value"), 0):
+            raise SwapError("redeem execution value does not match the Li.Fi route")
+        try:
+            lifi_data = bytes.fromhex(str(lifi_tx.get("data") or "").removeprefix("0x"))
+        except ValueError as e:
+            raise SwapError("Li.Fi route calldata is not hex") from e
+        if bytes(ex[52:]) != lifi_data:
+            raise SwapError("redeem execution calldata does not match the Li.Fi route")
+
+        def _load():
+            from bot.models.agent_session_delegation import AgentSessionDelegation
+
+            with get_session() as session:
+                d = (
+                    session.query(AgentSessionDelegation)
+                    .filter(AgentSessionDelegation.id == delegation_id)
+                    .first()
+                )
+                sw = session.query(Wallet).filter(Wallet.id == session_wallet_id).first()
+                return d, sw
+
+        d, sw = await run_in_db(_load)
+        if d is None or sw is None:
+            raise SwapError("session delegation or session wallet not found")
+        if d.status != "active":
+            raise SwapError(f"session delegation is {d.status}, not active")
+        if (
+            d.agent_id != agent_id
+            or d.chain_id != chain.chain_id
+            or d.session_wallet_id != session_wallet_id
+        ):
+            raise SwapError("session delegation does not match agent/chain/session wallet")
+        if (d.owner_address or "").lower() != str(owner_wallet["address"]).lower():
+            raise SwapError("session delegation owner is not the agent's wallet")
+        if (
+            sw.user_id != user_id
+            or sw.user_id != owner_wallet["user_id"]
+            or sw.wallet_provider != "local"
+            or sw.chain_type != "evm"
+            or (sw.address or "").lower() != (d.session_address or "").lower()
+            or sw.address.lower() == str(owner_wallet["address"]).lower()
+        ):
+            raise SwapError("session wallet does not belong to this agent's user")
+        per_tx_cap = getattr(d, "per_tx_cap_wei", None)
+        if per_tx_cap is not None and int(quote.from_amount) > int(per_tx_cap):
+            raise SwapError("swap amount exceeds the delegation per-tx cap")
+
+        # Bind the permission context to the stored delegation.
+        self._check_permission_context(
+            _ctxs[0],
+            d.swap_delegation,
+            session_address=sw.address,
+            owner_address=str(owner_wallet["address"]),
+        )
+
+        return {
+            "delegation_id": d.id,
+            "session_wallet": sw,
+            "session_address": Web3.to_checksum_address(sw.address),
+            "owner_address": Web3.to_checksum_address(owner_wallet["address"]),
+            "to": Web3.to_checksum_address(dm),
+            "data": "0x" + data_bytes.hex(),
+            "chain": chain,
+            "swap_value_wei": ex_value,
+        }
+
+    async def _execute_session_redeem(self, quote: SwapQuote, wallet_data: dict, ctx: dict) -> str:
+        """Sign the redeem tx with the SESSION key and broadcast it.
+
+        Same outer retry semantics as _execute_lifi_swap: a retry is only ever
+        possible when _broadcast_evm_tx proved nothing was sent.
+        """
+        last_error = None
+        for attempt in range(3):
+            web3 = self.wallet_service._get_web3(quote.from_chain)
+            try:
+                return await self._execute_session_redeem_once(quote, ctx, web3)
+            except Exception as e:
+                last_error = e
+                if not self._is_retryable_rpc_error(e) or attempt == 2:
+                    raise
+                self._report_web3_failure(quote.from_chain, web3, e)
+                await asyncio.sleep(0.25 * (attempt + 1))
+        raise last_error
+
+    async def _execute_session_redeem_once(self, quote: SwapQuote, ctx: dict, web3: Web3) -> str:
+        chain = ctx["chain"]
+        session_addr, owner_addr = ctx["session_address"], ctx["owner_address"]
+
+        # Swap funds come from the OWNER account...
+        owner_balance = await asyncio.to_thread(lambda: web3.eth.get_balance(owner_addr))
+        if owner_balance < ctx["swap_value_wei"]:
+            raise SwapError(
+                f"Insufficient {chain.native_token} on the agent wallet: have {owner_balance}, "
+                f"need {ctx['swap_value_wei']}"
+            )
+
+        # ...gas comes from the SESSION address. A failing estimate means the
+        # chain would revert (e.g. a caveat refused it): fail closed pre-broadcast.
+        call = {"from": session_addr, "to": ctx["to"], "data": ctx["data"], "value": 0}
+        try:
+            est = await asyncio.to_thread(lambda: web3.eth.estimate_gas(call))
+        except Exception as e:
+            if self._is_retryable_rpc_error(e):
+                raise
+            err_text = str(e)
+            for enforcer, sentence in (
+                ("NativeTokenPeriodTransferEnforcer", "periodic native-token limit reached"),
+                ("ValueLteEnforcer", "per-transaction value limit exceeded"),
+                ("AllowedTargetsEnforcer", "call target is not allowed by the delegation"),
+                ("AllowedMethodsEnforcer", "call method is not allowed by the delegation"),
+                ("AllowedCalldataEnforcer", "call data is not allowed by the delegation"),
+                ("TimestampEnforcer", "delegation is outside its valid time window"),
+                ("CannotUseADisabledDelegation", "delegation has been disabled"),
+            ):
+                if enforcer in err_text:
+                    raise SwapError(f"SESSION_LIMIT:{enforcer}: {sentence}") from e
+            # Never relay the node's text to the caller: it can carry the RPC URL
+            # (and its provider key). The detail goes to the log only.
+            logger.warning("Session redeem pre-flight failed: %s", str(e)[:300])
+            raise SwapError(
+                "Session redeem pre-flight failed: the chain would revert this transaction"
+            ) from e
+        gas = int(est * 1.2) + 10_000
+        gas_price = apply_min_gas_price(
+            quote.from_chain, await asyncio.to_thread(lambda: web3.eth.gas_price)
+        )
+        session_balance = await asyncio.to_thread(lambda: web3.eth.get_balance(session_addr))
+        if session_balance < gas * gas_price:
+            raise SwapError(
+                f"Session key has insufficient {chain.native_token} for gas: have "
+                f"{session_balance}, need {gas * gas_price}"
+            )
+
+        nonce = await asyncio.to_thread(
+            lambda: web3.eth.get_transaction_count(session_addr, "pending")
+        )
+        tx = {
+            "to": ctx["to"],
+            "data": ctx["data"],
+            "value": 0,
+            "gas": gas,
+            "gasPrice": gas_price,
+            "nonce": nonce,
+            "chainId": chain.chain_id,
+        }
+        signed = await self.wallet_service.sign_evm_transaction(ctx["session_wallet"], tx)
+        # The redeem IS the swap leg (session mode has no approval step), and it
+        # is sent from the session address, so that is the sender whose nonce
+        # identifies it.
+        await record_intended_nonce(nonce, session_addr)
+        return await self._broadcast_evm_tx(web3, signed, chain, leg=SWAP_LEG)
 
     async def _execute_lifi_swap(self, quote: SwapQuote, wallet_data: dict) -> str:
         """Execute a swap via Li.Fi."""
@@ -5172,8 +5507,10 @@ class SwapEngine:
             if await self._tx_visible_on_chain(web3, chain, local_hash):
                 return local_hash
             logger.error("Swap broadcast outcome unknown: %s (%s)", local_hash, send_exc)
+            # The leg travels with the hash so the dispatch error handler only
+            # adopts a swap-leg hash as the row's tx_hash.
             raise SwapBroadcastUnknown(
-                local_hash, f"Last error: {str(send_exc)[:200]}"
+                local_hash, f"Last error: {str(send_exc)[:200]}", leg=leg
             ) from send_exc
 
     @staticmethod

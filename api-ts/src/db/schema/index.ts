@@ -1,5 +1,6 @@
 export * from './advanced'
 export * from './agentLinkCodes'
+export * from './agentSessionDelegations'
 export * from './agentTrust'
 export * from './agents'
 export * from './autopilot'

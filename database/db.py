@@ -256,6 +256,7 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
         )
         from bot.models.favorites import FavoriteSwapPair, PriceAlert, UserSettings
         from bot.models.tempo_access_key import TempoAccessKey
+        from bot.models.agent_session_delegation import AgentSessionDelegation
 
         # Token Intel / Dev Tracking — watched deployers + detected new deploys
         from bot.models.intel import DeployerWatch, DeployerWatchHit
@@ -799,6 +800,7 @@ def _ensure_schema(db_engine) -> None:
 
     # --- On-chain fee-cashback rewards (weekly Merkle epochs) ---
     _create_onchain_rewards_tables(db_engine, inspector, is_sqlite)
+    _create_agent_session_delegations(db_engine, inspector, is_sqlite)
 
     # --- Token Intel / Dev Tracking: deployer_watches, deployer_watch_hits ---
     _create_token_intel_tables(db_engine, inspector, is_sqlite)
@@ -5246,3 +5248,75 @@ def _create_autopilot_tables(db_engine, inspector, is_sqlite: bool) -> None:
             "ON autopilot_journal(agent_id, created_at)",
         ):
             conn.execute(text(stmt))
+
+
+def _create_agent_session_delegations(db_engine, inspector, is_sqlite: bool) -> None:
+    """Create agent_session_delegations + indexes idempotently (additive only).
+
+    MONEY-PATH: the partial UNIQUE index guarantees at most one ACTIVE-or-PENDING (setup in
+    flight) session delegation per (agent, chain). Mirrors api-ts agentSessionDelegations.ts and
+    api-ts/drizzle/0052_agent_session_delegations.sql. Partial indexes are supported
+    by both SQLite (>=3.8.0) and PostgreSQL.
+    """
+    try:
+        tables = set(inspector.get_table_names())
+    except Exception:
+        return
+
+    try:
+        with db_engine.begin() as conn:
+            if "agent_session_delegations" not in tables:
+                pk = "INTEGER PRIMARY KEY AUTOINCREMENT" if is_sqlite else "SERIAL PRIMARY KEY"
+                ts = "DATETIME" if is_sqlite else "TIMESTAMP"
+                now = "CURRENT_TIMESTAMP" if is_sqlite else "NOW()"
+                conn.execute(text(f"""
+                    CREATE TABLE IF NOT EXISTS agent_session_delegations (
+                        id {pk},
+                        agent_id INTEGER NOT NULL,
+                        chain_id INTEGER NOT NULL,
+                        owner_address VARCHAR(64) NOT NULL,
+                        session_wallet_id INTEGER NOT NULL,
+                        session_address VARCHAR(64) NOT NULL,
+                        delegator_impl VARCHAR(64) NOT NULL,
+                        swap_delegation TEXT NOT NULL,
+                        gas_delegation TEXT,
+                        per_tx_cap_wei VARCHAR(78) NOT NULL,
+                        daily_cap_wei VARCHAR(78) NOT NULL,
+                        period_start {ts} NOT NULL,
+                        status VARCHAR(20) NOT NULL DEFAULT 'pending',
+                        setup_tx_hash VARCHAR(255),
+                        revoke_tx_hash VARCHAR(255),
+                        created_at {ts} NOT NULL DEFAULT {now},
+                        updated_at {ts} NOT NULL DEFAULT {now},
+                        revoked_at {ts}
+                    )
+                """))
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_agent_session_delegations_agent_chain "
+                    "ON agent_session_delegations(agent_id, chain_id)"
+                )
+            )
+            # Replace a legacy index whose predicate covered only 'active'.
+            if is_sqlite:
+                idx_def_sql = (
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type = 'index' AND name = 'uq_agent_session_delegations_active'"
+                )
+            else:
+                idx_def_sql = (
+                    "SELECT indexdef FROM pg_indexes "
+                    "WHERE indexname = 'uq_agent_session_delegations_active'"
+                )
+            idx_def = conn.execute(text(idx_def_sql)).scalar()
+            if idx_def is not None and "pending" not in str(idx_def):
+                conn.execute(text("DROP INDEX IF EXISTS uq_agent_session_delegations_active"))
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_session_delegations_active "
+                    "ON agent_session_delegations(agent_id, chain_id) "
+                    "WHERE status IN ('active', 'pending')"
+                )
+            )
+    except Exception as e:
+        logger.warning(f"Failed to create agent_session_delegations ({type(e).__name__}): {e}")
