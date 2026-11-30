@@ -1,4 +1,4 @@
-## CHANGED (security round 2) - UI contract (IN PROGRESS: nothing here is live yet; this block is updated as each item lands)
+## CHANGED (security round 2) - UI contract (verified on the local live stack; see neobank-web-security-fixes2-status.md)
 
 ```ts
 // Web sessions may request approval ONLY for these 4 routes (everything else is Telegram-only):
