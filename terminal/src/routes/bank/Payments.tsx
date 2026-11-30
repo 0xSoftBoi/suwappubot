@@ -201,7 +201,7 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
           <div className="mt-4 space-y-4">
             <label className="block"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">What is it for? (optional)</span><input className={inputClass} value={memo} maxLength={280} placeholder="Logo design, invoice 114" onChange={(e) => setMemo(e.target.value)} autoComplete="off" /></label>
             <label className="block"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Your name or business (shown to the payer, optional)</span><input className={inputClass} value={issuer} maxLength={80} placeholder="Mika Tanaka" onChange={(e) => setIssuer(e.target.value)} autoComplete="organization" /></label>
-            <AccountSelect label="Paid into" accounts={accounts.data ?? []} value={acct} onChange={setAcctSel} hideBalance />
+            <AccountSelect label="Paid into" accounts={accounts.data ?? []} value={acct} onChange={setAcctSel} />
           </div>
           <div className="mt-4">
             <ReviewRow label="Network" value={networkLine(a.asset, a.chain)} />

@@ -641,7 +641,8 @@ export const bank = {
   summary: () => get<Ok<BankSummary>>('/summary'),
   inbox: () => get<Ok<BankInbox>>('/inbox'),
   feed: (q: { accountId?: string; types?: string; limit?: number; cursor?: string }) => get<Ok<FeedPage>>('/feed', q),
-  resolveRecipient: (q: string, signal?: AbortSignal) => req<Ok<RecipientResolution>>('GET', '/recipients/resolve', { query: { q }, signal }),
+  // The server wraps the result as { recipient }; unwrap so callers read the resolution itself.
+  resolveRecipient: async (q: string, signal?: AbortSignal): Promise<RecipientResolution> => { const r = await req<{ recipient?: RecipientResolution } & Partial<RecipientResolution>>('GET', '/recipients/resolve', { query: { q }, signal }); return (r.recipient ?? r) as RecipientResolution },
   recentRecipients: (limit = 8) => get<Ok<{ recipients: RecentRecipient[] }>>('/recipients/recent', { limit }),
 
   // core
