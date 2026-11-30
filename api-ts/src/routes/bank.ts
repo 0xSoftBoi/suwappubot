@@ -25,6 +25,12 @@ const run: BankRouteDeps['run'] = async (c, effect) => {
 		if (e instanceof BankError) {
 			// LOCK_BUSY is retryable with the SAME idempotency key.
 			setRetryAfter(c, e)
+			if (e.code === 'DB') {
+				// Internal failure: generic body + correlation id only (detail is in the server log under that id).
+				const correlationId = e.correlationId ?? randomUUID()
+				if (!e.correlationId) logger.error({ correlationId, err: e.message }, '[bank] internal error')
+				return c.json({ success: false, error: 'INTERNAL', error_code: 'INTERNAL', message: 'Internal error', correlation_id: correlationId }, 500)
+			}
 			return c.json(
 				{ success: false, error: e.code, error_code: e.code, message: e.message, ...(e.missing ? { missing: e.missing } : {}), ...(e.reason ? { reason: e.reason } : {}) },
 				e.status as 400,

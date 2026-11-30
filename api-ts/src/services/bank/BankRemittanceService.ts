@@ -210,7 +210,15 @@ const impl: BankRemittanceServiceInterface = {
 
 			if (rec.kind === 'claim') {
 				// MONEY-PATH: sender named a recipient -> remember it so only that identity can redeem the token.
-				const claimFor = rec.telegramId != null || rec.username ? { ...(rec.telegramId != null ? { telegramId: rec.telegramId } : {}), ...(rec.username ? { username: rec.username.replace(/^@/, '').toLowerCase() } : {}) } : null
+				// A username alone is mutable (Telegram usernames are released and re-registered): capture the immutable telegram id it maps to NOW, so redemption binds to the id.
+				const uname = rec.username ? rec.username.replace(/^@/, '').toLowerCase() : undefined
+				let boundId: number | undefined = rec.telegramId
+				if (boundId == null && uname) {
+					const hit = yield* bankDb(async (db) => db.select({ telegramId: users.telegramId }).from(users).where(sql`lower(${users.username}) = ${uname}`).limit(2))
+					if (hit.length > 1) return yield* Effect.fail(bankErr('CONFLICT', 'Ambiguous recipient username; use telegramId'))
+					if (hit[0]?.telegramId != null) boundId = Number(hit[0].telegramId)
+				}
+				const claimFor = boundId != null || uname ? { ...(boundId != null ? { telegramId: boundId } : {}), ...(uname ? { username: uname } : {}) } : null
 				yield* insert({ recipientRef: rec.label ?? (claimFor ? String(claimFor.telegramId ?? claimFor.username) : null), ...(claimFor ? { metadata: { claimFor } } : {}) })
 				// MONEY-PATH: the claim escrow needs a custody wallet like every other account (same as BankEscrowService): reuse the sender's.
 				if (from.walletId == null || from.walletUserId == null || !from.address) return yield* Effect.fail(bankErr('WALLET_UNAVAILABLE', 'Source account has no custody wallet'))
@@ -260,7 +268,9 @@ const impl: BankRemittanceServiceInterface = {
 				const me = claimer.ownerType === 'user' && /^\d+$/.test(claimer.ownerId)
 					? yield* bankDb(async (db) => (await db.select({ telegramId: users.telegramId, username: users.username }).from(users).where(eq(users.id, Number(claimer.ownerId))).limit(1))[0])
 					: undefined
-				const ok = !!me && ((claimFor.telegramId != null && Number(me.telegramId) === claimFor.telegramId) || (!!claimFor.username && (me.username ?? '').toLowerCase() === claimFor.username))
+				// An immutable telegram id on the link is the ONLY thing that may redeem it (the username is then just a display hint: a recycled username must not unlock it).
+				// Username-only links (recipient had no Suwappu account at creation, so no id could be captured) keep the username rule.
+				const ok = !!me && (claimFor.telegramId != null ? me.telegramId != null && Number(me.telegramId) === claimFor.telegramId : !!claimFor.username && (me.username ?? '').toLowerCase() === claimFor.username)
 				if (!ok) return yield* Effect.fail(bankErr('FORBIDDEN', 'This claim link was issued to a different recipient'))
 			}
 			if (i.choice === 'cashout' && !i.externalAccountId) return yield* Effect.fail(bankErr('VALIDATION', 'cashout requires externalAccountId'))

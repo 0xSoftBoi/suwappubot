@@ -424,15 +424,15 @@ const receivablesOverdue: Src = (ctx) =>
 const claimsIncoming: Src = (ctx) =>
 	bankDb(async (db) => {
 		if (ctx.owner.ownerType !== 'user' || !/^\d+$/.test(ctx.owner.ownerId)) return []
-		const [u] = await rowsOf<{ telegram_id: string | null; username: string | null }>(db, sql`select telegram_id::text as telegram_id, username from users where id = ${Number(ctx.owner.ownerId)}`)
-		if (!u || (!u.telegram_id && !u.username)) return []
-		// Only links bound to THIS identity (metadata.claimFor); open bearer links are never listed.
+		const [u] = await rowsOf<{ telegram_id: string | null }>(db, sql`select telegram_id::text as telegram_id from users where id = ${Number(ctx.owner.ownerId)}`)
+		if (!u || !u.telegram_id) return []
+		// Only links bound to THIS immutable telegram id (metadata.claimFor.telegramId; for @username links it is captured at creation).
+		// A link bound only to a username (no id recorded) is never listed: usernames are recyclable. Open bearer links are never listed.
 		const rows = await rowsOf<{ id: string; amount: string; asset: string; chain: string; memo: string | null; exp: Date | null; created_at: Date }>(
 			db,
 			sql`select id, amount_minor::text as amount, send_asset as asset, send_chain as chain, memo, claim_expires_at as exp, created_at from bank_remittances
 				where status = 'awaiting_claim' and claim_expires_at > now() and not (sender_type = ${ctx.owner.ownerType} and sender_id = ${ctx.owner.ownerId})
-				and ((${u.telegram_id}::text is not null and metadata->'claimFor'->>'telegramId' = ${u.telegram_id}::text)
-					or (${u.username}::text is not null and lower(metadata->'claimFor'->>'username') = lower(${u.username}::text)))
+				and metadata->'claimFor'->>'telegramId' = ${u.telegram_id}::text
 				order by claim_expires_at asc limit ${PER_SOURCE}`,
 		)
 		const now = Date.now()

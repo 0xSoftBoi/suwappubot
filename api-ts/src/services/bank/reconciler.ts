@@ -11,6 +11,7 @@ import { runRemittanceJobOnce } from './BankRemittanceService'
 import { BankTransferService } from './BankTransferService'
 import { runEarnCreditJobsOnce } from './earnCreditJobs'
 import './opsAlerts' // registers the 'ops-alerts' job
+import './integrity' // registers reconcile-chain, ledger-invariants, integrity-watchdog (read-only truth checks)
 import { registerBankJob, runBankJob, startBankJobs, stopBankJobs } from './jobs'
 import { runPaymentsJobOnce } from './paymentsJob'
 

@@ -12,7 +12,13 @@ export const bankDb = <A>(
 		const db = yield* requireDb.pipe(Effect.mapError((e) => bankErr('DB', e.message)))
 		return yield* Effect.tryPromise({
 			try: () => f(db),
-			catch: (e) => (e instanceof BankError ? e : bankErr('DB', `Database error: ${String(e)}`, { cause: e })),
+			catch: (e) => {
+				if (e instanceof BankError) return e
+				// Never surface driver/SQL text (statement + params) to clients: log it with a correlation id, return a generic error.
+				const correlationId = randomUUID()
+				logger.error({ correlationId, err: String(e) }, '[bank] database error')
+				return bankErr('DB', 'Internal error', { cause: e, correlationId })
+			},
 		})
 	})
 

@@ -6,7 +6,7 @@
 3. `delta = onchain - unrealizedYield - ledger`; unrealizedYield = max(0, vaultValue - savings principal): reported, never alarmed.
 4. In-flight: `in_flight_out` = pending/submitted transfers debiting a group account (ledger already debited at submit, chain not yet); `in_flight_in` = pending/submitted transfers crediting a group account from outside the group.
 5. Status: `in_sync` delta=0; `settling` delta != 0 and -in_flight_in <= delta <= in_flight_out + in_flight_in; `drift` otherwise; `unknown` on RPC failure/unsupported chain (Solana, Tempo: marked unknown with reason; no existing batched reader).
-6. Drift is confirmed (alert) only after 2 consecutive drift runs (`consecutive_drift_count >= 2`); settling/unknown never alert, but a wallet unknown > 1h is a warning.
+6. Drift is confirmed (alert) only after 2 consecutive drift runs (`consecutive_drift_count >= 2`); settling/unknown never alert (unknown keeps the drift counter and any open alert; it is visible in `/ops/integrity` totals).
 7. Invariants (job `ledger-invariants`): transfer entries net zero per asset; account balance = sum of entries; no negative balance on kinds that forbid it; holds <= balance (via registered hold providers); stuck non-terminal transfers beyond SLA; duplicate idempotency key with differing request hash; orphan entries. Each result stored with count + sample ids.
 8. Alerts: table `bank_integrity_alerts` (dedupe by key, auto-resolve when clean, structured log on raise/resolve). Stale job (no success in 3x interval) raises `job_stale:<name>` from the `integrity-watchdog` job and live in `/ops/integrity`.
 9. Read-only: nothing here writes ledger tables or moves funds. Writes only to bank_reconcile_state/runs, bank_invariant_results, bank_integrity_alerts.
@@ -14,7 +14,15 @@
 11. Export `syncStatusForAccounts(accountIds)` from `services/bank/integrity.ts`.
 
 ## Done
-- (updating below)
+- Schema `db/schema/bankIntegrity.ts`, `drizzle/0049_bank_integrity.sql` (+ journal), `database/bank_ddl/integrity.py` (parses, black clean). Extra table `bank_integrity_alerts` for dedupe/auto-resolve; run history holds both jobs (`job` column), pruned to 500/job.
+- `services/bank/integrity.ts`: jobs `reconcile-chain` (120s), `ledger-invariants` (300s), `integrity-watchdog` (300s); `syncStatusForAccounts`; read fns. Registered via one import in `reconciler.ts`.
+- Routes `routes/bank/integrity.ts` (`GET /integrity`, `GET /ops/integrity` with X-Admin-Key), registered in `routes/bank/index.ts`. SDK: `bank.ops.integrity()` + types in `packages/sdk/src/bank.ts`.
+- `bun run check` green; `check:openapi` green; `check:mcp` fails on pre-existing unrelated tools (near_*, perps_markets).
+- Live: migration applied to suwappu_data_live; both jobs run (2x reconcile, 1x invariants): 5 wallets, 4 in_sync, 1 settling (delta 1 USDC, block 64326126), 0 drift; 7/7 invariants 0 violations; one wallet shows 19 minor units unrealized vault yield (reported, not alarmed).
 
-## Remaining
-- everything
+## Remaining / caveats
+- Solana and Tempo wallets are marked `unknown` with reason (no batched reader).
+- Watchdog uses default intervals (ignores BANK_JOB_INTERVALS overrides); never-run jobs are not flagged stale.
+- `/ops/integrity` reads ADMIN_API_KEY from process.env (not EnvService) and sits under the bank app's owner auth, so callers need both; confirm mount before relying on it.
+- Entries/balance invariants scan full tables: add indexes/sampling if the ledger grows large. Holds check scans max 2000 accounts per run.
+- Summary endpoint integration (`syncStatusForAccounts`) left to the other agent.

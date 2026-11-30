@@ -26,6 +26,7 @@ export type BankErrorCode =
 	| 'ISSUER_NOT_CONFIGURED'
 	| 'INSUFFICIENT_AVAILABLE'
 	| 'LOCK_BUSY'
+	| 'RATE_LIMITED'
 
 const STATUS: Record<BankErrorCode, number> = {
 	VALIDATION: 400,
@@ -52,6 +53,7 @@ const STATUS: Record<BankErrorCode, number> = {
 	RAIL_NO_PROVIDER: 422,
 	ISSUER_NOT_CONFIGURED: 503,
 	INSUFFICIENT_AVAILABLE: 422,
+	RATE_LIMITED: 429, // per-owner read-endpoint limiter; retry after the window
 	LOCK_BUSY: 503, // retryable (Retry-After set by routes/bank.ts): a per-wallet lock could not be acquired in time; retry with the SAME idempotency key
 }
 
@@ -63,11 +65,13 @@ export class BankError extends Data.TaggedError('BankError')<{
 	/** Stable machine-readable refusal reason (e.g. credit/receivables refusals); clients match on this, not on `message`. */
 	readonly reason?: string
 	readonly cause?: unknown
+	/** Set on DB failures: the server-side log line carries the detail; clients only ever see this id. */
+	readonly correlationId?: string
 }> {
 	get status(): number {
 		return STATUS[this.code]
 	}
 }
 
-export const bankErr = (code: BankErrorCode, message: string, extra?: { missing?: string; reason?: string; cause?: unknown }) =>
+export const bankErr = (code: BankErrorCode, message: string, extra?: { missing?: string; reason?: string; cause?: unknown; correlationId?: string }) =>
 	new BankError({ code, message, ...extra })

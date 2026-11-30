@@ -760,9 +760,20 @@ class BankSegmentsNamespace extends Sub {
 }
 
 // --------------------------------------------------------------------- ops
+export type BankSyncStatus = "in_sync" | "settling" | "drift" | "unknown";
+export interface BankAccountSyncStatus {
+  accountId: string; chain: string; asset: string; kind: string;
+  status: BankSyncStatus; reason: string | null;
+  checkedAt: string | null; ageSeconds: number | null; blockNumber: string | null;
+  /** The caller's own ledger balance (minor units), never the wallet total. */
+  ledgerMinor: string;
+}
+export interface BankIntegrityResponse { accounts: BankAccountSyncStatus[] }
 class BankOpsNamespace extends Sub {
   /** GET /ops/alerts — the owner's stuck transfers/ops (read-only). */
   alerts() { return this.b._call<BankRecord>("GET", "/ops/alerts"); }
+  /** GET /integrity — real on-chain sync status + age for the caller's own accounts (wallet-level status, own ledger figure only). */
+  integrity() { return this.b._call<BankIntegrityResponse>("GET", "/integrity"); }
 }
 
 // ---------------------------------------------------------------- overview
