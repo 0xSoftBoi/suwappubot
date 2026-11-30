@@ -94,6 +94,9 @@ class User(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     last_active_at = Column(DateTime, default=datetime.utcnow)
+    # Last time `username` was confirmed against Telegram (set only where username is written from a live Telegram identity).
+    # NULL = never verified; api-ts bank claim links only bind a username to a telegram id when this is recent.
+    username_verified_at = Column(DateTime, nullable=True)
 
     # Relationships
     wallets = relationship(

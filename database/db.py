@@ -494,6 +494,17 @@ def _ensure_schema(db_engine) -> None:
             with db_engine.begin() as conn:
                 conn.execute(text(ddl))
 
+    # --- users: username freshness (additive; NULL = never verified) ---
+    if "users" in tables:
+        user_cols2 = {c["name"] for c in inspector.get_columns("users")}
+        if "username_verified_at" not in user_cols2:
+            if is_sqlite:
+                ddl = "ALTER TABLE users ADD COLUMN username_verified_at TIMESTAMP"
+            else:
+                ddl = "ALTER TABLE users ADD COLUMN IF NOT EXISTS username_verified_at TIMESTAMP"
+            with db_engine.begin() as conn:
+                conn.execute(text(ddl))
+
     # --- users.membership_address: one wallet backs at most one account ---
     # Without this a single paid membership NFT could be signed for unlimited
     # accounts (the signature proves key possession, not identity), handing every

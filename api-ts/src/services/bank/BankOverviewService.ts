@@ -11,6 +11,7 @@ import { Context, Effect, Layer } from 'effect'
 import type { DbClient } from '../../db'
 import { BankEarnService, fetchVault } from './BankEarnService'
 import { BankLedgerService } from './BankLedgerService'
+import { classifyFailure } from './failureText'
 import { resolveRate } from './BankBooksService'
 import { resolveActor } from './BankOrgService'
 import { type BankDeps, BankTransferService } from './BankTransferService'
@@ -676,7 +677,7 @@ const failedTransfers: Src = (ctx) =>
 		)
 		return rows.map((r): InboxItem => ({
 			id: `transfer_stuck:${r.id}`, type: 'transfer_stuck', title: 'Transfer failed',
-			subtitle: `${r.type} · ${money(r.amount, r.asset, r.chain)}${r.reason ? ` · ${r.reason.slice(0, 120)}` : ''}`,
+			subtitle: `${r.type} · ${money(r.amount, r.asset, r.chain)}${r.reason ? ` · ${classifyFailure(r.reason).message}` : ''}`,
 			amountMinor: r.amount, asset: r.asset, ...(dec(r.asset, r.chain) !== undefined ? { decimals: dec(r.asset, r.chain)! } : {}),
 			severity: 'warn', href: '/bank/activity', createdAt: iso(r.created_at),
 		}))

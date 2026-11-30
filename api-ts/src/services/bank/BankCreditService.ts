@@ -55,6 +55,7 @@ import {
 import { BankError, bankErr } from './errors'
 import { type BankTx, type ConsumesHold, assertAvailable, registerHoldProvider, sumRow } from './holds'
 import { featureEnabled } from './segments'
+import { classifyFailure } from './failureText'
 
 type Fx<A> = Effect.Effect<A, BankError, BankDeps | BankTransferService>
 
@@ -613,7 +614,7 @@ const poolDraw = (owner: BankOwner, line: BankCreditLine, amount: bigint, key: s
 			.pipe(Effect.tapError(() => failOpIfNoTransfer(line.id, 'draw', `draw:${key}`).pipe(Effect.ignore)))
 		if (t.status === 'failed') {
 			yield* failOp(line.id, `draw:${key}`)
-			return yield* Effect.fail(bankErr('UPSTREAM', `pool transfer failed: ${t.failureReason ?? ''}`))
+			return yield* Effect.fail(bankErr('UPSTREAM', `pool transfer failed: ${classifyFailure(t.failureReason).message}`))
 		}
 		return { transferId: t.id, status: t.status }
 	})
@@ -681,7 +682,7 @@ const poolRepay = (owner: BankOwner, line: BankCreditLine, amount: bigint, key: 
 			.pipe(Effect.tapError(() => failOpIfNoTransfer(line.id, 'repay', `repay:${key}`).pipe(Effect.ignore)))
 		if (t.status === 'failed') {
 			yield* failOp(line.id, `repay:${key}`)
-			return yield* Effect.fail(bankErr('UPSTREAM', `repay transfer failed: ${t.failureReason ?? ''}`))
+			return yield* Effect.fail(bankErr('UPSTREAM', `repay transfer failed: ${classifyFailure(t.failureReason).message}`))
 		}
 		return { transferId: t.id, status: t.status, split }
 	})

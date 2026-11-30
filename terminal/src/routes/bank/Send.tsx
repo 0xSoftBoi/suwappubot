@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation } from '@tanstack/react-query'
 import { QRCodeSVG } from '../../lib/QRCodeSVG'
-import { BankApiError, bank, formatMinor, parseToMinor, cmpMinor, str, transferIdOf, type BankAccount, type GasPreflight } from '../../lib/bankApi'
+import { BankApiError, bank, formatMinor, parseToMinor, cmpMinor, str, transferIdOf, type BankAccount, type BoundRecipient, type GasPreflight } from '../../lib/bankApi'
 import { useBankAccounts, useBankAssets } from '../../hooks/bank/useBankCore'
 import { useSummary } from '../../hooks/bank/useBankData'
 import { useClaimPreview, useExternalAccounts } from '../../hooks/bank/useBankDomains'
@@ -68,12 +68,12 @@ function RecipientBlock({ target, claimLabel }: { target: Target; claimLabel: st
 }
 
 /** Result block for a claim link: QR, expiry, who can claim, Copy and Share. Shown in the ResultView tracker slot. */
-function ClaimLinkResult({ link, bound, who, expires, amountText }: { link: string; bound: boolean; who: string; expires?: string | null; amountText: string }) {
+function ClaimLinkResult({ link, bound, who, expires, amountText, br }: { br?: BoundRecipient; link: string; bound: boolean; who: string; expires?: string | null; amountText: string }) {
   const [qr, setQr] = useState(false)
   return (
     <div className="flex flex-col gap-3">
       <div className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">
-        <p className={bound ? '' : 'text-[var(--bk-pending)]'}>{bound ? `Only ${who} can claim it.` : 'Anyone who has this link can claim the money. Share it only with the person you mean.'}</p>
+        <p className={bound || br?.bound ? '' : 'text-[var(--bk-pending)]'}>{br?.bound && br.basis === 'username_only' ? `Anyone holding @${br.handle ?? who.replace(/^@/, '')} on Telegram can claim this.` : br?.bound && br.displayName ? `Locked to ${br.displayName}.` : bound ? `Only ${who} can claim it.` : 'Anyone who has this link can claim the money. Share it only with the person you mean.'}</p>
         {expires ? <p className="mt-1">Expires {expiryText(expires)}. Unclaimed money comes back to you.</p> : <p className="mt-1">Unclaimed money comes back to you.</p>}
       </div>
       <p className="bk-mono text-[12px] leading-4 text-[var(--bk-ink-2)] break-all line-clamp-2" aria-label="Claim link">{link}</p>
@@ -365,9 +365,9 @@ export function Send() {
           }}
           trackId={kind === 'claim' ? undefined : transferIdOf.remittance}
           successText={kind === 'claim' ? 'Your link is ready. The money is held until it is claimed.' : target.kind === 'user' ? `Sent to ${target.name && target.name !== `@${username}` ? target.name : '@' + username}.` : `Sent to ${shortAddress(address)}. It arrives once the network confirms.`}
-          renderResult={(res: { remittance?: { claimExpiresAt?: string | null }; claimLink?: string; claimToken?: string }) => {
+          renderResult={(res: { boundRecipient?: BoundRecipient; remittance?: { claimExpiresAt?: string | null }; claimLink?: string; claimToken?: string }) => {
             const link = res?.claimLink ?? (res?.claimToken ? `${window.location.origin}/bank/claim/${encodeURIComponent(res.claimToken)}` : undefined)
-            return link ? <ClaimLinkResult link={link} bound={claimBound} who={who} expires={res.remittance?.claimExpiresAt} amountText={amountText} /> : null
+            return link ? <ClaimLinkResult link={link} bound={claimBound} who={who} expires={res.remittance?.claimExpiresAt} br={res.boundRecipient} amountText={amountText} /> : null
           }}
           // Receipt sharing only once the money has landed; a pending or failed send offers nothing to share.
           secondary={kind === 'claim' ? undefined : (o) => o === 'done' ? <Button variant="text" icon={<Icon name="share" size={18} />} onClick={() => shareToTelegram(`I sent ${target.kind === 'user' ? '@' + username + ' ' : ''}${amountText} on Suwappu.`)} className="self-center">Share receipt</Button> : null}

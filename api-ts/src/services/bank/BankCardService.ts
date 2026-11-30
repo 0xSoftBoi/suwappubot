@@ -60,6 +60,7 @@ import {
 import { makeStripeIssuingProvider } from './cards/StripeIssuingProvider'
 import { type BankOwner, bankDb, newId } from './db'
 import { BankError, bankErr } from './errors'
+import { classifyFailure } from './failureText'
 
 export type CardDeps = BankDeps | BankTransferService | EnvService
 type Fx<A> = Effect.Effect<A, BankError, CardDeps>
@@ -545,7 +546,7 @@ const settleCapture = (card: BankCard, txn: BankCardTransaction): Fx<void> =>
 			})
 			// MONEY-PATH: never mark queued on a failed or reversed transfer (an idempotent replay can return one).
 			if (t.status === 'failed' || t.status === 'reversed')
-				return yield* Effect.fail(bankErr('UPSTREAM', `Card settlement transfer ${t.status}: ${t.failureReason ?? 'unknown'}`))
+				return yield* Effect.fail(bankErr('UPSTREAM', `Card settlement transfer ${t.status}: ${classifyFailure(t.failureReason).message}`))
 			yield* bankDb((db) =>
 				db.update(bankCardTransactions).set({ transferId: t.id, settlementStatus: 'queued', settlementError: null }).where(eq(bankCardTransactions.id, txn.id)),
 			)

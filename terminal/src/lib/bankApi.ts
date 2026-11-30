@@ -468,6 +468,8 @@ export interface ExternalAccount { id: string; provider: string; rail: string; c
 export interface VirtualAccount { id: string; provider: string; sourceCurrency: string; destAccountId: string; destAsset?: string; destChain?: string; instructions?: Json | null; status: string }
 export interface RampTransfer { id: string; provider: string; direction: string; status: string; providerState?: string | null; sourceCurrency?: string; destCurrency?: string; amountMinor?: string; receiveMinor?: string | null; feeMinor?: string | null; bankTransferId?: string | null; createdAt: string }
 export interface PayoutRequest { rail: string; currency: string; destination: string; amountMinor: string | null; payeeName: string | null; reference: string | null; brCode?: string }
+/** Optional (newer servers): who a claim link is locked to. */
+export interface BoundRecipient { bound: boolean; displayName?: string; handle?: string; basis?: 'telegram_id' | 'username_only' }
 export interface Remittance {
   id: string; status: string; mode: string; corridor?: string | null; sendAsset: string; sendChain: string; sendCurrency?: string | null
   amountMinor: string; receiveCurrency?: string | null; receiveMinor?: string | null; feeMinor?: string | null
@@ -539,7 +541,7 @@ export interface CreateInvoiceBody { payeeAccountId: string; amountMinor: string
 
 /** GET /public/bank/invoices/:slug (PublicInvoiceView), unauthenticated. */
 export interface InvoiceAcceptance { required: boolean; acceptedAt: string | null }
-export interface PublicInvoice { slug: string; status: string; amountMinor: string; paidMinor: string; asset: string; symbol: string; decimals: number; chainName: string; chain: string; acceptance?: InvoiceAcceptance; lineItems: InvoiceLineItem[]; memo: string | null; /** Who is asking (display name the issuer chose); null when not set. */ issuerName: string | null; dueAt: string | null; paymentRequest: PaymentRequest | null; amountDueMinor: string; paidAt?: string | null; payments?: Array<{ amountMinor: string; confirmedAt: string; txHash?: string; explorerUrl?: string }>; walletCheckout?: 'available' | 'unavailable' | 'unavailable_after_partial' }
+export interface PublicInvoice { slug: string; status: string; amountMinor: string; paidMinor: string; asset: string; symbol: string; decimals: number; chainName: string; chain: string; acceptance?: InvoiceAcceptance; lineItems: InvoiceLineItem[]; memo: string | null; /** Who is asking (display name the issuer chose); null when not set. */ issuerName: string | null; dueAt: string | null; paymentRequest: PaymentRequest | null; amountDueMinor: string; /** Optional: true when the issuer name is verified. */ issuerVerified?: boolean; paidAt?: string | null; payments?: Array<{ amountMinor: string; confirmedAt: string; txHash?: string; explorerUrl?: string }>; walletCheckout?: 'available' | 'unavailable' | 'unavailable_after_partial' }
 export interface InvoiceView { invoice: Invoice; paymentRequest: PaymentRequest; payments: InvoicePayment[] }
 export interface Vendor { id: string; orgId?: string; name: string; email?: string | null; payAddress?: string | null; payChain?: string | null }
 /** bank_org_bills. Bills carry their own asset/chain, so decimals come from /assets, not the org reporting currency. */
@@ -725,7 +727,7 @@ export const bank = {
 
   // remittance
   remitQuote: (b: { fromAccountId: string; amountMinor: string; rail?: string; currency?: string; recipientKind?: 'user' | 'address' | 'claim' | 'payout' }) => post<Ok<{ quote: TransferQuote }>>('/remittance/quote', b),
-  remitSend: (b: Json, key: string) => post<Ok<{ remittance: Remittance; claimToken?: string; claimLink?: string; claimPath?: string; quote?: unknown }>>('/remittance/send', b, key),
+  remitSend: (b: Json, key: string) => post<Ok<{ remittance: Remittance; claimToken?: string; claimLink?: string; claimPath?: string; quote?: unknown; boundRecipient?: BoundRecipient }>>('/remittance/send', b, key),
   claimPreview: (token: string) => get<Ok<{ claim: Json }>>(`/remittance/claim/${encodeURIComponent(token)}`),
   claim: (token: string, b: { accountId?: string; choice: 'keep' | 'cashout'; externalAccountId?: string }) => post<Ok<{ remittance: Remittance; cashout?: { rampTransferId?: string; error?: string } }>>(`/remittance/claim/${encodeURIComponent(token)}`, b),
   cancelRemit: (id: string) => post<Ok<{ remittance: Remittance }>>(`/remittance/${id}/cancel`),

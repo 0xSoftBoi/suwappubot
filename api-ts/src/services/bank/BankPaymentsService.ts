@@ -105,6 +105,8 @@ export interface PublicInvoiceView {
 	lineItems: InvoiceLineItem[]
 	memo: string | null
 	issuerName: string | null
+	/** true only when issuerName is the owning org's own name; false = free text supplied by the requester (label it "name provided by the requester"). */
+	issuerVerified: boolean
 	dueAt: string | null
 	/** null once partially paid: the scanner only matches the ORIGINAL tagged total (see walletCheckout). */
 	paymentRequest: PaymentRequest | null
@@ -206,14 +208,18 @@ const acceptanceOf = (inv: BankInvoice): PayFx<InvoiceAcceptance> =>
 		return { required: inv.payerOwnerType != null, acceptedAt: a ? a.at.toISOString() : null }
 	})
 
-const issuerNameOf = (inv: BankInvoice): PayFx<string | null> =>
+/** name + whether Suwappu can vouch for it: only an org-owned invoice whose name IS the org's own name. A requester-supplied free-text name is never verified. */
+const issuerInfoOf = (inv: BankInvoice): PayFx<{ name: string | null; verified: boolean }> =>
 	Effect.gen(function* () {
 		const explicit = (inv.metadata as Record<string, unknown> | null)?.issuerName
-		if (typeof explicit === 'string' && explicit.trim()) return explicit
-		if (inv.payeeOwnerType !== 'org') return null
+		const given = typeof explicit === 'string' && explicit.trim() ? explicit : null
+		if (inv.payeeOwnerType !== 'org') return { name: given, verified: false }
 		const rows = yield* bankDb((db) => db.select({ name: bankOrgs.name }).from(bankOrgs).where(eq(bankOrgs.id, inv.payeeOwnerId)).limit(1))
-		return rows[0]?.name ?? null
+		const orgName = rows[0]?.name ?? null
+		if (!given) return { name: orgName, verified: orgName != null }
+		return { name: given, verified: orgName != null && given.trim().toLowerCase() === orgName.trim().toLowerCase() }
 	})
+const issuerNameOf = (inv: BankInvoice): PayFx<string | null> => issuerInfoOf(inv).pipe(Effect.map((i) => i.name))
 
 const view = (inv: BankInvoice): PayFx<InvoiceView> =>
 	Effect.gen(function* () {
@@ -526,7 +532,7 @@ export const BankPaymentsServiceLive = Layer.succeed(BankPaymentsService, {
 				acceptance: yield* acceptanceOf(inv),
 				lineItems: inv.lineItems,
 				memo: inv.memo,
-				issuerName: yield* issuerNameOf(inv),
+				...(yield* issuerInfoOf(inv).pipe(Effect.map((i) => ({ issuerName: i.name, issuerVerified: i.verified })))),
 				dueAt: inv.dueAt ? inv.dueAt.toISOString() : null,
 				paymentRequest,
 				amountDueMinor: !payable || remaining < 0n ? '0' : remaining.toString(),

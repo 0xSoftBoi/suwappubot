@@ -39,26 +39,8 @@ export interface FeedCounterparty {
 	handle?: string
 	address?: string
 }
-export type FeedFailureCode = 'INSUFFICIENT_FUNDS' | 'INSUFFICIENT_GAS' | 'REVERTED' | 'EXPIRED' | 'REJECTED' | 'UNKNOWN'
-const FAILURE_TEXT: Record<FeedFailureCode, string> = {
-	INSUFFICIENT_FUNDS: 'Not enough available funds to complete this transfer.',
-	INSUFFICIENT_GAS: 'Your wallet does not hold enough of the network fee token to pay gas. Add a small amount of it to the same wallet and try again. No funds were lost.',
-	REVERTED: 'The network rejected this transaction when it ran. No funds were lost.',
-	EXPIRED: 'The transaction expired before it was confirmed. No funds were lost.',
-	REJECTED: 'The transfer was declined or blocked before completing.',
-	UNKNOWN: 'The transfer did not complete.',
-}
-/** Maps stored failure text to a stable code. The raw text is never returned. */
-export const classifyFailure = (raw: unknown): { code: FeedFailureCode; message: string } => {
-	const t = typeof raw === 'string' ? raw : ''
-	const code: FeedFailureCode = /lacks native gas|insufficient (native )?gas|out of gas for fee/i.test(t) ? 'INSUFFICIENT_GAS'
-		: /insufficient|exceeds .*balance|not enough/i.test(t) ? 'INSUFFICIENT_FUNDS'
-		: /revert/i.test(t) ? 'REVERTED'
-		: /expired|never reached|blockhash|timed? ?out/i.test(t) ? 'EXPIRED'
-		: /reject|declin|block|denied|policy|replaced|dropped|authorization/i.test(t) ? 'REJECTED'
-		: 'UNKNOWN'
-	return { code, message: FAILURE_TEXT[code] }
-}
+export { classifyFailure, type FeedFailureCode } from './failureText'
+import { classifyFailure, type FeedFailureCode } from './failureText'
 const decRate = (fromMinor: bigint, fromDec: number, toMinor: bigint, toDec: number): string => {
 	if (fromMinor <= 0n) return '0'
 	const scaled = (toMinor * 10n ** BigInt(fromDec) * 10n ** 8n) / (fromMinor * 10n ** BigInt(toDec))

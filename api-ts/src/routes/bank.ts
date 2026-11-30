@@ -16,6 +16,7 @@ import { agentFlexAuth, rateLimit, telegramAuth } from '../middleware'
 import { runEffectEither } from '../runtime'
 import { UserService } from '../services'
 import { BankError } from '../services/bank/errors'
+import { classifyFailure } from '../services/bank/failureText'
 import type { BankOwner } from '../services/bank/db'
 import { type BankRouteApp, type BankRouteDeps, registerAll } from './bank/index'
 import { setRetryAfter } from './bank/retry'
@@ -42,6 +43,39 @@ const run: BankRouteDeps['run'] = async (c, effect) => {
 		return c.json(body, status)
 	}
 	return c.json({ success: true, ...(result.right as object) })
+}
+
+/**
+ * Response scrubber (defence in depth): raw failure text from executors/RPC (may embed provider URLs with API keys, addresses) must never reach a client.
+ * Any string-valued failure field in a bank JSON response is replaced by the classified safe message plus a stable `<field>Code`; raw text stays in the DB/logs.
+ * `failureReason` objects ({code,message}, the feed shape) are already safe and left alone.
+ */
+const FAILURE_KEYS = new Set(['failureReason', 'failure_reason', 'lastError', 'last_error', 'settlementError', 'settlement_error'])
+export const scrubFailures = (v: unknown): unknown => {
+	if (Array.isArray(v)) return v.map(scrubFailures)
+	if (v && typeof v === 'object') {
+		const o = v as Record<string, unknown>
+		const out: Record<string, unknown> = {}
+		for (const [k, val] of Object.entries(o)) {
+			if (typeof val === 'string' && (FAILURE_KEYS.has(k) || (k === 'error' && o.status === 'failed'))) {
+				const f = classifyFailure(val)
+				out[k] = f.message
+				out[`${k}Code`] = f.code
+			} else out[k] = scrubFailures(val)
+		}
+		return out
+	}
+	return v
+}
+const failureScrubber = async (c: Context, next: () => Promise<void>) => {
+	await next()
+	const res = c.res
+	if (!res.headers.get('content-type')?.includes('application/json')) return
+	let body: unknown
+	try { body = await res.clone().json() } catch { return }
+	const headers = new Headers(res.headers)
+	headers.delete('content-length')
+	c.res = new Response(JSON.stringify(scrubFailures(body)), { status: res.status, headers })
 }
 
 const webappDeps: BankRouteDeps = {
@@ -73,9 +107,11 @@ const agentDeps: BankRouteDeps = {
 
 export const bankWebappRoutes: BankRouteApp = new Hono()
 bankWebappRoutes.use('*', telegramAuth())
+bankWebappRoutes.use('*', failureScrubber)
 registerAll(bankWebappRoutes, webappDeps)
 
 export const bankAgentRoutes: BankRouteApp = new Hono()
 bankAgentRoutes.use('*', agentFlexAuth())
 bankAgentRoutes.use('*', rateLimit())
+bankAgentRoutes.use('*', failureScrubber)
 registerAll(bankAgentRoutes, agentDeps)

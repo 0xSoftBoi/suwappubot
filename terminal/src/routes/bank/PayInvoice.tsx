@@ -368,7 +368,7 @@ export function PayInvoice() {
         {inv && (
           <>
             {(inv.issuerName || inv.memo) && <div className="px-4 pt-8">
-              {inv.issuerName && <p className="text-[17px] leading-6 font-medium text-[var(--bk-ink-2)] break-words">Request from {inv.issuerName}</p>}
+              {inv.issuerName && <p className="text-[17px] leading-6 font-medium text-[var(--bk-ink-2)] break-words">Request from {inv.issuerName}{inv.issuerVerified ? '' : ' · name provided by the requester'}</p>}
               {inv.memo && <h1 className={`${inv.issuerName ? 'mt-1' : ''} text-[17px] leading-6 font-semibold break-words`}>{inv.memo}</h1>}
             </div>}
             <Hero inv={inv} due={due} overdue={overdue} partial={partial} />

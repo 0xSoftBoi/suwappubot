@@ -247,6 +247,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             db_user = User(
                 telegram_id=user.id,
                 username=user.username,
+                username_verified_at=datetime.utcnow() if user.username else None,
                 first_name=user.first_name,
                 last_name=user.last_name,
             )
@@ -256,6 +257,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             db_user.last_active_at = datetime.now(timezone.utc)
             if user.username:
                 db_user.username = user.username
+                db_user.username_verified_at = datetime.utcnow()
 
         user_id = db_user.id
         tos_accepted = db_user.tos_accepted

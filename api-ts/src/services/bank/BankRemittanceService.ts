@@ -62,7 +62,7 @@ const POS_INT = /^[1-9][0-9]{0,77}$/
 
 export interface BankRemittanceServiceInterface {
 	readonly quote: (owner: BankOwner, i: { fromAccountId: string; amountMinor: string; rail?: Rail | undefined; currency?: string | undefined; recipientKind?: 'user' | 'address' | 'claim' | 'payout' | undefined }) => Fx<Record<string, unknown>>
-	readonly send: (owner: BankOwner, i: SendInput) => Fx<{ remittance: BankRemittance; claimToken?: string; claimLink?: string; claimPath?: string; quote?: unknown }>
+	readonly send: (owner: BankOwner, i: SendInput) => Fx<{ remittance: BankRemittance; boundRecipient?: BoundRecipient; claimToken?: string; claimLink?: string; claimPath?: string; quote?: unknown }>
 	readonly claimPreview: (token: string) => Fx<Record<string, unknown>>
 	readonly claim: (claimer: BankOwner, i: ClaimInput) => Fx<{ remittance: BankRemittance; cashout?: { rampTransferId?: string; error?: string } }>
 	readonly cancel: (owner: BankOwner, id: string) => Fx<BankRemittance>
@@ -154,6 +154,12 @@ const networkFeeFor = (kind: 'user' | 'address' | 'claim' | 'payout' | undefined
 
 import { gasNotRequired, gasPreflightForTransfer } from './gasPreflight'
 
+/** A username->telegram-id binding is only made when `users.username_verified_at` is at most this old (days). */
+export const USERNAME_FRESH_DAYS = 30
+const USERNAME_FRESH_MS = USERNAME_FRESH_DAYS * 86_400_000
+/** Display-only: who a claim link is locked to. No internal ids. */
+export interface BoundRecipient { bound: boolean; displayName?: string; handle?: string; basis: 'telegram_id' | 'username_only' }
+
 const impl: BankRemittanceServiceInterface = {
 	quote: (owner, i) =>
 		Effect.gen(function* () {
@@ -233,12 +239,23 @@ const impl: BankRemittanceServiceInterface = {
 				// A username alone is mutable (Telegram usernames are released and re-registered): capture the immutable telegram id it maps to NOW, so redemption binds to the id.
 				const uname = rec.username ? rec.username.replace(/^@/, '').toLowerCase() : undefined
 				let boundId: number | undefined = rec.telegramId
-				if (boundId == null && uname) {
-					const hit = yield* bankDb(async (db) => db.select({ telegramId: users.telegramId }).from(users).where(sql`lower(${users.username}) = ${uname}`).limit(2))
-					if (hit.length > 1) return yield* Effect.fail(bankErr('CONFLICT', 'Ambiguous recipient username; use telegramId'))
-					if (hit[0]?.telegramId != null) boundId = Number(hit[0].telegramId)
-				}
-				const claimFor = boundId != null || uname ? { ...(boundId != null ? { telegramId: boundId } : {}), ...(uname ? { username: uname } : {}) } : null
+					let display: { displayName?: string; handle?: string } = {}
+					if (boundId == null && uname) {
+						const hit = yield* bankDb(async (db) => db.select({ telegramId: users.telegramId, firstName: users.firstName, verifiedAt: users.usernameVerifiedAt }).from(users).where(sql`lower(${users.username}) = ${uname}`).limit(2))
+						if (hit.length > 1) return yield* Effect.fail(bankErr('CONFLICT', 'Ambiguous recipient username; use telegramId'))
+						// MONEY-PATH: bind to an immutable id ONLY if the single matching row's username was confirmed against Telegram recently; a stale row may belong to a previous holder of the name.
+						// Anything else (no row, stale/never-verified row) stays username-only, i.e. the legacy claim-time rule: whoever holds the username when claiming.
+						const h = hit[0]
+						if (h && h.telegramId != null && h.verifiedAt != null && Date.now() - h.verifiedAt.getTime() <= USERNAME_FRESH_MS) {
+							boundId = Number(h.telegramId)
+							display = { ...(h.firstName ? { displayName: h.firstName } : {}), handle: `@${uname}` }
+						}
+					} else if (boundId != null) {
+						const [h] = yield* bankDb(async (db) => db.select({ firstName: users.firstName, username: users.username }).from(users).where(eq(users.telegramId, boundId as number)).limit(1))
+						if (h) display = { ...(h.firstName ? { displayName: h.firstName } : {}), ...(h.username ? { handle: `@${h.username}` } : {}) }
+					}
+					const boundRecipient: BoundRecipient = boundId != null ? { bound: true, basis: 'telegram_id', ...display } : { bound: false, basis: 'username_only', ...(uname ? { handle: `@${uname}` } : {}) }
+					const claimFor = boundId != null || uname ? { ...(boundId != null ? { telegramId: boundId } : {}), ...(uname ? { username: uname } : {}) } : null
 				yield* insert({ recipientRef: rec.label ?? (claimFor ? String(claimFor.telegramId ?? claimFor.username) : null), ...(claimFor ? { metadata: { claimFor } } : {}) })
 				// MONEY-PATH: the claim escrow needs a custody wallet like every other account (same as BankEscrowService): reuse the sender's.
 				if (from.walletId == null || from.walletUserId == null || !from.address) return yield* Effect.fail(bankErr('WALLET_UNAVAILABLE', 'Source account has no custody wallet'))
@@ -247,7 +264,7 @@ const impl: BankRemittanceServiceInterface = {
 				if (bt.status === 'failed') return yield* Effect.fail(bankErr('UPSTREAM', 'Escrow funding failed')).pipe(Effect.tapError(fail('escrow funding')))
 				const r = yield* setRem(id, { escrowAccountId: escrow.id, bankTransferId: bt.id, status: 'awaiting_claim' })
 				const base0 = claimBase(env)
-				return { remittance: r, claimToken: token as string, claimPath: `/claim/${token}`, ...(base0 ? { claimLink: claimLinkFor(base0, token as string) } : {}) }
+				return { remittance: r, boundRecipient, claimToken: token as string, claimPath: `/claim/${token}`, ...(base0 ? { claimLink: claimLinkFor(base0, token as string) } : {}) }
 			}
 
 			// payout: sender cashes out to an external account they own, with the upfront all-in quote.
