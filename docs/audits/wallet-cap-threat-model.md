@@ -179,3 +179,11 @@ Read-only review, security-auditor, 2026-11-30, branch HEAD b50b6a8b. No source 
 
 ### Not read
 - `predict.ts` `signRawPayload` (EIP-712 Polymarket orders), `TurnkeyService.signTransactionForAgent` callers, `SmartAccountService`, `publicSwapGuard.ts`, `flexAuth.ts` internals, `/webapp/swap/build|record|submit-jito`, the Python swap engine that `execute-swap` hands off to, the Solana branches of every route, and the tests in `__tests__/swapWebappExecute.test.ts`.
+
+## Production verification after PR #1152 (2026-11-30 17:19 UTC)
+
+- Redirected managed swap (quote with `to_wallet_address` = burn address) -> 403 POLICY_VIOLATION at execute.
+- Prediction order with a cap set -> 403 POLICY_VIOLATION.
+- Over-cap swap -> 403; under-cap swap to own wallet passes the guards and stops on the empty balance.
+- Boot integrity check (production database): 9 agents with a managed wallet, 0 with spoofable metadata keys, 0 Polymarket accounts, 0 recorded swaps paying the quote placeholder.
+- Not verified live: the rebuilt Mini App execute path (needs a funded Telegram user wallet), the idempotency replay stop, an under-cap swap landing on-chain.
