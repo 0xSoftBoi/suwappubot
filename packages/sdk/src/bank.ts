@@ -48,6 +48,7 @@ import type {
   BankFxExecuteArgs,
   BankFxQuoteArgs,
   BankInboxResponse,
+  BankFeedArgs,
   BankInvoiceCreateArgs,
   BankInvoiceListArgs,
   BankInvoicePayArgs,
@@ -770,4 +771,13 @@ class BankOverviewNamespace extends Sub {
   summary() { return this.b._call<BankSummaryResponse>("GET", "/summary"); }
   /** GET /inbox — everything needing the owner's attention, sorted by severity (read-only). */
   inbox() { return this.b._call<BankInboxResponse>("GET", "/inbox"); }
+  /** GET /feed — unified, cursor-paginated activity feed with resolved counterparties (read-only). */
+  feed(args: BankFeedArgs = {}) {
+    const { types, ...rest } = args;
+    return this.b._call<import("./types.js").BankFeed>("GET", "/feed", { params: { ...rest, ...(types?.length ? { types: types.join(",") } : {}) } });
+  }
+  /** GET /recipients/resolve — exact-match handle/telegram id/address -> recipient (no balances). */
+  resolveRecipient(q: string) { return this.b._call<{ recipient: import("./types.js").BankRecipientResolution }>("GET", "/recipients/resolve", { params: { q } }); }
+  /** GET /recipients/recent — your recent/frequent counterparties. */
+  recentRecipients(limit?: number) { return this.b._call<{ recipients: import("./types.js").BankRecentRecipient[] }>("GET", "/recipients/recent", { params: { limit } }); }
 }

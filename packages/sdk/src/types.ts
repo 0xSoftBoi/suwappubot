@@ -1515,3 +1515,34 @@ export interface BankInbox {
 }
 export type BankSummaryResponse = BankEnvelope<BankSummary>;
 export type BankInboxResponse = BankEnvelope<BankInbox>;
+
+export type BankFeedItemType =
+  | "transfer" | "fx" | "earn_deposit" | "earn_withdrawal" | "earn_yield" | "credit_draw" | "credit_repayment"
+  | "card_authorization" | "card_settlement" | "card_refund" | "invoice_received" | "invoice_paid"
+  | "escrow_fund" | "escrow_release" | "escrow_refund" | "stream_settlement" | "payroll_payout"
+  | "ramp_deposit" | "ramp_cashout" | "claim_link_sent" | "claim_link_claimed";
+export interface BankFeedCounterparty {
+  kind: "user" | "org" | "merchant" | "address" | "vault" | "self" | "provider" | "unknown";
+  name: string; handle?: string; address?: string;
+}
+export interface BankFeedItem {
+  id: string; type: BankFeedItemType; direction: "in" | "out" | "internal";
+  status: "pending" | "confirmed" | "failed" | "reversed";
+  amountMinor: string; asset: string; decimals: number | null; chain: string; accountId: string | null;
+  occurredAt: string; counterparty: BankFeedCounterparty; title: string; memo?: string; feeMinor?: string;
+  txHash?: string; explorerUrl?: string; href: string; ref: { table: string; id: string };
+}
+export interface BankFeed {
+  items: BankFeedItem[]; nextCursor: string | null; hasMore: boolean; partial: boolean; failedSources: string[]; asOf: string;
+}
+export interface BankFeedArgs { accountId?: string; orgId?: string; types?: BankFeedItemType[]; limit?: number; cursor?: string }
+export interface BankRecipientResolution {
+  found: boolean; kind: "user" | "address" | "unknown"; userId?: string; displayName: string; handle?: string;
+  accounts?: Array<{ id: string; asset: string; chain: string }>; firstTime: boolean; address?: string;
+}
+export interface BankRecentRecipient {
+  kind: "user" | "address"; name: string; handle?: string; address?: string; userId?: string; lastSentAt: string; count: number;
+}
+export type BankFeedResponse = BankEnvelope<BankFeed>;
+export type BankRecipientResolveResponse = BankEnvelope<{ recipient: BankRecipientResolution }>;
+export type BankRecentRecipientsResponse = BankEnvelope<{ recipients: BankRecentRecipient[] }>;
