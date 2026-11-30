@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { bank, cmpMinor, invoicePayLink, transferIdOf, isMinor, parseToMinor, type BankAccount, type RecipientAccountPublic, type CreateInvoiceBody, type Escrow, type Invoice } from '../../lib/bankApi'
 import { useBankAccounts } from '../../hooks/bank/useBankCore'
+import { useSummary } from '../../hooks/bank/useBankData'
 import { useEscrows, useInvoices } from '../../hooks/bank/useBankDomains'
 import { clearIntentKey, intentKey } from '../../hooks/bank/intentKey'
 import { BankPage } from '../../components/bank/BankUI'
@@ -13,6 +14,7 @@ import { humanError } from '../../components/bank/humanError'
 import { StreamsPanel } from '../../components/bank/StreamsPanel'
 import { EscrowDetail } from '../../components/bank/EscrowDetail'
 import { escrowLine, FlowScreen, LinkQR, useDecimals } from '../../components/bank/getPaidKit'
+import { shareLink } from '../../components/bank/share'
 import { accountName, longDate, networkLine, shortDate } from '../../components/bank/format'
 import { Details, Meter } from '../../components/bank/ui'
 import { RecipientSearch } from '../../components/bank/RecipientSearch'
@@ -79,7 +81,7 @@ function Outstanding({ list, role, dec }: { list: Invoice[]; role: Role; dec: (a
   if (!rows.length) return null
   return (
     <div className="px-4 pt-5 pb-1">
-      <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">{role === 'payee' ? 'Waiting to be paid' : 'You owe'}</p>
+      <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">{role === 'payee' ? 'Outstanding' : 'You owe'}</p>
       {rows.map((r, idx) => (
         <div key={idx} className="mt-1">
           <AmountDisplay size={idx === 0 ? 'lg' : 'md'} minor={r.total.toString()} decimals={r.decimals} asset={r.asset} />
@@ -107,6 +109,7 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
   const accounts = useBankAccounts()
   const [step, setStep] = useState(1)
   const [acctSel, setAcctSel] = useState('')
+  const [picking, setPicking] = useState(false)
   const [issuer, setIssuer] = useState(readIssuer)
   const [memo, setMemo] = useState('')
   const [mode, setMode] = useState<'single' | 'items'>('single')
@@ -134,15 +137,24 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
     mutationFn: () => bank.createInvoice({ payeeAccountId: acct, amountMinor: minor, memo: memo.trim() || undefined, ...(lineItems ? { lineItems } : {}), ...(issuerName ? { issuerName } : {}), publish: true } satisfies CreateInvoiceBody, intentKey(fp)),
     onSuccess: () => { saveIssuer(issuerName); clearIntentKey(fp); void qc.invalidateQueries({ queryKey: ['bank', 'invoices'] }) },
   })
-  const slug = m.data?.invoice?.slug ?? null
+  const made = m.data?.invoice
+  const slug = made?.slug ?? null
 
   if (m.isSuccess) {
+    // Everything on this screen is the server's response: amount, networks the pay page accepts, due date, link.
+    const r = m.data
+    const net = r?.paymentRequest?.chain ?? made?.chain
+    const sym = made?.asset ?? a?.asset
+    const shareText = `${issuerName ? issuerName + ': ' : ''}${memo.trim() || 'Payment request'}`
     return (
-      <FlowScreen step={4} heading="Your link is ready" onBack={onClose} action={{ label: 'Done', enabled: true, onClick: onClose }}>
+      <FlowScreen step={3} heading="Your link is ready" onBack={onClose} action={slug ? { label: 'Share', enabled: true, onClick: () => shareLink(invoicePayLink(slug), shareText) } : { label: 'Done', enabled: true, onClick: onClose }} secondary={slug ? { label: 'Done', onClick: onClose } : undefined}>
         <div className="px-4">
-          <p className="text-[15px] leading-[22px] text-[var(--bk-ink-2)] max-w-[36ch]">Share it in any chat. Whoever opens it can pay in USDC on any network.</p>
+          <AmountDisplay size="lg" minor={made?.amountMinor ?? minor} decimals={d} asset={sym} />
+          <p className="mt-1 text-[15px] leading-[22px] text-[var(--bk-ink)] break-words">{[issuerName, made?.memo ?? memo.trim()].filter(Boolean).join(' · ') || 'Payment request'}</p>
+          {made?.dueAt && <p className="mt-0.5 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Due {longDate(made.dueAt)}</p>}
+          <p className="mt-4 text-[15px] leading-[22px] text-[var(--bk-ink-2)] max-w-[40ch]">Share it in any chat. They can pay from Suwappu{net && sym ? `, or send ${sym} on ${chainName(net)} from any wallet. Other networks are not accepted.` : '.'}</p>
           <div className="mt-6">
-            {slug ? <LinkQR url={invoicePayLink(slug)} shareText={`${memo.trim() || 'Payment request'}`} /> : <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">The link is saved. Open it from your invoice list to share it.</p>}
+            {slug ? <LinkQR url={invoicePayLink(slug)} shareText={shareText} qrBehind /> : <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">The link is saved. Open it from your invoice list to share it.</p>}
           </div>
         </div>
       </FlowScreen>
@@ -150,34 +162,16 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
   }
 
   const back = () => (step > 1 && !m.isPending ? setStep(step - 1) : onClose())
-  const stepTitle = ['Who and what', 'Amount', 'Review'][step - 1]
-  const action = step === 1 ? { label: 'Continue', enabled: !!acct && (!!memo.trim() || true), onClick: () => setStep(2) }
-    : step === 2 ? { label: 'Review', enabled: !!minor && BigInt(minor) > 0n, onClick: () => setStep(3) }
-      : { label: 'Create link', enabled: !!acct && !!minor, loading: m.isPending, onClick: () => m.mutate() }
+  const action = step === 1 ? { label: 'Review', enabled: !!minor && BigInt(minor) > 0n, onClick: () => setStep(2) }
+    : { label: 'Create link', enabled: !!acct && !!minor, loading: m.isPending, onClick: () => m.mutate() }
 
   return (
-    <FlowScreen step={step} total={3} stepTitle={stepTitle} heading={step === 1 ? 'Request a payment' : step === 2 ? 'How much?' : 'Check and create'} onBack={back} action={action}>
+    <FlowScreen step={step} total={2} stepTitle={['Amount', 'Review'][step - 1]} heading={step === 1 ? 'How much?' : 'Check and create'} onBack={back} action={action}>
       {step === 1 && (
-        <div className="space-y-5">
-          <AccountSelect className="px-4" label="Get paid into" accounts={accounts.data ?? []} value={acct} onChange={setAcctSel} />
-          <label className="block px-4">
-            <span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Your name or business (shown to the payer)</span>
-            <input className={inputClass} value={issuer} maxLength={80} placeholder="Mika Tanaka" onChange={(e) => setIssuer(e.target.value)} autoComplete="organization" />
-            <span className="block text-[12px] leading-4 mt-1.5 text-[var(--bk-ink-2)]">So they know who is asking. Optional. We remember it for next time.</span>
-          </label>
-          <label className="block px-4">
-            <span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">What is it for?</span>
-            <input className={inputClass} value={memo} maxLength={280} placeholder="Logo design, invoice 114" onChange={(e) => setMemo(e.target.value)} autoComplete="off" />
-            <span className="block text-[12px] leading-4 mt-1.5 text-[var(--bk-ink-2)]">The payer sees this on the link. Optional.</span>
-          </label>
-          {accounts.isError && <ErrorState what="Couldn't load your accounts." error={accounts.error} onRetry={() => void accounts.refetch()} />}
-        </div>
-      )}
-      {step === 2 && (
         <div className="space-y-5">
           <div className="px-4"><Segmented label="Amount type" value={mode} onChange={setMode} options={[{ id: 'single', label: 'One amount' }, { id: 'items', label: 'Line items' }]} /></div>
           {mode === 'single' ? (
-            d === null ? <p className="px-4 text-[13px] text-[var(--bk-ink-2)]">Pick an account first.</p>
+            d === null ? <p className="px-4 text-[13px] text-[var(--bk-ink-2)]">{accounts.isError ? 'Accounts could not be loaded.' : 'Loading your account…'}</p>
               : <AmountInput value={amount} onChange={setAmount} asset={a?.asset ?? 'USDC'} decimals={d} helper={`Paid into ${a ? accountName(a) : ''}`} />
           ) : (
             <div className="space-y-4">
@@ -198,18 +192,23 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
               </div>
             </div>
           )}
+          {accounts.isError && <ErrorState what="Couldn't load your accounts." error={accounts.error} onRetry={() => void accounts.refetch()} />}
         </div>
       )}
-      {step === 3 && a && (
+      {step === 2 && a && (
         <div className="px-4">
           <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">Request</p>
           <div className="mt-1"><AmountDisplay size="lg" minor={minor} decimals={d} asset={a.asset} /></div>
+          <div className="mt-4 space-y-4">
+            <label className="block"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">What is it for? (optional)</span><input className={inputClass} value={memo} maxLength={280} placeholder="Logo design, invoice 114" onChange={(e) => setMemo(e.target.value)} autoComplete="off" /></label>
+            <label className="block"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Your name or business (shown to the payer, optional)</span><input className={inputClass} value={issuer} maxLength={80} placeholder="Mika Tanaka" onChange={(e) => setIssuer(e.target.value)} autoComplete="organization" /></label>
+            <AccountSelect label="Paid into" accounts={accounts.data ?? []} value={acct} onChange={setAcctSel} hideBalance />
+          </div>
           <div className="mt-4">
-            <ReviewRow label="For" value={memo.trim() || 'No description'} />
-            {issuerName && <ReviewRow label="Shown as" value={issuerName} />}
-            <ReviewRow label="Paid into" value={`${accountName(a)}, ${networkLine(a.asset, a.chain)}`} />
+            <ReviewRow label="Network" value={networkLine(a.asset, a.chain)} />
             {lineItems && <ReviewRow label="Items" value={`${lineItems.length} ${lineItems.length === 1 ? 'line' : 'lines'}`} />}
-            <ReviewRow label="Fee" value="None for you" />
+            <ReviewRow label="They pay" value={<><Money minor={minor} decimals={d} symbol={a.asset} />, no fee</>} />
+            <ReviewRow label="Fee for you" value="None" />
           </div>
           <p className="mt-3 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Creating the link does not move any money. It only lets someone pay you.</p>
           {m.isError && <p role="alert" className="mt-3 text-[13px] leading-[18px] text-[var(--bk-fail)]">{humanError(m.error)}</p>}
@@ -315,7 +314,7 @@ const SECTIONS: Array<{ g: Group; title: string }> = [
   { g: 'open', title: 'Waiting for payment' }, { g: 'draft', title: 'Drafts' }, { g: 'paid', title: 'Paid' }, { g: 'closed', title: 'Cancelled or expired' },
 ]
 
-function Invoices() {
+function Invoices({ showRoles }: { showRoles: boolean }) {
   const qc = useQueryClient()
   const accounts = useBankAccounts()
   const dec = useDecimals()
@@ -341,12 +340,12 @@ function Invoices() {
 
   return (
     <div>
-      <div className="mt-3"><TabBar label="Invoice direction" value={role} onChange={(r) => { setRole(r); setOpenId(null) }} tabs={[{ id: 'payee', label: 'Owed to me' }, { id: 'payer', label: 'I owe' }]} /></div>
+      {showRoles && <div className="mt-3"><TabBar label="Invoice direction" value={role} onChange={(r) => { setRole(r); setOpenId(null) }} tabs={[{ id: 'payee', label: 'Owed to me' }, { id: 'payer', label: 'I owe' }]} /></div>}
       {inv.isLoading && <div className="pt-4"><SkeletonList rows={5} /></div>}
       {inv.isError && <ErrorState what="Couldn't load your invoices." error={inv.error} onRetry={() => void inv.refetch()} />}
       {inv.isSuccess && list.length === 0 && (
         role === 'payee'
-          ? <EmptyState icon="invoice" title="No invoices yet" body="Create a link, share it in any chat, and get paid in USDC on any network." action={<Button variant="text" onClick={() => setCreating(true)}>New payment link</Button>} />
+          ? <EmptyState icon="invoice" title="No invoices yet" body="Create a link and share it in any chat. They can pay from Suwappu, or from any wallet on the network the link shows." action={<Button variant="text" onClick={() => setCreating(true)}>New payment link</Button>} />
           : <EmptyState icon="invoice" title="Nothing to pay" body="Invoices that other people send you appear here, with a Pay button." />
       )}
       {inv.isSuccess && list.length > 0 && (
@@ -465,18 +464,20 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
   const [payerSel, setPayer] = useState('')
   const [payeeAcct, setPayeeAcct] = useState('')
   const [payeeId, setPayeeId] = useState('')
+  const [payeeRef, setPayeeRef] = useState('')
   const [seller, setSeller] = useState<{ name: string; handle: string; accounts: RecipientAccountPublic[] } | null>(null)
   const [search, setSearch] = useState('')
   const [amount, setAmount] = useState('')
   const [desc, setDesc] = useState('')
   const payer = payerSel || bestAccount(accounts)?.id || ''
+  const escAvail = useSummary().data?.accounts.find((x) => x.id === payer)?.availableMinor ?? null
   const a = accounts.find((x) => x.id === payer)
   const d = a?.decimals ?? null
   const minor = d !== null ? parseToMinor(amount, d) : null
   const back = () => (step > 1 ? setStep(step - 1) : onClose())
-  const action = step === 1 ? { label: 'Continue', enabled: !!payeeId.trim() && !!payeeAcct.trim(), onClick: () => setStep(2) }
+  const action = step === 1 ? { label: 'Continue', enabled: (!!payeeId.trim() || !!payeeRef) && !!payeeAcct.trim(), onClick: () => setStep(2) }
     : step === 2 ? { label: 'Continue', enabled: !!a && !!minor, onClick: () => setStep(3) }
-      : { label: 'Review', enabled: !!a && !!minor && !!payeeAcct && !!payeeId, onClick: () => setReview(true) }
+      : { label: 'Review', enabled: !!a && !!minor && !!payeeAcct && (!!payeeId || !!payeeRef), onClick: () => setReview(true) }
   return (
     <>
       <FlowScreen step={step} total={3} stepTitle={['Who gets paid', 'Amount', 'Review'][step - 1]} heading={step === 1 ? 'Who is this for?' : step === 2 ? 'How much to hold?' : 'Check the escrow'} onBack={back} action={review ? null : action}>
@@ -491,19 +492,20 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
                   if (r.accounts.length === 0) { setSearch(r.handle); return } // a recent: look it up again to get receiving accounts
                   setSeller({ name: r.displayName, handle: r.handle, accounts: r.accounts })
                   setPayeeId(r.userId ?? '')
+                  setPayeeRef(r.recipientRef ?? '')
                   setPayeeAcct(r.accounts[0].id)
                 }}
               />
             ) : (
               <>
-                <ListRow leading={<Avatar text={seller.name} />} title={seller.name} meta={`@${seller.handle}`} trailing={<Button variant="text" onClick={() => { setSeller(null); setPayeeId(''); setPayeeAcct('') }}>Change</Button>} />
+                <ListRow leading={<Avatar text={seller.name} />} title={seller.name} meta={`@${seller.handle}`} trailing={<Button variant="text" onClick={() => { setSeller(null); setPayeeId(''); setPayeeRef(''); setPayeeAcct('') }}>Change</Button>} />
                 <p className="px-4 pt-3 text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">Paid into</p>
                 {seller.accounts.map((x) => <ListRow key={x.id} onClick={() => setPayeeAcct(x.id)} leading={<Avatar icon="bank" />} title={`${x.asset} on ${chainName(x.chain)}`} trailing={payeeAcct === x.id ? <Icon name="check" size={18} className="text-[var(--bk-accent)]" /> : undefined} />)}
-                {!payeeId && <p className="px-4 pt-2 text-[13px] leading-[18px] text-[var(--bk-pending)]">We couldn't get this seller's ID automatically. Enter it under Advanced.</p>}
+                {!payeeId && !payeeRef && <p className="px-4 pt-2 text-[13px] leading-[18px] text-[var(--bk-pending)]">We couldn't confirm this seller. Search again, or enter their details under Advanced.</p>}
               </>
             )}
             <Details title="Advanced: enter seller details manually" defaultOpen={false}><div className="space-y-5 pt-2">
-            <label className="block"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Seller's Suwappu ID (a number)</span><input className={`${inputClass} bk-num`} inputMode="numeric" value={payeeId} onChange={(e) => setPayeeId(e.target.value)} autoComplete="off" /></label>
+            <label className="block"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Seller's Suwappu ID (a number)</span><input className={`${inputClass} bk-num`} inputMode="numeric" value={payeeId} onChange={(e) => { setPayeeId(e.target.value); setPayeeRef('') }} autoComplete="off" /></label>
             <label className="block"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Seller's receiving account ID</span><input className={`${inputClass} bk-mono`} value={payeeAcct} onChange={(e) => setPayeeAcct(e.target.value)} autoComplete="off" spellCheck={false} /><span className="block text-[12px] leading-4 mt-1.5 text-[var(--bk-ink-2)]">The account that receives the money when you release it.</span></label>
             </div></Details>
           </div>
@@ -511,7 +513,7 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
         {step === 2 && (
           <div className="space-y-5">
             <AccountSelect className="px-4" label="Fund from" accounts={accounts} value={payer} onChange={(id) => { setPayer(id); setAmount('') }} />
-            {d !== null && a ? <AmountInput value={amount} onChange={setAmount} asset={a.asset} decimals={d} availableMinor={a.balanceMinor} /> : <p className="px-4 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Pick the account the money comes from.</p>}
+            {d !== null && a ? <AmountInput value={amount} onChange={setAmount} asset={a.asset} decimals={d} availableMinor={escAvail} /> : <p className="px-4 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Pick the account the money comes from.</p>}
           </div>
         )}
         {step === 3 && a && (
@@ -521,7 +523,7 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
             <label className="block mt-5"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">What is it for?</span><input className={inputClass} value={desc} maxLength={140} placeholder="Logo design" onChange={(e) => setDesc(e.target.value)} autoComplete="off" /></label>
             <div className="mt-4">
               <ReviewRow label="Held from" value={`${accountName(a)}, ${networkLine(a.asset, a.chain)}`} />
-              <ReviewRow label="Seller" value={seller ? `${seller.name} (@${seller.handle})` : `User ${payeeId}`} />
+              <ReviewRow label="Seller" value={seller ? `${seller.name} (@${seller.handle})` : (payeeId ? `User ${payeeId}` : 'Seller')} />
             </div>
             <p className="mt-3 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">The money leaves your account now and stays in escrow. It reaches the seller only when you release it.</p>
           </div>
@@ -529,15 +531,16 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
       </FlowScreen>
       {review && a && minor && (
         <MoneyAction
-          intent={['escrow-create', payer, payeeId, payeeAcct, minor, desc]}
+          // MONEY-PATH: payeeRef (the server's recipientRef) is part of the intent fingerprint; a manual payee id is used only when there is no ref.
+          intent={['escrow-create', payer, payeeRef, payeeId, payeeAcct, minor, desc]}
           title="Confirm escrow funding"
           lead="You put in escrow"
           amount={<AmountDisplay size="lg" minor={minor} decimals={d} asset={a.asset} />}
-          rows={[{ label: 'Seller', value: seller ? `${seller.name} (@${seller.handle})` : `User ${payeeId}` }, { label: 'For', value: desc || 'No description' }, { label: 'From', value: `${accountName(a)}, ${networkLine(a.asset, a.chain)}` }, { label: 'Fee', value: 'None' }]}
+          rows={[{ label: 'Seller', value: seller ? `${seller.name} (@${seller.handle})` : (payeeId ? `User ${payeeId}` : 'Seller') }, { label: 'For', value: desc || 'No description' }, { label: 'From', value: `${accountName(a)}, ${networkLine(a.asset, a.chain)}` }, { label: 'Fee', value: 'None' }]}
           confirmLabel="Fund escrow"
           successText="Funded. The money is held until you release it."
           trackId={transferIdOf.escrowFunding}
-          run={(k) => bank.createEscrow({ payee: { ownerType: 'user', ownerId: payeeId }, payerAccountId: payer, payeeAccountId: payeeAcct, amountMinor: minor, description: desc || undefined }, k)}
+          run={(k) => bank.createEscrow({ ...(payeeRef ? { payeeRef } : { payee: { ownerType: 'user', ownerId: payeeId } }), payerAccountId: payer, payeeAccountId: payeeAcct, amountMinor: minor, description: desc || undefined }, k)}
           onClose={() => { setReview(false); onClose() }}
         />
       )}
@@ -555,10 +558,13 @@ export function Payments() {
   const tab: Tab = TABS.includes(raw as Tab) ? (raw as Tab) : 'invoices'
   return (
     <BankPage title="Get paid" flush>
-      <div className="px-4 pt-1">
-        <Segmented label="Get paid sections" value={tab} onChange={(t) => setSp({ tab: t }, { replace: true })} options={[{ id: 'invoices', label: 'Invoices' }, { id: 'escrow', label: 'Escrow' }, { id: 'streams', label: 'Streams' }]} />
-      </div>
-      {tab === 'invoices' && <Invoices />}
+      {/* Get paid is invoices only. Escrow and Streams stay reachable from More (?tab=...), where the section switcher shows. */}
+      {raw && (
+        <div className="px-4 pt-1">
+          <Segmented label="Sections" value={tab} onChange={(t) => setSp({ tab: t }, { replace: true })} options={[{ id: 'invoices', label: 'Invoices' }, { id: 'escrow', label: 'Escrow' }, { id: 'streams', label: 'Streams' }]} />
+        </div>
+      )}
+      {tab === 'invoices' && <Invoices showRoles={!!raw} />}
       {tab === 'escrow' && <Escrows />}
       {tab === 'streams' && <StreamsPanel />}
     </BankPage>

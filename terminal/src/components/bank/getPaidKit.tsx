@@ -1,5 +1,5 @@
 /** Shared pieces of the "Get paid" screens: stepped flow screen, link QR, escrow wording. */
-import { type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { useBankAccounts, useBankAssets } from '../../hooks/bank/useBankCore'
 import { Button, Icon, QRTile, Stepper, hasTelegramChrome, useBackButton, useMainButton } from './ui'
@@ -18,9 +18,9 @@ export function useDecimals() {
  * Full-screen stepped flow. Telegram BackButton goes back a step (closes on step 1); MainButton is the footer action
  * (an in-page primary outside Telegram). Content scrolls; the footer never moves under the keyboard.
  */
-export function FlowScreen({ step, total, stepTitle, heading, onBack, action, children }: {
+export function FlowScreen({ step, total, stepTitle, heading, onBack, action, secondary, children }: {
   step: number; total?: number; stepTitle?: string; heading: string; onBack: () => void
-  action: { label: string; enabled: boolean; loading?: boolean; onClick: () => void } | null; children: ReactNode
+  action: { label: string; enabled: boolean; loading?: boolean; onClick: () => void } | null; secondary?: { label: string; onClick: () => void }; children: ReactNode
 }) {
   useBackButton(onBack)
   const native = useMainButton(action ? { text: action.label, enabled: action.enabled, loading: action.loading, onClick: action.onClick } : null)
@@ -35,7 +35,7 @@ export function FlowScreen({ step, total, stepTitle, heading, onBack, action, ch
         {total ? <Stepper step={step} total={total} title={stepTitle} /> : null}
         <h1 className="px-4 mt-4 text-[22px] leading-7 font-medium tracking-[-0.02em]">{heading}</h1>
       </div>
-      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain pb-6">{children}{native && <div aria-hidden className="h-16" />}</div>
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain pb-6">{children}{secondary && <div className="px-4 mt-4 flex justify-center"><Button variant="text" onClick={secondary.onClick}>{secondary.label}</Button></div>}{native && <div aria-hidden className="h-16" />}</div>
       {action && !native && (
         <div className="shrink-0 px-4 pt-3 border-t border-[var(--bk-line)] bg-[var(--bk-canvas)]" style={{ paddingBottom: 'max(16px, env(safe-area-inset-bottom))' }}>
           <Button block disabled={!action.enabled} loading={action.loading} onClick={action.onClick}>{action.label}</Button>
@@ -47,14 +47,16 @@ export function FlowScreen({ step, total, stepTitle, heading, onBack, action, ch
 }
 
 /** A payment link as a scannable cream tile plus the link and Copy / Share. */
-export function LinkQR({ url, shareText }: { url: string; shareText: string }) {
+export function LinkQR({ url, shareText, qrBehind = false }: { url: string; shareText: string; /** Inside Telegram the job is sharing; the QR waits behind a button. */ qrBehind?: boolean }) {
+  const [qr, setQr] = useState(!qrBehind)
   return (
     <div className="flex flex-col items-center">
-      <QRTile value={url} label="QR code for the payment link" size={188} />
+      {qr && <QRTile value={url} label="QR code for the payment link" size={188} />}
       <p className="mt-4 bk-mono text-[12px] leading-[18px] text-[var(--bk-ink-2)] text-center break-all max-w-[300px]">{url}</p>
       <div className="mt-3 flex gap-2">
         <Button variant="secondary" icon={<Icon name="copy" size={18} />} onClick={() => void copyText(url)} className="!h-11">Copy link</Button>
         <Button variant="secondary" icon={<Icon name="share" size={18} />} onClick={() => shareLink(url, shareText)} className="!h-11">Share</Button>
+        {qrBehind && <Button variant="secondary" onClick={() => setQr((v) => !v)} className="!h-11">{qr ? 'Hide QR' : 'Show QR'}</Button>}
       </div>
     </div>
   )
