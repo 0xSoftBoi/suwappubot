@@ -22,3 +22,36 @@ Code read so far (BankOverviewService, BankFeedService); candidate suspects to v
 Next: seed script (scratchpad live/seed.ts), check script (live/check.ts), then fix-and-rerun loop.
 
 (appended below)
+
+## Results (final)
+
+Scripts: scratchpad `live/check.ts` (`bun check.ts [summary|inbox|feed|resolve]`), seed1..5.ts, cr2.ts. README in `live/README.md`. Routes are `/webapp/bank/{summary,inbox,feed,recipients/resolve,recipients/recent}` (no `/app/` segment).
+
+| Check | Result | Evidence |
+|---|---|---|
+| summary A/B/C/agent: HTTP 200, per-account ledger sum == balance_minor (BigInt, SQL) | PASS | all accounts in_sync, no drift |
+| summary: available = balance - holds | PASS | holds 0 everywhere; formula path executed for every account (no active holds seeded; not exercised with nonzero holds) |
+| summary: total == sum of reporting values; each value within 1 cent of independent BigInt (bal*rate) | PASS | rate 0.999611 USDC (live price feed `prices.ts:usd`, not a peg), EURC 1.087; A total 56102 cents. Note the total sums per-account rounded values (up to 1 cent off vs rounding the grand total) |
+| summary: excluded assets listed | NOT EXERCISED | every seeded asset had a live rate, `excluded=[]`; no asset without a rate could be funded on the fork |
+| inbox A: approval, 2 invoice_due (overdue critical first), payroll_funding | PASS | counts match seed |
+| inbox B: 1 overdue receivable, no approval for requester | PASS | |
+| inbox C: only the bound claim (15 USDC), not the unbound one | PASS | |
+| inbox agent: empty, no failures | PASS | |
+| feed walk limit=5 as A/B/C/agent: no duplicates, no gaps vs limit=100, stable desc order | PASS | A 10 items/2 pages, B 6, C 3, agent 1 |
+| feed: insert transfer mid-walk | PASS | no dups, all baseline items still present, new row not injected into old pages |
+| feed: counterparty/item key sets | PASS | counterparty keys only kind,name,handle(user); no address on user counterparties; item keys fixed set |
+| feed: B cannot see A->C transfer or claim; C cannot see A<->B | PASS | |
+| feed: B passes A's accountId | PASS | 404 NOT_FOUND |
+| feed: types filter, bad cursor | PASS | 200 / 400 |
+| resolve: exact, other case, @handle, unknown, prefix `bob`, `%`, `_`, `bob_%`, quotes, SQLi strings | PASS | only exact (case-insens) matches; wildcards never match |
+| resolve rate limit | PASS | 429 after 30/min per IP (`ipRateLimit(30)`); the in-service 20/min owner limiter is behind it |
+| recent A/B/C/agent | PASS | A: Bob (3), Carol (1); C and agent empty |
+| credit: open WETH-collateral line (0.5 WETH on fork), `suggestedMaxBorrowMinor` | PASS | collateral value 820299746 = 0.5e18 * oracle 1.6406e27/1e36; max 705457781 = 86% LLTV; suggested 634912002 = 90% of max (floor) |
+
+### Bugs found
+
+1. FIXED `api-ts/src/services/bank/BankFeedService.ts` (~L361 and the `case 'transfer'` title in `enrich`, ~L505): on-chain deposit syncs (`type='onchain'`, `from_account` null, `metadata.deposit=true`) rendered as "From Unknown" with counterparty `Unknown`. Now counterparty `{kind:'address', name:'On-chain deposit'}` and title "On-chain deposit".
+2. Observations NOT changed (design calls): (a) summary total includes the user's claim-escrow and escrow sub-accounts (money in flight is counted as theirs); (b) inbox `payroll_funding` says "ready to execute" for a draft run whose approval is still pending; (c) an assertion of mine (claim_expiring) was wrong: that source only lists <48h.
+3. Environment (not code): fresh migrate DB lacks python-owned `users` columns; PG needed `ssl=on`; `audit_logs` write fails in this DB (`entry_hash`; non-fatal, logged).
+
+SQL in these services passed first time against real PG16 (no wrong columns/casts/cursor-precision bugs found). `cd api-ts && bun run check` green. Not touched per instruction: resolve numeric Telegram-id path.

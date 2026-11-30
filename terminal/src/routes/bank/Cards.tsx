@@ -140,7 +140,7 @@ function CardFace({ card }: { card: BankCard }) {
         {(card.status === 'frozen' || card.status === 'canceled') && <StatusPill status={card.status === 'frozen' ? 'frozen' : 'canceled'} />}
       </div>
       <div className="relative">
-        <p className="bk-mono text-[15px] leading-5 tracking-[0.12em] text-[var(--bk-ink-2)]">&bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull; &bull;&bull;&bull;&bull;</p>
+        <p className="bk-mono text-[15px] leading-5 tracking-[0.12em] text-[var(--bk-ink-2)]" aria-label={card.last4 ? `Card ending ${card.last4}` : 'Card number hidden'}>&bull;&bull;&bull;&bull; {card.last4 && /^\d{4}$/.test(card.last4) ? card.last4 : <>&bull;&bull;&bull;&bull;</>}</p>
         <div className="flex items-end justify-between mt-2"><p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{exp ? `Expires ${exp}` : ' '}</p><p className="text-[13px] leading-[18px] font-semibold uppercase tracking-[0.08em]">{card.brand ?? ''}</p></div>
       </div>
     </div>

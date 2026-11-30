@@ -358,6 +358,7 @@ const toItem = (raw: Raw, accts: Map<string, Acct>, mine: Map<string, Acct>, acc
 			if (other && other.owner_type === 'system') cp = SYSTEM_CP
 			else if (other && (other.owner_type === 'user' || other.owner_type === 'org')) cp = { kind: other.owner_type, name: other.owner_type === 'org' ? 'Organisation' : 'Suwappu user' }
 			else if (other) cp = { kind: 'unknown', name: 'Suwappu account' }
+			if (!from && dir === 'in' && ((r.metadata ?? {}) as Row).deposit === true) cp = { kind: 'address', name: 'On-chain deposit' }
 			const asset = r.asset as string
 			const chain = r.chain as string
 			const accId = accountId ?? (fromMine ? from : toMine ? to : null)
@@ -502,7 +503,7 @@ const enrich = async (db: DbClient, pre: Pre[], _accts: Map<string, Acct>): Prom
 		const pay0 = typeof m.payeeId === 'string' ? payM.get(m.payeeId) : undefined
 		const nm = it.counterparty.name
 		switch (it.type) {
-			case 'transfer': it.title = it.direction === 'internal' ? 'Between your accounts' : out ? `To ${label}` : `From ${label}`; break
+			case 'transfer': it.title = m.deposit === true && it.direction === 'in' ? 'On-chain deposit' : it.direction === 'internal' ? 'Between your accounts' : out ? `To ${label}` : `From ${label}`; break
 			case 'fx': it.title = out ? `Converted ${it.asset}` : `Received from conversion`; break
 			case 'earn_deposit': it.title = `Deposit to ${vaultNm ?? 'Earn'}`; break
 			case 'earn_withdrawal': it.title = `Withdrawal from ${vaultNm ?? 'Earn'}`; break

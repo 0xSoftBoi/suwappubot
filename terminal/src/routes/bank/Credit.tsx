@@ -10,6 +10,10 @@ import { humanizeKey } from '../../components/bank/humanError'
 import { AmountSheet, QState } from '../../components/bank/GrowSpend'
 import { accountName, longDate, moneyText, exactMoneyText } from '../../components/bank/format'
 import { Meter } from '../../components/bank/ui'
+import { agoText } from '../../hooks/bank/useBankQuery'
+import { isMinor } from '../../lib/bankApi'
+
+const ageMin = (iso: string) => Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 60_000))
 import { AccountSelect } from '../../components/bank/AccountSelect'
 import { AmountDisplay, Avatar, Button, DateHeader, EmptyState, Icon, ListRow, ReviewRow, Section, Sheet, StatusPill, TabBar, chainName, groupByDate, rowTime, useMainButton } from '../../components/bank/ui'
 
@@ -55,6 +59,16 @@ function LineBlock({ v, markets, onAct }: { v: CreditLineView; markets: CreditMa
       <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">You owe</p>
       <AmountDisplay size="lg" minor={v.owed?.totalMinor} decimals={dec} asset={v.line.loanAsset} />
       <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-1">{v.owed ? `Includes ${moneyText(v.owed.accruedInterestMinor, dec, v.line.loanAsset)} interest` : 'Nothing borrowed yet'}{v.line.aprBps != null && ` · ${bpsPct(v.line.aprBps)} a year`}</p>
+
+      {isMinor(h?.suggestedMaxBorrowMinor) && (
+        <div className="mt-4 rounded-[var(--bk-r-control)] bg-[var(--bk-sunk)] px-3.5 py-3">
+          <p className="text-[15px] leading-5 font-semibold">You can safely borrow about {moneyText(h?.suggestedMaxBorrowMinor, dec, v.line.loanAsset, true)}</p>
+          <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-1">
+            {typeof h?.bufferBps === 'number' ? `This stays ${bpsPct(h.bufferBps)} below the liquidation limit, so a small price drop will not put your collateral at risk.` : 'This stays below the liquidation limit as a safety margin.'}
+            {h?.asOf && <span className={ageMin(h.asOf) >= 5 ? 'text-[var(--bk-pending)]' : ''}> Checked {agoText(h.asOf)}.</span>}
+          </p>
+        </div>
+      )}
 
       <div className="mt-5">
         <div className="flex items-center justify-between mb-2"><span className="text-[15px] leading-5 font-semibold">{LEVEL_WORD[level]}</span><span className="bk-num text-[13px] text-[var(--bk-ink-2)]">Loan is {bpsPct(ltv)}{max !== null && ` of ${bpsPct(max)} allowed`}</span></div>

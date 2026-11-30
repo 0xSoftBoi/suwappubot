@@ -14,7 +14,7 @@ import { StreamsPanel } from '../../components/bank/StreamsPanel'
 import { EscrowDetail } from '../../components/bank/EscrowDetail'
 import { escrowLine, FlowScreen, LinkQR, useDecimals } from '../../components/bank/getPaidKit'
 import { accountName, longDate, networkLine, shortDate } from '../../components/bank/format'
-import { Avatar, Button as UiButton, Details, Icon, ListRow as UiListRow, Meter, chainName as uiChainName } from '../../components/bank/ui'
+import { Details, Meter } from '../../components/bank/ui'
 import { RecipientSearch } from '../../components/bank/RecipientSearch'
 import { AccountSelect } from '../../components/bank/AccountSelect'
 import {
