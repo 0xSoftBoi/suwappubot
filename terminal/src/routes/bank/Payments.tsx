@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { track } from '../../components/bank/track'
 import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { bank, cmpMinor, invoicePayLink, transferIdOf, isMinor, parseToMinor, type BankAccount, type RecipientAccountPublic, type CreateInvoiceBody, type Escrow, type Invoice } from '../../lib/bankApi'
@@ -131,10 +132,11 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
   const lineItems = mode === 'items' && itemsOk ? parsed.map((x) => ({ description: x.description, quantity: x.quantity as number, unitAmountMinor: x.unit as string })) : undefined
 
   const issuerName = issuer.trim().slice(0, 80)
+  useEffect(() => { track({ e: 'bank_getpaid_link_started' }) }, [])
   const fp = `newinv:${acct}:${minor}:${memo.trim()}:${JSON.stringify(lineItems ?? [])}:${issuerName}`
   const m = useMutation({
     mutationFn: () => bank.createInvoice({ payeeAccountId: acct, amountMinor: minor, memo: memo.trim() || undefined, ...(lineItems ? { lineItems } : {}), ...(issuerName ? { issuerName } : {}), publish: true } satisfies CreateInvoiceBody, intentKey(fp)),
-    onSuccess: () => { saveIssuer(issuerName); clearIntentKey(fp); void qc.invalidateQueries({ queryKey: ['bank', 'invoices'] }) },
+    onSuccess: () => { track({ e: 'bank_getpaid_link_created' }); saveIssuer(issuerName); clearIntentKey(fp); void qc.invalidateQueries({ queryKey: ['bank', 'invoices'] }) },
   })
   const made = m.data?.invoice
   const slug = made?.slug ?? null
@@ -146,7 +148,7 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
     const sym = made?.asset ?? a?.asset
     const shareText = `${issuerName ? issuerName + ': ' : ''}${memo.trim() || 'Payment request'}`
     return (
-      <FlowScreen step={3} heading="Your link is ready" onBack={onClose} action={slug ? { label: 'Share', enabled: true, onClick: () => shareLink(invoicePayLink(slug), shareText) } : { label: 'Done', enabled: true, onClick: onClose }} secondary={slug ? { label: 'Done', onClick: onClose } : undefined}>
+      <FlowScreen step={3} heading="Your link is ready" onBack={onClose} action={slug ? { label: 'Share', enabled: true, onClick: () => { track({ e: 'bank_getpaid_link_shared' }); shareLink(invoicePayLink(slug), shareText) } } : { label: 'Done', enabled: true, onClick: onClose }} secondary={slug ? { label: 'Done', onClick: onClose } : undefined}>
         <div className="px-4">
           <AmountDisplay size="lg" minor={made?.amountMinor ?? minor} decimals={d} asset={sym} />
           <p className="mt-1 text-[15px] leading-[22px] text-[var(--bk-ink)] break-words">{[issuerName, made?.memo ?? memo.trim()].filter(Boolean).join(' · ') || 'Payment request'}</p>

@@ -5,6 +5,7 @@ import { useBankAccounts, useBankAssets } from '../../hooks/bank/useBankCore'
 import { Button, Icon, QRTile, Stepper, hasTelegramChrome, useBackButton, useMainButton } from './ui'
 import { SAFE_TOP } from './BankShell'
 import { copyText, shareLink } from './share'
+import { track } from './track'
 
 /** Decimals for an asset on a chain: the asset registry first, then any account holding it. Null while unknown. */
 export function useDecimals() {
@@ -55,7 +56,7 @@ export function LinkQR({ url, shareText, qrBehind = false }: { url: string; shar
       <p className="mt-4 bk-mono text-[12px] leading-[18px] text-[var(--bk-ink-2)] text-center break-all max-w-[300px]">{url}</p>
       <div className="mt-3 flex gap-2">
         <Button variant="secondary" icon={<Icon name="copy" size={18} />} onClick={() => void copyText(url)} className="!h-11">Copy link</Button>
-        <Button variant="secondary" icon={<Icon name="share" size={18} />} onClick={() => shareLink(url, shareText)} className="!h-11">Share</Button>
+        <Button variant="secondary" icon={<Icon name="share" size={18} />} onClick={() => { track({ e: 'bank_getpaid_link_shared' }); shareLink(url, shareText) }} className="!h-11">Share</Button>
         {qrBehind && <Button variant="secondary" onClick={() => setQr((v) => !v)} className="!h-11">{qr ? 'Hide QR' : 'Show QR'}</Button>}
       </div>
     </div>

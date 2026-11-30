@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { bank, BankApiError, cmpMinor, fetchPublicInvoice, formatMinor, isMinor, transferIdOf, type PaymentRequest, type PublicInvoice } from '../../lib/bankApi'
+import { bank, BankApiError, cmpMinor, fetchPublicInvoice, formatMinor, invoicePayLink, isMinor, transferIdOf, type PaymentRequest, type PublicInvoice } from '../../lib/bankApi'
 import { telegramInitData } from '../../lib/bankAuth'
 import { TELEGRAM_BOT_URL } from '../../lib/botLink'
 import { BankShell } from '../../components/bank/BankShell'
@@ -14,6 +14,8 @@ import { MoneyAction } from '../../components/bank/MoneyAction'
 import { ErrorBox } from '../../components/bank/BankUI'
 import { AmountDisplay, Button, EmptyState, ErrorState, Icon, QRBlock, Skeleton, StatusPill, chainName, useMainButton } from '../../components/bank/ui'
 import { a11yToast } from '@/lib/a11yToast'
+import { track } from '../../components/bank/track'
+import { shareToTelegram } from '../../components/bank/share'
 
 const copy = (t: string, what = 'Copied') => navigator.clipboard.writeText(t).then(() => a11yToast.success(what), () => a11yToast.error('Could not copy'))
 
@@ -56,7 +58,7 @@ function PayFromAccount({ inv, due, onPaid }: { inv: PublicInvoice; due: string;
   const avail = acct ? availOf(acct.id) : null
   // MONEY-PATH (display): the pay-from figure is the server's availableMinor, and Pay is refused up front when it cannot cover the amount due.
   const short = avail !== null && isMinor(due) && BigInt(avail) < BigInt(due)
-  const native = useMainButton(accounts.data && eligible.length > 0 ? { text: label, enabled: !!acct && !open && !short, onClick: () => setOpen(true) } : null)
+  const native = useMainButton(accounts.data && eligible.length > 0 ? { text: label, enabled: !!acct && !open && !short, onClick: () => { track({ e: 'bank_pay_tapped', p: { method: 'suwappu' } }); setOpen(true) } } : null)
   if (accounts.isLoading) return <Skeleton className="h-12 w-full rounded-[12px]" />
   if (accounts.isError) return <ErrorBox error={accounts.error} onRetry={() => void accounts.refetch()} />
   if (eligible.length === 0) return <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">You have no active {inv.symbol} account on {chainName(inv.chain)}. Pay from a wallet instead.</p>
@@ -64,7 +66,7 @@ function PayFromAccount({ inv, due, onPaid }: { inv: PublicInvoice; due: string;
     <div className="space-y-3">
       <AccountSelect label="Pay from" accounts={eligible} value={sel} onChange={setFrom} />
       {avail !== null && <p className={`text-[13px] leading-[18px] ${short ? 'text-[var(--bk-fail)]' : 'text-[var(--bk-ink-2)]'}`}>{short ? `Not enough available in ${acct?.label || 'this account'}: ${exactMoneyText(avail, inv.decimals, inv.asset)}.` : `Available ${exactMoneyText(avail, inv.decimals, inv.asset)}`}</p>}
-      {!native && <Button block disabled={!acct || short} onClick={() => setOpen(true)}>{label}</Button>}
+      {!native && <Button block disabled={!acct || short} onClick={() => { track({ e: 'bank_pay_tapped', p: { method: 'suwappu' } }); setOpen(true) }}>{label}</Button>}
       {open && acct && (
         <MoneyAction
           intent={['payinv', inv.slug, acct.id, due]}
@@ -78,6 +80,8 @@ function PayFromAccount({ inv, due, onPaid }: { inv: PublicInvoice; due: string;
           ]}
           confirmLabel={label}
           successText="Paid. The issuer has been notified."
+          onOutcome={(o) => track({ e: 'bank_pay_result', p: { status: o === 'done' ? 'confirmed' : o } })}
+          secondary={(o) => o === 'done' ? <Button variant="text" icon={<Icon name="share" size={18} />} onClick={() => shareToTelegram(`I paid ${exactMoneyText(due, inv.decimals, inv.asset)} on Suwappu.`, invoicePayLink(inv.slug))} className="self-center">Share receipt</Button> : null}
           trackId={transferIdOf.invoicePay}
           run={(k) => bank.payInvoice({ slug: inv.slug, fromAccountId: acct.id, amountMinor: due }, k)}
           onClose={() => { setOpen(false); onPaid() }}
@@ -160,6 +164,28 @@ function Loading() {
   )
 }
 
+const stamp = (iso: string) => new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(iso))
+
+/** Confirmed payments from the server: amount, when, and an explorer link when the payment was on-chain. */
+function PaymentsList({ inv }: { inv: PublicInvoice }) {
+  const list = inv.payments ?? []
+  if (list.length === 0) return null
+  return (
+    <div className="mt-4" aria-label="Confirmed payments">
+      <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">Payments received</p>
+      {list.map((p, i) => (
+        <div key={`${p.confirmedAt}-${i}`} className="flex items-start justify-between gap-3 py-2 border-b border-[var(--bk-line)] last:border-b-0">
+          <div className="min-w-0">
+            <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{stamp(p.confirmedAt)}</p>
+            {p.explorerUrl && /^https:\/\//.test(p.explorerUrl) && <a href={p.explorerUrl} target="_blank" rel="noopener noreferrer" className="bk-focus text-[13px] min-h-[24px] inline-block text-[var(--bk-accent)] font-semibold">View on explorer</a>}
+          </div>
+          <AmountDisplay minor={p.amountMinor} decimals={inv.decimals} asset={inv.asset} direction="in" />
+        </div>
+      ))}
+    </div>
+  )
+}
+
 function Hero({ inv, due, overdue, partial }: { inv: PublicInvoice; due: string; overdue: boolean; partial: boolean }) {
   const paid = inv.status === 'paid'
   const voided = inv.status === 'void'
@@ -172,9 +198,10 @@ function Hero({ inv, due, overdue, partial }: { inv: PublicInvoice; due: string;
       {paid ? (
         <>
           <span className="grid place-items-center w-12 h-12 rounded-[16px] bg-[var(--bk-in-wash)] text-[var(--bk-in)]"><Icon name="check" size={26} /></span>
-          <p className="mt-4 text-[13px] leading-[18px] font-medium text-[var(--bk-in)]">Paid in full</p>
+          <p className="mt-4 text-[13px] leading-[18px] font-medium text-[var(--bk-in)]">Paid in full{inv.paidAt ? ` · Paid ${stamp(inv.paidAt)}` : ''}</p>
           <AmountDisplay size="lg" minor={inv.amountMinor} decimals={inv.decimals} asset={inv.asset} direction="in" className="mt-1" />
           <p className="mt-2 text-[15px] leading-[22px] text-[var(--bk-ink-2)]">Thank you. This payment request is settled and nothing more is due.</p>
+          <PaymentsList inv={inv} />
         </>
       ) : voided ? (
         <>
@@ -204,6 +231,7 @@ function Hero({ inv, due, overdue, partial }: { inv: PublicInvoice; due: string;
               <div role="progressbar" aria-label="Paid so far" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct} className="mt-3 h-1.5 rounded-full bg-[var(--bk-sunk)] overflow-hidden">
                 <div className="h-full rounded-full bg-[var(--bk-in)]" style={{ width: `${Math.max(2, pct)}%` }} />
               </div>
+              <PaymentsList inv={inv} />
             </>
           )}
           <p className={`mt-3 text-[13px] leading-[18px] ${overdue ? 'text-[var(--bk-pending)]' : 'text-[var(--bk-ink-2)]'}`}>{inv.dueAt ? `${overdue ? 'Was due' : 'Due'} ${fmtDay(inv.dueAt)} · ` : ''}{inv.chainName || chainName(inv.chain)}</p>
@@ -280,6 +308,8 @@ export function PayInvoice() {
   const summaryQ = useSummary()
   const fundedSuwappu = isAuthenticated && !!inv && payable && (accountsQ.data ?? []).some((a) => a.asset === inv.asset && a.chain === inv.chain && a.status === 'active' && (summaryQ.data?.accounts.find((x) => x.id === a.id)?.availableMinor ?? '0') !== '0' && BigInt(summaryQ.data?.accounts.find((x) => x.id === a.id)?.availableMinor ?? '0') >= BigInt(isMinor(due) ? due : '0'))
   const [walletOpen, setWalletOpen] = useState(false)
+  const viewState = inv ? (inv.status === 'paid' ? 'paid' : inv.status === 'void' ? 'void' : partial ? 'partial' : payable ? 'open' : 'other') as 'paid' | 'void' | 'partial' | 'open' | 'other' : null
+  useEffect(() => { if (viewState) track({ e: 'bank_pay_page_viewed', p: { state: viewState } }) }, [viewState])
   const needsAccept = isAuthenticated && !!inv?.acceptance?.required && !inv.acceptance.acceptedAt
 
   const suwappu = inv && payable && (
@@ -291,7 +321,7 @@ export function PayInvoice() {
         ) : (
           <>
             <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mb-3">{partial ? 'The rest can be paid from a Suwappu account. Open this link in Telegram to pay it.' : 'Have Telegram? Open this link there and pay in one tap from your Suwappu account.'}</p>
-            <a href={TELEGRAM_BOT_URL} className="bk-press bk-focus flex h-[52px] w-full items-center justify-center rounded-[var(--bk-r-control)] border border-[var(--bk-line-strong)] bg-[var(--bk-raised)] text-[15px] font-semibold">Open in Telegram</a>
+            <a href={TELEGRAM_BOT_URL} onClick={() => track({ e: 'bank_pay_tapped', p: { method: 'telegram' } })} className="bk-press bk-focus flex h-[52px] w-full items-center justify-center rounded-[var(--bk-r-control)] border border-[var(--bk-line-strong)] bg-[var(--bk-raised)] text-[15px] font-semibold">Open in Telegram</a>
           </>
         )}
       </div>
@@ -344,7 +374,7 @@ export function PayInvoice() {
             <Hero inv={inv} due={due} overdue={overdue} partial={partial} />
             {needsAccept && <AcceptBanner slug={inv.slug} amount={`${formatMinor(inv.amountMinor, inv.decimals)} ${inv.symbol}`} />}
             {!payable && <Details inv={inv} due={due} />}
-            {fundedSuwappu ? <>{suwappu}{!walletOpen ? <div className="px-4 mt-6"><Button variant="text" onClick={() => setWalletOpen(true)}>Pay from another wallet instead</Button></div> : wallet}</> : <>{suwappu}{wallet}</>}
+            {fundedSuwappu ? <>{suwappu}{!walletOpen ? <div className="px-4 mt-6"><Button variant="text" onClick={() => { track({ e: 'bank_pay_tapped', p: { method: 'wallet' } }); setWalletOpen(true) }}>Pay from another wallet instead</Button></div> : wallet}</> : <>{suwappu}{wallet}</>}
             {payable && <Details inv={inv} due={due} />}
             <footer className="mt-12 px-4 flex items-center gap-2 text-[12px] leading-4 text-[var(--bk-ink-2)]">
               <Icon name="lock" size={14} />

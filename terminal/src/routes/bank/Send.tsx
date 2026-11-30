@@ -1,8 +1,8 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation } from '@tanstack/react-query'
 import { QRCodeSVG } from '../../lib/QRCodeSVG'
-import { BankApiError, bank, parseToMinor, cmpMinor, str, transferIdOf, type BankAccount } from '../../lib/bankApi'
+import { BankApiError, bank, formatMinor, parseToMinor, cmpMinor, str, transferIdOf, type BankAccount, type GasPreflight } from '../../lib/bankApi'
 import { useBankAccounts, useBankAssets } from '../../hooks/bank/useBankCore'
 import { useSummary } from '../../hooks/bank/useBankData'
 import { useClaimPreview, useExternalAccounts } from '../../hooks/bank/useBankDomains'
@@ -16,6 +16,7 @@ import { humanError, humanizeKey } from '../../components/bank/humanError'
 import { hash } from '../../hooks/bank/useIdempotencyKey'
 import { exactMoneyText, moneyText } from '../../components/bank/format'
 import { copyText, shareToTelegram } from '../../components/bank/share'
+import { track } from '../../components/bank/track'
 import {
   AmountDisplay, AmountInput, Avatar, Button, EmptyState, ErrorState, Field, Icon, ListRow, Segmented, Sheet, Skeleton, StickyAction,
   chainName, inputClass, shortAddress, useClosingConfirmation, useMainButton,
@@ -23,6 +24,17 @@ import {
 
 type Step = 'who' | 'claim' | 'amount'
 type Target = { kind: 'user'; username: string; name?: string } | { kind: 'address'; address: string } | { kind: 'claim' }
+
+/** Wei -> decimal text, exact BigInt, rounded UP to 8 places so a required amount is never understated. */
+const weiText = (wei: string | null | undefined, dec: number): string | null => {
+  if (typeof wei !== 'string' || !/^\d+$/.test(wei)) return null
+  const step = 10n ** BigInt(Math.max(0, dec - 8))
+  const w = BigInt(wei)
+  const up = ((w + step - 1n) / step) * step
+  return formatMinor(up.toString(), dec, { minFrac: 0, maxFrac: 8 })
+}
+export type GasView = 'ok' | 'blocked' | 'unknown' | 'none'
+export const gasView = (g: GasPreflight | undefined): GasView => (!g ? 'unknown' : !g.required ? 'none' : g.sufficient === false ? 'blocked' : g.sufficient === null ? 'unknown' : 'ok')
 
 const dayMonth = (iso: string) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
 /** Expiry from the server. Inside 48 hours the time is part of the answer. */
@@ -75,6 +87,51 @@ function ClaimLinkResult({ link, bound, who, expires, amountText }: { link: stri
   )
 }
 
+/** Network fee line from the quote's own fields (no client fee math). Same server figure the transaction sheet reports afterwards. */
+function feeRows(tq: { gas?: GasPreflight; networkFeePaidFrom?: string } | undefined): Array<{ label: string; value: string }> {
+  if (!tq) return []
+  const g = tq.gas
+  const from = tq.networkFeePaidFrom ?? g?.paidFrom
+  const v = gasView(g)
+  if (from === 'none' || v === 'none') return [{ label: 'Network fee', value: 'No network fee' }]
+  if (from === 'fee_token') return [{ label: 'Network fee', value: "Paid in the network's fee token" }]
+  if (from === 'wallet_native_balance') {
+    const native = g?.nativeAsset ?? 'ETH'
+    const about = g ? weiText(g.estimatedWei, g.nativeDecimals) : null
+    return [{ label: 'Network fee', value: `Paid from this wallet's ${native}${about ? ` (about ${about} ${native})` : ''}` }]
+  }
+  return []
+}
+
+function GasBlockSheet({ g, acct, kind, onClose, onClaim }: { g: GasPreflight; acct: BankAccount; kind: string; onClose: () => void; onClaim: () => void }) {
+  const need = weiText(g.shortfallWei, g.nativeDecimals)
+  const have = weiText(g.balanceWei ?? '0', g.nativeDecimals) ?? '0'
+  return (
+    <Sheet title="Can't send yet" onClose={onClose}>
+      <p className="text-[17px] leading-6 font-semibold">Not enough {g.nativeAsset} to pay the network fee</p>
+      <p className="mt-2 text-[15px] leading-[22px] text-[var(--bk-ink-2)]">
+        Sending {acct.asset} on {chainName(acct.chain)} costs a small network fee, paid in {g.nativeAsset} from this wallet. It has {have} {g.nativeAsset}{need ? ` and needs about ${need} ${g.nativeAsset} more` : ''}. Nothing has been sent.
+      </p>
+      {acct.address && (
+        <div className="mt-4">
+          <p className="text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)]">Add {g.nativeAsset} on {chainName(acct.chain)} to this address</p>
+          <div className="mt-1 flex items-center justify-between gap-3">
+            <p className="bk-mono text-[13px] leading-5 break-all min-w-0">{acct.address}</p>
+            <Button variant="secondary" className="!h-11 shrink-0" icon={<Icon name="copy" size={18} />} onClick={() => void copyText(acct.address as string)}>Copy</Button>
+          </div>
+        </div>
+      )}
+      {kind !== 'claim' && (
+        <div className="mt-5">
+          <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mb-2">A claim link needs no network fee. The person you send it to claims it from your account.</p>
+          <Button block variant="secondary" onClick={onClaim}>Send as a claim link instead</Button>
+        </div>
+      )}
+      <div className="mt-2"><Button block variant="text" onClick={onClose}>Back</Button></div>
+    </Sheet>
+  )
+}
+
 export function Send() {
   const nav = useNavigate()
   const accounts = useBankAccounts()
@@ -93,7 +150,9 @@ export function Send() {
   const [notFound, setNotFound] = useState(false)
   const [resolvedFirst, setResolvedFirst] = useState<boolean | null>(null)
   const sent = useRef(false)
+  const failCode = useRef('')
   const summary = useSummary()
+  useEffect(() => { track({ e: 'bank_send_started' }) }, [])
 
   const from = fromSel || (list.find((x) => cmpMinor(x.balanceMinor, '0') > 0) ?? list[0])?.id || ''
   const acct: BankAccount | undefined = list.find((a) => a.id === from)
@@ -118,10 +177,19 @@ export function Send() {
   const sendIntent = ['send', kind, from, acct?.asset, amountMinor, username, address.trim(), memo.trim(), claimBound ? claimRaw.toLowerCase() : 'open'] as const
   useClosingConfirmation(amount !== '' || query !== '')
 
-  const quote = useMutation({ mutationFn: () => bank.remitQuote({ fromAccountId: from, amountMinor: amountMinor as string }) })
-  const q = (quote.data as { quote?: Record<string, unknown> } | undefined)?.quote
+  // MONEY-PATH: the quote now also carries recipientKind (read-only quote request) so the server can say whether network gas applies.
+  const quote = useMutation({ mutationFn: () => bank.remitQuote({ fromAccountId: from, amountMinor: amountMinor as string, recipientKind: kind }) })
+  const tq = quote.data?.quote
+  const q = tq as Record<string, unknown> | undefined
   const canReview = !!acct && !!amountMinor && recipientOk && !quote.isPending
-  const doReview = () => quote.mutate(undefined, { onSuccess: () => { setNotFound(false); setReview(true) } })
+  const doReview = () => {
+    track({ e: 'bank_send_amount_entered', p: { kind } })
+    quote.mutate(undefined, { onSuccess: (r) => {
+      setNotFound(false); setReview(true)
+      const v = gasView(r.quote?.gas)
+      track({ e: 'bank_send_review_shown', p: { gasSufficient: v === 'ok' ? 'yes' : v === 'blocked' ? 'no' : v === 'none' ? 'not_required' : 'unknown' } })
+    } })
+  }
 
   const goBack = () => {
     if (step === 'amount') { setStep(target?.kind === 'claim' ? 'claim' : 'who'); return }
@@ -135,6 +203,7 @@ export function Send() {
 
   const pick = (r: PickedRecipient) => {
     setResolvedFirst(r.firstTime)
+    track({ e: 'bank_send_recipient_resolved', p: { kind: r.kind, firstTime: r.firstTime } })
     if (r.kind === 'user') { setTarget({ kind: 'user', username: r.handle.replace(/^@/, '').trim(), name: r.displayName }); setNotFound(false) } else setTarget({ kind: 'address', address: r.address.trim() })
     setStep('amount')
   }
@@ -161,14 +230,17 @@ export function Send() {
     const getM = fresh ? str(q?.receiveAmountMinor) : undefined
     const ok = !!amountMinor && feeM !== undefined && /^\d+$/.test(feeM) && !!getM && /^\d+$/.test(getM) && BigInt(getM) + BigInt(feeM) === BigInt(amountMinor)
     const showGap = ok && getM !== amountMinor
+    const freshGas = fresh ? tq : undefined
     return [
       { label: 'From', value: `${accountName(acct)} · ${acct.asset} on ${chainName(acct.chain)}` },
       ...(showGap ? [{ label: 'Fee', value: moneyText(feeM, dec, acct.asset) }, { label: kind === 'claim' ? 'Claimer gets' : 'They get', value: moneyText(getM, dec, acct.asset) }] : []),
       ...(kind === 'address' ? [{ label: 'Network', value: chainName(acct.chain) }] : []),
+      ...feeRows(freshGas),
+      ...(kind === 'claim' && fresh && tq?.claimExpiresAt ? [{ label: 'Expires', value: expiryText(tq.claimExpiresAt) }] : []),
       ...(kind === 'claim' ? [{ label: 'If unclaimed', value: 'Returned to you' }] : []),
       ...(memo.trim() ? [{ label: 'Note', value: memo.trim() }] : []),
     ]
-  }, [acct, q, kind, memo, amountMinor])
+  }, [acct, q, tq, kind, memo, amountMinor])
 
   const warning = firstTime
     ? target?.kind === 'address'
@@ -249,6 +321,7 @@ export function Send() {
             error={quote.isError ? humanError(quote.error) : null}
           />
         </div>
+        {kind !== 'claim' && summary.data?.accounts.find((x) => x.id === from)?.gas?.lowForSend && <p className="px-4 mt-3 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">This wallet is low on {summary.data.accounts.find((x) => x.id === from)?.gas?.nativeAsset}, which pays the network fee. A claim link needs no network fee.</p>}
         <div className="mt-4"><CheapestChainHint acct={acct} accounts={list} amountMinor={amountMinor} onSwitch={(id) => { setFromSel(id); quote.reset() }} /></div>
         {!native && <StickyAction><Button block disabled={!canReview} loading={quote.isPending} onClick={doReview}>Review</Button></StickyAction>}
       </div>
@@ -259,7 +332,11 @@ export function Send() {
     <BankShell title="Send" onBack={goBack}>
       <div className="pt-3 pb-28 max-w-xl mx-auto w-full">{body}</div>
       {picking && <AccountPickerSheet title="Send from" accounts={list} value={from} onPick={(id) => { setFromSel(id); quote.reset() }} onClose={() => setPicking(false)} />}
-      {review && acct && target && (
+      {/* MONEY-PATH: a quote that says the wallet cannot pay the network fee BLOCKS the review: no Send button exists in this state. */}
+      {review && acct && target && tq?.gas && gasView(tq.gas) === 'blocked' && str(q?.sendAmountMinor) === amountMinor && (
+        <GasBlockSheet g={tq.gas} acct={acct} kind={kind} onClose={() => { setReview(false); quote.reset() }} onClaim={() => { setReview(false); quote.reset(); setTarget({ kind: 'claim' }); setStep('claim') }} />
+      )}
+      {review && acct && target && !(tq?.gas && gasView(tq.gas) === 'blocked' && str(q?.sendAmountMinor) === amountMinor) && (
         <MoneyAction
           intent={sendIntent}
           title="Review"
@@ -268,16 +345,21 @@ export function Send() {
           recipient={<RecipientBlock target={target} claimLabel={claimLabel} />}
           warning={warning}
           rows={rows}
-          note={q?.note ? humanNote(String(q.note)) : undefined}
+          note={[gasView(tq?.gas) === 'unknown' ? "Couldn't check the network fee right now. If this wallet is short on its network-fee balance the send fails and nothing is sent." : '', q?.note ? humanNote(String(q.note)) : ''].filter(Boolean).join(' ') || undefined}
+          onOutcome={(o) => track({ e: 'bank_send_result', p: { status: o === 'done' ? 'confirmed' : o, ...(failCode.current ? { failureCode: failCode.current } : {}) } })}
           confirmLabel={kind === 'claim' ? `Create link for ${amountText}` : `Send ${amountText}`}
           run={async (k) => {
             // MONEY-PATH: unchanged request. MoneyAction keeps the key per `intent` and clears it on success or a definitive rejection.
+            track({ e: 'bank_send_confirmed_tap', p: { kind } })
+            failCode.current = ''
             try {
               const r = await bank.remitSend({ fromAccountId: from, amountMinor, memo: memo.trim() || undefined, recipient }, k)
               sent.current = true
               return r
             } catch (e) {
               if (e instanceof BankApiError && e.code === 'NOT_FOUND' && target.kind === 'user') { setNotFound(true); setReview(false) }
+              failCode.current = e instanceof BankApiError ? e.code ?? 'ERROR' : 'ERROR'
+              track({ e: 'bank_send_result', p: { status: 'failed', failureCode: failCode.current } })
               throw e
             }
           }}

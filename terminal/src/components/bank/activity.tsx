@@ -6,6 +6,7 @@ import { useFeed, type FeedFilter } from '../../hooks/bank/useBankData'
 import { exactMoneyText } from './format'
 import { AmountDisplay, Button, DateHeader, EmptyState, ErrorState, ReviewRow, Sheet, SkeletonList, TransactionRow, amountParts, chainName, groupByDate, rowTime, shortAddress, statusLabel, type IconName } from './ui'
 import { PartialRow, UpdatedLine } from './overview'
+import { track } from './track'
 
 const KIND_LABEL: Record<FeedItemType, string> = {
   transfer: 'Transfer', fx: 'Converted', earn_deposit: 'Savings', earn_withdrawal: 'Savings', earn_yield: 'Yield', credit_draw: 'Borrowed', credit_repayment: 'Repaid',
@@ -37,7 +38,7 @@ export function FeedRow({ item, onOpen }: { item: FeedItem; onOpen: () => void }
   const meta = [KIND_LABEL[item.type] ?? 'Activity', st && item.status !== 'pending' ? st : null, rowTime(item.occurredAt)].filter(Boolean).join(' · ')
   return (
     <TransactionRow
-      title={item.title} meta={meta} minor={item.amountMinor} decimals={item.decimals} asset={item.asset}
+      title={item.title} meta={meta} minor={item.amountMinor} full={!!item.subCent} decimals={item.decimals} asset={item.asset}
       direction={rowDir(item.direction)} status={item.status} icon={KIND_ICON[item.type]} avatar={item.counterparty.name} onClick={onOpen}
     />
   )
@@ -52,19 +53,32 @@ export function FeedDetail({ item, accountName, onClose }: { item: FeedItem; acc
   const copy = async (s: string) => { try { await navigator.clipboard.writeText(s); a11yToast.success('Copied') } catch { a11yToast.error('Could not copy. Select the text and copy it manually.') } }
   const card = item.type === 'card_authorization' || item.type === 'card_settlement' || item.type === 'card_refund'
   const hold = item.type === 'card_authorization' && item.status === 'pending'
+  const gasShort = item.failureReason?.code === 'INSUFFICIENT_GAS'
   const state = hold ? 'Pending. The merchant has not taken it yet' : item.status === 'pending' ? 'On its way' : item.status === 'failed' ? "Didn't go through" : item.status === 'reversed' ? 'Reversed. The money was returned.' : 'Complete'
   const fee = item.status !== 'failed' && item.feeMinor && item.feeMinor !== '0' ? exactMoneyText(item.feeMinor, item.decimals, item.asset) : null
   const nav = useNavigate()
   return (
     <Sheet title={item.title} onClose={onClose}>
       <div className="pb-3 flex flex-col items-start gap-1">
-        <AmountDisplay size="lg" minor={item.amountMinor} decimals={item.decimals} asset={item.asset} full={exact} direction={undefined} state={item.status === 'failed' || item.status === 'reversed' ? 'failed' : item.status === 'pending' ? 'pending' : 'done'} />
+        <AmountDisplay size="lg" minor={item.amountMinor} decimals={item.decimals} asset={item.asset} full={exact || !!item.subCent} direction={undefined} state={item.status === 'failed' || item.status === 'reversed' ? 'failed' : item.status === 'pending' ? 'pending' : 'done'} />
         <Button variant="text" onClick={() => setExact((x) => !x)} className="!-ml-2 !min-h-[36px]">{exact ? 'Show rounded amount' : 'Show exact amount'}</Button>
       </div>
       <ReviewRow label="Status" value={state} />
       {hold && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] pb-2">The final amount can change when the merchant completes the payment.</p>}
       {item.status === 'pending' && !hold && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] pb-2">This is still going through. You can close this; it keeps going and updates here.</p>}
-      {item.status === 'failed' && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] pb-2">This didn't go through. A reason isn't available yet. Check your balance, and if anything looks wrong contact support with the reference below.</p>}
+      {item.status === 'failed' && (
+        <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] pb-2">
+          {item.failureReason?.message ? (gasShort ? 'Not enough ETH in this wallet to pay the network fee.' : item.failureReason.message) : "This didn't go through. We don't have a reason for this one."}
+          {' '}Nothing was sent. If anything looks wrong contact support with the reference below.
+        </p>
+      )}
+      {item.fx && (
+        <>
+          <ReviewRow label="You gave" value={<span className="bk-num">{exactMoneyText(item.amountMinor, item.decimals, item.asset)}</span>} />
+          <ReviewRow label="You got" value={<span className="bk-num">{exactMoneyText(item.fx.toAmountMinor, item.fx.toDecimals, item.fx.toAsset)}{item.fx.final ? '' : ' (quoted)'}</span>} />
+          <ReviewRow label="Rate" value={<span className="bk-num">1 {item.asset} = {item.fx.rate} {item.fx.toAsset}</span>} />
+        </>
+      )}
       <ReviewRow label="Date" value={when(item.occurredAt)} />
       {cp.kind !== 'unknown' && cp.kind !== 'self' && <ReviewRow label={item.direction === 'in' ? 'From' : 'To'} value={<span>{cp.name}{cp.handle && cp.name !== `@${cp.handle}` ? <span className="block text-[13px] font-normal text-[var(--bk-ink-2)]">@{cp.handle}</span> : null}</span>} />}
       {cp.address && <ReviewRow label="Address" value={<span className="bk-mono text-[13px] break-all">{cp.address}</span>} />}
@@ -126,7 +140,7 @@ export function FeedList({ filter, accountNames, preview = 0, emptyBody }: { fil
       {groupByDate(items, (t) => t.occurredAt).map((g) => (
         <div key={g.label}>
           <DateHeader>{g.label}</DateHeader>
-          {g.items.map((t) => <FeedRow key={t.id} item={t} onOpen={() => setOpen(t)} />)}
+          {g.items.map((t) => <FeedRow key={t.id} item={t} onOpen={() => { track({ e: 'bank_activity_item_opened', p: { type: t.type, status: t.status } }); setOpen(t) }} />)}
         </div>
       ))}
       {partial && <PartialRow what="Some activity couldn't be loaded" onRetry={() => void q.refetch()} busy={q.isFetching} />}

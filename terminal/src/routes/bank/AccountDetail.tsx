@@ -4,7 +4,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { bank, formatSignedMinor, type BankAccount, type ReconcileReport } from '../../lib/bankApi'
 import { useBankAccount, useReconcile } from '../../hooks/bank/useBankCore'
 import { useSummary } from '../../hooks/bank/useBankData'
-import { SyncNote, syncOf, UpdatedLine } from '../../components/bank/overview'
+import { HoldBreakdown, SyncNote, syncOf, UpdatedLine } from '../../components/bank/overview'
 import { moneyText } from '../../components/bank/format'
 import { agoText } from '../../hooks/bank/useBankQuery'
 import { BankShell } from '../../components/bank/BankShell'
@@ -69,7 +69,7 @@ export function AccountDetail() {
   const sa0 = sum.data?.accounts.find((x) => x.id === id)
   const held = !!sa0 && sa0.holdsMinor !== '0' && sa0.availableMinor !== sa0.balanceMinor
   return (
-    <BankShell title={a?.label || (a ? KIND[a.kind] ?? 'Account' : 'Account')}>
+    <BankShell title={a?.label || sa?.displayName || (a ? KIND[a.kind] ?? 'Account' : 'Account')}>
       <div className="pb-24 max-w-xl mx-auto w-full pt-2">
         {acct.isLoading && <BalanceHero label="Balance" loading />}
         {acct.isError && <><BalanceHero label="Balance" error={<span>Couldn't load this account.</span>} /><ErrorState what="Couldn't load this account." error={acct.error} onRetry={() => void acct.refetch()} /></>}
@@ -83,7 +83,8 @@ export function AccountDetail() {
               </>
             } />
             {sum.isSuccess && <UpdatedLine asOf={sum.data.freshness.asOf} dataUpdatedAt={sum.dataUpdatedAt} onlyOld />}
-            {sum.data && <SyncNote info={syncOf(sum.data, a.id)} report={r} asset={a.asset} decimals={dec} />}
+            {sum.data && <><SyncNote info={syncOf(sum.data, a.id)} report={r} asset={a.asset} decimals={dec} flight={(() => { const o = sum.data.freshness.reconcile.find((x) => x.accountId === a.id)?.onchain; return { inMinor: o?.inFlightInMinor, outMinor: o?.inFlightOutMinor } })()} />
+            {sa?.gas?.lowForSend && <p className="px-5 pt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Needs {sa.gas.nativeAsset} to send. Sending from this wallet pays a small network fee in {sa.gas.nativeAsset}.</p>}</>}
             <div className="px-5 pt-1">
               <Button variant="text" onClick={() => setExact((x) => !x)} className="!-ml-2 !text-[13px] !font-medium !text-[var(--bk-ink-2)]">{exact ? 'Hide exact amount' : 'Show exact amount'}</Button>
               {exact && <p className="bk-num text-[15px] -mt-1"><AmountDisplay minor={held ? sa?.availableMinor : a.balanceMinor} decimals={dec} asset={a.asset} full /></p>}
@@ -116,6 +117,7 @@ export function AccountDetail() {
                 <ReviewRow label="Balance" value={<AmountDisplay minor={sa.balanceMinor} decimals={dec} asset={a.asset} full />} />
                 <ReviewRow label="On hold" value={<AmountDisplay minor={sa.holdsMinor} decimals={dec} asset={a.asset} full />} />
                 <ReviewRow label="Available to use" strong value={<AmountDisplay minor={sa.availableMinor} decimals={dec} asset={a.asset} full />} />
+                <HoldBreakdown holds={sa.holds} decimals={dec} asset={a.asset} />
                 <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] pt-3">Held money is still yours but is committed (for example as loan collateral or a pending payment), so it can't be sent until it's released.</p>
               </Sheet>
             )}

@@ -30,9 +30,11 @@ export function ListRow({ leading, title, meta, trailing, onClick, chevron = fal
   )
 }
 
-export function TransactionRow({ title, meta, minor, decimals, asset, direction, status, avatar, icon, onClick }: {
+export function TransactionRow({ title, meta, minor, decimals, asset, direction, status, avatar, icon, onClick, full }: {
   title: ReactNode; meta?: ReactNode; minor: string | null | undefined; decimals: number | null | undefined; asset?: string | null
   direction?: Direction; status?: string | null; avatar?: string; icon?: IconName; onClick?: () => void
+  /** Full precision (sub-cent amounts must never render as 0.00). */
+  full?: boolean
 }) {
   const who = typeof title === 'string' ? title.replace(/^(To|From)\s+/, '') : '?'
   return (
@@ -41,7 +43,7 @@ export function TransactionRow({ title, meta, minor, decimals, asset, direction,
       leading={<Avatar text={avatar ?? who} icon={icon ?? (/^0x/i.test(who) ? 'link' : undefined)} />}
       title={title}
       meta={meta}
-      trailing={<><AmountDisplay minor={minor} decimals={decimals} asset={asset} direction={direction} state={moneyState(status)} /><StatusPill status={status} /></>}
+      trailing={<><AmountDisplay minor={minor} decimals={decimals} asset={asset} direction={direction} state={moneyState(status)} full={full} /><StatusPill status={status} /></>}
     />
   )
 }

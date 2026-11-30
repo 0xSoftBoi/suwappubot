@@ -4,6 +4,7 @@ import { formatMinor, isMinor } from '../../lib/bankApi'
 import { useDataAgeMinutes, agoText } from '../../hooks/bank/useBankQuery'
 import { useInbox } from '../../hooks/bank/useBankData'
 import { moneyText, shortDate } from './format'
+import { humanizeKey } from './humanError'
 import { AmountDisplay, Avatar, Button, ErrorState, Icon, ListRow, ReviewRow, Section, Sheet, SkeletonList, StatusPill, chainName, type IconName } from './ui'
 
 /** Anything cached longer than this must show its age (and warn). */
@@ -65,13 +66,17 @@ const absAmount = (minor: string | null | undefined, decimals: number | null, as
 }
 
 /** Account detail: the on-chain status in words. In sync is a quiet line; everything else is a visible note. */
-export function SyncNote({ info, report, asset, decimals }: { info: SyncInfo; report?: ReconcileReport; asset: string; decimals: number | null }) {
+export function SyncNote({ info, report, asset, decimals, flight }: { info: SyncInfo; report?: ReconcileReport; asset: string; decimals: number | null; flight?: { inMinor?: string; outMinor?: string } }) {
   const gap = absAmount(report?.deltaMinor, decimals, asset)
   if (info.state === 'in_sync') {
     return <p className="px-5 pt-3 text-[13px] leading-[18px] text-[var(--bk-ink-2)] flex items-center gap-1.5"><Icon name="check" size={14} className="shrink-0" />Matches the network · {checked(info)}</p>
   }
   const settling = info.state === 'settling'
   const inflight = report?.inFlightTransfers ?? 0
+  // Server-stated in-flight amounts for this caller (summary onchain.inFlight*Minor); shown only when non-zero.
+  const nz = (m?: string) => (isMinor(m) && BigInt(m) > 0n ? moneyText(m, decimals, asset) : null)
+  const fin = nz(flight?.inMinor)
+  const fout = nz(flight?.outMinor)
   return (
     <div role="status" className="mx-4 mt-3 rounded-[var(--bk-r-control)] bg-[var(--bk-pending-wash)] px-3.5 py-3 flex items-start gap-3">
       <Icon name={info.state === 'drift' ? 'alert' : 'clock'} size={18} className="shrink-0 mt-0.5 text-[var(--bk-pending)]" />
@@ -82,6 +87,7 @@ export function SyncNote({ info, report, asset, decimals }: { info: SyncInfo; re
           {info.state === 'drift' && <>We're checking this. Your money is safe.{gap ? ` The difference is ${gap}.` : ''}</>}
           {info.state === 'unknown' && "We couldn't read this account on the network, so we won't call it matched."}
         </p>
+        {settling && (fin || fout) && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-0.5">{[fin && `${fin} coming in`, fout && `${fout} going out`].filter(Boolean).join(' · ')}.</p>}
         <p className="text-[12px] leading-4 text-[var(--bk-ink-3)] mt-1">Last {checked(info)}</p>
       </div>
     </div>
@@ -105,7 +111,7 @@ function SheetAccount({ a, sync }: { a: SummaryAccount; sync: SyncInfo }) {
     <div className="py-3 border-b border-[var(--bk-line)] last:border-b-0">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-[15px] leading-5 font-medium truncate">{a.name}</p>
+          <p className="text-[15px] leading-5 font-medium truncate">{a.displayName || a.name}</p>
           <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{a.asset} on {chainName(a.chain)}</p>
         </div>
         {r ? <AmountDisplay minor={r.valueMinor} decimals={2} asset="USD" full /> : <span className="text-[15px] text-[var(--bk-ink-3)]">Not counted</span>}
@@ -160,6 +166,31 @@ export function excludedLine(s: BankSummary): string | null {
     return `${formatMinor(x.balanceMinor, a?.decimals ?? null, { minFrac: 2, maxFrac: 2 })} ${x.asset}`
   })
   return `Not included: ${parts.slice(0, 2).join(', ')}${parts.length > 2 ? ` and ${parts.length - 2} more` : ''} — no price available`
+}
+
+// ---------------------------------------------------------------- holds (per-account breakdown)
+
+const HOLD_KIND: Record<string, string> = {
+  'pending-transfer': 'Pending transfer', card: 'Card authorization', card_shortfall: 'Card shortfall', escrow: 'Escrow', 'agent-pay': 'Agent payment',
+  stream: 'Payment stream', collateral: 'Loan collateral', receivable_collection: 'Invoice collection',
+}
+/** Why money is held: one row per server hold with its release condition. Falls back to nothing when the server sent no breakdown. */
+export function HoldBreakdown({ holds, decimals, asset }: { holds?: SummaryAccount['holds']; decimals: number | null; asset: string }) {
+  if (!holds || holds.length === 0) return null
+  return (
+    <div className="pt-3">
+      <p className="text-[13px] font-semibold text-[var(--bk-ink-2)]">Why it is held</p>
+      {holds.map((h, i) => (
+        <div key={`${h.kind}-${i}`} className="flex items-start justify-between gap-3 py-2.5 border-b border-[var(--bk-line)] last:border-b-0">
+          <div className="min-w-0">
+            <p className="text-[15px] leading-5 font-medium">{HOLD_KIND[h.kind] ?? humanizeKey(h.kind)}</p>
+            <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-0.5">{h.releaseCondition}</p>
+          </div>
+          <AmountDisplay minor={h.amountMinor} decimals={decimals} asset={asset} full />
+        </div>
+      ))}
+    </div>
+  )
 }
 
 // ---------------------------------------------------------------- held money

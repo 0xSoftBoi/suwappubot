@@ -539,7 +539,7 @@ export interface CreateInvoiceBody { payeeAccountId: string; amountMinor: string
 
 /** GET /public/bank/invoices/:slug (PublicInvoiceView), unauthenticated. */
 export interface InvoiceAcceptance { required: boolean; acceptedAt: string | null }
-export interface PublicInvoice { slug: string; status: string; amountMinor: string; paidMinor: string; asset: string; symbol: string; decimals: number; chainName: string; chain: string; acceptance?: InvoiceAcceptance; lineItems: InvoiceLineItem[]; memo: string | null; /** Who is asking (display name the issuer chose); null when not set. */ issuerName: string | null; dueAt: string | null; paymentRequest: PaymentRequest | null; amountDueMinor: string; walletCheckout?: 'available' | 'unavailable' | 'unavailable_after_partial' }
+export interface PublicInvoice { slug: string; status: string; amountMinor: string; paidMinor: string; asset: string; symbol: string; decimals: number; chainName: string; chain: string; acceptance?: InvoiceAcceptance; lineItems: InvoiceLineItem[]; memo: string | null; /** Who is asking (display name the issuer chose); null when not set. */ issuerName: string | null; dueAt: string | null; paymentRequest: PaymentRequest | null; amountDueMinor: string; paidAt?: string | null; payments?: Array<{ amountMinor: string; confirmedAt: string; txHash?: string; explorerUrl?: string }>; walletCheckout?: 'available' | 'unavailable' | 'unavailable_after_partial' }
 export interface InvoiceView { invoice: Invoice; paymentRequest: PaymentRequest; payments: InvoicePayment[] }
 export interface Vendor { id: string; orgId?: string; name: string; email?: string | null; payAddress?: string | null; payChain?: string | null }
 /** bank_org_bills. Bills carry their own asset/chain, so decimals come from /assets, not the org reporting currency. */
@@ -566,6 +566,12 @@ export interface SummaryAccount {
   bucket?: 'spendable' | 'held'
   valueBasis?: 'ledger_balance' | 'current_value'
   valueAsOf?: string
+  /** Server display name ("Savings · Vault", "Escrow", "Claim link", "Payout pool"). Prefer over `name`. */
+  displayName?: string
+  /** Non-zero holds only; amounts sum to holdsMinor. */
+  holds?: Array<{ kind: string; amountMinor: string; releaseCondition: string }>
+  /** Native-token balance of the wallet (cached 60s server side). null on RPC failure / Solana. */
+  gas?: { nativeAsset: string; balanceWei: string; lowForSend: boolean } | null
   reporting: ({ valueMinor: string } & RateInfo) | null
 }
 export interface SummaryExcluded { asset: string; chain: string; accountId: string; balanceMinor: string; reason: string }
@@ -573,7 +579,7 @@ export type OnchainStatus = 'in_sync' | 'settling' | 'drift' | 'unknown'
 export interface ReconcileStatus {
   accountId: string; status: 'in_sync' | 'drift' | 'unknown'; lastCheckedAt: string | null; deltaMinor: string | null; basis: 'ledger_entries' | 'none'
   /** Real on-chain check of the account's wallet. Absent only on an older server (treat as unknown). */
-  onchain?: { status: OnchainStatus; overdue?: boolean; checkedAt: string | null; reason: string | null }
+  onchain?: { status: OnchainStatus; overdue?: boolean; checkedAt: string | null; reason: string | null; inFlightInMinor?: string; inFlightOutMinor?: string }
 }
 export interface HeldItem {
   accountId: string; kind: 'escrow' | 'claim_link' | 'pool'; asset: string; chain: string; balanceMinor: string
@@ -613,11 +619,27 @@ export type FeedItemType =
   | 'escrow_fund' | 'escrow_release' | 'escrow_refund' | 'stream_settlement' | 'payroll_payout'
   | 'ramp_deposit' | 'ramp_cashout' | 'claim_link_sent' | 'claim_link_claimed'
 export interface FeedCounterparty { kind: 'user' | 'org' | 'merchant' | 'address' | 'vault' | 'self' | 'provider' | 'unknown'; name: string; handle?: string; address?: string }
+export type FeedFailureCode = 'INSUFFICIENT_FUNDS' | 'INSUFFICIENT_GAS' | 'REVERTED' | 'EXPIRED' | 'REJECTED' | 'UNKNOWN'
+export interface GasPreflight {
+  required: boolean; nativeAsset: string; nativeDecimals: number; balanceWei: string | null; estimatedWei: string | null
+  /** null = unknown (see reason). */
+  sufficient: boolean | null; shortfallWei?: string; asOfBlock: number | null; paidFrom: 'none' | 'wallet_native_balance' | 'fee_token'; reason?: string
+}
+/** POST /remittance/quote -> quote (typed subset; other fields stay unread). */
+export interface TransferQuote {
+  sendAmountMinor?: string; receiveAmountMinor?: string; asset?: string; feeMinor?: string | null; feeAsset?: string; feePayer?: 'sender' | 'recipient' | 'none'
+  networkFeePaidFrom?: 'none' | 'wallet_native_balance' | 'fee_token'
+  /** @deprecated use networkFeePaidFrom */ networkFee?: string
+  claimExpiresAt?: string; gas?: GasPreflight; note?: string
+}
 export interface FeedItem {
   id: string; type: FeedItemType; direction: 'in' | 'out' | 'internal'; status: 'pending' | 'confirmed' | 'failed' | 'reversed'
   amountMinor: string; asset: string; decimals: number | null; chain: string; accountId: string | null; occurredAt: string
   counterparty: FeedCounterparty; title: string; memo?: string; feeMinor?: string; txHash?: string; explorerUrl?: string; href: string
   ref: { table: string; id: string }
+  failureReason?: { code: FeedFailureCode; message: string }
+  fx?: { toAmountMinor: string; toAsset: string; toDecimals: number | null; rate: string; final: boolean }
+  subCent?: boolean
 }
 export interface FeedPage { items: FeedItem[]; nextCursor: string | null; hasMore: boolean; partial: boolean; failedSources: string[]; asOf: string }
 
@@ -702,7 +724,7 @@ export const bank = {
   parseQr: (text: string) => post<Ok<{ payout: PayoutRequest }>>('/ramps/qr/parse', { text }),
 
   // remittance
-  remitQuote: (b: { fromAccountId: string; amountMinor: string; rail?: string; currency?: string }) => post<Ok<Json>>('/remittance/quote', b),
+  remitQuote: (b: { fromAccountId: string; amountMinor: string; rail?: string; currency?: string; recipientKind?: 'user' | 'address' | 'claim' | 'payout' }) => post<Ok<{ quote: TransferQuote }>>('/remittance/quote', b),
   remitSend: (b: Json, key: string) => post<Ok<{ remittance: Remittance; claimToken?: string; claimLink?: string; claimPath?: string; quote?: unknown }>>('/remittance/send', b, key),
   claimPreview: (token: string) => get<Ok<{ claim: Json }>>(`/remittance/claim/${encodeURIComponent(token)}`),
   claim: (token: string, b: { accountId?: string; choice: 'keep' | 'cashout'; externalAccountId?: string }) => post<Ok<{ remittance: Remittance; cashout?: { rampTransferId?: string; error?: string } }>>(`/remittance/claim/${encodeURIComponent(token)}`, b),

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { bank, isMinor, type BankSummary, type SummaryAccount } from '../../lib/bankApi'
@@ -13,6 +13,7 @@ import {
   ActionRow, AmountDisplay, Avatar, BalanceHero, Button, EmptyState, ErrorState, Field, Icon, ListRow, Section, Sheet, SkeletonList, StatusPill, chainName, inputClass, useHideBalances, useMainButton,
 } from '../../components/bank/ui'
 import { a11yToast } from '@/lib/a11yToast'
+import { track } from '../../components/bank/track'
 
 const CURRENCY: Record<string, string> = { USD: 'US dollars', EUR: 'euros', GBP: 'pounds', JPY: 'yen', SGD: 'Singapore dollars', AUD: 'Australian dollars', CAD: 'Canadian dollars' }
 
@@ -72,13 +73,14 @@ function AccountRow({ a, s, hidden, onOpen }: { a: SummaryAccount; s: BankSummar
   const warn = sync.state === 'drift' || sync.state === 'settling'
   return (
     <button type="button" onClick={onOpen} className="bk-focus group w-full text-left flex items-center gap-3 min-h-[60px] px-4 active:bg-[var(--bk-accent-wash)] transition-colors">
-      <Avatar text={a.name} />
+      <Avatar text={a.displayName || a.name} />
       <span className="flex-1 min-w-0 flex items-center gap-3 self-stretch py-2.5 border-b border-[var(--bk-line)] group-last:border-b-0">
         <span className="flex-1 min-w-0">
-          <span className="block truncate text-[15px] leading-5 font-medium text-[var(--bk-ink)]">{a.name}</span>
+          <span className="block truncate text-[15px] leading-5 font-medium text-[var(--bk-ink)]">{a.displayName || a.name}</span>
           <span className="block text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-0.5">{a.asset} on {chainName(a.chain)}</span>
           {hold && <span className="block text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{moneyText(a.availableMinor, a.decimals, a.asset)} available · {moneyText(a.holdsMinor, a.decimals, a.asset)} on hold</span>}
           {warn && <span className="block text-[13px] leading-[18px] text-[var(--bk-pending)]">{sync.state === 'drift' ? "May not match the network. We're checking this." : 'Settling'}</span>}
+          {a.gas?.lowForSend && <span className="block text-[12px] leading-4 text-[var(--bk-ink-3)]">Needs {a.gas.nativeAsset} to send</span>}
           {a.reporting?.assumedPeg && <span className="block text-[12px] leading-4 text-[var(--bk-ink-3)]">Valued 1:1 with the dollar</span>}
         </span>
         <span className="shrink-0 flex flex-col items-end gap-1">
@@ -104,7 +106,7 @@ export function BankHome() {
   const list = all.filter((a) => a.bucket !== 'held')
   const none = sum.isSuccess && all.length === 0
   const has = list.length > 0
-  const names = new Map(all.map((a) => [a.id, a.name] as const))
+  const names = new Map(all.map((a) => [a.id, a.displayName || a.name] as const))
   const initial = firstName()?.charAt(0).toUpperCase()
   const month = s?.earn.earnedThisMonthMinor
   const earned = isMinor(month) && BigInt(month) > 0n
@@ -120,6 +122,9 @@ export function BankHome() {
       <UpdatedLine asOf={s.freshness.asOf} dataUpdatedAt={sum.dataUpdatedAt} fetching={sum.isFetching} />
     </>
   )
+  const viewed = !!s
+  const issues = !!s && s.accounts.some((a) => { const o = syncOf(s, a.id).state; return o === 'drift' || o === 'unknown' })
+  useEffect(() => { if (viewed) track({ e: 'bank_home_viewed', p: { stale: !!s?.freshness.stale, syncIssues: issues } }) }, [viewed]) // eslint-disable-line react-hooks/exhaustive-deps
   const shown = showAll ? list : list.slice(0, 4)
   return (
     <BankShell home>
@@ -132,7 +137,7 @@ export function BankHome() {
         {sum.isLoading && <BalanceHero label="Total" loading />}
         {sum.isError && !s && <BalanceHero label="Total in US dollars" error={<span aria-hidden> </span>} />}
         {s && has && <BalanceHero label="Total in US dollars" minor={s.total.totalMinor} decimals={2} asset="USD" meta={heroMeta} />}
-        {s && has && <div className="px-5 pt-1"><Button variant="text" onClick={() => setHow(true)} className="!-ml-2 !text-[13px] !font-medium !text-[var(--bk-ink-2)]">Show exact amount and how this is calculated</Button></div>}
+        {s && has && <div className="px-5 pt-1"><Button variant="text" onClick={() => { track({ e: 'bank_calc_sheet_opened' }); setHow(true) }} className="!-ml-2 !text-[13px] !font-medium !text-[var(--bk-ink-2)]">Show exact amount and how this is calculated</Button></div>}
         {s?.freshness.stale && <StaleBanner reason={s.freshness.staleReason} onRetry={() => void sum.refetch()} busy={sum.isFetching} />}
         {s?.partial && !s.freshness.stale && <p className="px-5 pt-2 text-[13px] leading-[18px] text-[var(--bk-ink-3)]">Some details couldn't be loaded, so parts of this may be missing.</p>}
         {none && (
