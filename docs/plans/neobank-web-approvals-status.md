@@ -1,3 +1,31 @@
+## CHANGED (security round 2) - UI contract (IN PROGRESS: nothing here is live yet; this block is updated as each item lands)
+
+```ts
+// Web sessions may request approval ONLY for these 4 routes (everything else is Telegram-only):
+//   POST /transfers (toAccountId own|user-owned, or toExternal.address)    POST /remittance/send (recipient.kind 'user'|'address' only)
+//   POST /fx/execute                                                        POST /payments/invoices/pay
+// Any other non-GET route that is not WEB_SAFE (incl. remittance/send kind 'claim'|'payout', payroll, org, escrow, streams, agents, credit, cards, ramps cash-out...):
+//   403 { error:'MINIAPP_ONLY', message:'Open this in Telegram' }  (no approval row is created)
+// Body is parsed STRICTLY (no unknown keys at any depth): 400 { error:'UNKNOWN_FIELD', error_code:'UNKNOWN_FIELD', fields: Record<string,string> }; nothing stored.
+// Rate / fatigue limits per owner: 429 { error_code:'TOO_MANY_PENDING' } (>3 pending, nothing auto-expired) | 429 { error_code:'APPROVAL_RATE_LIMITED' } (>6 / 10 min, >30 / day).
+// Identical pending request (same method+path+body hash+idempotency key) returns the EXISTING approval: 202 { ..., reused: true }.
+// Re-check at execution: 409 { error_code:'APPROVAL_CHANGED' } if a resolved recipient / invoice changed since the approval was created.
+interface ApprovalSummary {            // shape change: three OPTIONAL fields added; `lines` keep label/value strings
+  title: string; lines: { label: string; value: string }[]
+  amount?: { minor: string; asset: string; decimals: number }
+  risk: 'money' | 'config'
+  to?: { kind: 'user'|'address'|'own_account'|'account'|'invoice'; display: string; telegram: string; chain?: string }
+  fromAccount?: string                 // server-side name of the paying account
+  binding?: string                     // opaque
+  requestedFrom: { ua: string; ipMasked: string; at: string }
+}
+// Mini App view shows the FULL address in `lines` ('To address'); the Telegram message shows first6...last6.
+// Web login: /bank/web-login/* answers 404 when the request Host is not in BANK_WEB_HOSTS (default terminal.suwappu.bot); the web cookie is ignored off-host.
+// Memo line label changes to 'Memo (written in the browser, shown as typed)'.
+```
+
+---
+
 ## CHANGED (security round) - UI contract (supersedes the Part 2 text below where they differ)
 
 Status: decided; server implementation in progress (see neobank-web-security-fixes-status.md). Build against these types.

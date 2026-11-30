@@ -6,6 +6,25 @@
  * Full table with rationale: docs/plans/neobank-web-auth-status.md.
  */
 
+export const WEB_SAFE: ReadonlySet<string> = new Set([
+	'POST /session/logout',
+	'POST /fx/quote',
+	'POST /ramps/quote',
+	'POST /remittance/quote',
+	'POST /chains/fee-model',
+	'POST /ramps/qr/parse',
+	'POST /ramps/qr/generate',
+	'POST /network/resolve',
+	'POST /payments/invoices',
+])
+
+/**
+ * Round 2: the ONLY mutating routes a web session may request approval for. Each has a strict schema + reviewed summary builder in
+ * services/bank/webApprovable.ts. Any other non-GET not in WEB_SAFE (and not the approvals cancel/decide handlers) -> MINIAPP_ONLY.
+ */
+export const WEB_APPROVABLE_ROUTES = ['POST /transfers', 'POST /remittance/send', 'POST /fx/execute', 'POST /payments/invoices/pay'] as const
+const APPROVALS_RE = /^\/approvals\/(?:login\/)?[^/]+\/(?:approve|decline|cancel)$/
+
 /** Patterns are mount-relative; `:x` matches exactly one segment, a trailing `/*` matches the prefix and anything below. */
 export const MINIAPP_ONLY: readonly string[] = [
 	'/privacy/compliance-export', // returns the stealth viewSecret
@@ -70,7 +89,9 @@ export function classifyForWeb(method: string, rel: string): WebClass {
 	const m = method.toUpperCase()
 	if (isMiniappOnly(m, p)) return 'miniapp_only'
 	if (m === 'GET' || m === 'HEAD') return WEB_OK_RE.some((r) => r.test(p)) ? 'web_ok' : 'miniapp_only' // unclassified GET: deny
-	return 'approval'
+	const key = `${m} ${p}`
+	if (WEB_SAFE.has(key) || (WEB_APPROVABLE_ROUTES as readonly string[]).includes(key) || (m === 'POST' && APPROVALS_RE.test(p))) return 'approval'
+	return 'miniapp_only' // default-deny: any other mutation is Telegram-only
 }
 
 export const webDenied = (method: string, rel: string): boolean => classifyForWeb(method, rel) === 'miniapp_only'

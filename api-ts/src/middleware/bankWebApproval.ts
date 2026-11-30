@@ -16,17 +16,8 @@ import { REPLAY_GATES, canonicalJson, consume, createActionApproval, getDb, sha2
  *  - exact method + exact mount-relative path, no params, no wildcards: a route that is not listed is DENIED;
  *  - a route is safe only if it moves nothing and creates no obligation on the user's funds.
  */
-export const WEB_SAFE: ReadonlySet<string> = new Set([
-	'POST /session/logout',
-	'POST /fx/quote',
-	'POST /ramps/quote',
-	'POST /remittance/quote',
-	'POST /chains/fee-model',
-	'POST /ramps/qr/parse',
-	'POST /ramps/qr/generate',
-	'POST /network/resolve',
-	'POST /payments/invoices',
-])
+export { WEB_SAFE } from './bankWebPolicy'
+import { WEB_SAFE } from './bankWebPolicy'
 
 /**
  * Unauthenticated (public) bank routes, mounted OUTSIDE bankAuth at /bank/web-login (routes/bankWebLogin.ts). Each is gated by something other than a session:
