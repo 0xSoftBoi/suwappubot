@@ -162,7 +162,8 @@ function Carousel({ cards, sel, onSel, onNew }: { cards: BankCard[]; sel: string
           <span className="flex flex-col items-center gap-1 text-[13px] font-medium"><Icon name="plus" />New card</span>
         </button>
       </div>
-      {cards.length > 1 && <div className="flex justify-center gap-1.5 pt-3" aria-hidden>{cards.map((c, k) => <span key={c.id} className={`h-1.5 rounded-full transition-all ${k === idx ? 'w-4 bg-[var(--bk-ink-2)]' : 'w-1.5 bg-[var(--bk-line-strong)]'}`} />)}</div>}
+      {cards.length > 5 && <p className="pt-3 text-center text-[12px] leading-4 text-[var(--bk-ink-2)] bk-num" aria-live="polite">{idx + 1} of {cards.length}</p>}
+      {cards.length > 1 && cards.length <= 5 && <div className="flex justify-center gap-1.5 pt-3" aria-hidden>{cards.map((c, k) => <span key={c.id} className={`h-1.5 rounded-full transition-all ${k === idx ? 'w-4 bg-[var(--bk-ink-2)]' : 'w-1.5 bg-[var(--bk-line-strong)]'}`} />)}</div>}
     </div>
   )
 }

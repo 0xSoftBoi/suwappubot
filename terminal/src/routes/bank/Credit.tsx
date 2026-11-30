@@ -67,10 +67,8 @@ function LineBlock({ v, markets, onAct }: { v: CreditLineView; markets: CreditMa
         <ReviewRow label="Health factor" value={typeof h?.healthFactorBps === 'number' ? (h.healthFactorBps / 10000).toFixed(2) : '--'} />
         <ReviewRow label="Backed by" value={v.line.collateralToken ?? '--'} />
       </div>
-      <div className="grid grid-cols-3 gap-2 mt-4">
-        <Button variant="secondary" className="!h-11 !px-1 !text-[14px]" onClick={() => onAct('draw')}>Borrow more</Button>
-        <Button variant="secondary" className="!h-11 !px-1 !text-[14px]" onClick={() => onAct('repay')}>Repay</Button>
-        <Button variant="secondary" className="!h-11 !px-1 !text-[14px]" onClick={() => onAct('withdraw')}>Collateral</Button>
+      <div className="grid grid-cols-3 mt-4 h-11 rounded-[var(--bk-r-control)] border border-[var(--bk-line-strong)] bg-[var(--bk-sunk)] overflow-hidden divide-x divide-[var(--bk-line-strong)]">
+        {([['draw', 'Borrow more'], ['repay', 'Repay'], ['withdraw', 'Collateral']] as const).map(([m, t]) => <button key={m} type="button" onClick={() => onAct(m)} className="bk-press bk-focus text-[14px] font-medium px-1">{t}</button>)}
       </div>
     </div>
   )
