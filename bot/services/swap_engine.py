@@ -5065,8 +5065,11 @@ class SwapEngine:
             ):
                 if enforcer in err_text:
                     raise SwapError(f"SESSION_LIMIT:{enforcer}: {sentence}") from e
+            # Never relay the node's text to the caller: it can carry the RPC URL
+            # (and its provider key). The detail goes to the log only.
+            logger.warning("Session redeem pre-flight failed: %s", str(e)[:300])
             raise SwapError(
-                f"Session redeem pre-flight failed (the chain would revert it): {str(e)[:200]}"
+                "Session redeem pre-flight failed: the chain would revert this transaction"
             ) from e
         gas = int(est * 1.2) + 10_000
         gas_price = apply_min_gas_price(
