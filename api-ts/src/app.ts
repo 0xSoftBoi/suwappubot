@@ -253,7 +253,8 @@ export function createApp(config: AppConfig) {
 	app.route('/bank/app', bankWebappRoutes)
 	// Browser sign-in approved in Telegram (public; the approval is the credential). IP limited, tiny bodies.
 	app.use('/bank/web-login/*', bodyLimit({ maxSize: 4 * 1024 }))
-	app.use('/bank/web-login/*', ipRateLimit(30))
+	// Real limits live in routes/bankWebLogin.ts (start / poll / complete are separate buckets; start has a global ceiling). This is only a coarse flood backstop.
+	app.use('/bank/web-login/*', ipRateLimit(600))
 	app.route('/bank/web-login', bankWebLoginRoutes)
 	// Bank provider webhooks (raw-body signature verified, no user auth).
 	app.use('/bank/webhooks/*', ipRateLimit(600)) // signature-authenticated ramp provider callbacks

@@ -1,12 +1,13 @@
 import type { Context } from 'hono'
 import { eq } from 'drizzle-orm'
-import { bankAccounts } from '../db/schema'
+import { bankAccounts, bankInvoices } from '../db/schema'
 import { formatZodErrors } from '../routes/validators'
+import { INVOICE_PUBLISH_RE } from './bankWebPolicy'
 import { resolveRequestIp } from './ipRateLimit'
 import { deepLinkFor, notifyApproval } from '../services/bank/approvalNotify'
 import { buildSummaryFor } from '../services/bank/webApprovalSummary'
 import { ownerRateLimit } from '../services/bank/ownerRateLimit'
-import { MINIAPP_ONLY_REFUSAL, WEB_APPROVABLE, isRefusal } from '../services/bank/webApprovable'
+import { MINIAPP_ONLY_REFUSAL, WEB_APPROVABLE, bindingPayMinor, isRefusal } from '../services/bank/webApprovable'
 import { ApprovalLimitError, REPLAY_GATES, canonicalJson, consume, createOrReuseApproval, getDb, getOwned, sha256 } from '../services/bank/webApprovals'
 
 /**
@@ -98,6 +99,17 @@ export async function requireWebApproval(c: Context): Promise<Response | null> {
 		return null
 	}
 	if (WEB_SAFE.has(`${method} ${relC}`)) return null
+	const pub = method === 'POST' ? INVOICE_PUBLISH_RE.exec(relC) : null
+	if (pub) {
+		// Publish own DRAFT invoice only (moves no money; pays into the owner's own account). Ownership is also enforced by the service (ownedAsPayee).
+		const uid = c.get('bankAuth')?.userId
+		if (!uid) return fail(c, 403, 'WEB_APPROVAL_REQUIRED', 'Approve this in Telegram')
+		const db0 = await getDb()
+		const [inv] = await db0.select({ t: bankInvoices.payeeOwnerType, o: bankInvoices.payeeOwnerId, s: bankInvoices.status }).from(bankInvoices).where(eq(bankInvoices.id, pub[1]!)).limit(1)
+		if (!inv || inv.t !== 'user' || inv.o !== String(uid)) return fail(c, 403, 'FORBIDDEN', 'You can only publish your own invoice')
+		if (inv.s !== 'draft' && inv.s !== 'open') return fail(c, 409, 'INVOICE_STATE', `Invoice is ${inv.s}`)
+		return null
+	}
 	// Decisions are Mini App only: a browser session can never approve anything (and cannot create an approval for it).
 	if (method === 'POST' && DECIDE_RE.test(rel)) return fail(c, 403, 'APPROVAL_MINIAPP_ONLY', 'Approvals can only be decided inside Telegram')
 	if (method === 'POST' && CANCEL_RE.test(rel)) return null // handler: owner-scoped cancel of the session's own pending approval
@@ -141,11 +153,17 @@ export async function requireWebApproval(c: Context): Promise<Response | null> {
 		const prior = await getOwned(db, approvalId, owner)
 		const bound = (prior?.summary as { binding?: string } | undefined)?.binding
 		if (prior && bound && entry.bind) {
-			const now = await entry.bind(db, owner, parsed)
+			// An already-consumed approval is a retry: skip the live re-check so the idempotent replay gate can answer (the bound amount is still injected below).
+			const now = prior.status === 'consumed' ? bound : await entry.bind(db, owner, parsed)
 			if (now !== bound) return fail(c, 409, 'APPROVAL_CHANGED', 'The recipient or invoice changed since you approved this; request a new approval')
 		}
 		const fp = { method, path, bodyHash, idempotencyKey }
+		// MONEY-PATH: an invoice-pay approval authorises ONE exact amount; the route debits exactly that (never "whatever is due now").
+		const isPay = method === 'POST' && relC === '/payments/invoices/pay'
+		const payMinor = isPay ? bindingPayMinor(bound) : null
+		if (isPay && prior && !payMinor) return fail(c, 409, 'APPROVAL_CHANGED', 'The invoice is not payable as approved; request a new approval')
 		const r = await consume(db, approvalId, owner, fp)
+		if (payMinor && (r.ok || r.code === 'APPROVAL_USED')) c.set('approvalBoundPayMinor' as never, payMinor as never)
 		if (r.ok) {
 			// MONEY-PATH: hash check above ran on the ORIGINAL body. Hand the bound recipient user id to the handler so the service pays exactly that user instead of re-resolving the username.
 			const m = /^user:(\d+)$/.exec(bound ?? '')

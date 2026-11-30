@@ -23,6 +23,8 @@ export const WEB_SAFE: ReadonlySet<string> = new Set([
  * services/bank/webApprovable.ts. Any other non-GET not in WEB_SAFE (and not the approvals cancel/decide handlers) -> MINIAPP_ONLY.
  */
 export const WEB_APPROVABLE_ROUTES = ['POST /transfers', 'POST /remittance/send', 'POST /fx/execute', 'POST /payments/invoices/pay'] as const
+/** Publish an invoice (draft -> open) is web-allowed for the invoice's own payee only (checked in requireWebApproval + the service's ownedAsPayee): it moves no money and creates a request that pays into the owner's own account. */
+export const INVOICE_PUBLISH_RE = /^\/payments\/invoices\/([^/]+)\/publish$/
 const APPROVALS_RE = /^\/approvals\/(?:login\/)?[^/]+\/(?:approve|decline|cancel)$/
 
 /** Patterns are mount-relative; `:x` matches exactly one segment, a trailing `/*` matches the prefix and anything below. */
@@ -92,7 +94,7 @@ export function classifyForWeb(method: string, rel: string): WebClass {
 	if (isMiniappOnly(m, p)) return 'miniapp_only'
 	if (m === 'GET' || m === 'HEAD') return WEB_OK_RE.some((r) => r.test(p)) ? 'web_ok' : 'miniapp_only' // unclassified GET: deny
 	const key = `${m} ${p}`
-	if (WEB_SAFE.has(key) || (WEB_APPROVABLE_ROUTES as readonly string[]).includes(key) || (m === 'POST' && APPROVALS_RE.test(p))) return 'approval'
+	if (WEB_SAFE.has(key) || (WEB_APPROVABLE_ROUTES as readonly string[]).includes(key) || (m === 'POST' && (APPROVALS_RE.test(p) || INVOICE_PUBLISH_RE.test(p)))) return 'approval'
 	return 'miniapp_only' // default-deny: any other mutation is Telegram-only
 }
 

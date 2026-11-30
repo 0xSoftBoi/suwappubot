@@ -10,14 +10,16 @@
 import { randomBytes } from 'node:crypto'
 import { and, eq, gt } from 'drizzle-orm'
 import { Either } from 'effect'
-import { Hono } from 'hono'
+import { Hono, type Context } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import { EnvService } from '../config/EnvService'
 import { bankWebApprovals, users } from '../db/schema'
 import { BANK_WEB_COOKIE, BANK_WEB_COOKIE_PATH, BANK_WEB_SESSION_SECONDS, signBankWebToken } from '../lib/bankWebToken'
 import { isBankWebHost } from '../lib/bankWebHost'
 import { logger } from '../lib/logger'
-import { resolveRequestIp } from '../middleware/ipRateLimit'
+import { getConnInfo } from 'hono/bun'
+import { resolveTrustedClientIp } from '../middleware/ipRateLimit'
+import { ownerRateLimit } from '../services/bank/ownerRateLimit'
 import { runEffectEither } from '../runtime'
 import { deepLinkFor, notifyWebSignIn } from '../services/bank/approvalNotify'
 import { maskIp, parseUa } from '../services/bank/approvalSummary'
@@ -29,6 +31,37 @@ const BINDING_PATH = '/bank/web-login'
 const MAX_PENDING_PER_IP = 10
 
 export const bankWebLoginRoutes = new Hono()
+
+/**
+ * Client IP for sign-in throttling and the approver's "where from" display. web-login is served ONLY via terminal nginx (BANK_WEB_HOSTS), whose
+ * X-Forwarded-For reaches us as `<client-supplied...>, <real client>, <edge hop>, <nginx remote_addr>` (Railway appends client + hop; nginx appends
+ * its post-realip $remote_addr). Anything left of the real client is attacker-controlled and the entry after it is nginx's (forgeable) leftmost,
+ * so the only unforgeable entry is a FIXED distance from the RIGHT: BANK_WEB_LOGIN_PROXY_HOPS (default 3). Shorter or non-IP chains fall back to the socket peer.
+ */
+const WEB_LOGIN_PROXY_HOPS = Math.max(1, Number(process.env.BANK_WEB_LOGIN_PROXY_HOPS) || 3)
+const looksLikeIp = (s: string): boolean => s.length <= 45 && (/^\d{1,3}(\.\d{1,3}){3}$/.test(s) || /^[0-9a-fA-F:]+$/.test(s) && s.includes(':'))
+export function webLoginIp(c: Context): string {
+	let socketIp: string | undefined
+	try { socketIp = getConnInfo(c).remote.address } catch { socketIp = undefined }
+	const ip = resolveTrustedClientIp(c.req.header('cf-connecting-ip'), c.req.header('x-forwarded-for'), socketIp, WEB_LOGIN_PROXY_HOPS, c.req.header('cf-provenance'))
+	return looksLikeIp(ip) ? ip : 'unknown'
+}
+const resolveRequestIp = webLoginIp
+
+/**
+ * Separate buckets (the old single per-IP 30/min shared start+poll+complete). Numbers are per minute, per instance:
+ *  - start:    10 / IP (strict) + 120 GLOBAL ceiling (IP-independent; 429 LOGIN_BUSY)
+ *  - poll:     120 / (loginId + binding cookie); a request with NO cookie shares 60 / IP
+ *  - complete: 30 / (loginId + binding cookie); no cookie: 30 / IP (it 401s anyway)
+ * A browser that holds the binding cookie is therefore never throttled by other users behind the same NAT.
+ */
+const limited = (scope: string, key: string, max: number): boolean => {
+	try { ownerRateLimit(scope, { ownerType: 'wl', ownerId: key }, max); return false } catch { return true }
+}
+const bindKey = (c: Context, loginId: string): string | null => {
+	const secret = getCookie(c, BINDING_COOKIE)
+	return secret ? `${loginId.slice(0, 64)}:${sha256(secret).slice(0, 32)}` : null
+}
 
 // Round 2: web login exists ONLY on the terminal host(s) (BANK_WEB_HOSTS). Anywhere else (e.g. api.suwappu.bot) it does not exist.
 bankWebLoginRoutes.use('*', async (c, next) => {
@@ -44,8 +77,10 @@ const err = (c: any, status: 400 | 401 | 403 | 404 | 429 | 500, code: string, me
 const cookieOpts = (maxAge: number) => ({ httpOnly: true, secure: true, sameSite: 'Strict' as const, path: BINDING_PATH, maxAge })
 
 bankWebLoginRoutes.post('/start', async (c) => {
-	const db = await getDb()
 	const ip = resolveRequestIp(c)
+	if (limited('wl-start-ip', ip, 10)) return err(c, 429, 'RATE_LIMITED', 'Too many sign-in attempts from this network; try again in a minute')
+	if (limited('wl-start-all', 'global', 120)) return err(c, 429, 'LOGIN_BUSY', 'Sign-in is busy right now; try again in a minute')
+	const db = await getDb()
 	const now = new Date()
 	const pending = await db
 		.select({ id: bankWebApprovals.id })
@@ -97,6 +132,8 @@ async function boundRow(c: any, loginId: string) {
 }
 
 bankWebLoginRoutes.get('/:loginId', async (c) => {
+	const bk = bindKey(c, c.req.param('loginId'))
+	if (bk ? limited('wl-poll', bk, 120) : limited('wl-poll-anon', resolveRequestIp(c), 60)) return err(c, 429, 'RATE_LIMITED', 'Polling too fast; retry shortly')
 	const r = await boundRow(c, c.req.param('loginId'))
 	c.header('Cache-Control', 'no-store')
 	if (!r) return err(c, 404, 'LOGIN_NOT_FOUND', 'Sign-in not found')
@@ -109,6 +146,7 @@ bankWebLoginRoutes.post('/complete', async (c) => {
 	const loginId = typeof body?.loginId === 'string' ? body.loginId : ''
 	const secret = getCookie(c, BINDING_COOKIE)
 	if (!loginId || !secret) return err(c, 401, 'LOGIN_BINDING_MISSING', 'This browser did not start that sign-in')
+	if (limited('wl-complete', bindKey(c, loginId) ?? loginId, 30)) return err(c, 429, 'RATE_LIMITED', 'Too many attempts; retry shortly')
 	const envR = await runEffectEither(EnvService)
 	if (Either.isLeft(envR) || !envR.right.JWT_SECRET) {
 		logger.error('[bank] web-login: JWT_SECRET not configured')

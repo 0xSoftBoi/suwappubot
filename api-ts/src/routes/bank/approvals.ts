@@ -43,13 +43,18 @@ export function registerApprovals(app: BankRouteApp, deps: BankRouteDeps): void 
 	const WARNING = WARNINGS.map((w) => w.text).join(' ')
 	const tooMany = (c: Context) => c.json({ success: false, error: 'RATE_LIMITED', error_code: 'RATE_LIMITED', message: 'Too many attempts; retry in a minute' }, 429)
 	/** Fresh proof: init data auth_date <= 60 s old. Returns the init-data hash to record on the decided approval. */
-	const freshInit = (c: Context): { ok: true; hash: string | undefined } | { ok: false } => {
+	const freshInit = (c: Context, userId: string): { ok: true; hash: string | undefined } | { ok: false } => {
 		const raw = c.req.header('X-Telegram-Init-Data')
 		if (!raw) return process.env.NODE_ENV === 'development' && process.env.DEV_AUTH_ENABLED === 'true' ? { ok: true, hash: undefined } : { ok: false }
-		const ad = Number(new URLSearchParams(raw).get('auth_date'))
+		// The telegramAuth middleware has ALREADY verified this header's HMAC (same URLSearchParams parse: first `hash`, first `auth_date`), so these two
+		// values are authentic. The replay fingerprint is CANONICAL: it depends only on the signed content (Telegram's `hash` + auth_date) and the verified
+		// user, never on header bytes (parameter order, percent-encoding, extra unsigned duplicate `hash=` params all map to the same fingerprint).
+		const p = new URLSearchParams(raw)
+		const ad = Number(p.get('auth_date'))
+		const sig = (p.get('hash') ?? '').trim().toLowerCase()
 		const age = Math.floor(Date.now() / 1000) - ad
-		if (!Number.isFinite(ad) || age > INITDATA_MAX_AGE_SECONDS || age < -30) return { ok: false }
-		return { ok: true, hash: sha256(raw) }
+		if (!Number.isFinite(ad) || !/^[0-9a-f]{64}$/.test(sig) || age > INITDATA_MAX_AGE_SECONDS || age < -30) return { ok: false }
+		return { ok: true, hash: sha256(`tgproof:v1:${sig}:${ad}:${userId}`) }
 	}
 	const stale = (c: Context) => c.json({ success: false, error: 'INITDATA_STALE', error_code: 'INITDATA_STALE', message: 'Reopen this from Telegram to confirm it is really you' }, 403)
 	const replay = (c: Context) => c.json({ success: false, error: 'INITDATA_REPLAY', error_code: 'INITDATA_REPLAY', message: 'Reopen this from Telegram and try again' }, 409)
@@ -68,7 +73,9 @@ export function registerApprovals(app: BankRouteApp, deps: BankRouteDeps): void 
 
 	app.get('/approvals/login/:loginId', async (c) => {
 		if (!isMiniapp(c)) return err(c, 403, 'APPROVAL_MINIAPP_ONLY', 'Open Telegram to review this sign-in')
-		const r = await viewerRow(c.req.param('loginId'), (await owner(c)).ownerId)
+		const ov = await owner(c)
+		try { ownerRateLimit('login-view', ov, 30) } catch { return tooMany(c) } // per target user, IP-independent
+		const r = await viewerRow(c.req.param('loginId'), ov.ownerId)
 		if (!r) return err(c, 404, 'APPROVAL_NOT_FOUND', 'Sign-in not found')
 		return c.json({ success: true, ...toView(r), warnings: WARNINGS, warning: WARNING })
 	})
@@ -77,7 +84,7 @@ export function registerApprovals(app: BankRouteApp, deps: BankRouteDeps): void 
 		if (!isMiniapp(c)) return err(c, 403, 'APPROVAL_MINIAPP_ONLY', 'Approvals can only be decided inside Telegram')
 		const o = await owner(c)
 		try { ownerRateLimit('login-code', o, 10) } catch { return tooMany(c) }
-		const fresh = freshInit(c)
+		const fresh = freshInit(c, o.ownerId)
 		if (!fresh.ok) return stale(c)
 		const typed = (await c.req.json().catch(() => null)) as { code?: unknown } | null
 		const typedCode = typeof typed?.code === 'string' ? normaliseLoginCode(typed.code.slice(0, 32)) : ''
@@ -125,7 +132,8 @@ export function registerApprovals(app: BankRouteApp, deps: BankRouteDeps): void 
 	app.post('/approvals/login/:loginId/decline', async (c) => {
 		if (!isMiniapp(c)) return err(c, 403, 'APPROVAL_MINIAPP_ONLY', 'Approvals can only be decided inside Telegram')
 		const o = await owner(c)
-		const fresh = freshInit(c)
+		try { ownerRateLimit('login-decline', o, 20) } catch { return tooMany(c) }
+		const fresh = freshInit(c, o.ownerId)
 		if (!fresh.ok) return stale(c)
 		const db = await getDb()
 		const id = c.req.param('loginId')
@@ -153,7 +161,7 @@ export function registerApprovals(app: BankRouteApp, deps: BankRouteDeps): void 
 		app.post(`/approvals/:id/${verb}`, async (c) => {
 			if (!isMiniapp(c)) return err(c, 403, 'APPROVAL_MINIAPP_ONLY', 'Approvals can only be decided inside Telegram')
 			const o = await owner(c)
-			const fresh = freshInit(c)
+			const fresh = freshInit(c, o.ownerId)
 			if (!fresh.ok) return stale(c)
 			const db = await getDb()
 			const id = c.req.param('id')
