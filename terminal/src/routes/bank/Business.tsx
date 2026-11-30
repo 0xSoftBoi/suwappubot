@@ -98,11 +98,11 @@ function Treasury({ orgId }: { orgId: string }) {
                 return (
                   <div key={asset}>
                     <ListRow onClick={() => setOpen(expanded ? null : asset)} leading={<Avatar text={asset} />} title={asset} meta={`${hs.length === 1 ? '1 account' : `${hs.length} accounts`} across ${nets.size === 1 ? chainName([...nets][0]) : `${nets.size} networks`}`}
-                      trailing={total ? <AmountDisplay minor={total} decimals={rdec} asset={cur} /> : <span className="bk-num text-[15px] font-medium">{(() => { const n = hs.reduce((s, h) => s + (Number(h.balance) || 0), 0); try { return n.toLocaleString(undefined, { style: 'currency', currency: /^(USDC|USDT|DAI)$/.test(asset) ? 'USD' : /^EURC?$/.test(asset) ? 'EUR' : cur }) } catch { return `${n.toLocaleString(undefined, { maximumFractionDigits: 2, minimumFractionDigits: 2 })} ${asset}` } })()}</span>} />
+                      trailing={total ? <AmountDisplay minor={total} decimals={rdec} asset={cur} /> : <span className="bk-num text-[15px] font-medium">{hs.length === 1 && typeof hs[0].balance === 'string' && hs[0].balance ? `${hs[0].balance} ${asset}` : 'Rate unavailable'}</span>} />
                     {expanded && hs.map((h, i) => (
                       <div key={i} className="flex justify-between gap-3 pl-[68px] pr-4 py-2 text-[13px] leading-[18px]">
                         <span className="text-[var(--bk-ink-2)] min-w-0 truncate">{String(h.label || chainName(String(h.chain)))} · {chainName(String(h.chain))}</span>
-                        <span className="bk-num shrink-0">{minorOf(h.reportingMinor) ? <Money minor={h.reportingMinor} decimals={rdec} symbol={cur} /> : String(h.balance ?? '--')}</span>
+                        <span className="bk-num shrink-0">{minorOf(h.reportingMinor) ? <Money minor={h.reportingMinor} decimals={rdec} symbol={cur} /> : h.balance != null && h.balance !== '' ? `${String(h.balance)} ${asset}` : '--'}</span>
                       </div>
                     ))}
                   </div>

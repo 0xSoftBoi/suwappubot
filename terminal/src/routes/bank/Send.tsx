@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { QRCodeSVG } from '../../lib/QRCodeSVG'
 import { BankApiError, bank, formatMinor, parseToMinor, cmpMinor, str, transferIdOf, type BankAccount, type BoundRecipient, type GasPreflight } from '../../lib/bankApi'
 import { useBankAccounts, useBankAssets } from '../../hooks/bank/useBankCore'
@@ -87,6 +87,20 @@ function ClaimLinkResult({ link, bound, who, expires, amountText, br }: { br?: B
   )
 }
 
+/** Replay of a claim-link send: the server shows the one-time link only at creation, so it cannot be shown again. Truthful recovery: cancel to get the money back. */
+function ClaimLinkMissing({ id }: { id: string }) {
+  const qc = useQueryClient()
+  const cancel = useMutation({ mutationFn: () => bank.cancelRemit(id), onSuccess: () => { void qc.invalidateQueries() } })
+  if (cancel.isSuccess) return <p role="status" className="text-[14px] leading-5 text-[var(--bk-ink-2)]">Link cancelled. The money is back in your account.</p>
+  return (
+    <div className="flex flex-col gap-3" role="status">
+      <p className="text-[14px] leading-5">The link was created, but we can't show it again. Cancel it to get your money back, then create a new link.</p>
+      {cancel.isError && <p role="alert" className="text-[13px] leading-[18px] text-[var(--bk-fail)]">{humanError(cancel.error)}</p>}
+      <Button variant="secondary" loading={cancel.isPending} onClick={() => cancel.mutate()}>Cancel this link</Button>
+    </div>
+  )
+}
+
 /** Network fee line from the quote's own fields (no client fee math). Same server figure the transaction sheet reports afterwards. */
 function feeRows(tq: { gas?: GasPreflight; networkFeePaidFrom?: string } | undefined): Array<{ label: string; value: string }> {
   if (!tq) return []
@@ -103,7 +117,7 @@ function feeRows(tq: { gas?: GasPreflight; networkFeePaidFrom?: string } | undef
   return []
 }
 
-function GasBlockSheet({ g, acct, kind, onClose, onClaim }: { g: GasPreflight; acct: BankAccount; kind: string; onClose: () => void; onClaim: () => void }) {
+function GasBlockSheet({ g, acct, onClose }: { g: GasPreflight; acct: BankAccount; onClose: () => void }) {
   const need = weiText(g.shortfallWei, g.nativeDecimals)
   const have = weiText(g.balanceWei ?? '0', g.nativeDecimals) ?? '0'
   return (
@@ -119,12 +133,6 @@ function GasBlockSheet({ g, acct, kind, onClose, onClaim }: { g: GasPreflight; a
             <p className="bk-mono text-[13px] leading-5 break-all min-w-0">{acct.address}</p>
             <Button variant="secondary" className="!h-11 shrink-0" icon={<Icon name="copy" size={18} />} onClick={() => void copyText(acct.address as string)}>Copy</Button>
           </div>
-        </div>
-      )}
-      {kind !== 'claim' && (
-        <div className="mt-5">
-          <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mb-2">A claim link needs no network fee. The person you send it to claims it from your account.</p>
-          <Button block variant="secondary" onClick={onClaim}>Send as a claim link instead</Button>
         </div>
       )}
       <div className="mt-2"><Button block variant="text" onClick={onClose}>Back</Button></div>
@@ -331,7 +339,6 @@ export function Send() {
             error={quote.isError ? humanError(quote.error) : null}
           />
         </div>
-        {kind !== 'claim' && summary.data?.accounts.find((x) => x.id === from)?.gas?.lowForSend && <p className="px-4 mt-3 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">This wallet is low on {summary.data.accounts.find((x) => x.id === from)?.gas?.nativeAsset}, which pays the network fee. A claim link needs no network fee.</p>}
         <div className="mt-4"><CheapestChainHint acct={acct} accounts={list} amountMinor={amountMinor} onSwitch={(id) => { setFromSel(id); quote.reset() }} /></div>
         {!native && <StickyAction><Button block disabled={!canReview} loading={quote.isPending} onClick={doReview}>Review</Button></StickyAction>}
       </div>
@@ -344,7 +351,7 @@ export function Send() {
       {picking && <AccountPickerSheet title="Send from" accounts={list} value={from} onPick={(id) => { setFromSel(id); quote.reset() }} onClose={() => setPicking(false)} />}
       {/* MONEY-PATH: a quote that says the wallet cannot pay the network fee BLOCKS the review: no Send button exists in this state. */}
       {review && acct && target && quoteCurrent && tq?.gas && gasView(tq.gas) === 'blocked' && (
-        <GasBlockSheet g={tq.gas} acct={acct} kind={kind} onClose={() => { setReview(false); quote.reset() }} onClaim={() => { setReview(false); quote.reset(); setTarget({ kind: 'claim' }); setStep('claim') }} />
+        <GasBlockSheet g={tq.gas} acct={acct} onClose={() => { setReview(false); quote.reset() }} />
       )}
       {review && acct && target && !quoteCurrent && quote.isPending && (
         <Sheet onClose={() => { setReview(false); quote.reset() }} title="Review"><div className="py-8 text-center text-[14px] text-[var(--bk-ink-2)]">Checking the network fee…</div></Sheet>
@@ -377,10 +384,12 @@ export function Send() {
             }
           }}
           trackId={kind === 'claim' ? undefined : transferIdOf.remittance}
-          successText={kind === 'claim' ? 'Your link is ready. The money is held until it is claimed.' : target.kind === 'user' ? `Sent to ${target.name && target.name !== `@${username}` ? target.name : '@' + username}.` : `Sent to ${shortAddress(address)}. It arrives once the network confirms.`}
-          renderResult={(res: { boundRecipient?: BoundRecipient; remittance?: { claimExpiresAt?: string | null }; claimLink?: string; claimToken?: string }) => {
+          successText={kind === 'claim' ? 'The money is held until the link is claimed or cancelled.' : target.kind === 'user' ? `Sent to ${target.name && target.name !== `@${username}` ? target.name : '@' + username}.` : `Sent to ${shortAddress(address)}. It arrives once the network confirms.`}
+          renderResult={(res: { boundRecipient?: BoundRecipient; remittance?: { id?: string; claimExpiresAt?: string | null }; claimLink?: string; claimToken?: string }) => {
             const link = res?.claimLink ?? (res?.claimToken ? `${window.location.origin}/bank/claim/${encodeURIComponent(res.claimToken)}` : undefined)
-            return link ? <ClaimLinkResult link={link} bound={claimBound} who={who} expires={res.remittance?.claimExpiresAt} br={res.boundRecipient} amountText={amountText} /> : null
+            if (link) return <ClaimLinkResult link={link} bound={claimBound} who={who} expires={res.remittance?.claimExpiresAt} br={res.boundRecipient} amountText={amountText} />
+            // MONEY-PATH: an idempotent replay (retry after a timeout) returns the remittance but never the one-time token. Say so and offer the sender's own cancel (refunds the escrow).
+            return kind === 'claim' && res?.remittance?.id ? <ClaimLinkMissing id={res.remittance.id} /> : null
           }}
           // Receipt sharing only once the money has landed; a pending or failed send offers nothing to share.
           secondary={kind === 'claim' ? undefined : (o) => o === 'done' ? <Button variant="text" icon={<Icon name="share" size={18} />} onClick={() => shareToTelegram(`I sent ${target.kind === 'user' ? '@' + username + ' ' : ''}${amountText} on Suwappu.`)} className="self-center">Share receipt</Button> : null}

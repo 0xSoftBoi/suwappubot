@@ -338,7 +338,9 @@ let srcMore = false
 		const merged: Raw[] = []
 		for (const { r } of results) {
 			if (r.length > BATCH) srcMore = true
-			merged.push(...r.slice(0, BATCH))
+			// Sort each source newest-first BEFORE truncating: a multi-query source (transfers: outgoing then incoming) would otherwise evict newer rows.
+			const sorted = [...r].sort((a, b) => (a.ts === b.ts ? (a.id < b.id ? 1 : a.id > b.id ? -1 : 0) : a.ts < b.ts ? 1 : -1))
+			merged.push(...sorted.slice(0, BATCH))
 		}
 merged.sort((a, b) => (a.ts === b.ts ? (a.id < b.id ? 1 : a.id > b.id ? -1 : 0) : a.ts < b.ts ? 1 : -1))
 // A windowed source (earn_yield) is complete only down to its floor: cut the page there; the rest comes from the next round / page.

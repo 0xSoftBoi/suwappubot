@@ -49,7 +49,11 @@ const nativeOf = (chain: string): { symbol: string; decimals: number } => {
 	const n = NATIVE_TOKENS[chain]
 	return n ? { symbol: n.symbol, decimals: n.decimals } : { symbol: 'NATIVE', decimals: 18 }
 }
-const big = (h: unknown): bigint => (typeof h === 'string' && h !== '0x' ? BigInt(h) : 0n)
+/** Strict JSON-RPC quantity: a missing/malformed value must NOT read as zero (a partial response would then look like "sufficient"). Throws -> caller's outer catch returns `unknown`. */
+const big = (h: unknown): bigint => {
+	if (typeof h !== 'string' || !/^0x[0-9a-fA-F]+$/.test(h)) throw new Error('invalid rpc quantity')
+	return BigInt(h)
+}
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/https?:\/\/\S+/g, '[url]').slice(0, 160)
 
 export const gasNotRequired = (chain: string, reason: string): GasPreflight => {

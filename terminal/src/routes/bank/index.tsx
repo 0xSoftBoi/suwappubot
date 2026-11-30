@@ -1,4 +1,4 @@
-import { lazy, Suspense, useLayoutEffect, useState } from 'react'
+import { lazy, Suspense, useLayoutEffect } from 'react'
 import { Navigate, Route, Routes, useParams } from 'react-router-dom'
 import { BankHome } from './BankHome'
 import { AccountDetail } from './AccountDetail'
@@ -30,12 +30,13 @@ const BankSettings = lz(() => import('./BankSettings'), 'BankSettings')
  */
 function ClaimGate() {
   const { token: urlToken } = useParams()
-  const [token] = useState(() => urlToken ?? heldClaimToken.value)
+  // Current URL token wins (so /claim/A -> /claim/B selects B); the in-memory copy only covers the stripped /bank/claim address.
+  const token = urlToken ?? heldClaimToken.value
   useLayoutEffect(() => {
     if (urlToken) heldClaimToken.value = urlToken
     window.history.replaceState(window.history.state, '', '/bank/claim')
   }, [urlToken])
-  return <Claim token={token} />
+  return <Claim key={token ?? ''} token={token} />
 }
 
 export function BankRoutes() {

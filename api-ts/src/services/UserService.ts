@@ -8,6 +8,8 @@ export interface CreateUserParams {
 	username?: string | undefined
 	firstName?: string | undefined
 	lastName?: string | undefined
+	/** true ONLY when `username` came from signature-verified Telegram initData; stamps username_verified_at. Never set from client-supplied fields. */
+	usernameVerified?: boolean | undefined
 }
 
 export interface UpdateUserPreferencesParams {
@@ -111,6 +113,15 @@ export const UserServiceLive = Layer.succeed(UserService, {
 
 			const existingRow = existing[0]
 			if (existingRow) {
+				// Same as the Python bot (/start) and /telegram auth: a verified non-empty username refreshes username + username_verified_at together;
+				// no username in init data leaves both untouched (the stale stamp ages out of the claim-binding freshness window).
+				if (params.usernameVerified && params.username) {
+					const refreshed = yield* Effect.tryPromise({
+						try: () => db.update(users).set({ username: params.username as string, usernameVerifiedAt: new Date() }).where(eq(users.id, existingRow.id)).returning(),
+						catch: (e) => new DatabaseError({ message: `Failed to refresh username: ${e}`, cause: e }),
+					})
+					return { user: refreshed[0] ?? existingRow, isNew: false }
+				}
 				return { user: existingRow, isNew: false }
 			}
 
@@ -122,6 +133,7 @@ export const UserServiceLive = Layer.succeed(UserService, {
 						.values({
 							telegramId: params.telegramId,
 							username: params.username || null,
+							usernameVerifiedAt: params.usernameVerified && params.username ? new Date() : null,
 							firstName: params.firstName || null,
 							lastName: params.lastName || null,
 						})

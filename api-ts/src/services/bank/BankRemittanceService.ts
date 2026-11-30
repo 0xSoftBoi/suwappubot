@@ -237,7 +237,8 @@ const impl: BankRemittanceServiceInterface = {
 			if (rec.kind === 'claim') {
 				// MONEY-PATH: sender named a recipient -> remember it so only that identity can redeem the token.
 				// A username alone is mutable (Telegram usernames are released and re-registered): capture the immutable telegram id it maps to NOW, so redemption binds to the id.
-				const uname = rec.username ? rec.username.replace(/^@/, '').toLowerCase() : undefined
+				const uname = rec.username ? rec.username.replace(/^@/, '').trim().toLowerCase() : undefined
+				if (rec.username && !uname && rec.telegramId == null) return yield* Effect.fail(bankErr('VALIDATION', 'Recipient username is empty'))
 				let boundId: number | undefined = rec.telegramId
 					let display: { displayName?: string; handle?: string } = {}
 					if (boundId == null && uname) {

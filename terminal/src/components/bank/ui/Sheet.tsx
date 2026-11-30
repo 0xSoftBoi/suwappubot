@@ -5,21 +5,31 @@ import { useBackButton, useMainButton, warningHaptic } from './telegram'
 
 const swallowBack = () => {}
 
+/** Open sheets, topmost last: only the topmost handles Escape (nested pickers must not close their parent). */
+const openSheets: symbol[] = []
+
 /** Bottom sheet: grabber, left title, no close glyph. Scrim tap, Escape or Telegram BackButton close it unless not dismissible. */
 export function Sheet({ title, onClose, children, dismissible = true, footer }: { title: string; onClose: () => void; children: ReactNode; dismissible?: boolean; footer?: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null)
   // While not dismissible (confirm pending) keep this sheet's BackButton entry with a no-op, so Back never falls through to the page underneath.
   useBackButton(dismissible ? onClose : swallowBack)
+  // Latest callback/flag via refs so an inline onClose (new identity each render) never re-runs the focus effect: focus moves on open, restores on close only.
+  const closeRef = useRef(onClose)
+  closeRef.current = onClose
+  const dismissRef = useRef(dismissible)
+  dismissRef.current = dismissible
   useEffect(() => {
+    const id = Symbol('sheet')
+    openSheets.push(id)
     const opener = document.activeElement as HTMLElement | null
     ref.current?.focus()
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && dismissible) onClose() }
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && dismissRef.current && openSheets[openSheets.length - 1] === id) closeRef.current() }
     window.addEventListener('keydown', onKey)
-    return () => { window.removeEventListener('keydown', onKey); if (opener && document.contains(opener)) opener.focus() }
-  }, [dismissible, onClose])
+    return () => { window.removeEventListener('keydown', onKey); const i = openSheets.indexOf(id); if (i >= 0) openSheets.splice(i, 1); if (opener && document.contains(opener)) opener.focus() }
+  }, [])
   return createPortal(
-    <div className="bk fixed inset-0 z-[60] flex items-end justify-center !bg-transparent">
-      <div className="bk-scrim absolute inset-0 bg-[rgba(5,6,8,0.72)]" onClick={() => dismissible && onClose()} />
+    <div className="bk fixed inset-0 z-[68] flex items-end justify-center !bg-transparent">
+      <div className="bk-scrim absolute inset-0 bg-[rgba(5,6,8,0.72)]" onClick={() => dismissRef.current && closeRef.current()} />
       <div
         ref={ref}
         tabIndex={-1}

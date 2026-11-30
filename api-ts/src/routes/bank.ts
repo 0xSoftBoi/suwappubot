@@ -34,8 +34,14 @@ const run: BankRouteDeps['run'] = async (c, effect) => {
 				if (!e.correlationId) logger.error({ correlationId, err: e.message }, '[bank] internal error')
 				return c.json({ success: false, error: 'INTERNAL', error_code: 'INTERNAL', message: 'Internal error', correlation_id: correlationId }, 500)
 			}
+			// UPSTREAM messages embed raw RPC/provider text: fixed classified message to the client, raw text server-side only.
+			let message = e.message
+			if (e.code === 'UPSTREAM') {
+				logger.error({ code: e.code, err: e.message }, '[bank] upstream failure')
+				message = 'An upstream service failed or is temporarily unavailable. Please try again.'
+			}
 			return c.json(
-				{ success: false, error: e.code, error_code: e.code, message: e.message, ...(e.missing ? { missing: e.missing } : {}), ...(e.reason ? { reason: e.reason } : {}) },
+				{ success: false, error: e.code, error_code: e.code, message, ...(e.missing ? { missing: e.missing } : {}), ...(e.reason ? { reason: e.reason } : {}) },
 				e.status as 400,
 			)
 		}

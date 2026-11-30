@@ -13,7 +13,7 @@ export const classifyFailure = (raw: unknown): { code: FeedFailureCode; message:
 	const t = typeof raw === 'string' ? raw : ''
 	const code: FeedFailureCode = /lacks native gas|insufficient (native )?gas|out of gas for fee/i.test(t) ? 'INSUFFICIENT_GAS'
 		: /insufficient|exceeds .*balance|not enough/i.test(t) ? 'INSUFFICIENT_FUNDS'
-		: /revert/i.test(t) ? 'REVERTED'
+		: /revert/i.test(t) ? (/estimat|simulat|eth_call|preflight|before broadcast|not broadcast/i.test(t) ? 'REJECTED' : 'REVERTED')
 		: /expired|never reached|blockhash|timed? ?out/i.test(t) ? 'EXPIRED'
 		: /reject|declin|block|denied|policy|replaced|dropped|authorization/i.test(t) ? 'REJECTED'
 		: 'UNKNOWN'

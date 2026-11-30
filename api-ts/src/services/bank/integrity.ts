@@ -241,13 +241,22 @@ async function vaultAndCollateral(chain: string, g: Group, block: bigint, tokenA
 		if (shares > 0n) vaultValue += await readContract<bigint>(chain, p.vault!, vaultAbi, 'convertToAssets', [shares], tag)
 	}
 	let collateral = 0n
+	// The Morpho position lives at the LOAN account's wallet (address+chain), which may belong to a different asset group than the
+	// collateral token's: select active lines by backing wallet address + chain (not by this group's account ids), and read each
+	// distinct (market_id, wallet) position exactly once (several lines can share a market on one wallet).
 	const lines = rowsOf(
 		await withDb((db) =>
-			db.execute(sql`select market_id, collateral_token from bank_credit_lines where kind = 'collateralized' and status = 'active' and collateral_savings_account_id is null and market_id is not null and collateral_token is not null and account_id = any(${sql.raw(`array[${ids.map((i) => `'${i.replace(/'/g, '')}'`).join(',')}]::text[]`)})`),
+			db.execute(sql`select distinct l.market_id, l.collateral_token from bank_credit_lines l join bank_accounts a on a.id = l.account_id
+				where l.kind = 'collateralized' and l.status = 'active' and l.collateral_savings_account_id is null and l.market_id is not null and l.collateral_token is not null
+				and l.chain = ${chain} and a.chain = ${chain} and lower(a.address) = ${g.address.toLowerCase()}`),
 		),
 	)
+	const seen = new Set<string>()
 	for (const l of lines) {
 		if (l.collateral_token!.toLowerCase() !== tokenAddress.toLowerCase()) continue
+		const mk = `${l.market_id!.toLowerCase()}|${g.address.toLowerCase()}`
+		if (seen.has(mk)) continue
+		seen.add(mk)
 		const p = await readContract<readonly [bigint, bigint, bigint]>(chain, MORPHO_BLUE, blueAbi, 'position', [l.market_id, g.address], tag)
 		collateral += p[2]
 	}
@@ -329,14 +338,17 @@ async function reconcileChain(chain: string, summary: ReconcileSummary): Promise
 	const evm = !!url && chain !== 'solana'
 	let block: bigint | null = null
 	let blockErr: string | null = null
+	// Ledger snapshot FIRST, then pin the block: anything the ledger already shows settled was mined at/below the later pinned block, and a
+	// transfer that settles after the snapshot is still a flight here (explained from its receipt). The reverse order let a transfer confirm
+	// between the pin and the snapshot, comparing a posted ledger credit against a pre-transfer chain balance (false drift).
+	const groups = await readLedgerGroups(chain)
 	if (evm) {
 		try {
-			block = await pinnedBlock(chain) // read the block FIRST, then the ledger snapshot, then chain state AT that block
+			block = await pinnedBlock(chain)
 		} catch (e) {
 			blockErr = String(e)
 		}
 	}
-	const groups = await readLedgerGroups(chain)
 	const mark = async (g: Group, error: string) => {
 		const n = await persistState({ address: g.address, chain, asset: g.asset }, { ledger: g.ledger, onchain: null, out: g.inOut, inn: g.inIn, delta: null, explained: null, unexplained: null, transferIds: null, yieldMinor: 0n, status: 'unknown', block, error }, prev.get(g.key))
 		void n
@@ -388,7 +400,10 @@ export async function runReconcileChainOnce(): Promise<void> {
 	await tracked('reconcile-chain', async () => {
 		const summary: ReconcileSummary = { wallets: 0, in_sync: 0, settling: 0, settling_overdue: 0, drift: 0, unknown: 0, chains: {} }
 		const chains = rowsOf(await withDb((db) => db.execute(sql`select distinct chain from bank_accounts where address is not null and status <> 'closed'`))).map((r) => r.chain!)
-		await Promise.all(chains.map((c) => reconcileChain(c, summary).catch((e) => { summary.chains[c] = `failed: ${String(e).slice(0, 200)}` })))
+		const failedChains: string[] = []
+		await Promise.all(chains.map((c) => reconcileChain(c, summary).catch((e) => { failedChains.push(c); summary.chains[c] = `failed: ${String(e).slice(0, 200)}`; jlog('reconcile-chain', 'chain_failed', { chain: c, err: String(e).slice(0, 300) }) })))
+		// A failed chain must not look like a successful run to the watchdog: surface it so `tracked` records outcome='error'.
+		if (failedChains.length) throw new Error(`reconcile failed on chain(s): ${failedChains.sort().join(', ')}`)
 		return summary
 	})
 }
@@ -459,6 +474,8 @@ export async function runLedgerInvariantsOnce(): Promise<void> {
 			out.holds_within_balance = -1
 			await recordInvariant('holds_within_balance', 0, [], String(e).slice(0, 400)).catch(() => undefined)
 		}
+		// Failed checks are kept per-check (bank_invariant_results.error) but the run itself must not be recorded as ok.
+		if (errors > 0) throw new Error(`${errors} invariant check(s) failed to run`)
 		return { checks: out, errors }
 	})
 }
@@ -520,6 +537,13 @@ export interface AccountSyncStatus {
 	blockNumber: string | null
 }
 
+/** Owner-facing reason for an `unknown` sync state: fixed classified text only; the stored raw last_error (RPC/provider text) stays server-side. */
+const safeSyncReason = (raw: string | null | undefined): string =>
+	!raw ? 'unknown'
+		: /unsupported|no EVM RPC|not supported/i.test(raw) ? 'unsupported chain or asset'
+		: /pin block|rpc|http|timeout|fetch|receipt/i.test(raw) ? 'on-chain check temporarily unavailable'
+		: 'on-chain check could not complete'
+
 /**
  * Real on-chain sync status per account, via the account's wallet (address+chain+asset) reconcile state. Returns only
  * status/age/block: never other owners' figures, even when the wallet is shared. Accounts without a wallet are `unknown`.
@@ -544,7 +568,7 @@ export async function syncStatusForAccounts(accountIds: string[]): Promise<Recor
 			asset: r.asset!,
 			status: raw === 'settling_overdue' ? 'settling' : raw,
 			overdue: raw === 'settling_overdue',
-			reason: !r.address ? 'no custody wallet' : !r.status ? 'not checked yet' : r.status === 'unknown' ? (r.last_error ?? 'unknown') : null,
+			reason: !r.address ? 'no custody wallet' : !r.status ? 'not checked yet' : r.status === 'unknown' ? safeSyncReason(r.last_error) : null,
 			checkedAt: at ? at.toISOString() : null,
 			ageSeconds: at ? Math.max(0, Math.floor((Date.now() - at.getTime()) / 1000)) : null,
 			blockNumber: r.block ?? null,
