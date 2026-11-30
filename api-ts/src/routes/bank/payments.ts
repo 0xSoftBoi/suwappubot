@@ -4,6 +4,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { runEffectEither } from '../../runtime'
 import { BankError } from '../../services/bank/errors'
+import { BankFeedService } from '../../services/bank/BankFeedService'
 import { BankEscrowService } from '../../services/bank/BankEscrowService'
 import { BankCreditService } from '../../services/bank/BankCreditService'
 import { BankPaymentsService } from '../../services/bank/BankPaymentsService'
@@ -19,6 +20,14 @@ const idem = z.string().regex(/^[A-Za-z0-9_.:-]{8,128}$/, '8-128 chars of A-Za-z
 const owner = z.object({ ownerType: z.enum(['user', 'agent', 'org', 'partner_customer']), ownerId: z.string().min(1).max(64) })
 const date = z.string().refine((s) => !Number.isNaN(Date.parse(s)), 'ISO date').transform((s) => new Date(s))
 const id = z.string().min(1).max(64)
+/** Payer-facing issuer label: plain text only (no control chars, no URL-looking strings) to limit phishing use. */
+const issuerName = z
+	.string()
+	.trim()
+	.min(1)
+	.max(80)
+	.refine((s) => !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(s), 'no control characters')
+	.refine((s) => !/(:\/\/|www\.)/i.test(s), 'must be plain text, not a URL')
 
 const InvoiceCreate = z.object({
 	payeeAccountId: id,
@@ -27,6 +36,7 @@ const InvoiceCreate = z.object({
 	lineItems: z.array(z.object({ description: z.string().min(1).max(200), quantity: z.number().int().positive().max(1_000_000), unitAmountMinor: minor })).max(100).optional(),
 	dueAt: date.optional(),
 	memo: z.string().max(280).optional(),
+	issuerName: issuerName.optional(),
 	metadata: z.record(z.string(), z.unknown()).optional(),
 	idempotencyKey: idem.optional(),
 	publish: z.boolean().optional(),
@@ -34,7 +44,9 @@ const InvoiceCreate = z.object({
 const InvoicePay = z.object({ invoiceId: id.optional(), slug: z.string().min(8).max(32).optional(), fromAccountId: id, amountMinor: minor.optional(), idempotencyKey: idem })
 const EscrowCreate = z.object({
 	idempotencyKey: idem,
-	payee: owner,
+	payee: owner.optional(),
+	/** Opaque caller-bound reference from GET /recipients/resolve (alternative to `payee`; exactly one is required). */
+	payeeRef: z.string().min(10).max(600).optional(),
 	payerAccountId: id,
 	payeeAccountId: id,
 	amountMinor: minor.optional(),
@@ -128,7 +140,12 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 		if (!b.ok) return b.res
 		const key = idemOf(c, b.data.idempotencyKey)
 		if (!key) return bad(c, { idempotencyKey: 'required (body field or Idempotency-Key header)' })
-		return run(c, Effect.gen(function* () { return yield* (yield* BankEscrowService).createEscrow(o, { ...b.data, idempotencyKey: key }) }))
+		if (!!b.data.payee === !!b.data.payeeRef) return bad(c, { payee: 'provide exactly one of payee or payeeRef' })
+		const { payeeRef, payee: rawPayee, ...rest } = b.data
+		return run(c, Effect.gen(function* () {
+			const payee = payeeRef ? yield* (yield* BankFeedService).resolvePayeeRef(o, payeeRef) : rawPayee!
+			return yield* (yield* BankEscrowService).createEscrow(o, { ...rest, payee, idempotencyKey: key })
+		}))
 	})
 	app.get('/escrows', async (c) => {
 		const o = await resolveOwner(c)

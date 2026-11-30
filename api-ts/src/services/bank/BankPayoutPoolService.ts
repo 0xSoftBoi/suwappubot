@@ -19,6 +19,7 @@ import { type BankOwner, bankDb } from './db'
 import { type BankError, bankErr } from './errors'
 import { systemDebit } from './systemDebit'
 import { guard, idemKey, nextAttemptKey, ownerKey, type PayFx, parseMinor, sameOwner, subErr, toOwner, uid } from './paymentsCommon'
+import { classifyFailure } from './failureText'
 
 export interface PoolView {
 	pool: BankPayoutPool
@@ -234,7 +235,7 @@ export const BankPayoutPoolServiceLive = Layer.succeed(BankPayoutPoolService, {
 				)
 			if (t.status === 'failed' || t.status === 'reversed') {
 				yield* bankDb((db) => db.update(bankPoolReceivables).set({ status: 'void', payoutTransferId: t.id }).where(eq(bankPoolReceivables.id, rec.id)))
-				return yield* Effect.fail(bankErr('UPSTREAM', `Pool payout failed: ${t.failureReason ?? 'transfer failed'}`))
+				return yield* Effect.fail(bankErr('UPSTREAM', `Pool payout failed: ${classifyFailure(t.failureReason).message}`))
 			}
 			const [updated] = yield* bankDb((db) => db.update(bankPoolReceivables).set({ payoutTransferId: t.id, status: 'open' }).where(and(eq(bankPoolReceivables.id, rec.id), inArray(bankPoolReceivables.status, ['open', 'void']))).returning())
 			return { receivable: updated ?? rec, transferId: t.id, status: t.status }

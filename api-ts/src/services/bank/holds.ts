@@ -31,6 +31,9 @@ export const registerHoldProvider = (name: string, fn: HoldProvider): void => {
 	providers.set(name, fn)
 }
 
+/** Names of the registered providers (read-side callers use it to detect providers they have no candidate pre-filter for). */
+export const holdProviderNames = (): string[] => [...providers.keys()]
+
 /** Shared helper for providers: run a `select coalesce(sum(..),0)::text as s ...` and parse it. */
 export const sumRow = (r: unknown): bigint => BigInt((r as Array<{ s: string | null }>)[0]?.s ?? '0')
 
@@ -38,6 +41,16 @@ export const totalHolds = async (accountId: string, tx: BankTx, consumes?: Consu
 	let total = 0n
 	for (const [name, fn] of providers) total += await fn(accountId, tx, consumes?.provider === name ? consumes.id : undefined)
 	return total
+}
+
+/** Read-only per-provider breakdown of the same sum `totalHolds` computes (non-zero providers only; `kind` = provider name). */
+export const holdBreakdown = async (accountId: string, tx: BankTx): Promise<Array<{ kind: string; amountMinor: bigint }>> => {
+	const out: Array<{ kind: string; amountMinor: bigint }> = []
+	for (const [name, fn] of providers) {
+		const v = await fn(accountId, tx, undefined)
+		if (v !== 0n) out.push({ kind: name, amountMinor: v })
+	}
+	return out
 }
 
 /**

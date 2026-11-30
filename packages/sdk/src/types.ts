@@ -977,7 +977,10 @@ export type BankErrorCode =
   | "RAIL_NO_PROVIDER"
   | "ISSUER_NOT_CONFIGURED"
   | "INSUFFICIENT_AVAILABLE"
-  | "LOCK_BUSY";
+  | "LOCK_BUSY"
+  | "RATE_LIMITED"
+  | "SOURCE_UNAVAILABLE"
+  | "INTERNAL";
 
 /** Every successful bank response is `{ success: true, ...payload }`. */
 export type BankEnvelope<T> = { success: true } & T;
@@ -1196,7 +1199,21 @@ export interface BankRampOfframpArgs {
 }
 
 // ---- remittance ----
-export type BankRemitQuoteArgs = BankAmountInput & { fromAccountId: string; rail?: BankRail; currency?: string };
+export type BankRemitQuoteArgs = BankAmountInput & { fromAccountId: string; rail?: BankRail; currency?: string; recipientKind?: "user" | "address" | "claim" | "payout" };
+export type BankNetworkFeePaidFrom = "none" | "wallet_native_balance" | "fee_token";
+export interface BankGasPreflight {
+  required: boolean; nativeAsset: string; nativeDecimals: number; balanceWei: string | null; estimatedWei: string | null;
+  /** null = unknown (see reason); never claims sufficient without reading both balance and estimate. */
+  sufficient: boolean | null; shortfallWei?: string; asOfBlock: number | null; paidFrom: BankNetworkFeePaidFrom; reason?: string;
+}
+export interface BankSummaryGas { nativeAsset: string; balanceWei: string; lowForSend: boolean }
+/** Extra truth fields on the /remittance/quote `quote` object (additive). */
+export interface BankRemitQuoteTruth {
+  feeAsset: string; feePayer: "sender" | "recipient" | "none"; /** @deprecated use networkFeePaidFrom: 'deducted' is misleading (nothing is taken from the sent amount). */ networkFee: "paid_by_suwappu" | "deducted" | "none";
+  networkFeePaidFrom: BankNetworkFeePaidFrom; gas: BankGasPreflight;
+  /** Only when recipientKind === "claim": same TTL the send path applies. */
+  claimExpiresAt?: string;
+}
 export type BankRemitRecipient =
   | { kind: "user"; telegramId?: number; username?: string }
   | { kind: "address"; address: string }
@@ -1251,9 +1268,41 @@ export interface BankInvoiceCreateArgs {
   /** ISO date. */
   dueAt?: string;
   memo?: string;
+  /** Optional payer-facing issuer name: trimmed, 1-80 chars, plain text (no URLs / control chars). */
+  issuerName?: string;
   metadata?: Record<string, unknown>;
   idempotencyKey?: string;
   publish?: boolean;
+}
+/** Display-only description of who a claim link is locked to (no internal ids). */
+export interface BankBoundRecipient {
+  bound: boolean;
+  /** For basis 'telegram_username' only present when displayNameIsHint is true: a cached first name, NOT proof of who holds the username. */
+  displayName?: string;
+  displayNameIsHint?: true;
+  handle?: string;
+  /**
+   * telegram_id = only that Telegram account can claim (immutable id).
+   * telegram_username = only a Telegram account whose CURRENT username (from its signed init data at claim time) equals `handle`.
+   * username_only = open link (no recipient named): anyone with the token.
+   */
+  basis: "telegram_id" | "telegram_username" | "username_only";
+}
+/** GET /remittance/claim/:token (claim preview) for a signed-in viewer += */
+export interface BankClaimPreviewEligibility {
+  eligible?: boolean;
+  /** Present when eligible is false. */
+  reason?: "not_bound_to_you" | "username_required" | "username_mismatch" | "telegram_required";
+}
+/** Claim error codes (error_code): CLAIM_USERNAME_REQUIRED, CLAIM_USERNAME_MISMATCH, CLAIM_TELEGRAM_REQUIRED (all 403), FORBIDDEN (id-bound mismatch). */
+export type BankClaimErrorCode = "CLAIM_USERNAME_REQUIRED" | "CLAIM_USERNAME_MISMATCH" | "CLAIM_TELEGRAM_REQUIRED" | "FORBIDDEN";
+/** POST /remittance/send with recipient.kind 'claim' -> response += */
+export interface BankClaimSendExtras { boundRecipient: BankBoundRecipient }
+/** Public invoice view += */
+export interface BankPublicInvoiceIssuer {
+  issuerName: string | null;
+  /** false = free text from the requester: label it "name provided by the requester". */
+  issuerVerified: boolean;
 }
 export interface BankInvoiceListArgs { role?: "payer" | "payee"; status?: string }
 export interface BankInvoicePayArgs {
@@ -1267,7 +1316,7 @@ export interface BankInvoicePayArgs {
 export interface BankEscrowMilestone { amountMinor: string; description?: string; deliverBy?: string }
 export interface BankEscrowCreateArgs {
   idempotencyKey: string;
-  payee: BankOwnerRef;
+  payee?: BankOwnerRef; /** opaque ref from resolveRecipient; exactly one of payee | payeeRef */ payeeRef?: string;
   payerAccountId: string;
   payeeAccountId: string;
   amountMinor?: string;
@@ -1473,3 +1522,102 @@ export interface BankPaywallRecoverArgs { chain: string; nonce: string; signatur
 /** POST /pay/:slug/recover response: first call returns a challenge to sign; the signed call returns the retrieval token. */
 export interface BankPaywallRecoverResult { challenge?: string; expiresAt?: string; retrievalToken?: string }
 // ============================ end Bank section =============================
+
+// ---- Bank overview (GET /summary, GET /inbox) — read-only, server-computed. Money = integer base-unit strings.
+export interface BankRateInfo { rate: string; rateSource: string; rateAsOf: string; assumedPeg: boolean }
+export interface BankSummaryAccount {
+  gas: BankSummaryGas | null;
+  id: string; name: string; kind: string; status: string; asset: string; chain: string; decimals: number | null;
+  balanceMinor: string; availableMinor: string; holdsMinor: string;
+  /** Per-provider breakdown of `holdsMinor` (non-zero only; sums to holdsMinor). */
+  holds: Array<{ kind: string; amountMinor: string; releaseCondition: string }>;
+  /** Human label for system-named accounts; `name` is unchanged. */
+  displayName: string;
+  /** 'spendable' accounts make up `total`; 'held' (escrow / claim-link / pool) only appear in `held`. */
+  bucket: "spendable" | "held";
+  /** Savings with an earn position are valued at the current vault asset value ("current_value"), everything else at ledger balance. */
+  valueBasis: "ledger_balance" | "current_value";
+  valueAsOf: string;
+  reporting: ({ valueMinor: string } & BankRateInfo) | null;
+}
+export interface BankHeldItem {
+  accountId: string; kind: "escrow" | "claim_link" | "pool"; asset: string; chain: string; balanceMinor: string;
+  reporting: ({ valueMinor: string } & BankRateInfo) | null; releaseCondition: string;
+}
+export interface BankSummary {
+  accounts: BankSummaryAccount[];
+  accountsTruncated: boolean;
+  total: {
+    currency: "USD"; decimals: 2; totalMinor: string;
+    excluded: Array<{ asset: string; chain: string; accountId: string; balanceMinor: string; reason: string }>;
+    assumedPegAssets: string[];
+  };
+  /** Money put INTO escrow / unclaimed claim links / payout pools: not spendable, may never return. Never folded into `total`. */
+  held: {
+    currency: "USD"; decimals: 2; totalMinor: string; items: BankHeldItem[];
+    excluded: Array<{ asset: string; chain: string; accountId: string; balanceMinor: string; reason: string }>;
+  };
+  earn: {
+    positions: number; earnedAllTimeMinor: string | null; earnedThisMonthMinor: string | null; blendedApyPct: string | null;
+    reason: string | null; monthReason: string | null;
+    byPosition: Array<{ savingsAccountId: string; asset: string; chain: string; valueMinor: string; realizedYieldMinor: string; unrealizedYieldMinor: string; earnedThisMonthMinor: string | null; apyPct: string | null }>;
+  };
+  freshness: {
+    asOf: string; stale: boolean; staleReason: string | null; ratesAsOf: string | null;
+    reconcile: Array<{ accountId: string; status: "in_sync" | "drift" | "unknown"; lastCheckedAt: string | null; deltaMinor: string | null; basis: "ledger_entries" | "none";
+      onchain: { status: "in_sync" | "settling" | "drift" | "unknown"; overdue?: boolean; checkedAt: string | null; reason: string | null; inFlightInMinor: string; inFlightOutMinor: string } }>;
+  };
+  partial: boolean;
+  failedSources: string[];
+}
+export type BankInboxType = "approval" | "invoice_due" | "invoice_overdue_receivable" | "claim_incoming" | "claim_expiring" | "credit_health" | "card_refund" | "transfer_stuck" | "payroll_funding" | "ops_alert";
+export interface BankInboxItem {
+  id: string; type: BankInboxType; title: string; subtitle: string;
+  amountMinor?: string; asset?: string; decimals?: number; dueAt?: string;
+  severity: "info" | "warn" | "critical"; href: string; createdAt: string;
+}
+export interface BankInbox {
+  items: BankInboxItem[]; counts: Record<BankInboxType, number>;
+  partial: boolean; failedSources: BankInboxType[]; truncated: boolean;
+}
+export type BankSummaryResponse = BankEnvelope<BankSummary>;
+export type BankInboxResponse = BankEnvelope<BankInbox>;
+
+export type BankFeedItemType =
+  | "transfer" | "fx" | "earn_deposit" | "earn_withdrawal" | "earn_yield" | "credit_draw" | "credit_repayment"
+  | "card_authorization" | "card_settlement" | "card_refund" | "invoice_received" | "invoice_paid"
+  | "escrow_fund" | "escrow_release" | "escrow_refund" | "stream_settlement" | "payroll_payout"
+  | "ramp_deposit" | "ramp_cashout" | "claim_link_sent" | "claim_link_claimed";
+export interface BankFeedCounterparty {
+  kind: "user" | "org" | "merchant" | "address" | "vault" | "self" | "provider" | "unknown";
+  name: string; handle?: string; address?: string;
+}
+export interface BankFeedItem {
+  id: string; type: BankFeedItemType; direction: "in" | "out" | "internal";
+  status: "pending" | "confirmed" | "failed" | "reversed";
+  amountMinor: string; asset: string; decimals: number | null; chain: string; accountId: string | null;
+  occurredAt: string; counterparty: BankFeedCounterparty; title: string; memo?: string; feeMinor?: string;
+  txHash?: string; explorerUrl?: string; href: string; ref: { table: string; id: string };
+  /** Failed transfer items: stable code + fixed safe text (raw provider text is never returned). */
+  failureReason?: { code: "INSUFFICIENT_FUNDS" | "INSUFFICIENT_GAS" | "REVERTED" | "EXPIRED" | "REJECTED" | "UNKNOWN"; message: string };
+  /** `fx` items: the received leg. `final` false = quoted, not yet settled. */
+  fx?: { toAmountMinor: string; toAsset: string; toDecimals: number | null; rate: string; final: boolean };
+  /** `earn_yield` items: exact `amountMinor` is worth less than one cent. */
+  subCent?: boolean;
+}
+export interface BankFeed {
+  items: BankFeedItem[]; nextCursor: string | null; hasMore: boolean; partial: boolean; failedSources: string[]; asOf: string;
+}
+export interface BankFeedArgs { accountId?: string; orgId?: string; types?: BankFeedItemType[]; limit?: number; cursor?: string }
+export interface BankRecipientResolution {
+  found: boolean; kind: "user" | "address" | "unknown"; displayName: string; handle?: string; address?: string; firstTime: boolean;
+  accounts: Array<{ id: string; asset: string; chain: string }>;
+  /** Opaque caller-bound 15-minute reference; pass as `payeeRef` to escrow-create instead of a user id. */
+  recipientRef?: string;
+}
+export interface BankRecentRecipient {
+  kind: "user" | "address"; name: string; handle?: string; address?: string; userId?: string; recipientRef?: string; lastSentAt: string; count: number;
+}
+export type BankFeedResponse = BankEnvelope<BankFeed>;
+export type BankRecipientResolveResponse = BankEnvelope<{ recipient: BankRecipientResolution }>;
+export type BankRecentRecipientsResponse = BankEnvelope<{ recipients: BankRecentRecipient[] }>;

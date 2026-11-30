@@ -495,6 +495,17 @@ def _ensure_schema(db_engine) -> None:
             with db_engine.begin() as conn:
                 conn.execute(text(ddl))
 
+    # --- users: username freshness (additive; NULL = never verified) ---
+    if "users" in tables:
+        user_cols2 = {c["name"] for c in inspector.get_columns("users")}
+        if "username_verified_at" not in user_cols2:
+            if is_sqlite:
+                ddl = "ALTER TABLE users ADD COLUMN username_verified_at TIMESTAMP"
+            else:
+                ddl = "ALTER TABLE users ADD COLUMN IF NOT EXISTS username_verified_at TIMESTAMP"
+            with db_engine.begin() as conn:
+                conn.execute(text(ddl))
+
     # --- users.membership_address: one wallet backs at most one account ---
     # Without this a single paid membership NFT could be signed for unlimited
     # accounts (the signature proves key possession, not identity), handing every
@@ -4968,7 +4979,7 @@ def _create_agent_session_delegations(db_engine, inspector, is_sqlite: bool) -> 
 
     MONEY-PATH: the partial UNIQUE index guarantees at most one ACTIVE-or-PENDING (setup in
     flight) session delegation per (agent, chain). Mirrors api-ts agentSessionDelegations.ts and
-    api-ts/drizzle/0047_agent_session_delegations.sql. Partial indexes are supported
+    api-ts/drizzle/0052_agent_session_delegations.sql. Partial indexes are supported
     by both SQLite (>=3.8.0) and PostgreSQL.
     """
     try:

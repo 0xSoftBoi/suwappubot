@@ -1,5 +1,6 @@
 import { useBankQuery as useQuery } from './useBankQuery'
 import { bank } from '../../lib/bankApi'
+import { hash } from './useIdempotencyKey'
 
 const q = { retry: 1, staleTime: 15_000 } as const
 
@@ -28,8 +29,9 @@ export const useRampTransfers = () => useQuery({ queryKey: ['bank', 'ramp-transf
 
 // remittance
 export const useRemittances = () => useQuery({ queryKey: ['bank', 'remittances'], queryFn: async () => await bank.remittances(20), ...q })
+// The bearer token is never part of the (inspectable) query key: a one-way hash identifies it instead.
 export const useClaimPreview = (token: string | undefined) =>
-  useQuery({ queryKey: ['bank', 'claim', token], queryFn: async () => (await bank.claimPreview(token as string)).claim, enabled: !!token, retry: 0 })
+  useQuery({ queryKey: ['bank', 'claim', token ? hash(token) : null], queryFn: async () => (await bank.claimPreview(token as string)).claim, enabled: !!token, retry: 0 })
 export const useRemittance = (id: string | null | undefined) =>
   useQuery({
     queryKey: ['bank', 'remittance', id],

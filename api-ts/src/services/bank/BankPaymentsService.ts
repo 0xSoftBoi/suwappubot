@@ -16,9 +16,11 @@ import {
 	bankInvoicePayments,
 	bankInvoiceAcceptances,
 	bankInvoices,
+	bankOrgs,
 	type InvoiceLineItem,
 	type InvoiceStatus,
 } from '../../db'
+import { getExplorerUrl } from '../../config/chains'
 import { logger } from '../../lib/logger'
 import { type BankAsset, findAsset } from './assets'
 import { BankLedgerService } from './BankLedgerService'
@@ -43,6 +45,8 @@ export interface CreateInvoiceInput {
 	lineItems?: InvoiceLineItem[] | undefined
 	dueAt?: Date | undefined
 	memo?: string | undefined
+	/** Payer-facing issuer display name; stored in metadata.issuerName (no column). */
+	issuerName?: string | undefined
 	metadata?: Record<string, unknown> | undefined
 	idempotencyKey?: string | undefined
 	/** Default true: invoice is created `open`. false creates a `draft`. */
@@ -68,6 +72,8 @@ export interface InvoiceView {
 	payments: BankInvoicePayment[]
 	/** Payer acceptance (receivables financing). required = the invoice names a payer. */
 	acceptance: InvoiceAcceptance
+	/** Explicit issuerName, else the org name for org-owned invoices, else null (never a handle/user id). */
+	issuerName: string | null
 }
 
 export interface InvoiceAcceptance {
@@ -98,10 +104,19 @@ export interface PublicInvoiceView {
 	acceptance: InvoiceAcceptance
 	lineItems: InvoiceLineItem[]
 	memo: string | null
+	issuerName: string | null
+	/** true only when issuerName is the owning org's own name; false = free text supplied by the requester (label it "name provided by the requester"). */
+	issuerVerified: boolean
 	dueAt: string | null
 	/** null once partially paid: the scanner only matches the ORIGINAL tagged total (see walletCheckout). */
 	paymentRequest: PaymentRequest | null
-	walletCheckout?: 'available' | 'unavailable_after_partial'
+	/** Remaining balance; "0" when the invoice is not payable (void/paid). amountMinor stays the invoice total. */
+	amountDueMinor: string
+	walletCheckout?: 'available' | 'unavailable_after_partial' | 'unavailable'
+	/** Present for paid / partially paid invoices. */
+	paidAt?: string | null
+	/** Present for paid / partially paid invoices: confirmed payments only, no payer identity. */
+	payments?: Array<{ amountMinor: string; confirmedAt: string; txHash?: string; explorerUrl?: string }>
 }
 
 export interface BankPaymentsServiceInterface {
@@ -193,12 +208,25 @@ const acceptanceOf = (inv: BankInvoice): PayFx<InvoiceAcceptance> =>
 		return { required: inv.payerOwnerType != null, acceptedAt: a ? a.at.toISOString() : null }
 	})
 
+/** name + whether Suwappu can vouch for it: only an org-owned invoice whose name IS the org's own name. A requester-supplied free-text name is never verified. */
+const issuerInfoOf = (inv: BankInvoice): PayFx<{ name: string | null; verified: boolean }> =>
+	Effect.gen(function* () {
+		const explicit = (inv.metadata as Record<string, unknown> | null)?.issuerName
+		const given = typeof explicit === 'string' && explicit.trim() ? explicit : null
+		if (inv.payeeOwnerType !== 'org') return { name: given, verified: false }
+		const rows = yield* bankDb((db) => db.select({ name: bankOrgs.name }).from(bankOrgs).where(eq(bankOrgs.id, inv.payeeOwnerId)).limit(1))
+		const orgName = rows[0]?.name ?? null
+		if (!given) return { name: orgName, verified: orgName != null }
+		return { name: given, verified: orgName != null && given.trim().toLowerCase() === orgName.trim().toLowerCase() }
+	})
+const issuerNameOf = (inv: BankInvoice): PayFx<string | null> => issuerInfoOf(inv).pipe(Effect.map((i) => i.name))
+
 const view = (inv: BankInvoice): PayFx<InvoiceView> =>
 	Effect.gen(function* () {
 		const payTo = yield* payToOf(inv)
 		const payments = yield* bankDb((db) => db.select().from(bankInvoicePayments).where(eq(bankInvoicePayments.invoiceId, inv.id)).orderBy(desc(bankInvoicePayments.createdAt)))
 		const paymentRequest = yield* guard(() => buildPaymentRequest(inv, payTo))
-		return { invoice: inv, paymentRequest, payments, acceptance: yield* acceptanceOf(inv) }
+		return { invoice: inv, paymentRequest, payments, acceptance: yield* acceptanceOf(inv), issuerName: yield* issuerNameOf(inv) }
 	})
 
 const ownedAsPayee = (owner: BankOwner, id: string): PayFx<BankInvoice> =>
@@ -347,7 +375,8 @@ export const BankPaymentsServiceLive = Layer.succeed(BankPaymentsService, {
 							.where(and(eq(bankInvoices.payeeOwnerType, owner.ownerType), eq(bankInvoices.payeeOwnerId, owner.ownerId), eq(bankInvoices.idempotencyKey, input.idempotencyKey)))
 							.limit(1)
 						if (ex) {
-							if (ex.payeeAccountId !== acct.id || BigInt(ex.amountMinor) !== total) throw bankErr('CONFLICT', 'idempotencyKey was already used with different invoice terms')
+							const exIssuer = (ex.metadata as Record<string, unknown> | null)?.issuerName ?? null
+							if (ex.payeeAccountId !== acct.id || BigInt(ex.amountMinor) !== total || exIssuer !== (input.issuerName ?? null)) throw bankErr('CONFLICT', 'idempotencyKey was already used with different invoice terms')
 							return ex
 						}
 					}
@@ -401,7 +430,11 @@ export const BankPaymentsServiceLive = Layer.succeed(BankPaymentsService, {
 							dueAt: input.dueAt ?? null,
 							status: input.publish === false ? 'draft' : 'open',
 							memo: input.memo ?? null,
-							metadata: input.metadata ?? {},
+							metadata: (() => {
+								// issuerName only comes from the validated field; a client-supplied metadata.issuerName is dropped.
+								const { issuerName: _drop, ...rest } = input.metadata ?? {}
+								return input.issuerName ? { ...rest, issuerName: input.issuerName } : rest
+							})(),
 							scanCursor: head != null ? (head + 1n).toString() : null,
 							idempotencyKey: input.idempotencyKey ?? null,
 						})
@@ -471,8 +504,22 @@ export const BankPaymentsServiceLive = Layer.succeed(BankPaymentsService, {
 			// MONEY-PATH: the EVM scanner matches the original amount+tag total only, so after a partial payment a
 			// wallet payer following this request would overpay. Withhold the wallet request until it can match a remaining balance.
 			const partial = BigInt(inv.paidMinor) > 0n
-			const paymentRequest = partial ? null : yield* guard(() => buildPaymentRequest(inv, payTo))
+			// MONEY-PATH: non-payable invoices (void/paid) never expose a payable URI/QR.
+			const payable = (LIVE as string[]).includes(inv.status)
+			const paymentRequest = !payable || partial ? null : yield* guard(() => buildPaymentRequest(inv, payTo))
+			const remaining = BigInt(inv.amountMinor) - BigInt(inv.paidMinor)
+			const walletCheckout = !payable ? ('unavailable' as const) : partial ? ('unavailable_after_partial' as const) : ('available' as const)
+			const showPaid = inv.status === 'paid' || BigInt(inv.paidMinor) > 0n
+			const paidRows = showPaid
+				? yield* bankDb((db) => db.select().from(bankInvoicePayments).where(and(eq(bankInvoicePayments.invoiceId, inv.id), eq(bankInvoicePayments.status, 'confirmed'))).orderBy(bankInvoicePayments.confirmedAt).limit(100))
+				: []
+			const invAsset = assetOf(inv.asset, inv.chain)
+			const payments = paidRows.map((p) => {
+				const url = p.txHash ? (invAsset.family === 'solana' ? `https://solscan.io/tx/${p.txHash}` : invAsset.chainId != null ? getExplorerUrl(invAsset.chainId, p.txHash) : null) : null
+				return { amountMinor: p.amountMinor, confirmedAt: (p.confirmedAt ?? p.createdAt).toISOString(), ...(p.txHash ? { txHash: p.txHash } : {}), ...(url ? { explorerUrl: url } : {}) }
+			})
 			return {
+				...(showPaid ? { paidAt: inv.paidAt ? inv.paidAt.toISOString() : null, payments } : {}),
 				slug: inv.slug,
 				status: inv.status,
 				amountMinor: inv.amountMinor,
@@ -485,9 +532,11 @@ export const BankPaymentsServiceLive = Layer.succeed(BankPaymentsService, {
 				acceptance: yield* acceptanceOf(inv),
 				lineItems: inv.lineItems,
 				memo: inv.memo,
+				...(yield* issuerInfoOf(inv).pipe(Effect.map((i) => ({ issuerName: i.name, issuerVerified: i.verified })))),
 				dueAt: inv.dueAt ? inv.dueAt.toISOString() : null,
 				paymentRequest,
-				walletCheckout: partial ? ('unavailable_after_partial' as const) : ('available' as const),
+				amountDueMinor: !payable || remaining < 0n ? '0' : remaining.toString(),
+				walletCheckout,
 			}
 		}),
 

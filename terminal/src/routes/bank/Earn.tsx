@@ -1,76 +1,129 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { bank, transferIdOf, formatMinor, parseToMinor, str, type EarnPosition, type Vault } from '../../lib/bankApi'
+import { useNavigate } from 'react-router-dom'
+import { bank, transferIdOf, formatMinor, parseToMinor, type EarnPosition, type Vault } from '../../lib/bankApi'
 import { useBankAccounts } from '../../hooks/bank/useBankCore'
 import { useEarnHistory, useEarnPositions, useEarnSettings, useVaults } from '../../hooks/bank/useBankDomains'
-import { useIdempotencyKey } from '../../hooks/bank/useIdempotencyKey'
-import { BankPage, Btn, Card, Chip, Empty, ErrorBox, Field, QueryState, Row, SectionTitle, Sheet, Tabs } from '../../components/bank/BankUI'
+import { BankPage, ErrorBox, Field, Input } from '../../components/bank/BankUI'
+import { MoneyAction } from '../../components/bank/MoneyAction'
+import { humanizeKey } from '../../components/bank/humanError'
+import { AmountSheet, QState } from '../../components/bank/GrowSpend'
+import { accountName, moneyText, exactMoneyText } from '../../components/bank/format'
+import { Switch } from '../../components/bank/ui'
 import { AccountSelect } from '../../components/bank/AccountSelect'
-import { AmountInput } from '../../components/bank/Amount'
-import { ConfirmSheet } from '../../components/bank/ConfirmSheet'
-import { TransferTracker } from '../../components/bank/TransferTracker'
+import { AmountDisplay, Avatar, Button, DateHeader, EmptyState, Icon, ListRow, ReviewRow, Section, Segmented, Sheet, Skeleton, StatusPill, chainName, groupByDate, rowTime, shortAddress, useHideBalances } from '../../components/bank/ui'
 import { a11yToast } from '@/lib/a11yToast'
 
-const pct = (n: number | null | undefined) => (n === null || n === undefined ? '—' : `${n.toFixed(2)}%`)
+const pct = (n: number | null | undefined) => (n === null || n === undefined ? '--' : `${n.toFixed(2)}%`)
+/** Vault names lead with the curator ("Steakhouse USDC"), which is what tells vaults apart. */
+const curatorOf = (name: string) => name.split(/\s+/)[0] ?? name
+const trimNum = (minor: string, dec: number) => formatMinor(minor, dec, { minFrac: 0, maxFrac: dec }).replace(/,/g, '')
 
-function MoveSheet({ mode, vault, accountId, position, onClose }: { mode: 'deposit' | 'withdraw'; vault: Vault; accountId: string; position?: EarnPosition; onClose: () => void }) {
-  const qc = useQueryClient()
+type Mode = 'deposit' | 'withdraw'
+
+/** Server (BankEarnService) accepts only checking/treasury source accounts. */
+const isEarnSource = (a: { kind: string }) => a.kind === 'checking' || a.kind === 'treasury'
+
+/** Signed money text: yield can be negative (value below principal). `plus` prefixes gains with "+". */
+function signedMoney(minor: string, dec: number | null | undefined, asset?: string | null, plus = false): string {
+  if (minor.startsWith('-')) return `-${moneyText(minor.slice(1), dec, asset)}`
+  return `${plus ? '+' : ''}${moneyText(minor, dec, asset)}`
+}
+
+/** Enter amount, review (MoneyAction), result. Same requests as before; idempotency intent is the explicit fingerprint ['earn', mode, accountId, vault.address, chain, asset, all ? 'all' : minor] restored from the pre-redesign code. */
+function MoveFlow({ mode, vault, accountId, position, onClose }: { mode: Mode; vault: Vault; accountId: string; position?: EarnPosition; onClose: () => void }) {
   const accounts = useBankAccounts()
   const acct = accounts.data?.find((a) => a.id === accountId)
   const [amount, setAmount] = useState('')
   const [all, setAll] = useState(false)
   const [review, setReview] = useState(false)
+  const submitted = useRef(false)
   const minor = parseToMinor(amount, vault.decimals)
-  // Intent = action + source account + vault + amount (or 'all') + asset: same intent keeps its key across sheet close/reopen or a timeout.
-  const key = useIdempotencyKey(JSON.stringify(['earn', mode, accountId, vault.address, vault.chain, vault.asset, all ? 'all' : minor]))
-  const m = useMutation({
-    mutationFn: () => mode === 'deposit'
-      ? bank.earnDeposit({ accountId, vault: vault.address, amountMinor: minor as string }, key.current())
-      : bank.earnWithdraw({ accountId, vault: vault.address, ...(all ? { all: true } : { amountMinor: minor as string }) }, key.current()),
-    onSuccess: () => { key.reset(); void qc.invalidateQueries({ queryKey: ['bank'] }) },
-    onError: (e) => key.settle(e),
-  })
-  const op = m.data?.operation
-  const tid = m.data ? transferIdOf.earn(m.data) : null
   const label = mode === 'deposit' ? 'Deposit' : 'Withdraw'
-  if (review) {
+  const shownMinor = all ? position?.valueMinor ?? null : minor
+  const where = acct ? `${accountName(acct)} · ${acct.asset} on ${chainName(acct.chain)}` : accountId
+
+  if (!review) {
     return (
-      <ConfirmSheet
-        title={`Confirm ${label.toLowerCase()}`}
-        rows={[
-          { label: label, value: all ? `All (${formatMinor(position?.valueMinor, vault.decimals)} ${vault.asset})` : `${formatMinor(minor ?? undefined, vault.decimals)} ${vault.asset}` },
-          { label: 'Vault', value: `${vault.name} (${vault.chain})` },
-          { label: 'Net APY', value: pct(vault.netApy) },
-          { label: 'Vault fee', value: `${vault.feePct}%` },
-          { label: mode === 'deposit' ? 'From' : 'To', value: acct ? (acct.label || `${acct.asset} on ${acct.chain}`) : accountId },
-        ]}
-        confirmLabel={label}
-        pending={m.isPending}
-        error={m.error}
-        onConfirm={() => m.mutate()}
-        onClose={onClose}
-        result={op && (tid ? <TransferTracker transferId={tid} onDone={onClose} /> : <div className="space-y-2"><Row label="Status" value={<Chip status={op.status} />} />{op.failureReason && <Row label="Reason" value={op.failureReason} />}<Btn className="w-full" onClick={onClose}>Done</Btn></div>)}
+      <AmountSheet
+        title={label} asset={vault.asset} decimals={vault.decimals} value={amount}
+        onChange={(v) => { setAmount(v); setAll(false) }}
+        availableMinor={mode === 'deposit' ? acct?.balanceMinor : position?.valueMinor}
+        context={<><span className="text-[var(--bk-ink)] font-medium break-words">{vault.name}</span>{' · '}{pct(vault.netApy)} a year</>}
+        allLabel={mode === 'withdraw' && position ? `Withdraw everything (${moneyText(position.valueMinor, vault.decimals, vault.asset)})` : undefined}
+        onAll={mode === 'withdraw' && position ? () => { setAll(true); setAmount(trimNum(position.valueMinor, vault.decimals)) } : undefined}
+        canReview={all || !!minor} onReview={() => setReview(true)} onClose={onClose}
       />
     )
   }
   return (
-    <Sheet title={`${label} · ${vault.name}`} onClose={onClose}>
-      <div className="space-y-3">
-        <Field label={mode === 'deposit' ? 'Amount' : 'Amount to withdraw'}>
-          <AmountInput value={amount} onChange={(v) => { setAmount(v); setAll(false) }} symbol={vault.asset} decimals={vault.decimals} />
-        </Field>
-        {mode === 'withdraw' && position && <Btn variant="ghost" className="w-full" onClick={() => setAll(true)}>Withdraw everything ({formatMinor(position.valueMinor, vault.decimals)})</Btn>}
-        {all && <p className="text-xs text-terminal-text-secondary">Withdrawing your whole position.</p>}
-        <Btn className="w-full" disabled={!(all || minor)} onClick={() => setReview(true)}>Review</Btn>
+    <MoneyAction
+      intent={['earn', mode, accountId, vault.address, vault.chain, vault.asset, all ? 'all' : minor]}
+      title={`Review ${label.toLowerCase()}`}
+      lead={mode === 'deposit' ? 'You deposit' : 'You withdraw'}
+      amount={<AmountDisplay size="lg" minor={shownMinor} decimals={vault.decimals} asset={vault.asset} />}
+      rows={[
+        { label: 'Vault', value: vault.name },
+        { label: 'Network', value: chainName(vault.chain) },
+        { label: 'Net rate', value: `${pct(vault.netApy)} a year` },
+        { label: 'Vault fee', value: `${vault.feePct}%` },
+        { label: mode === 'deposit' ? 'From' : 'To', value: where },
+      ]}
+      note={mode === 'deposit' ? 'The rate is paid by borrowers and changes over time. It is not guaranteed.' : undefined}
+      confirmLabel={`${label} ${exactMoneyText(shownMinor, vault.decimals, vault.asset)}`}
+      run={(k) => {
+        const p = mode === 'deposit'
+          ? bank.earnDeposit({ accountId, vault: vault.address, amountMinor: minor as string }, k)
+          : bank.earnWithdraw({ accountId, vault: vault.address, ...(all ? { all: true } : { amountMinor: minor as string }) }, k)
+        return p.then((r) => { submitted.current = true; return r })
+      }}
+      trackId={transferIdOf.earn}
+      renderResult={(r) => (r?.operation?.failureReason ? <p className="px-4 text-[13px] text-[var(--bk-ink-2)]">The vault could not complete this. Your money has not moved.</p> : null)}
+      successText={mode === 'deposit' ? `Deposited into ${vault.name}. It shows under Positions.` : `Withdrawn from ${vault.name}.`}
+      onClose={() => { if (submitted.current) onClose(); else setReview(false) }}
+    />
+  )
+}
+
+function VaultSheet({ vault, position, onMove, onClose }: { vault: Vault; position?: EarnPosition; onMove: (m: Mode) => void; onClose: () => void }) {
+  const d = vault.decimals
+  return (
+    <Sheet
+      title={vault.name} onClose={onClose}
+      footer={<div className="grid grid-cols-2 gap-2"><Button block onClick={() => onMove('deposit')}>Deposit</Button><Button block variant="secondary" onClick={() => onMove('withdraw')}>Withdraw</Button></div>}
+    >
+      <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{vault.asset} on {chainName(vault.chain)}</p>
+      <p className="mt-4 bk-num text-[44px] leading-[48px] font-medium tracking-[-0.03em]">{pct(vault.netApy)}</p>
+      <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-1">a year, after the vault takes {vault.feePct}%. Paid by borrowers, so it can go down. Not guaranteed.</p>
+      <div className="mt-4">
+        {position && <ReviewRow label="Your balance" value={<AmountDisplay minor={position.valueMinor} decimals={d} asset={vault.asset} />} strong />}
+        {position && <ReviewRow label="Earned so far" value={<span className={position.yieldMinor.startsWith('-') ? undefined : 'text-[var(--bk-in)]'}>{signedMoney(position.yieldMinor, d, vault.asset)}</span>} />}
+        {position && <ReviewRow label="You put in" value={<AmountDisplay minor={position.principalMinor} decimals={d} asset={vault.asset} />} />}
+        <ReviewRow label="Gross rate" value={`${pct(vault.apy)} a year`} />
+        <ReviewRow label="Vault fee" value={`${vault.feePct}%`} />
+        <ReviewRow label="Held in this vault" value={moneyText(vault.totalAssetsMinor, d, vault.asset, true)} />
       </div>
     </Sheet>
   )
 }
 
+function VaultPicker({ vaults, value, onPick, onClose }: { vaults: Vault[]; value: string; onPick: (a: string) => void; onClose: () => void }) {
+  return (
+    <Sheet title="Choose a vault" onClose={onClose}>
+      <div className="-mx-5">
+        {vaults.map((v) => <ListRow key={v.address} onClick={() => { onPick(v.address); onClose() }} leading={<Avatar text={curatorOf(v.name)} />} title={v.name} meta={`${curatorOf(v.name)} · ${chainName(v.chain)}`} trailing={<><span className="bk-num text-[15px] font-semibold">{pct(v.netApy)}</span>{v.address === value && <Icon name="check" size={16} className="text-[var(--bk-accent)]" />}</>} />)}
+      </div>
+    </Sheet>
+  )
+}
+
+const OP: Record<string, string> = { deposit: 'Deposit', withdraw: 'Withdrawal', withdrawal: 'Withdrawal', sweep: 'Auto-sweep', auto_sweep: 'Auto-sweep' }
+
 export function Earn() {
   const qc = useQueryClient()
+  const nav = useNavigate()
   const accounts = useBankAccounts()
-  const [openName, setOpenName] = useState<string | null>(null)
+  const [hidden] = useHideBalances()
   const [accountId, setAccountId] = useState('')
   const [tab, setTab] = useState<'vaults' | 'positions' | 'auto'>('vaults')
   const acct = accounts.data?.find((a) => a.id === accountId)
@@ -78,82 +131,163 @@ export function Earn() {
   const positions = useEarnPositions()
   const settings = useEarnSettings()
   const history = useEarnHistory()
-  const [move, setMove] = useState<{ mode: 'deposit' | 'withdraw'; vault: Vault; position?: EarnPosition } | null>(null)
+  const [sel, setSel] = useState<{ vault: Vault; position?: EarnPosition } | null>(null)
+  const [move, setMove] = useState<{ mode: Mode; vault: Vault; position?: EarnPosition } | null>(null)
+  const [pickVault, setPickVault] = useState(false)
   const [sweepVault, setSweepVault] = useState('')
   const [floor, setFloor] = useState('')
-  // The vault list is per account (asset + chain): a vault chosen for the previous account must not be submitted for the new one.
-  useEffect(() => { setSweepVault('') }, [accountId])
+
+  // Only checking/treasury accounts can fund Earn (the API rejects savings, credit, pool, escrow).
+  const earnable = useMemo(() => (accounts.data ?? []).filter(isEarnSource), [accounts.data])
+  // First usable account is preselected so Earn never opens on a dead end; none usable leaves it unset.
+  useEffect(() => {
+    if (!accountId && earnable.length) setAccountId(earnable[0].id)
+  }, [earnable, accountId])
+  // The vault list is per account (asset + chain): a vault chosen for another account must not be submitted for this one.
+  useEffect(() => {
+    const s = settings.data?.find((x) => x.accountId === accountId)
+    const list = vaults.data ?? []
+    setSweepVault((prev) => (prev && list.some((v) => v.address === prev) ? prev : list.find((v) => s && v.address.toLowerCase() === s.vault.toLowerCase())?.address ?? ''))
+  }, [accountId, settings.data, vaults.data])
+
   const floorMinor = acct?.decimals != null ? (floor === '0' || floor === '0.0' ? '0' : parseToMinor(floor, acct.decimals)) : null
   const save = useMutation({
     mutationFn: (enabled: boolean) => bank.setEarnSettings({ accountId, vault: sweepVault, enabled, floorMinor: floorMinor as string }),
     onSuccess: () => { void qc.invalidateQueries({ queryKey: ['bank', 'earn-settings'] }); a11yToast.success('Auto-sweep settings saved') },
   })
-  const vaultByAddr = new Map((vaults.data ?? []).map((v) => [v.address.toLowerCase(), v]))
+
+  const list = vaults.data ?? []
+  const vaultByAddr = useMemo(() => new Map(list.map((v) => [v.address.toLowerCase(), v])), [list])
+  const accDec = (id: string) => accounts.data?.find((a) => a.id === id)?.decimals
+  const posDec = (p: EarnPosition) => accDec(p.checkingAccountId) ?? vaultByAddr.get(p.vault.toLowerCase())?.decimals ?? null
+  const posOf = (v: Vault) => positions.data?.find((p) => p.vault.toLowerCase() === v.address.toLowerCase())
+  const nameOf = (addr: string) => vaultByAddr.get(addr.toLowerCase())?.name ?? `Vault ${shortAddress(addr)}`
+
+  // Totals per asset (never added across assets).
+  const totals = useMemo(() => {
+    const g = new Map<string, { asset: string; dec: number; value: bigint; yld: bigint; weighted: number }>()
+    for (const p of positions.data ?? []) {
+      const dec = posDec(p)
+      if (dec === null || dec === undefined || !/^\d+$/.test(p.valueMinor) || !/^-?\d+$/.test(p.yieldMinor)) continue
+      const e = g.get(p.asset) ?? { asset: p.asset, dec, value: 0n, yld: 0n, weighted: 0 }
+      e.value += BigInt(p.valueMinor); e.yld += BigInt(p.yieldMinor)
+      if (p.apy != null) e.weighted += p.apy * Number(p.valueMinor)
+      g.set(p.asset, e)
+    }
+    return [...g.values()]
+  }, [positions.data, accounts.data, vaults.data]) // eslint-disable-line react-hooks/exhaustive-deps
+  const best = list.reduce<number | null>((m, v) => (v.netApy != null && (m === null || v.netApy > m) ? v.netApy : m), null)
+
   return (
-    <BankPage title="Earn">
-      <Card className="space-y-2">
-        <Field label="Account">{accounts.isLoading ? <p className="text-xs animate-pulse">Loading accounts…</p> : <AccountSelect accounts={accounts.data ?? []} value={accountId} onChange={setAccountId} />}</Field>
+    <BankPage title="Earn" flush>
+      <div className="px-4 pb-2">
+        {positions.isLoading && <div className="space-y-2 pt-2"><Skeleton className="h-3.5 w-24" /><Skeleton className="h-7 w-40" /></div>}
+        {totals.map((t) => (
+          <div key={t.asset} className="pt-2 pb-3">
+            <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">Earning now</p>
+            <AmountDisplay size="hero" minor={t.value.toString()} decimals={t.dec} asset={t.asset} hidden={hidden} />
+            <p className="mt-1 text-[13px] leading-[18px]"><span className={t.yld < 0n ? 'text-[var(--bk-ink-2)] font-medium' : 'text-[var(--bk-in)] font-medium'}>{signedMoney(t.yld.toString(), t.dec, t.asset, true)} {t.yld < 0n ? 'so far' : 'earned so far'}</span>{t.value > 0n && t.weighted > 0 && <span className="text-[var(--bk-ink-2)]"> · {(t.weighted / Number(t.value)).toFixed(2)}% a year</span>}</p>
+          </div>
+        ))}
+        {positions.isSuccess && totals.length === 0 && (
+          <div className="pt-2 pb-3">
+            <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">{best !== null ? 'Best rate right now' : 'Earn on idle money'}</p>
+            {best !== null ? <p className="bk-num text-[44px] leading-[48px] font-medium tracking-[-0.03em]">{pct(best)}<span className="text-[15px] ml-2 text-[var(--bk-ink-2)] tracking-normal">a year</span></p> : <p className="text-[15px] leading-5 text-[var(--bk-ink-2)] mt-1">Pick an account to see the rates on offer.</p>}
+          </div>
+        )}
+      </div>
+
+      <div className="px-4 pb-4">
+        {accounts.isLoading ? <Skeleton className="h-12 w-full !rounded-[12px]" /> : (
+          <AccountSelect label="Earn from" accounts={earnable} value={accountId} onChange={setAccountId} hideBalance={hidden} />
+        )}
         {accounts.isError && <ErrorBox error={accounts.error} onRetry={() => void accounts.refetch()} />}
-      </Card>
-      <Tabs value={tab} onChange={setTab} tabs={[{ id: 'vaults', label: 'Vaults' }, { id: 'positions', label: 'Positions' }, { id: 'auto', label: 'Auto-sweep' }]} />
-      {tab === 'vaults' && (!acct ? <Empty title="Choose an account" hint="Vaults are listed for the account's asset and network." /> : (
-        <QueryState query={vaults} isEmpty={(d) => d.length === 0} empty={<Empty title="No vaults for this asset" />}>
-          {(list) => <div className="space-y-2">{list.map((v) => (
-            <Card key={v.address}>
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0"><button type="button" className={`text-sm font-semibold text-left block max-w-full ${openName === v.address ? 'break-words' : 'truncate'}`} title={v.name} onClick={(e) => { e.stopPropagation(); setOpenName(openName === v.address ? null : v.address) }}>{v.name}</button><p className="text-[11px] text-terminal-text-secondary">{v.asset} · {v.chain} · fee {v.feePct}%</p></div>
-                <div className="text-right shrink-0"><p className="text-lg font-display font-bold text-bull">{pct(v.netApy)}</p><p className="text-[11px] text-terminal-text-secondary">net APY</p></div>
-              </div>
-              <div className="mt-2 grid grid-cols-2 gap-2">
-                <Btn onClick={() => setMove({ mode: 'deposit', vault: v })}>Deposit</Btn>
-                <Btn variant="ghost" onClick={() => setMove({ mode: 'withdraw', vault: v, position: positions.data?.find((p) => p.vault.toLowerCase() === v.address.toLowerCase()) })}>Withdraw</Btn>
-              </div>
-            </Card>
-          ))}</div>}
-        </QueryState>
-      ))}
+      </div>
+
+      <div className="px-4"><Segmented label="Earn sections" value={tab} onChange={setTab} options={[{ id: 'vaults', label: 'Vaults' }, { id: 'positions', label: 'Positions' }, { id: 'auto', label: 'Auto-sweep' }]} /></div>
+
+      {tab === 'vaults' && (
+        <Section>
+          {accounts.isSuccess && accounts.data.length === 0 ? (
+            <EmptyState icon="bank" title="Open an account first" body="Vaults are matched to the money in an account." action={<Button variant="text" onClick={() => nav('/bank')}>Go to accounts</Button>} />
+          ) : !acct ? null : (
+            <QState query={vaults} what="Couldn't load vaults." rows={4} isEmpty={(d) => d.length === 0} empty={<EmptyState icon="earn" title={`No vaults for ${acct.asset} on ${chainName(acct.chain)}`} body="Try an account in another currency or network." />}>
+              {(l) => <>{l.map((v) => (
+                <ListRow key={v.address} onClick={() => setSel({ vault: v, position: posOf(v) })} leading={<Avatar text={curatorOf(v.name)} />} title={v.name} meta={`${curatorOf(v.name)} · ${chainName(v.chain)}`}
+                  trailing={<><span className="bk-num text-[17px] leading-5 font-semibold">{pct(v.netApy)}</span><span className="text-[12px] leading-4 text-[var(--bk-ink-2)]">net of {v.feePct}% fee</span></>} />
+              ))}</>}
+            </QState>
+          )}
+        </Section>
+      )}
+
       {tab === 'positions' && (
         <>
-          <QueryState query={positions} isEmpty={(d) => d.length === 0} empty={<Empty title="No positions yet" hint="Deposit into a vault to start earning." />}>
-            {(list) => <div className="space-y-2">{list.map((p) => (
-              <Card key={p.savingsAccountId}>
-                <Row label="Vault" value={vaultByAddr.get(p.vault.toLowerCase())?.name ?? p.vault} mono={!vaultByAddr.has(p.vault.toLowerCase())} />
-                <Row label="Value" value={`${formatMinor(p.valueMinor, accounts.data?.find((a) => a.id === p.checkingAccountId)?.decimals ?? vaultByAddr.get(p.vault.toLowerCase())?.decimals)} ${p.asset}`} />
-                <Row label="Deposited" value={formatMinor(p.principalMinor, accounts.data?.find((a) => a.id === p.checkingAccountId)?.decimals ?? vaultByAddr.get(p.vault.toLowerCase())?.decimals)} />
-                <Row label="Earned" value={formatMinor(p.yieldMinor, accounts.data?.find((a) => a.id === p.checkingAccountId)?.decimals ?? vaultByAddr.get(p.vault.toLowerCase())?.decimals)} />
-                <Row label="APY" value={pct(p.apy)} />
-              </Card>
-            ))}</div>}
-          </QueryState>
-          <SectionTitle>Recent operations</SectionTitle>
-          <QueryState query={history} isEmpty={(d) => d.length === 0} empty={<Empty title="No operations yet" />}>
-            {(ops) => <Card className="divide-y divide-terminal-border !py-1">{ops.map((o) => <div key={o.id} className="flex items-center justify-between py-2.5"><span className="text-sm capitalize">{o.kind}</span><Chip status={o.status} /></div>)}</Card>}
-          </QueryState>
+          <Section>
+            <QState query={positions} what="Couldn't load your positions." rows={2} isEmpty={(d) => d.length === 0} empty={<EmptyState icon="earn" title="Nothing earning yet" body="Money in a vault earns the rate shown, paid by borrowers. It can go down." action={<Button variant="text" onClick={() => setTab('vaults')}>See vaults</Button>} />}>
+              {(l) => <>{l.map((p) => {
+                const v = vaultByAddr.get(p.vault.toLowerCase())
+                const dec = posDec(p)
+                return (
+                  <ListRow key={p.savingsAccountId + p.vault} onClick={v ? () => setSel({ vault: v, position: p }) : undefined} chevron={false}
+                    leading={<Avatar icon="earn" />} title={nameOf(p.vault)}
+                    meta={<>Earned <span className={p.yieldMinor.startsWith('-') ? undefined : 'text-[var(--bk-in)]'}>{signedMoney(p.yieldMinor, dec, p.asset)}</span> · {pct(p.apy)} a year</>}
+                    trailing={<AmountDisplay minor={p.valueMinor} decimals={dec} asset={p.asset} hidden={hidden} />} />
+                )
+              })}</>}
+            </QState>
+          </Section>
+          <Section title="Recent activity">
+            <QState query={history} what="Couldn't load recent activity." rows={3} isEmpty={(d) => d.length === 0} empty={<EmptyState icon="activity" title="No activity yet" body="Deposits and withdrawals will be listed here." />}>
+              {(ops) => <>{groupByDate(ops, (o) => o.createdAt ?? new Date().toISOString()).map((g) => (
+                <div key={g.label}>
+                  <DateHeader>{g.label}</DateHeader>
+                  {g.items.map((o) => <ListRow key={o.id} leading={<Avatar icon={o.kind === 'withdraw' ? 'cashOut' : 'addMoney'} />} title={OP[o.kind] ?? humanizeKey(o.kind)} meta={`${nameOf(o.vault)}${o.createdAt ? ' · ' + rowTime(o.createdAt) : ''}`} trailing={<StatusPill status={o.status} />} />)}
+                </div>
+              ))}</>}
+            </QState>
+          </Section>
         </>
       )}
+
       {tab === 'auto' && (
         <>
-          <Card className="space-y-3">
-            <p className="text-xs text-terminal-text-secondary">Automatically move balance above a floor into a vault. Pick an account above, then a vault.</p>
-            {!acct ? <p className="text-sm">Choose an account first.</p> : (
-              <>
-                <Field label="Vault"><select className="w-full min-h-[44px] px-3 rounded-terminal-control border border-terminal-border bg-terminal-panel text-sm" value={sweepVault} onChange={(e) => setSweepVault(e.target.value)}><option value="">Select vault</option>{(vaults.data ?? []).map((v) => <option key={v.address} value={v.address}>{v.name}</option>)}</select></Field>
-                <Field label={`Keep at least (${acct.asset})`} hint="Only the balance above this amount is swept."><AmountInput value={floor} onChange={setFloor} symbol={acct.asset} decimals={acct.decimals} /></Field>
-                {save.isError && <ErrorBox error={save.error} />}
-                <div className="grid grid-cols-2 gap-2">
-                  <Btn disabled={!sweepVault || !floorMinor || save.isPending} onClick={() => save.mutate(true)}>{save.isPending ? 'Saving…' : 'Turn on'}</Btn>
-                  <Btn variant="ghost" disabled={!sweepVault || !floorMinor || save.isPending} onClick={() => save.mutate(false)}>Turn off</Btn>
-                </div>
-              </>
-            )}
-          </Card>
-          <SectionTitle>Current settings</SectionTitle>
-          <QueryState query={settings} isEmpty={(d) => d.length === 0} empty={<Empty title="Auto-sweep is not set up" />}>
-            {(list) => <Card className="divide-y divide-terminal-border !py-1">{list.map((s) => <div key={s.accountId} className="py-2.5 flex items-center justify-between gap-2"><div className="min-w-0"><p className="text-sm truncate">{accounts.data?.find((a) => a.id === s.accountId)?.label ?? s.accountId}</p><p className="text-[11px] text-terminal-text-secondary font-mono truncate">{str(s.vault)}</p></div><Chip status={s.enabled ? 'active' : 'off'} tone={s.enabled ? 'good' : 'neutral'} /></div>)}</Card>}
-          </QueryState>
+          <div className="px-4 pt-5">
+            <p className="text-[15px] leading-[22px] text-[var(--bk-ink-2)]">Keep a minimum in the account. Anything above it moves into your chosen vault automatically, so idle money keeps earning.</p>
+          </div>
+          {!acct ? <EmptyState icon="earn" title="Choose an account" body="Auto-sweep is set per account." /> : (
+            <div className="mt-4">
+              <ListRow onClick={() => setPickVault(true)} leading={<Avatar icon="earn" />} title="Vault" meta={sweepVault ? nameOf(sweepVault) : list.length ? 'Choose a vault' : vaults.isLoading ? 'Loading vaults' : 'No vaults for this account'} chevron />
+              <div className="px-4 py-3"><Field label={`Keep at least (${acct.asset})`} hint="Only the balance above this amount is swept."><Input inputMode="decimal" autoComplete="off" placeholder="0.00" value={floor} onChange={(e) => setFloor(e.target.value.replace(',', '.'))} className="bk-num" /></Field></div>
+              {(() => {
+                const on = !!settings.data?.find((s) => s.accountId === accountId && s.enabled)
+                const ready = !!sweepVault && !!floorMinor
+                return (
+                  <>
+                    <div className="flex items-center gap-3 px-4 min-h-[60px]">
+                      <span className="flex-1 min-w-0"><span className="block text-[15px] leading-5 font-medium">Sweep extra money</span><span className="block text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{on ? 'On for this account' : ready ? 'Off. Switch on to start.' : 'Pick a vault and a minimum first.'}</span></span>
+                      <Switch on={on} label="Auto-sweep" disabled={!ready || save.isPending} onChange={(v) => save.mutate(v)} />
+                    </div>
+                    {save.isError && <div className="px-4"><ErrorBox error={save.error} /></div>}
+                  </>
+                )
+              })()}
+            </div>
+          )}
+          <Section title="Where it is on">
+            <QState query={settings} what="Couldn't load auto-sweep settings." rows={2} isEmpty={(d) => d.length === 0} empty={<EmptyState icon="earn" title="Auto-sweep is off" body="Set a vault and a minimum above to turn it on." />}>
+              {(l) => <>{l.map((s) => {
+                const a = accounts.data?.find((x) => x.id === s.accountId)
+                return <ListRow key={s.accountId} leading={<Avatar text={a ? accountName(a) : 'A'} />} title={a ? accountName(a) : 'Account'} meta={nameOf(s.vault)} trailing={s.enabled ? <span className="text-[13px] font-medium text-[var(--bk-in)]">On</span> : <StatusPill status="paused" label="Off" />} />
+              })}</>}
+            </QState>
+          </Section>
         </>
       )}
-      {move && acct && <MoveSheet {...move} accountId={accountId} onClose={() => setMove(null)} />}
+
+      {sel && !move && <VaultSheet vault={sel.vault} position={sel.position} onClose={() => setSel(null)} onMove={(m) => { setMove({ mode: m, vault: sel.vault, position: sel.position }); setSel(null) }} />}
+      {move && acct && <MoveFlow {...move} accountId={accountId} onClose={() => setMove(null)} />}
+      {pickVault && <VaultPicker vaults={list} value={sweepVault} onPick={setSweepVault} onClose={() => setPickVault(false)} />}
     </BankPage>
   )
 }

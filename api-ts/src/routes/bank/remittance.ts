@@ -1,7 +1,7 @@
 import { Effect } from 'effect'
 import { z } from 'zod'
 import { BankLedgerService } from '../../services/bank/BankLedgerService'
-import { BankRemittanceService } from '../../services/bank/BankRemittanceService'
+import { BankRemittanceService, type ClaimViewer } from '../../services/bank/BankRemittanceService'
 import { findAsset, toMinor } from '../../services/bank/assets'
 import { bankErr } from '../../services/bank/errors'
 import { RAILS } from '../../services/bank/ramps/rails'
@@ -16,7 +16,7 @@ const idem = z.string().regex(/^[A-Za-z0-9_.:-]{8,128}$/, '8-128 chars of A-Za-z
 const amountRefine = <T extends { amountMinor?: string | undefined; amount?: string | undefined }>(v: T) => (v.amountMinor ? 1 : 0) + (v.amount ? 1 : 0) === 1
 
 const QuoteSchema = z
-	.object({ fromAccountId: z.string().min(1).max(64), amountMinor: minor.optional(), amount: human.optional(), rail: z.enum(RAILS).optional(), currency: z.string().min(3).max(8).optional() })
+	.object({ fromAccountId: z.string().min(1).max(64), amountMinor: minor.optional(), amount: human.optional(), rail: z.enum(RAILS).optional(), currency: z.string().min(3).max(8).optional(), recipientKind: z.enum(['user', 'address', 'claim', 'payout']).optional() })
 	.refine(amountRefine, { message: 'provide exactly one of amountMinor or amount' })
 
 const SendSchema = z
@@ -58,7 +58,7 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 		const b = parsed.data
 		return run(c, Effect.gen(function* () {
 			const amountMinor = yield* amountOf(owner, b)
-			return { quote: yield* (yield* BankRemittanceService).quote(owner, { fromAccountId: b.fromAccountId, amountMinor, rail: b.rail, currency: b.currency }) }
+			return { quote: yield* (yield* BankRemittanceService).quote(owner, { fromAccountId: b.fromAccountId, amountMinor, rail: b.rail, currency: b.currency, recipientKind: b.recipientKind }) }
 		}))
 	})
 
@@ -75,17 +75,21 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 		}))
 	})
 
-	// Public-ish preview of a claim link (token is the capability; no owner needed).
-	app.get('/remittance/claim/:token', (c) =>
-		run(c, Effect.gen(function* () { return { claim: yield* (yield* BankRemittanceService).claimPreview(c.req.param('token')) } })),
-	)
+	// Verified identity of THIS request: Telegram-signed init data (webapp; username may be absent) or an API key (agent: no init data).
+	const liveOf = (c: Parameters<typeof run>[0]): ClaimViewer => (deps.audience === 'webapp' ? { via: 'telegram', username: (c.get('telegramUser' as never) as { username?: string } | undefined)?.username ?? null } : { via: 'agent' })
+
+	// Preview of a claim link (token is the capability). Signed-in viewers also get `eligible` (+ `reason`); the bound username is never returned.
+	app.get('/remittance/claim/:token', async (c) => {
+		const owner = await resolveOwner(c).catch(() => undefined)
+		return run(c, Effect.gen(function* () { return { claim: yield* (yield* BankRemittanceService).claimPreview(c.req.param('token'), { owner, live: liveOf(c) }) } }))
+	})
 
 	app.post('/remittance/claim/:token', async (c) => {
 		const owner = await resolveOwner(c)
 		const parsed = ClaimSchema.safeParse((await readJson(c)) ?? {})
 		if (!parsed.success) return bad(c, formatZodErrors(parsed.error))
 		const b = parsed.data
-		return run(c, Effect.gen(function* () { return yield* (yield* BankRemittanceService).claim(owner, { token: c.req.param('token'), accountId: b.accountId, choice: b.choice, externalAccountId: b.externalAccountId }) }))
+		return run(c, Effect.gen(function* () { return yield* (yield* BankRemittanceService).claim(owner, { token: c.req.param('token'), accountId: b.accountId, choice: b.choice, externalAccountId: b.externalAccountId, live: liveOf(c) }) }))
 	})
 
 	app.post('/remittance/:id/cancel', async (c) => {

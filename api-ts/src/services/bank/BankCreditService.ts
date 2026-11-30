@@ -55,6 +55,7 @@ import {
 import { BankError, bankErr } from './errors'
 import { type BankTx, type ConsumesHold, assertAvailable, registerHoldProvider, sumRow } from './holds'
 import { featureEnabled } from './segments'
+import { classifyFailure } from './failureText'
 
 type Fx<A> = Effect.Effect<A, BankError, BankDeps | BankTransferService>
 
@@ -106,7 +107,7 @@ export interface CreditMarket {
 
 export interface LineView {
 	line: BankCreditLine
-	health: (HealthMetrics & { liquidationPriceHuman: string | null; level: Level }) | null
+	health: (HealthMetrics & { liquidationPriceHuman: string | null; level: Level; suggestedMaxBorrowMinor: string; bufferBps: number; asOf: string }) | null
 	owed: { principalMinor: string; accruedInterestMinor: string; totalMinor: string } | null
 }
 
@@ -269,7 +270,10 @@ const marketState = (line: BankCreditLine, wallet: string) =>
 const healthFor = (line: BankCreditLine, params: MarketParams, pos: Awaited<ReturnType<typeof loadBluePosition>>, price: bigint) => {
 	const m = computeHealth(params, pos, price, line.collateralDecimals ?? 18)
 	const loan = findAsset(line.loanAsset, line.chain)
-	return { ...m, liquidationPriceHuman: liquidationPriceHuman(m.liquidationPrice, loan?.decimals ?? 6), level: levelOf(m) }
+	// Morpho Blue has no separate borrow LTV (only LLTV), so the suggestion keeps the same explicit safety buffer the draw guard enforces.
+	const cap = (BigInt(m.maxBorrowMinor) * BigInt(MAX_DRAW_LTV_OF_LLTV_BPS)) / 10_000n
+	const left = cap - BigInt(m.borrowAssetsMinor)
+	return { ...m, liquidationPriceHuman: liquidationPriceHuman(m.liquidationPrice, loan?.decimals ?? 6), level: levelOf(m), suggestedMaxBorrowMinor: (left > 0n ? left : 0n).toString(), bufferBps: 10_000 - MAX_DRAW_LTV_OF_LLTV_BPS, asOf: new Date().toISOString() }
 }
 
 /**
@@ -610,7 +614,7 @@ const poolDraw = (owner: BankOwner, line: BankCreditLine, amount: bigint, key: s
 			.pipe(Effect.tapError(() => failOpIfNoTransfer(line.id, 'draw', `draw:${key}`).pipe(Effect.ignore)))
 		if (t.status === 'failed') {
 			yield* failOp(line.id, `draw:${key}`)
-			return yield* Effect.fail(bankErr('UPSTREAM', `pool transfer failed: ${t.failureReason ?? ''}`))
+			return yield* Effect.fail(bankErr('UPSTREAM', `pool transfer failed: ${classifyFailure(t.failureReason).message}`))
 		}
 		return { transferId: t.id, status: t.status }
 	})
@@ -678,7 +682,7 @@ const poolRepay = (owner: BankOwner, line: BankCreditLine, amount: bigint, key: 
 			.pipe(Effect.tapError(() => failOpIfNoTransfer(line.id, 'repay', `repay:${key}`).pipe(Effect.ignore)))
 		if (t.status === 'failed') {
 			yield* failOp(line.id, `repay:${key}`)
-			return yield* Effect.fail(bankErr('UPSTREAM', `repay transfer failed: ${t.failureReason ?? ''}`))
+			return yield* Effect.fail(bankErr('UPSTREAM', `repay transfer failed: ${classifyFailure(t.failureReason).message}`))
 		}
 		return { transferId: t.id, status: t.status, split }
 	})

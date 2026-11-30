@@ -40,7 +40,11 @@ export class BankApiError extends Error {
   readonly fields?: Record<string, string>
   /** Stable machine-readable refusal reason from the server (e.g. EXPOSURE_CAP, NOT_ACCEPTED). */
   readonly reason?: string
-  constructor(message: string, status: number, code: string, extra?: { missing?: string; fields?: Record<string, string>; reason?: string }) {
+  /** Server correlation id on INTERNAL errors, for support. */
+  readonly correlationId?: string
+  /** Seconds from Retry-After (429 / 503). */
+  readonly retryAfter?: number
+  constructor(message: string, status: number, code: string, extra?: { missing?: string; fields?: Record<string, string>; reason?: string; correlationId?: string; retryAfter?: number }) {
     super(message)
     this.name = 'BankApiError'
     this.status = status
@@ -48,6 +52,8 @@ export class BankApiError extends Error {
     this.missing = extra?.missing
     this.fields = extra?.fields
     this.reason = extra?.reason
+    this.correlationId = extra?.correlationId
+    this.retryAfter = extra?.retryAfter
   }
 }
 
@@ -99,7 +105,8 @@ export const transferIdOf = {
 export const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : undefined)
 
 export function isNotAvailable(e: unknown): boolean {
-  return e instanceof BankApiError && (NOT_AVAILABLE_CODES.has(e.code) || e.status === 503)
+  // SOURCE_UNAVAILABLE is a retryable outage (feed source down), not "not switched on".
+  return e instanceof BankApiError && e.code !== 'SOURCE_UNAVAILABLE' && (NOT_AVAILABLE_CODES.has(e.code) || e.status === 503)
 }
 
 /** Plain-language text for the server's stable credit/receivables refusal reasons (api-ts BankCreditService). */
@@ -148,6 +155,9 @@ export function describeBankError(code: string, message?: string, reason?: strin
     case 'FORBIDDEN': return message || 'You do not have permission to do this.'
     case 'NOT_FOUND': return message || 'We could not find that.'
     case 'CONFLICT': return message || 'This conflicts with something that already exists.'
+    case 'RATE_LIMITED': return 'Too many requests. Wait a few seconds and try again.'
+    case 'SOURCE_UNAVAILABLE': return "Part of your activity couldn't be loaded just now. Nothing is lost. Try again."
+    case 'INTERNAL': return 'We hit a problem on our side. Your money is safe. Try again in a moment.'
     case 'UPSTREAM': return 'A partner service did not respond properly. Nothing was lost; try again shortly.'
     default: return message || 'Something went wrong. Try again.'
   }
@@ -178,6 +188,7 @@ function qs(q?: Query): string {
 }
 
 interface ReqOpts {
+  signal?: AbortSignal
   query?: Query
   body?: unknown
   idempotencyKey?: string
@@ -202,7 +213,11 @@ function toError(res: Response, body: unknown): BankApiError {
     (typeof b.detail === 'string' && b.detail) ||
     (typeof b.error === 'string' && b.error) ||
     (res.status === 401 ? 'You are signed out. Reopen the app from Telegram.' : `Request failed (${res.status})`)
-  return new BankApiError(message, res.status, code, { missing: typeof b.missing === 'string' ? b.missing : undefined, fields, reason: typeof b.reason === 'string' ? b.reason : undefined })
+  const ra = Number(res.headers.get('Retry-After'))
+  return new BankApiError(message, res.status, code, {
+    missing: typeof b.missing === 'string' ? b.missing : undefined, fields, reason: typeof b.reason === 'string' ? b.reason : undefined,
+    correlationId: typeof b.correlation_id === 'string' ? b.correlation_id : undefined, retryAfter: Number.isFinite(ra) && ra > 0 ? ra : undefined,
+  })
 }
 
 function isTransient(res: Response, body: unknown): boolean {
@@ -221,12 +236,12 @@ async function req<T>(method: string, path: string, opts: ReqOpts = {}): Promise
   if (opts.idempotencyKey) headers['Idempotency-Key'] = opts.idempotencyKey
   const body = opts.body === undefined ? undefined : JSON.stringify(opts.idempotencyKey ? { ...(opts.body as object), idempotencyKey: opts.idempotencyKey } : opts.body)
   // Wallet-busy responses come back 429 or a transient 503. With an idempotency key it is safe (and required) to retry the SAME key; never mint a new one.
-  let res = await api.rawRequest(`${pre(path)}${path}${qs(opts.query)}`, { method, headers, body })
+  let res = await api.rawRequest(`${pre(path)}${path}${qs(opts.query)}`, { method, headers, body, signal: opts.signal })
   let parsed = await parse(res)
   for (let attempt = 0; opts.idempotencyKey && attempt < 3 && isTransient(res, parsed); attempt++) {
     const ra = Number(res.headers.get('Retry-After'))
     await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? Math.min(ra, 8) * 1000 : 800 * 2 ** attempt))
-    res = await api.rawRequest(`${pre(path)}${path}${qs(opts.query)}`, { method, headers, body })
+    res = await api.rawRequest(`${pre(path)}${path}${qs(opts.query)}`, { method, headers, body, signal: opts.signal })
     parsed = await parse(res)
   }
   if (!res.ok) throw toError(res, parsed)
@@ -427,7 +442,13 @@ export interface CreditLine {
 }
 export interface CreditLineView {
   line: CreditLine
-  health: (Json & { ltvBps?: number; healthFactorBps?: number; liquidationPriceHuman: string | null; level: 'ok' | 'warn' | 'critical' }) | null
+  health: (Json & { ltvBps?: number; healthFactorBps?: number; liquidationPriceHuman: string | null; level: 'ok' | 'warn' | 'critical'
+    /** Remaining safe borrow in loan-asset minor units (server keeps a buffer below the liquidation threshold). */
+    suggestedMaxBorrowMinor?: string
+    /** Safety buffer in basis points below the liquidation threshold. */
+    bufferBps?: number
+    /** When the server computed this health reading (ISO). */
+    asOf?: string }) | null
   owed: { principalMinor: string; accruedInterestMinor: string; totalMinor: string } | null
 }
 export interface CreditEvent { id: string; lineId: string; type: string; level?: string | null; ltvBps?: number | null; healthFactorBps?: number | null; createdAt: string }
@@ -447,6 +468,8 @@ export interface ExternalAccount { id: string; provider: string; rail: string; c
 export interface VirtualAccount { id: string; provider: string; sourceCurrency: string; destAccountId: string; destAsset?: string; destChain?: string; instructions?: Json | null; status: string }
 export interface RampTransfer { id: string; provider: string; direction: string; status: string; providerState?: string | null; sourceCurrency?: string; destCurrency?: string; amountMinor?: string; receiveMinor?: string | null; feeMinor?: string | null; bankTransferId?: string | null; createdAt: string }
 export interface PayoutRequest { rail: string; currency: string; destination: string; amountMinor: string | null; payeeName: string | null; reference: string | null; brCode?: string }
+/** Optional (newer servers): who a claim link is locked to. */
+export interface BoundRecipient { bound: boolean; displayName?: string; displayNameIsHint?: boolean; handle?: string; basis?: 'telegram_id' | 'telegram_username' | 'username_only' }
 export interface Remittance {
   id: string; status: string; mode: string; corridor?: string | null; sendAsset: string; sendChain: string; sendCurrency?: string | null
   amountMinor: string; receiveCurrency?: string | null; receiveMinor?: string | null; feeMinor?: string | null
@@ -454,6 +477,7 @@ export interface Remittance {
 }
 export interface Card {
   id: string; accountId: string; provider: string; type: string; status: string; currency: string; brand?: string | null
+  last4?: string | null
   expMonth?: number | null; expYear?: number | null; label?: string | null; rules?: CardRules | null; singleUse?: boolean
   /** Present only while a card shortfall is open (BankCardService CardShortfallView). amountMinor is in the card currency. */
   shortfall?: { amountMinor: string; asset: string; since: string; reason: string }
@@ -512,9 +536,12 @@ export interface InvoicePayResult { invoice: Invoice; payment: InvoicePayment; t
 export interface InvoiceLineItem { description: string; quantity: number; unitAmountMinor: string }
 /** payment request the API builds for an invoice (BankPaymentsService PaymentRequest). */
 export interface PaymentRequest { family: 'evm' | 'solana'; uri: string; qrPayload: string; payTo: string; payAmountMinor: string; /** Set by the server only when this request was built for the remaining balance of a partly paid invoice. */ remainingMinor?: string; asset: string; chain: string; reference: string | null }
+/** POST /payments/invoices body. `issuerName` (max 80 chars) is shown to the payer; omit when empty. */
+export interface CreateInvoiceBody { payeeAccountId: string; amountMinor: string | null; memo?: string; lineItems?: InvoiceLineItem[]; publish?: boolean; issuerName?: string }
+
 /** GET /public/bank/invoices/:slug (PublicInvoiceView), unauthenticated. */
 export interface InvoiceAcceptance { required: boolean; acceptedAt: string | null }
-export interface PublicInvoice { slug: string; status: string; amountMinor: string; paidMinor: string; asset: string; symbol: string; decimals: number; chainName: string; chain: string; acceptance?: InvoiceAcceptance; lineItems: InvoiceLineItem[]; memo: string | null; dueAt: string | null; paymentRequest: PaymentRequest }
+export interface PublicInvoice { slug: string; status: string; amountMinor: string; paidMinor: string; asset: string; symbol: string; decimals: number; chainName: string; chain: string; acceptance?: InvoiceAcceptance; lineItems: InvoiceLineItem[]; memo: string | null; /** Who is asking (display name the issuer chose); null when not set. */ issuerName: string | null; dueAt: string | null; paymentRequest: PaymentRequest | null; amountDueMinor: string; /** Optional: true when the issuer name is verified. */ issuerVerified?: boolean; paidAt?: string | null; payments?: Array<{ amountMinor: string; confirmedAt: string; txHash?: string; explorerUrl?: string }>; walletCheckout?: 'available' | 'unavailable' | 'unavailable_after_partial' }
 export interface InvoiceView { invoice: Invoice; paymentRequest: PaymentRequest; payments: InvoicePayment[] }
 export interface Vendor { id: string; orgId?: string; name: string; email?: string | null; payAddress?: string | null; payChain?: string | null }
 /** bank_org_bills. Bills carry their own asset/chain, so decimals come from /assets, not the org reporting currency. */
@@ -532,12 +559,115 @@ export interface AgentResource { id: string; slug: string; title: string; descri
 export interface SegmentProfile { segment: string; title: string; defaultCurrencies: string[]; features: Record<string, boolean>; limits: { perTxMinor: string; dailyMinor: string }; onboardingChecklist: string[]; notes?: string }
 export interface EffectiveFeatures { accountId: string; segment: string | null; features: Record<string, boolean>; limits: { perTxMinor: string; dailyMinor: string } | null; profile: SegmentProfile | null }
 
+// ---------------------------------------------------------------- overview + feed (server-computed; docs/plans/neobank-data-*-status.md)
+
+export interface RateInfo { rate: string; rateSource: string; rateAsOf: string; assumedPeg: boolean }
+export interface SummaryAccount {
+  id: string; name: string; kind: string; status: string; asset: string; chain: string; decimals: number | null
+  balanceMinor: string; availableMinor: string; holdsMinor: string
+  bucket?: 'spendable' | 'held'
+  valueBasis?: 'ledger_balance' | 'current_value'
+  valueAsOf?: string
+  /** Server display name ("Savings · Vault", "Escrow", "Claim link", "Payout pool"). Prefer over `name`. */
+  displayName?: string
+  /** Non-zero holds only; amounts sum to holdsMinor. */
+  holds?: Array<{ kind: string; amountMinor: string; releaseCondition: string }>
+  /** Native-token balance of the wallet (cached 60s server side). null on RPC failure / Solana. */
+  gas?: { nativeAsset: string; balanceWei: string; lowForSend: boolean } | null
+  reporting: ({ valueMinor: string } & RateInfo) | null
+}
+export interface SummaryExcluded { asset: string; chain: string; accountId: string; balanceMinor: string; reason: string }
+export type OnchainStatus = 'in_sync' | 'settling' | 'drift' | 'unknown'
+export interface ReconcileStatus {
+  accountId: string; status: 'in_sync' | 'drift' | 'unknown'; lastCheckedAt: string | null; deltaMinor: string | null; basis: 'ledger_entries' | 'none'
+  /** Real on-chain check of the account's wallet. Absent only on an older server (treat as unknown). */
+  onchain?: { status: OnchainStatus; overdue?: boolean; checkedAt: string | null; reason: string | null; inFlightInMinor?: string; inFlightOutMinor?: string }
+}
+export interface HeldItem {
+  accountId: string; kind: 'escrow' | 'claim_link' | 'pool'; asset: string; chain: string; balanceMinor: string
+  reporting: ({ valueMinor: string } & RateInfo) | null
+  /** Display text: when (and whether) this money returns. */
+  releaseCondition: string
+}
+export interface BankSummary {
+  accounts: SummaryAccount[]
+  accountsTruncated: boolean
+  /** Spendable only. Never includes `held`. */
+  total: { currency: 'USD'; decimals: 2; totalMinor: string; excluded: SummaryExcluded[]; assumedPegAssets: string[] }
+  /** Money in escrow / unclaimed links / pools. Its own subtotal; never folded into `total`. */
+  held?: { currency: 'USD'; decimals: 2; totalMinor: string; items: HeldItem[]; excluded: SummaryExcluded[] }
+  earn: {
+    positions: number; earnedAllTimeMinor: string | null; earnedThisMonthMinor: string | null; blendedApyPct: string | null
+    reason: string | null; monthReason: string | null
+    byPosition: Array<{ savingsAccountId: string; asset: string; chain: string; valueMinor: string; realizedYieldMinor: string; unrealizedYieldMinor: string; earnedThisMonthMinor: string | null; apyPct: string | null }>
+  }
+  freshness: { asOf: string; stale: boolean; staleReason: string | null; ratesAsOf: string | null; reconcile: ReconcileStatus[] }
+  partial: boolean
+  failedSources: string[]
+}
+
+export type InboxType =
+  | 'approval' | 'invoice_due' | 'invoice_overdue_receivable' | 'claim_incoming' | 'claim_expiring'
+  | 'credit_health' | 'card_refund' | 'transfer_stuck' | 'payroll_funding' | 'ops_alert'
+export interface InboxItem {
+  id: string; type: InboxType; title: string; subtitle: string; amountMinor?: string; asset?: string; decimals?: number
+  dueAt?: string; severity: 'info' | 'warn' | 'critical'; href: string; createdAt: string
+}
+export interface BankInbox { items: InboxItem[]; counts: Record<InboxType, number>; partial: boolean; failedSources: InboxType[]; truncated: boolean }
+
+export type FeedItemType =
+  | 'transfer' | 'fx' | 'earn_deposit' | 'earn_withdrawal' | 'earn_yield' | 'credit_draw' | 'credit_repayment'
+  | 'card_authorization' | 'card_settlement' | 'card_refund' | 'invoice_received' | 'invoice_paid'
+  | 'escrow_fund' | 'escrow_release' | 'escrow_refund' | 'stream_settlement' | 'payroll_payout'
+  | 'ramp_deposit' | 'ramp_cashout' | 'claim_link_sent' | 'claim_link_claimed'
+export interface FeedCounterparty { kind: 'user' | 'org' | 'merchant' | 'address' | 'vault' | 'self' | 'provider' | 'unknown'; name: string; handle?: string; address?: string }
+export type FeedFailureCode = 'INSUFFICIENT_FUNDS' | 'INSUFFICIENT_GAS' | 'REVERTED' | 'EXPIRED' | 'REJECTED' | 'UNKNOWN'
+export interface GasPreflight {
+  required: boolean; nativeAsset: string; nativeDecimals: number; balanceWei: string | null; estimatedWei: string | null
+  /** null = unknown (see reason). */
+  sufficient: boolean | null; shortfallWei?: string; asOfBlock: number | null; paidFrom: 'none' | 'wallet_native_balance' | 'fee_token'; reason?: string
+}
+/** POST /remittance/quote -> quote (typed subset; other fields stay unread). */
+export interface TransferQuote {
+  sendAmountMinor?: string; receiveAmountMinor?: string; asset?: string; feeMinor?: string | null; feeAsset?: string; feePayer?: 'sender' | 'recipient' | 'none'
+  networkFeePaidFrom?: 'none' | 'wallet_native_balance' | 'fee_token'
+  /** @deprecated use networkFeePaidFrom */ networkFee?: string
+  claimExpiresAt?: string; gas?: GasPreflight; note?: string
+}
+export interface FeedItem {
+  id: string; type: FeedItemType; direction: 'in' | 'out' | 'internal'; status: 'pending' | 'confirmed' | 'failed' | 'reversed'
+  amountMinor: string; asset: string; decimals: number | null; chain: string; accountId: string | null; occurredAt: string
+  counterparty: FeedCounterparty; title: string; memo?: string; feeMinor?: string; txHash?: string; explorerUrl?: string; href: string
+  ref: { table: string; id: string }
+  failureReason?: { code: FeedFailureCode; message: string }
+  fx?: { toAmountMinor: string; toAsset: string; toDecimals: number | null; rate: string; final: boolean }
+  subCent?: boolean
+}
+export interface FeedPage { items: FeedItem[]; nextCursor: string | null; hasMore: boolean; partial: boolean; failedSources: string[]; asOf: string }
+
+export interface RecipientAccountPublic { id: string; asset: string; chain: string }
+export interface RecipientResolution {
+  found: boolean; kind: 'user' | 'address' | 'unknown'; userId?: string; displayName: string; handle?: string
+  accounts?: RecipientAccountPublic[]; firstTime: boolean; address?: string
+  /** Opaque, caller-bound, valid 15 minutes. Sent as `payeeRef` on POST /escrows (kind 'user', not yourself). */
+  recipientRef?: string
+}
+export interface RecentRecipient { kind: 'user' | 'address'; name: string; handle?: string; address?: string; userId?: string; recipientRef?: string; lastSentAt: string; count: number }
+
 type Ok<T> = T & { success: true }
 
 // ---------------------------------------------------------------- endpoints
 
 export const bank = {
   assets: (q?: { chain?: string; currency?: string }) => get<Ok<{ assets: BankAsset[] }>>('/assets', q),
+
+  // overview + feed
+  summary: () => get<Ok<BankSummary>>('/summary'),
+  inbox: () => get<Ok<BankInbox>>('/inbox'),
+  feed: (q: { accountId?: string; types?: string; limit?: number; cursor?: string }) => get<Ok<FeedPage>>('/feed', q),
+  // The server wraps the result as { recipient }; unwrap so callers read the resolution itself.
+  resolveRecipient: async (q: string, signal?: AbortSignal): Promise<RecipientResolution> => { const r = await req<{ recipient?: RecipientResolution } & Partial<RecipientResolution>>('GET', '/recipients/resolve', { query: { q }, signal }); return (r.recipient ?? r) as RecipientResolution },
+  recentRecipients: (limit = 8) => get<Ok<{ recipients: RecentRecipient[] }>>('/recipients/recent', { limit }),
 
   // core
   accounts: () => get<Ok<{ accounts: BankAccount[] }>>('/accounts'),
@@ -596,8 +726,8 @@ export const bank = {
   parseQr: (text: string) => post<Ok<{ payout: PayoutRequest }>>('/ramps/qr/parse', { text }),
 
   // remittance
-  remitQuote: (b: { fromAccountId: string; amountMinor: string; rail?: string; currency?: string }) => post<Ok<Json>>('/remittance/quote', b),
-  remitSend: (b: Json, key: string) => post<Ok<{ remittance: Remittance; claimToken?: string; claimLink?: string; claimPath?: string; quote?: unknown }>>('/remittance/send', b, key),
+  remitQuote: (b: { fromAccountId: string; amountMinor: string; rail?: string; currency?: string; recipientKind?: 'user' | 'address' | 'claim' | 'payout' }) => post<Ok<{ quote: TransferQuote }>>('/remittance/quote', b),
+  remitSend: (b: Json, key: string) => post<Ok<{ remittance: Remittance; claimToken?: string; claimLink?: string; claimPath?: string; quote?: unknown; boundRecipient?: BoundRecipient }>>('/remittance/send', b, key),
   claimPreview: (token: string) => get<Ok<{ claim: Json }>>(`/remittance/claim/${encodeURIComponent(token)}`),
   claim: (token: string, b: { accountId?: string; choice: 'keep' | 'cashout'; externalAccountId?: string }) => post<Ok<{ remittance: Remittance; cashout?: { rampTransferId?: string; error?: string } }>>(`/remittance/claim/${encodeURIComponent(token)}`, b),
   cancelRemit: (id: string) => post<Ok<{ remittance: Remittance }>>(`/remittance/${id}/cancel`),
@@ -639,7 +769,7 @@ export const bank = {
   createPayee: (b: Json) => post<Ok<Json>>('/payroll/payees', b),
   archivePayee: (id: string) => post<Ok<Json>>(`/payroll/payees/${id}/archive`),
   payrollRuns: () => get<Ok<{ runs: PayrollRun[] }>>('/payroll/runs'),
-  createRun: (b: Json) => post<Ok<Json>>('/payroll/runs', b),
+  createRun: (b: Json, idempotencyKey?: string) => post<Ok<Json>>('/payroll/runs', b, idempotencyKey),
   previewRun: (id: string) => get<Ok<PayrollPreview>>(`/payroll/runs/${id}`),
   approveRun: (id: string, approvalToken?: string) => post<Ok<{ run: PayrollRun }>>(`/payroll/runs/${id}/approve`, approvalToken ? { approvalToken } : {}),
   executeRun: (id: string) => post<Ok<PayrollRunResult>>(`/payroll/runs/${id}/execute`),

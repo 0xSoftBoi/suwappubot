@@ -314,7 +314,42 @@
       "idx": 44,
       "version": "7",
       "when": 1791900600000,
-      "tag": "0047_agent_session_delegations",
+      "tag": "0047_bank_overview_idx",
+      "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "7",
+      "when": 1791900700000,
+      "tag": "0048_bank_feed_idx",
+      "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "7",
+      "when": 1791900800000,
+      "tag": "0049_bank_integrity",
+      "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "7",
+      "when": 1791987200000,
+      "tag": "0050_bank_reconcile_exact",
+      "breakpoints": true
+    },
+    {
+      "idx": 48,
+      "version": "7",
+      "when": 1792073600000,
+      "tag": "0051_users_username_verified_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 49,
+      "version": "7",
+      "when": 1792160000000,
+      "tag": "0052_agent_session_delegations",
       "breakpoints": true
     }
   ]

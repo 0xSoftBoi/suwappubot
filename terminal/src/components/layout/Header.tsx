@@ -14,6 +14,7 @@ import { usePoints } from '../../hooks/usePoints'
 import { cexSymbol, coinbaseProductId } from '../../lib/marketSupport'
 import { metamaskDappUrl, phantomBrowseUrl } from '../../lib/walletLinks'
 import { PersimmonMark } from '../brand/PersimmonLogo'
+import { Bank } from '@phosphor-icons/react'
 
 // Compact "connected" indicator for the live market-data feed backing the
 // current pair. Reflects the real Coinbase WS state (connecting/live/error) —
@@ -71,9 +72,10 @@ function BankLink() {
   return (
     <Link
       to="/bank"
-      className="terminal-theme-control flex h-8 items-center gap-1.5 rounded-[7px] px-2.5 text-xs font-semibold text-terminal-text transition-colors hover:text-terminal-accent"
+      className="terminal-theme-control flex h-8 min-w-[44px] items-center justify-center gap-1.5 rounded-[7px] border border-terminal-accent/40 px-2.5 text-xs font-semibold text-terminal-accent transition-colors hover:bg-terminal-accent/10"
       title="Open Suwappu Bank"
     >
+      <Bank size={14} weight="regular" aria-hidden />
       Bank
     </Link>
   )

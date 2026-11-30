@@ -180,6 +180,7 @@ export type {
   BankRampVirtualAccountArgs,
   BankRampOfframpArgs,
   BankRemitQuoteArgs,
+  BankRemitQuoteTruth,
   BankRemitRecipient,
   BankRemitSendArgs,
   BankRemitClaimArgs,

@@ -250,7 +250,7 @@ export const BANK_TOOL_SPECS: BankToolSpec[] = [
 		description: 'Create an invoice payable into one of your accounts (payee_account_id). Give amount_minor or line_items (camelCase: description, quantity, unitAmountMinor). publish=true makes it payable immediately. Moves no funds itself.',
 		properties: { idempotency_key: IDEM_PROP, payee_account_id: ACCT('Your account that receives payment.'), amount_minor: MINOR_PROP,
 			line_items: { type: 'array', maxItems: 100, items: { type: 'object', properties: { description: { type: 'string' }, quantity: { type: 'integer', minimum: 1 }, unitAmountMinor: { type: 'string' } }, required: ['description', 'quantity', 'unitAmountMinor'] }, description: 'Invoice lines.' },
-			due_at: { type: 'string', description: 'ISO date.' }, memo: { type: 'string', description: 'Max 280 chars.' }, publish: { type: 'boolean', description: 'Publish immediately.' } },
+			due_at: { type: 'string', description: 'ISO date.' }, memo: { type: 'string', description: 'Max 280 chars.' }, issuer_name: { type: 'string', minLength: 1, maxLength: 80, description: 'Optional name shown to the payer as who is requesting payment. Plain text, no URLs.' }, publish: { type: 'boolean', description: 'Publish immediately.' } },
 		required: ['idempotency_key', 'payee_account_id'] },
 	{ name: 'bank_pay_invoice', title: 'Pay Invoice', method: 'POST', path: '/payments/invoices/pay', keyed: true, readOnly: false,
 		description: 'MONEY-MOVING. Pay an invoice from one of your accounts, by invoice_id or slug. Confirm with the user before calling.',
@@ -276,6 +276,18 @@ export const BANK_TOOL_SPECS: BankToolSpec[] = [
 		required: ['asset', 'chains'] },
 	{ name: 'bank_ops_alerts', title: 'Bank Ops Alerts', method: 'GET', path: '/ops/alerts', readOnly: true,
 		description: "Stuck or failed transfers/operations for this agent (read-only; never auto-resolves money).", properties: {}, required: [] },
+	{ name: 'bank_summary', title: 'Bank Summary', method: 'GET', path: '/summary', readOnly: true,
+		description: 'Server-computed overview: every account with ledger/available balance and USD value (rate, source, as-of; non-priced assets listed in excluded), USD total, earn yield/APY, and freshness. Read-only.', properties: {}, required: [] },
+	{ name: 'bank_feed', title: 'Bank Activity Feed', method: 'GET', path: '/feed', readOnly: true, query: ['account_id', 'org_id', 'types', 'limit', 'cursor'],
+		description: 'Unified activity feed (transfers, FX, earn, credit, cards, invoices, escrow, streams, payroll, ramps, claim links) with resolved counterparties and titles. Cursor-paginated (pass next_cursor back as cursor). types = comma-separated filter. Read-only.',
+		properties: { account_id: ACCT('Only this account.'), org_id: ACCT('Org id (member with transfer.view).'), types: ACCT('Comma-separated item types.'), limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Page size (default 30).' }, cursor: ACCT('Opaque cursor from a previous page.') }, required: [] },
+	{ name: 'bank_resolve_recipient', title: 'Resolve Recipient', method: 'GET', path: '/recipients/resolve', readOnly: true, query: ['q'],
+		description: 'Resolve an exact @handle or on-chain address to a recipient (display name, receive-capable accounts, first-time flag, opaque recipient_ref usable as escrow payee_ref). Numeric Telegram ids are rejected (400). Never returns balances. Read-only.',
+		properties: { q: ACCT('@handle or on-chain address.') }, required: ['q'] },
+	{ name: 'bank_recent_recipients', title: 'Recent Recipients', method: 'GET', path: '/recipients/recent', readOnly: true, query: ['limit'],
+		description: 'Your recent/frequent counterparties from your own transfers. Read-only.', properties: { limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Max results (default 10).' } }, required: [] },
+	{ name: 'bank_inbox', title: 'Bank Inbox', method: 'GET', path: '/inbox', readOnly: true,
+		description: 'Everything needing attention: approvals you can decide, invoices owed/overdue, claim links, credit-health warnings, card refunds, failed transfers, payroll funding, ops alerts. Sorted by severity. Read-only.', properties: {}, required: [] },
 ]
 
 const BANK_TOOLS = BANK_TOOL_SPECS.map((t) => ({

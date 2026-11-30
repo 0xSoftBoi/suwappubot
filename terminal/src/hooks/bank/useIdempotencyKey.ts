@@ -3,7 +3,7 @@ import { BankApiError } from '../../lib/bankApi'
 import { clearIntentKey, intentKey } from './intentKey'
 
 /** cyrb53: short stable hash so the fingerprint (which may contain names / amounts) is not stored as a storage key verbatim. */
-function hash(s: string): string {
+export function hash(s: string): string {
   let h1 = 0xdeadbeef
   let h2 = 0x41c6ce57
   for (let i = 0; i < s.length; i++) {
