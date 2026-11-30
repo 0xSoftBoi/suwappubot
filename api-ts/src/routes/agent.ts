@@ -28,14 +28,12 @@ import { DatabaseError, ForbiddenError, mapErrorToResponse, NotFoundError, Valid
 import { describeError } from '../lib/errors'
 import { STEP_UP_REJECTED_PREFIX } from '../services/ApprovalService'
 import { agentError } from '../lib/agentError'
+import { lookupAgentNativeCap } from '../lib/agentWalletCapLookup'
 import {
 	checkNativeValue,
-	deriveNativeCap,
 	evmNativeValue,
-	getCachedCap,
 	invalidateCachedCap,
 	MAX_WEI_DIGITS,
-	setCachedCap,
 	weiFitsTurnkey,
 } from '../lib/agentWalletCap'
 import { agentBearerAuth, agentBearerAuthAllowInactive, scanForThreatsObserveOnly } from '../middleware'
@@ -181,6 +179,25 @@ export function quoteBoundToWallet(quote: SwapQuote, wallet: string): boolean {
 	const txFrom = (quote.transactionRequest?.from || action?.fromAddress || '').toLowerCase()
 	const txTo = (action?.toAddress || action?.fromAddress || '').toLowerCase()
 	return txFrom === want && txTo === want
+}
+
+/**
+ * MONEY-PATH. For SERVER-SIGNED (managed) EVM execution: the Li.Fi quote's
+ * recipient must be the agent's own managed wallet (EVM wallet_address, or its
+ * wallet_address_solana for an EVM->Solana bridge) and the sender must be the
+ * managed EVM wallet. POST /quote lets the caller set `to_wallet_address`, and
+ * the recipient is baked into the calldata python signs, so without this a
+ * caller could execute a swap that pays out to any address.
+ */
+export function managedQuoteRecipientOk(quote: SwapQuote, metadata: Record<string, unknown>): boolean {
+	const evm = typeof metadata.wallet_address === 'string' ? metadata.wallet_address : ''
+	const sol = typeof metadata.wallet_address_solana === 'string' ? metadata.wallet_address_solana : ''
+	const action = quote._rawQuote?.action
+	const to = action?.toAddress
+	const from = action?.fromAddress
+	if (!evm || typeof to !== 'string' || !to || typeof from !== 'string' || !from) return false
+	if (from.toLowerCase() !== evm.toLowerCase()) return false
+	return to.toLowerCase() === evm.toLowerCase() || (!!sol && to === sol)
 }
 
 export function checkEvmWalletOwnership(agent: Agent, addr: unknown): boolean {
@@ -1359,20 +1376,11 @@ async function enforceAgentNativeCap(
 	const subOrgId = ((agent.metadata || {}) as Record<string, unknown>).wallet_sub_org_id as string | undefined
 	if (!subOrgId) return null
 
-	let cap = getCachedCap(subOrgId)
-	if (!cap) {
-		const listed = await runEffectEither(
-			Effect.gen(function* () {
-				const turnkeyService = yield* TurnkeyService
-				return yield* turnkeyService.listPolicies(subOrgId)
-			}),
-		)
-		if (Either.isLeft(listed)) {
-			return policyUnavailableResponse(c, { orgId, agentId: agentIdentifier, stage: 'wallet_native_cap', error: listed.left })
-		}
-		cap = deriveNativeCap(listed.right)
-		setCachedCap(subOrgId, cap)
+	const looked = await lookupAgentNativeCap(subOrgId)
+	if (Either.isLeft(looked)) {
+		return policyUnavailableResponse(c, { orgId, agentId: agentIdentifier, stage: 'wallet_native_cap', error: looked.left })
 	}
+	const cap = looked.right
 
 	if (cap.kind === 'none') return null
 
@@ -1397,7 +1405,7 @@ async function enforceAgentNativeCap(
 		details: { reason: verdict.reason },
 	})
 	return agentError(c, 403, 'POLICY_VIOLATION', verdict.message, {
-		hint: 'Lower the swap amount, or delete/recreate the wallet spending_limit policy. Applies to native-token value per transaction only.',
+		hint: 'Lower the swap amount. Applies to native-token value per transaction only.',
 	})
 }
 
@@ -3088,6 +3096,15 @@ agentRoutes.post('/swap/execute', async (c) => {
 			return outcome.response
 		}
 
+		// Recipient pin, also before consume so a refusal does not burn the approval.
+		if (!outcome.isSolana && !managedQuoteRecipientOk(outcome.freshQuote as SwapQuote, metadata)) {
+			await releaseApprovalReserve(outcome.reserve)
+			await refundSwapExecuteCharge(c, agent, 'quote recipient is not the managed wallet')
+			return agentError(c, 403, 'POLICY_VIOLATION', "Managed execution only pays out to the agent's own managed wallet.", {
+				hint: 'Re-quote without to_wallet_address.',
+			})
+		}
+
 		// Wallet native-value cap: checked BEFORE the approval is consumed so a
 		// blocked swap does not burn the single-use approval.
 		const capBlock = await enforceAgentNativeCap(c, agent, agentIdentifier, orgId, outcome.freshQuote, outcome.isSolana)
@@ -3147,6 +3164,13 @@ agentRoutes.post('/swap/execute', async (c) => {
 			})
 		}
 
+		if (!cached.isSolana && !managedQuoteRecipientOk(cached.quote as SwapQuote, metadata)) {
+			await refundSwapExecuteCharge(c, agent, 'quote recipient is not the managed wallet')
+			return agentError(c, 403, 'POLICY_VIOLATION', "Managed execution only pays out to the agent's own managed wallet; this quote's recipient or sender is a different address.", {
+				hint: 'Request a new quote without to_wallet_address, with wallet_address set to your managed wallet.',
+			})
+		}
+
 		// --- Institutional policy gate ---
 		// This is the SAME gate POST /swap enforces on its quote_id path — this
 		// custodial route signs + broadcasts via the internal pipeline with no
@@ -3174,6 +3198,20 @@ agentRoutes.post('/swap/execute', async (c) => {
 		quote = cached.quote
 		isSolana = !!cached.isSolana
 		;({ fromDecimals, toDecimals } = resolveSwapExecuteDecimals(cached))
+	}
+
+	// Recipient pin (managed execution): the payout address inside the quote must
+	// be this agent's own managed wallet, never a caller-supplied to_wallet_address.
+	if (!isSolana && !managedQuoteRecipientOk(quote as SwapQuote, metadata)) {
+		await refundSwapExecuteCharge(c, agent, 'quote recipient is not the managed wallet')
+		if (approvalToFinalize) await releaseApprovalReserve(approvalToFinalize.reserve)
+		return agentError(
+			c,
+			403,
+			'POLICY_VIOLATION',
+			"Managed execution only pays out to the agent's own managed wallet; this quote's recipient or sender is a different address.",
+			{ hint: 'Request a new quote without to_wallet_address (or set it to your managed wallet) and wallet_address set to your managed wallet.' },
+		)
 	}
 
 	// Resolve decimals used to build the human-readable amounts that the Python

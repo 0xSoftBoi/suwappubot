@@ -15,7 +15,12 @@ import { logger } from './logger'
  */
 export async function runWalletIntegrityCheck(databaseUrl: string | undefined): Promise<void> {
 	if (!databaseUrl) return
-	const sql = postgres(databaseUrl, { max: 1, idle_timeout: 5, connect_timeout: 10, ssl: 'require' })
+	const sql = postgres(databaseUrl, {
+		max: 1,
+		idle_timeout: 5,
+		connect_timeout: 10,
+		ssl: 'require',
+	})
 	try {
 		const spoofed = await sql`
 			select uuid::text as id from agents
@@ -40,12 +45,19 @@ export async function runWalletIntegrityCheck(databaseUrl: string | undefined): 
 			spoofedAgentIds: spoofed.map((r) => r.id),
 			polymarketAccounts: total[0]?.n ?? 0,
 			polymarketAccountsNotOnManagedWallet: mismatched.length,
-			mismatchedPolymarketRows: mismatched.map((r) => ({ id: r.id, agentId: r.agent_id, orphan: r.orphan })),
+			mismatchedPolymarketRows: mismatched.map((r) => ({
+				id: r.id,
+				agentId: r.agent_id,
+				orphan: r.orphan,
+			})),
 		}
 		if (clean) logger.info(payload, '[integrity] wallet integrity check clean')
 		else logger.warn(payload, '[integrity] wallet integrity check found rows to review')
 	} catch (err) {
-		logger.warn({ event: 'wallet_integrity_check_failed', error: String(err).slice(0, 300) }, '[integrity] wallet integrity check could not run')
+		logger.warn(
+			{ event: 'wallet_integrity_check_failed', error: String(err).slice(0, 300) },
+			'[integrity] wallet integrity check could not run',
+		)
 	} finally {
 		await sql.end({ timeout: 5 }).catch(() => {})
 	}

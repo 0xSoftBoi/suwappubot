@@ -130,7 +130,7 @@ export function checkNativeValue(cap: NativeCap, txValue: unknown): NativeCapVer
 			reason: 'unparseable_policy',
 			message:
 				'A spending-limit policy on this wallet could not be interpreted, so the transaction was blocked. ' +
-				'Delete it (DELETE /v1/agent/wallet/policy/:policyId) and recreate it.',
+				'Review the wallet policies with GET /v1/agent/wallet/policies.',
 		}
 	}
 	const v = parseTxValue(txValue)
