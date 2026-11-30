@@ -358,7 +358,17 @@ export function Send() {
       {review && acct && target && !quoteCurrent && quote.isPending && (
         <Sheet onClose={() => { setReview(false); quote.reset() }} title="Review"><div className="py-8 text-center text-[14px] text-[var(--bk-ink-2)]">Checking the network fee…</div></Sheet>
       )}
-      {review && acct && target && (quoteCurrent || quote.isError) && !(tq?.gas && gasView(tq.gas) === 'blocked') && (
+      {/* MONEY-PATH: the server checks gas only in the quote, so a failed quote must never leave a Send button: error + Try again only. */}
+      {review && acct && target && quote.isError && (
+        <Sheet onClose={() => { setReview(false); quote.reset() }} title="Review">
+          <div className="py-6 px-1" role="alert">
+            <p className="text-[15px] leading-[22px] font-medium">Couldn't check this send</p>
+            <p className="mt-1 text-[14px] leading-5 text-[var(--bk-ink-2)]">{humanError(quote.error)} Nothing was sent.</p>
+            <div className="mt-4"><Button block onClick={() => quote.mutate(quoteKey)}>Try again</Button></div>
+          </div>
+        </Sheet>
+      )}
+      {review && acct && target && quoteCurrent && !(tq?.gas && gasView(tq.gas) === 'blocked') && (
         <MoneyAction
           intent={sendIntent}
           title="Review"
