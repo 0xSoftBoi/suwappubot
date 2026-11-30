@@ -194,6 +194,26 @@ export const CreateWalletSchema = z.object({
 	chain_type: z.enum(['evm', 'solana']).optional().default('evm'),
 })
 
+/** Sane ceiling for session-key caps: 10 ETH in wei. */
+const SESSION_CAP_MAX_WEI = 10n ** 19n
+const sessionWeiString = z
+	.string()
+	.regex(/^[0-9]{1,30}$/, 'digits only (wei)')
+	.refine((v) => BigInt(v) > 0n, 'must be > 0')
+	.refine((v) => BigInt(v) <= SESSION_CAP_MAX_WEI, 'must be <= 10 ETH (1e19 wei)')
+
+/** POST /v1/agent/wallet/session body. */
+export const CreateWalletSessionSchema = z
+	.object({
+		chain: z.literal('base'),
+		per_tx_cap_wei: sessionWeiString,
+		daily_cap_wei: sessionWeiString,
+	})
+	.refine((b) => BigInt(b.per_tx_cap_wei) <= BigInt(b.daily_cap_wei), {
+		message: 'per_tx_cap_wei must be <= daily_cap_wei',
+		path: ['per_tx_cap_wei'],
+	})
+
 /** Format Zod errors into a flat field map */
 export const ExecuteSwapSchema = z.object({
 	quote_id: z.string().min(1).optional(),

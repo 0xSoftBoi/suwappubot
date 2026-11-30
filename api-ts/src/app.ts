@@ -18,6 +18,7 @@ import { ipRateLimit } from './middleware/ipRateLimit'
 import { CHAINS } from './services/TokenService'
 import { adminGrowthRoutes } from './routes/adminGrowth'
 import { webEventRoutes } from './routes/webEvents'
+import { agentSessionRoutes } from './routes/agentSession'
 import { bankAgentRoutes, bankWebappRoutes } from './routes/bank'
 import { bankX402PublicRoutes } from './routes/bank/agents'
 import { bankCardWebhookRoutes } from './routes/bank/cardWebhooks'
@@ -304,6 +305,7 @@ export function createApp(config: AppConfig) {
 
 	// Core agent routes (v1/agent/*) enforce their own public/authenticated boundaries.
 	// Protocol-specific routes mounted below define their own auth boundary as well.
+	app.route('/v1/agent/wallet/session', agentSessionRoutes)
 	app.route('/v1/agent', agentRoutes)
 
 	// First-party marketing-site events (public; no auth, no PII). 120/min per

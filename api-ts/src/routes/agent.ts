@@ -3030,6 +3030,7 @@ async function maybeSessionExecution(a: {
 	toChainId: unknown
 }): Promise<
 	| { delegation_id: number; session_wallet_id: number; tx: { to: string; data: string; value: '0'; chain_id: number } }
+	| { refuse: { valueWei: string; capWei: string } }
 	| undefined
 > {
 	if (a.isSolana) return undefined
@@ -3039,7 +3040,7 @@ async function maybeSessionExecution(a: {
 				return yield* EnvService
 			}),
 		)
-		if (Either.isLeft(envResult) || envResult.right.AGENT_SESSION_EXECUTION_ENABLED !== true) return undefined
+		if (Either.isLeft(envResult) || String(envResult.right.AGENT_SESSION_EXECUTION_ENABLED).toLowerCase() !== 'true') return undefined
 
 		const chainId = Number(a.fromChainId)
 		if (!Number.isInteger(chainId) || chainId <= 0 || Number(a.toChainId) !== chainId) return undefined
@@ -3070,7 +3071,26 @@ async function maybeSessionExecution(a: {
 		} catch {
 			return skip('INVALID_VALUE')
 		}
-		if (value > BigInt(row.perTxCapWei)) return skip('VALUE_EXCEEDS_CAP')
+		// A session-eligible swap above the wallet's chain-enforced cap is REFUSED,
+		// never handed to the custody signer: falling back would let the API sign
+		// around the very limit the owner put on-chain. Only swaps the delegation
+		// cannot express at all (token-in, bridges) fall through below.
+		if (value > BigInt(row.perTxCapWei)) {
+			try {
+				buildRedeemSwapTx({
+					chainId,
+					signedDelegation: parseSignedDelegation(row.swapDelegation),
+					lifiTx: { to: txReq.to as `0x${string}`, data: txReq.data as `0x${string}`, value },
+				})
+			} catch {
+				return skip('NOT_ELIGIBLE_AND_OVER_CAP')
+			}
+			logger.info(
+				{ event: 'session_execution_refused', agentId: a.agentId, chainId, delegationId, reason: 'VALUE_EXCEEDS_CAP' },
+				'[swap/execute] refused: over the chain-enforced session cap',
+			)
+			return { refuse: { valueWei: value.toString(), capWei: String(row.perTxCapWei) } }
+		}
 
 		let built
 		try {
@@ -3401,7 +3421,7 @@ agentRoutes.post('/swap/execute', async (c) => {
 
 	// All guards (recipient pin, policy gate, native cap) have passed on both entry paths
 	// (the approval path's fresh re-quote is what `quote` holds). Optional session-key path.
-	const sessionExecution = await maybeSessionExecution({
+	const sessionOutcome = await maybeSessionExecution({
 		agentId: agent.id,
 		walletAddress,
 		isSolana,
@@ -3409,6 +3429,27 @@ agentRoutes.post('/swap/execute', async (c) => {
 		fromChainId: evmFromChainId,
 		toChainId: evmToChainId,
 	})
+	if (sessionOutcome && 'refuse' in sessionOutcome) {
+		// Provably pre-submit: nothing was signed. Same accounting as any other
+		// pre-submit rejection (refund the charge, free the approval reservation).
+		await refundSwapExecuteCharge(c, agent, 'over the chain-enforced session cap')
+		if (approvalToFinalize) await releaseApprovalReserve(approvalToFinalize.reserve)
+		writeAuditLog({
+			userId: 0,
+			orgId,
+			agentId: agentIdentifier,
+			eventType: 'policy.wallet_native_cap_blocked',
+			details: { reason: 'session_cap_exceeded', ...sessionOutcome.refuse },
+		})
+		return agentError(
+			c,
+			403,
+			'POLICY_VIOLATION',
+			`Native value ${sessionOutcome.refuse.valueWei} wei exceeds this wallet's chain-enforced per-transaction limit of ${sessionOutcome.refuse.capWei} wei.`,
+			{ hint: 'Lower the swap amount. This limit is enforced on-chain for the wallet session.' },
+		)
+	}
+	const sessionExecution = sessionOutcome
 
 	// Set when a failure leaves the swap's on-chain outcome UNKNOWN (the request may
 	// have been received and broadcast). Such failures must NOT be refunded.
