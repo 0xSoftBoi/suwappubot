@@ -2261,11 +2261,14 @@ def serialize_unsigned_evm_tx(transaction: dict) -> str:
     serializers so hex-string / HexBytes fields encode correctly.
 
     chainId is required: defaulting it (previously to 1) would sign a valid
-    Ethereum-mainnet transaction that anyone could replay there.
+    Ethereum-mainnet transaction that anyone could replay there. For legacy
+    transactions nonce and gasPrice are required for the same class of reason —
+    see the comment on the legacy branch below.
 
     Raises:
         InvalidTransactionError: the transaction is unsignable as given — no
-            valid chainId, no explicit positive gas limit, or rejected by
+            valid chainId, no explicit positive gas limit, a legacy
+            transaction with no nonce or no gasPrice, or rejected by
             eth_account's field validation or rlp's encoding. This is the only
             exception type this function raises for a malformed transaction,
             for typed (EIP-1559/2930) and legacy alike, which is what lets
@@ -2328,12 +2331,26 @@ def _serialize_unsigned_evm_tx(transaction: dict) -> str:
 
     is_typed = "maxFeePerGas" in tx or _tx_type(tx) is not None
     if not is_typed:
-        # Preserve the historical defaults for optional legacy fields (None too).
-        for key, default in (("nonce", 0), ("value", 0), ("data", "0x")):
+        # nonce and gasPrice are load-bearing for anything that will be broadcast,
+        # so they are required rather than defaulted. Defaulting them hid caller
+        # bugs in two ways: nonce 0 is *valid* on a fresh wallet, so the signer
+        # would happily sign a nonce the caller never chose, and gasPrice 0 is
+        # accepted by some nodes and then never mines (a silent hang). Local
+        # signing (eth_account's own Account.sign_transaction) already raises on
+        # both, so this only stops the Turnkey path from being the laxer one.
+        # InvalidTransactionError is re-raised by sign_evm_with_fallback rather
+        # than tripping the breaker, so a caller bug never reaches the backup key.
+        for key in ("nonce", "gasPrice"):
+            if tx.get(key) is None:
+                raise InvalidTransactionError(
+                    f"Refusing to sign legacy EVM transaction without {key}"
+                )
+        # gas is required too, but checked above for typed and legacy alike.
+        # value/data keep their defaults: 0 and "0x" are the genuine no-op
+        # values and eth_account defaults them identically.
+        for key, default in (("value", 0), ("data", "0x")):
             if tx.get(key) is None:
                 tx[key] = default
-        if tx.get("gasPrice") is None:
-            tx["gasPrice"] = 0
         if not tx.get("to"):
             tx.pop("to", None)
     # The encoding is inside the try as well, not just the field validation
