@@ -58,7 +58,8 @@ export const EnvSchema = Schema.Struct({
 	}),
 
 	// Bank web (browser) surface: ONLY these hosts may use /bank/web-login/* and the bank web cookie. Comma list, lower-case, no port.
-	BANK_WEB_HOSTS: Schema.optionalWith(Schema.String, { default: () => 'terminal.suwappu.bot' }),
+	// Includes the terminal's railway.app host: the Cloudflare Worker re-issues requests there, so terminal nginx forwards THAT Host to api-ts.
+	BANK_WEB_HOSTS: Schema.optionalWith(Schema.String, { default: () => 'terminal.suwappu.bot,terminal-production-7906.up.railway.app' }),
 
 	// Showcase site base URL — used for web checkout success/cancel redirects
 	SHOWCASE_BASE_URL: Schema.optionalWith(Schema.String, {

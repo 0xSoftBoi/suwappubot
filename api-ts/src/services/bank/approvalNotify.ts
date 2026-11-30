@@ -59,6 +59,7 @@ export async function notifyWebSignIn(userId: number, browser: string, ipMasked:
 			signal: AbortSignal.timeout(5000),
 			body: JSON.stringify({ chat_id: u.tg, text: `A browser just signed in to your Suwappu Bank (${browser}, ${ipMasked}). If this wasn't you, open Settings → Signed-in browsers and sign it out.` }),
 		})
+		if (!res.ok) logger.warn({ status: res.status }, '[bank] sign-in notification rejected by Telegram')
 		return res.ok
 	} catch (e) {
 		logger.warn({ err: String(e).replace(/bot\d+:[\w-]+/g, 'bot<redacted>') }, '[bank] sign-in notification failed')

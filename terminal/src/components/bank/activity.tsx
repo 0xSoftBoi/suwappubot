@@ -110,17 +110,17 @@ function FeedTable({ items, accountNames, selected, onOpen }: { items: FeedItem[
     <table className="mt-2 w-full border-collapse text-left">
       <caption className="sr-only">Activity, newest first</caption>
       <thead>
-        <tr><th scope="col" className={`${th} w-[132px]`}>Date</th><th scope="col" className={th}>Description</th><th scope="col" className={`${th} @max-[640px]:hidden`}>Account</th><th scope="col" className={`${th} w-[110px] @max-[640px]:hidden`}>Status</th><th scope="col" className={`${th} text-right`}>Amount</th></tr>
+        <tr><th scope="col" className={`${th} w-[132px]`}>Date</th><th scope="col" className={th}>Description</th>{accountNames && <th scope="col" className={`${th} @max-[640px]:hidden`}>Account</th>}<th scope="col" className={`${th} w-[110px] @max-[640px]:hidden`}>Status</th><th scope="col" className={`${th} text-right`}>Amount</th></tr>
       </thead>
       <tbody>
         {items.map((t) => (
           <tr key={t.id} onClick={() => onOpen(t)} className={`cursor-pointer border-t border-[var(--bk-line)] transition-colors hover:bg-[var(--bk-raised)] ${selected === t.id ? 'bg-[var(--bk-accent-wash)]' : ''}`}>
             <td className="py-3 px-3 align-top text-[13px] leading-5 text-[var(--bk-ink-2)] whitespace-nowrap">{rowDate(t.occurredAt)}</td>
-            <td className="py-3 px-3 align-top min-w-0">
+            <td className="py-3 px-3 align-top min-w-0 [overflow-wrap:anywhere]">
               <button type="button" onClick={(e) => { e.stopPropagation(); onOpen(t) }} className="bk-focus -mx-1 px-1 rounded-[6px] text-left text-[15px] leading-5 font-medium">{t.title}</button>
               <span className="block text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{KIND_LABEL[t.type] ?? 'Activity'}{t.memo ? ` · ${t.memo}` : ''}</span>
             </td>
-            <td className="py-3 px-3 align-top text-[13px] leading-5 text-[var(--bk-ink-2)] @max-[640px]:hidden">{t.accountId ? accountNames?.get(t.accountId) ?? '' : ''}</td>
+            {accountNames && <td className="py-3 px-3 align-top text-[13px] leading-5 text-[var(--bk-ink-2)] @max-[640px]:hidden">{t.accountId ? accountNames.get(t.accountId) ?? '' : ''}</td>}
             <td className="py-3 px-3 align-top @max-[640px]:hidden"><StatusPill status={t.status} /></td>
             <td className="py-3 px-3 align-top"><div className="flex justify-end"><AmountDisplay minor={t.amountMinor} decimals={t.decimals} asset={t.asset} full={!!t.subCent} direction={rowDir(t.direction)} state={moneyState(t.status)} /></div></td>
           </tr>

@@ -1,4 +1,4 @@
-"""Bank web sessions (one row per signed-in browser) + login-approval hardening columns (mirrors api-ts drizzle 0053)."""
+"""Bank web sessions (one row per signed-in browser) + login-approval hardening columns (mirrors api-ts drizzle 0054)."""
 
 
 def statements(is_sqlite: bool) -> list[str]:

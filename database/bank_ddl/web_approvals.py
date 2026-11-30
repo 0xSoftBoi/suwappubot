@@ -1,4 +1,4 @@
-"""Bank web approvals: browser actions / sign-ins approved in Telegram (mirrors api-ts drizzle 0052)."""
+"""Bank web approvals: browser actions / sign-ins approved in Telegram (mirrors api-ts drizzle 0053)."""
 
 
 def statements(is_sqlite: bool) -> list[str]:

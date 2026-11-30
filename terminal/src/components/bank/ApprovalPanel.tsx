@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { approvalStore, useActiveApproval, useApprovalClaimed, type ActiveApproval, type ApprovalSummary } from '../../lib/bankApproval'
 import { TELEGRAM_BOT_URL } from '../../lib/botLink'
 import { formatMinor } from '../../lib/bankApi'
-import { Button, ReviewRow, Sheet } from './ui'
+import { Button, ReviewRow, Sheet, chainName } from './ui'
 
 /** Seconds left until an ISO time (0 when past). Re-renders each second. */
 export function useCountdown(iso: string | undefined): number {
@@ -16,6 +16,9 @@ export const mmss = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padSt
 
 /** Where this approval opens in Telegram: the bot, which answers with a button to the Mini App approval screen. */
 export const approvalLink = (id: string) => `${TELEGRAM_BOT_URL}?start=approve_${encodeURIComponent(id)}`
+
+/** Server-built deep link, accepted only when it is a https://t.me link. */
+const tmeLink = (u?: string) => (u && /^https:\/\/t\.me\//.test(u) ? u : undefined)
 
 /** Hero amount of what is being approved (server's amount, exact digits). */
 export function SummaryHero({ s }: { s: ApprovalSummary }) {
@@ -38,7 +41,7 @@ export function SummaryParties({ s }: { s: ApprovalSummary }) {
       {s.fromAccount && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Paying from <span className="font-medium text-[var(--bk-ink)]">{s.fromAccount}</span></p>}
       {s.to && (
         <div className={s.fromAccount ? 'mt-1.5' : ''}>
-          <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">To{s.to.chain ? ` (${s.to.chain})` : ''}</p>
+          <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">To{s.to.chain ? ` (${chainName(s.to.chain)})` : ''}</p>
           <p className={`text-[15px] leading-[22px] font-medium text-[var(--bk-ink)] ${isAddr ? 'font-mono break-all text-[14px]' : 'break-words'}`}>{s.to.display}</p>
           {s.to.telegram && !isAddr && !s.to.display.includes(s.to.telegram) && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{s.to.telegram}</p>}
         </div>
@@ -77,7 +80,7 @@ export function ApprovalActions({ ap }: { ap: ActiveApproval }) {
   const busy = ap.phase !== 'waiting'
   return (
     <div className="flex flex-col gap-1">
-      <a href={approvalLink(ap.id)} target="_blank" rel="noreferrer" className="bk-press bk-focus flex h-[52px] w-full items-center justify-center rounded-[var(--bk-r-control)] bg-[var(--bk-accent)] text-[15px] font-semibold text-[var(--bk-on-accent)] hover:bg-[var(--bk-accent-press)]">Open Telegram</a>
+      <a href={tmeLink(ap.deepLink) ?? approvalLink(ap.id)} target="_blank" rel="noreferrer" className="bk-press bk-focus flex h-[52px] w-full items-center justify-center rounded-[var(--bk-r-control)] bg-[var(--bk-accent)] text-[15px] font-semibold text-[var(--bk-on-accent)] hover:bg-[var(--bk-accent-press)]">Open Telegram</a>
       <Button variant="text" disabled={busy} onClick={() => approvalStore.patch({ cancelRequested: true })} className="self-center">Cancel request</Button>
     </div>
   )
@@ -88,5 +91,5 @@ export function ApprovalHost() {
   const ap = useActiveApproval()
   const claimed = useApprovalClaimed()
   if (!ap || claimed) return null
-  return <Sheet title="Approve in Telegram" dismissible={false} onClose={() => {}} footer={<ApprovalActions ap={ap} />}><ApprovalBody ap={ap} /></Sheet>
+  return <Sheet title="Approve in Telegram" dismissible={false} stickyFooter onClose={() => {}} footer={<ApprovalActions ap={ap} />}><ApprovalBody ap={ap} /></Sheet>
 }

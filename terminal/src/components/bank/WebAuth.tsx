@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { BankApiError, bankSession, bankWebLogin, type WebLoginStart } from '../../lib/bankApi'
-import { loadSession, resetSession } from '../../lib/bankAuth'
+import { markSignedIn, resetSession } from '../../lib/bankAuth'
 import { TELEGRAM_BOT_URL } from '../../lib/botLink'
 import { useBankSession } from '../../hooks/bank/useBankSession'
 import { PersimmonMark } from '../brand/PersimmonLogo'
@@ -56,11 +56,12 @@ export function SignIn() {
     setPhase('approved')
     // Approved already: never abandon. 429 (throttled) retries with growing backoff for ~1 minute; other network errors 4 times.
     let fails = 0
+    let completed = false
     for (let i = 0; i < 12; i++) {
       try {
-        await bankWebLogin.complete(id)
-        qc.clear()
-        await loadSession(bankSession.get)
+        if (!completed) { await bankWebLogin.complete(id); completed = true; qc.clear() }
+        // Fetch directly (loadSession swallows errors): a failed fetch must surface as an error with a retry, not hang on "Signing you in".
+        markSignedIn(await bankSession.get())
         return
       } catch (e) {
         if (!alive.current) return

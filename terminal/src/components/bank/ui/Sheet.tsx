@@ -22,7 +22,7 @@ function trapTab(e: React.KeyboardEvent<HTMLDivElement>) {
 }
 
 /** Bottom sheet on mobile, centred dialog (max 480px) at >= 900px: grabber, left title, no close glyph. Scrim tap, Escape or Telegram BackButton close it unless not dismissible. */
-export function Sheet({ title, onClose, children, dismissible = true, footer }: { title: string; onClose: () => void; children: ReactNode; dismissible?: boolean; footer?: ReactNode }) {
+export function Sheet({ title, onClose, children, dismissible = true, footer, stickyFooter = false }: { title: string; onClose: () => void; children: ReactNode; dismissible?: boolean; footer?: ReactNode; stickyFooter?: boolean }) {
   const ref = useRef<HTMLDivElement>(null)
   // The opener is whoever had focus at first render, before any child (e.g. an autofocused amount field) moves it.
   const openerRef = useRef<HTMLElement | null>(typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null)
@@ -58,7 +58,7 @@ export function Sheet({ title, onClose, children, dismissible = true, footer }: 
         <div className="flex justify-center pt-2 pb-1 min-[900px]:hidden">{dismissible && <span aria-hidden className="w-9 h-1 rounded-full bg-[var(--bk-line-strong)]" />}</div>
         <h2 className="px-5 pt-2 pb-3 min-[900px]:pt-5 text-[17px] leading-6 font-semibold">{title}</h2>
         <div className="px-5">{children}</div>
-        {footer && <div className="px-5 pt-4">{footer}</div>}
+        {footer && <div className={stickyFooter ? 'sticky bottom-0 z-10 px-5 pt-3 pb-1 bg-[var(--bk-raised)] border-t border-[var(--bk-line)]' : 'px-5 pt-4'}>{footer}</div>}
       </div>
     </div>,
     document.body,
@@ -84,7 +84,7 @@ export function ConfirmSheet({ title, lead, amount, recipient, children, warning
 }) {
   useEffect(() => { if (destructive) warningHaptic() }, [destructive])
   const native = useMainButton({ text: confirmLabel, onClick: onConfirm, loading: submitting, destructive })
-  if (approval) return <Sheet title="Approve in Telegram" onClose={onEdit} dismissible={false} footer={approval.footer}>{approval.body}</Sheet>
+  if (approval) return <Sheet title="Approve in Telegram" onClose={onEdit} dismissible={false} stickyFooter footer={approval.footer}>{approval.body}</Sheet>
   return (
     <Sheet
       title={title}

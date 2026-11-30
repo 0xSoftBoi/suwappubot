@@ -39,7 +39,7 @@ const memo = z.string().max(280)
 /** Single-line text: control / bidi-override characters would let a memo spoof the surrounding approval text. */
 const isBadChar = (ch: string): boolean => {
 	const c = ch.codePointAt(0) ?? 0
-	return c < 32 || (c >= 0x7f && c <= 0x9f) || (c >= 0x200b && c <= 0x200f) || c === 0x2028 || c === 0x2029 || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c === 0xfeff
+	return c < 32 || (c >= 0x7f && c <= 0x9f) || (c >= 0x200b && c <= 0x200f) || c === 0x61c || c === 0x2028 || c === 0x2029 || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c === 0xfeff
 }
 const BAD_TEXT = { test: (s: string): boolean => [...s].some(isBadChar) }
 
@@ -92,7 +92,7 @@ const InvoicePayStrict = z
 		slug: z.string().min(8).max(32).optional(),
 		fromAccountId: id,
 		amountMinor: minor.optional(),
-		idempotencyKey: idem,
+		idempotencyKey: idem.optional(),
 	})
 	.refine((v) => !v.invoiceId !== !v.slug, { message: 'provide exactly one of invoiceId or slug' })
 

@@ -18,7 +18,6 @@ import { BANK_WEB_COOKIE, BANK_WEB_COOKIE_PATH, BANK_WEB_SESSION_SECONDS, signBa
 import { isBankWebHost } from '../lib/bankWebHost'
 import { logger } from '../lib/logger'
 import { getConnInfo } from 'hono/bun'
-import { resolveTrustedClientIp } from '../middleware/ipRateLimit'
 import { ownerRateLimit } from '../services/bank/ownerRateLimit'
 import { runEffectEither } from '../runtime'
 import { deepLinkFor, notifyWebSignIn } from '../services/bank/approvalNotify'
@@ -28,7 +27,7 @@ import { createSession } from '../services/bank/webSessions'
 
 export const BINDING_COOKIE = 'suwappu_wl'
 const BINDING_PATH = '/bank/web-login'
-const MAX_PENDING_PER_IP = 10
+const MAX_PENDING_PER_IP = 30
 
 export const bankWebLoginRoutes = new Hono()
 
@@ -40,17 +39,37 @@ export const bankWebLoginRoutes = new Hono()
  */
 const WEB_LOGIN_PROXY_HOPS = Math.max(1, Number(process.env.BANK_WEB_LOGIN_PROXY_HOPS) || 3)
 const looksLikeIp = (s: string): boolean => s.length <= 45 && (/^\d{1,3}(\.\d{1,3}){3}$/.test(s) || /^[0-9a-fA-F:]+$/.test(s) && s.includes(':'))
+export type WebLoginIpSource = 'cf' | 'xff' | 'socket' | 'none'
+/**
+ * Production chain: browser -> Cloudflare -> Worker -> Railway -> terminal nginx -> api-ts. This route is already host-gated (= came through terminal
+ * nginx), so CF-Connecting-IP (set by Cloudflare, copied by the Worker) is preferred when it parses as an IP. The generic cf-provenance gate cannot
+ * be used here: the Worker does not send that secret. Fallbacks: fixed-hop XFF rule, then the socket peer. Never throws.
+ * Residual: a caller hitting the terminal's railway origin directly can forge CF-Connecting-IP; bounded by the global start ceiling.
+ */
+export function webLoginIpInfo(c: Context): { ip: string; source: WebLoginIpSource } {
+	try {
+		const cf = (c.req.header('cf-connecting-ip') ?? '').trim()
+		if (cf && looksLikeIp(cf)) return { ip: cf, source: 'cf' }
+		let socketIp: string | undefined
+		try { socketIp = getConnInfo(c).remote.address } catch { socketIp = undefined }
+		const xff = (c.req.header('x-forwarded-for') ?? '').split(',').map((p) => p.trim()).filter(Boolean)
+		if (xff.length >= WEB_LOGIN_PROXY_HOPS) {
+			const hop = xff[xff.length - WEB_LOGIN_PROXY_HOPS]!
+			if (looksLikeIp(hop)) return { ip: hop, source: 'xff' }
+		}
+		const s = socketIp?.trim() ?? ''
+		if (s && looksLikeIp(s)) return { ip: s, source: 'socket' }
+	} catch { /* fall through */ }
+	return { ip: 'unknown', source: 'none' }
+}
 export function webLoginIp(c: Context): string {
-	let socketIp: string | undefined
-	try { socketIp = getConnInfo(c).remote.address } catch { socketIp = undefined }
-	const ip = resolveTrustedClientIp(c.req.header('cf-connecting-ip'), c.req.header('x-forwarded-for'), socketIp, WEB_LOGIN_PROXY_HOPS, c.req.header('cf-provenance'))
-	return looksLikeIp(ip) ? ip : 'unknown'
+	return webLoginIpInfo(c).ip
 }
 const resolveRequestIp = webLoginIp
 
 /**
  * Separate buckets (the old single per-IP 30/min shared start+poll+complete). Numbers are per minute, per instance:
- *  - start:    10 / IP (strict) + 120 GLOBAL ceiling (IP-independent; 429 LOGIN_BUSY)
+ *  - start:    30 / IP (generous: the IP may be a shared bucket if the proxy chain differs from expectations) + 120 GLOBAL ceiling (IP-independent; 429 LOGIN_BUSY)
  *  - poll:     120 / (loginId + binding cookie); a request with NO cookie shares 60 / IP
  *  - complete: 30 / (loginId + binding cookie); no cookie: 30 / IP (it 401s anyway)
  * A browser that holds the binding cookie is therefore never throttled by other users behind the same NAT.
@@ -77,8 +96,13 @@ const err = (c: any, status: 400 | 401 | 403 | 404 | 429 | 500, code: string, me
 const cookieOpts = (maxAge: number) => ({ httpOnly: true, secure: true, sameSite: 'Strict' as const, path: BINDING_PATH, maxAge })
 
 bankWebLoginRoutes.post('/start', async (c) => {
-	const ip = resolveRequestIp(c)
-	if (limited('wl-start-ip', ip, 10)) return err(c, 429, 'RATE_LIMITED', 'Too many sign-in attempts from this network; try again in a minute')
+	const { ip, source } = webLoginIpInfo(c)
+	// One line per login start, for verifying the proxy chain after deploy. Never logs cookies or codes.
+	logger.info(
+		{ xff: (c.req.header('x-forwarded-for') ?? '').slice(0, 300), cfConnectingIpPresent: !!c.req.header('cf-connecting-ip'), cfConnectingIp: (c.req.header('cf-connecting-ip') ?? '').slice(0, 60), derivedIp: ip, source, hops: WEB_LOGIN_PROXY_HOPS },
+		'[bank] web-login ip derivation',
+	)
+	if (limited('wl-start-ip', ip, 30)) return err(c, 429, 'RATE_LIMITED', 'Too many sign-in attempts from this network; try again in a minute')
 	if (limited('wl-start-all', 'global', 120)) return err(c, 429, 'LOGIN_BUSY', 'Sign-in is busy right now; try again in a minute')
 	const db = await getDb()
 	const now = new Date()
@@ -154,6 +178,13 @@ bankWebLoginRoutes.post('/complete', async (c) => {
 	}
 	const db = await getDb()
 	const now = new Date()
+	// Pre-check the account BEFORE consuming, so a missing user never burns an approved login (the UPDATE below still re-validates everything).
+	const pre = await boundRow(c, loginId)
+	if (pre?.status === 'approved' && pre.ownerId) {
+		const uid = Number(pre.ownerId)
+		const [pu] = Number.isSafeInteger(uid) && uid > 0 ? await db.select({ tg: users.telegramId }).from(users).where(eq(users.id, uid)).limit(1) : []
+		if (!pu?.tg) return err(c, 403, 'LOGIN_NOT_APPROVED', 'Account unavailable')
+	}
 	// ONE atomic conditional UPDATE: binding matches, approved, unexpired, unconsumed -> consumed (the code is wiped).
 	const rows = await db
 		.update(bankWebApprovals)

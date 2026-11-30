@@ -65,6 +65,7 @@ export async function revokeOne(ownerId: string, id: string): Promise<boolean> {
 		.set({ revokedAt: new Date() })
 		.where(and(eq(bankWebSessions.id, id), eq(bankWebSessions.ownerId, ownerId), isNull(bankWebSessions.revokedAt)))
 		.returning({ id: bankWebSessions.id })
+	live.delete(id) // evict again after the write so a read that re-cached the row mid-revoke cannot keep it live
 	return rows.length === 1
 }
 

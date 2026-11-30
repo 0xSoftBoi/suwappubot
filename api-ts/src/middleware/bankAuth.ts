@@ -50,12 +50,12 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 /** The ONLY mount where the bank web cookie is honoured (it is Path=/bank, so it is never sent to /webapp/bank anyway). */
 const WEB_MOUNT = '/bank/app'
 
-const deny = (c: Context, status: 401 | 403, error: string, message: string, extra: Record<string, unknown> = {}) =>
+const deny = (c: Context, status: 401 | 403 | 503, error: string, message: string, extra: Record<string, unknown> = {}) =>
 	c.json({ success: false, error, error_code: error, message, ...extra }, status)
 
 type WebResolve =
 	| { ok: true; auth: BankAuthContext }
-	| { ok: false; status: 401; error: string; message: string }
+	| { ok: false; status: 401 | 503; error: string; message: string }
 
 async function resolveWebSession(token: string): Promise<WebResolve> {
 	const invalid: WebResolve = { ok: false, status: 401, error: 'INVALID_SESSION', message: 'Invalid or unsupported session' }
@@ -84,7 +84,11 @@ async function resolveWebSession(token: string): Promise<WebResolve> {
 	}
 	// Server-side revocation: a live row is required on EVERY web request (<= 15 s in-memory cache; see services/bank/webSessions.ts).
 	let live = false
-	try { live = await isSessionLive(jti, String(userId)) } catch (e) { logger.error({ err: e instanceof Error ? e.message : 'unknown' }, '[bankAuth] session store unavailable') }
+	try { live = await isSessionLive(jti, String(userId)) } catch (e) {
+		logger.error({ err: e instanceof Error ? e.message : 'unknown' }, '[bankAuth] session store unavailable')
+		// An outage is NOT a revocation: do not tell the user their session ended.
+		return { ok: false, status: 503, error: 'SESSION_UNAVAILABLE', message: 'Sign-in service temporarily unavailable. Try again shortly.' }
+	}
 	if (!live) return { ok: false, status: 401, error: 'SESSION_REVOKED', message: 'This session ended. Log in with Telegram again.' }
 	return {
 		ok: true,
@@ -122,7 +126,7 @@ export function bankAuth() {
 
 		c.header('Cache-Control', 'no-store')
 		const session = await resolveWebSession(cookie)
-		if (!session.ok) return deny(c, session.status, session.error, session.message, { loginRequired: true })
+		if (!session.ok) return deny(c, session.status, session.error, session.message, session.status === 503 ? {} : { loginRequired: true })
 		c.set('bankAuth', session.auth)
 
 		// 2b. MINIAPP_ONLY / unclassified GET: a browser never reaches secret-revealing or unreviewed routes, whatever the method.

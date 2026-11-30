@@ -118,7 +118,7 @@ export function BankSettings() {
 function WebSessions() {
   const qc = useQueryClient()
   const q = useQuery({ queryKey: ['bank', 'web-sessions'], queryFn: bankWebSessions.list, retry: false })
-  const revoke = useMutation({ mutationFn: (id: string | null) => (id ? bankWebSessions.revoke(id) : bankWebSessions.revokeAll()), onSuccess: () => { void qc.invalidateQueries({ queryKey: ['bank', 'web-sessions'] }); a11yToast.success('Signed out') } })
+  const revoke = useMutation({ mutationFn: (id: string | null) => (id ? bankWebSessions.revoke(id) : bankWebSessions.revokeAll()), onSuccess: () => { void qc.invalidateQueries({ queryKey: ['bank', 'web-sessions'] }); a11yToast.success('Signed out') }, onError: () => a11yToast.error("Couldn't sign that browser out. Check your connection and try again.") })
   const rows = q.data ?? []
   if (q.isError || (q.isSuccess && rows.length === 0)) return q.isError ? null : <Section title="Signed-in browsers"><p className="px-4 py-3 text-[14px] text-[var(--bk-ink-2)]">No browsers are signed in.</p></Section>
   const t = (iso?: string) => { const d = iso ? new Date(iso) : null; return d && !Number.isNaN(d.getTime()) ? d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '' }

@@ -1,6 +1,6 @@
 /**
  * Bank web approvals (WP-B): a browser session's money action (kind 'action') or browser sign-in (kind 'login') that must be
- * approved in Telegram. Mirrors database/bank_ddl/web_approvals.py and drizzle/0053_bank_web_approvals.sql (idempotent).
+ * approved in Telegram. Mirrors database/bank_ddl/web_approvals.py and drizzle/0053_bank_web_approvals.sql + 0054_bank_web_sessions.sql + 0055_bank_web_approvals_r2.sql (idempotent).
  * `body` is ALWAYS null since the security round (hash + summary only); the column remains for old rows.
  */
 import { sql } from 'drizzle-orm'
@@ -26,7 +26,7 @@ export const bankWebApprovals = pgTable(
 		idempotencyKey: varchar('idempotency_key', { length: 160 }),
 		summary: jsonb('summary').$type<Record<string, unknown>>().notNull().default({}),
 		status: varchar('status', { length: 12 }).$type<WebApprovalStatus>().notNull().default('pending'),
-		/** Login only: 8-char human code (stored normalised, shown XXXX-XXXX) shown in the browser and the Mini App; sha256 of the browser-binding cookie secret. */
+		/** LEGACY, no longer written (login stores only `codeHash`). Next column: sha256 of the browser-binding cookie secret. */
 		code: varchar('code', { length: 8 }),
 		bindingHash: varchar('binding_hash', { length: 64 }),
 		/** Login only (round 2): HMAC-SHA256(server key, normalised code). The plaintext `code` column is no longer written. */

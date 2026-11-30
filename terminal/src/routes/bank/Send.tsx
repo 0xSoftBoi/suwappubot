@@ -284,7 +284,7 @@ export function Send() {
     if (step === 'who') {
       return (
         <div>
-          <RecipientSearch value={query} onChange={setQuery} onPick={pick} onClaim={bankMode() === 'web' ? undefined : (h) => startClaim(h)}>
+          <RecipientSearch autoFocus={bankMode() === 'web' && typeof window !== 'undefined' && window.matchMedia('(min-width: 900px)').matches} value={query} onChange={setQuery} onPick={pick} onClaim={bankMode() === 'web' ? undefined : (h) => startClaim(h)}>
             <div className="mt-4 border-t border-[var(--bk-line)]">
               {bankMode() === 'web'
                 ? <p className="px-4 py-3 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{CLAIM_LINKS_HINT}</p>
