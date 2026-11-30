@@ -9,7 +9,7 @@ import { Icon, hasTelegramChrome, useBackButton, useTelegramCanvas } from './ui'
 /**
  * Standalone mobile shell for Suwappu Bank (no trading header / market strip). Bank calls authenticate with
  * Telegram initData only (api-ts telegramAuth), so outside Telegram we say so instead of firing doomed 401s.
- * The URL is left untouched, so /bank/claim/<token> is still the route when the user reopens it from Telegram.
+ * The claim URL is stripped to /bank/claim on load (ClaimGate in routes/bank/index.tsx keeps the token in memory only), so the token never lingers in history or analytics.
  *
  * Inside Telegram the native BackButton is the back control and the header is just the screen title. Outside Telegram
  * the header keeps a 44px back icon. `home` shows no header (the greeting is the title); `bare` is for public pages.

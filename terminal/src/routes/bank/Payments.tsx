@@ -506,8 +506,8 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
               </>
             )}
             <Details title="Advanced: enter seller details manually" defaultOpen={false}><div className="space-y-5 pt-2">
-            <label className="block"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Seller's Suwappu ID (a number)</span><input className={`${inputClass} bk-num`} inputMode="numeric" value={payeeId} onChange={(e) => { setPayeeId(e.target.value); setPayeeRef('') }} autoComplete="off" /></label>
-            <label className="block"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Seller's receiving account ID</span><input className={`${inputClass} bk-mono`} value={payeeAcct} onChange={(e) => setPayeeAcct(e.target.value)} autoComplete="off" spellCheck={false} /><span className="block text-[12px] leading-4 mt-1.5 text-[var(--bk-ink-2)]">The account that receives the money when you release it.</span></label>
+            <label className="block"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Seller's Suwappu ID (a number)</span><input className={`${inputClass} bk-num`} inputMode="numeric" value={payeeId} onChange={(e) => { if (seller) { setSeller(null); setPayeeAcct('') } setPayeeId(e.target.value); setPayeeRef('') }} autoComplete="off" /></label>
+            <label className="block"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">Seller's receiving account ID</span><input className={`${inputClass} bk-mono`} value={payeeAcct} onChange={(e) => { if (seller) { setSeller(null); setPayeeId('') } setPayeeRef(''); setPayeeAcct(e.target.value) }} autoComplete="off" spellCheck={false} /><span className="block text-[12px] leading-4 mt-1.5 text-[var(--bk-ink-2)]">The account that receives the money when you release it.</span></label>
             </div></Details>
           </div>
         )}
@@ -524,7 +524,8 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
             <label className="block mt-5"><span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">What is it for?</span><input className={inputClass} value={desc} maxLength={140} placeholder="Logo design" onChange={(e) => setDesc(e.target.value)} autoComplete="off" /></label>
             <div className="mt-4">
               <ReviewRow label="Held from" value={`${accountName(a)}, ${networkLine(a.asset, a.chain)}`} />
-              <ReviewRow label="Seller" value={seller ? `${seller.name} (@${seller.handle})` : (payeeId ? `User ${payeeId}` : 'Seller')} />
+              <ReviewRow label="Seller" value={seller ? `${seller.name} (@${seller.handle})` : `User ${payeeId} (entered manually)`} />
+              {!seller && <ReviewRow label="Paid into account" value={<span className="bk-mono break-all">{payeeAcct} (entered manually)</span>} />}
             </div>
             <p className="mt-3 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">The money leaves your account now and stays in escrow. It reaches the seller only when you release it.</p>
           </div>
@@ -537,7 +538,7 @@ function CreateEscrow({ accounts, onClose }: { accounts: NonNullable<ReturnType<
           title="Confirm escrow funding"
           lead="You put in escrow"
           amount={<AmountDisplay size="lg" minor={minor} decimals={d} asset={a.asset} />}
-          rows={[{ label: 'Seller', value: seller ? `${seller.name} (@${seller.handle})` : (payeeId ? `User ${payeeId}` : 'Seller') }, { label: 'For', value: desc || 'No description' }, { label: 'From', value: `${accountName(a)}, ${networkLine(a.asset, a.chain)}` }, { label: 'Fee', value: 'None' }]}
+          rows={[{ label: 'Seller', value: seller ? `${seller.name} (@${seller.handle})` : `User ${payeeId} (entered manually)` }, ...(seller ? [] : [{ label: 'Paid into account', value: `${payeeAcct} (entered manually)` }]), { label: 'For', value: desc || 'No description' }, { label: 'From', value: `${accountName(a)}, ${networkLine(a.asset, a.chain)}` }, { label: 'Fee', value: 'None' }]}
           confirmLabel="Fund escrow"
           successText="Funded. The money is held until you release it."
           trackId={transferIdOf.escrowFunding}

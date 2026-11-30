@@ -178,18 +178,28 @@ export function Send() {
   useClosingConfirmation(amount !== '' || query !== '')
 
   // MONEY-PATH: the quote now also carries recipientKind (read-only quote request) so the server can say whether network gas applies.
-  const quote = useMutation({ mutationFn: () => bank.remitQuote({ fromAccountId: from, amountMinor: amountMinor as string, recipientKind: kind }) })
-  const tq = quote.data?.quote
+  // A quote is "current" only when it was requested for exactly this (recipient, from-account, base-unit amount). Anything else is discarded.
+  const quoteKey = [kind, username, address.trim(), claimBound ? claimRaw.toLowerCase() : 'open', from, amountMinor ?? ''].join('|')
+  const quote = useMutation({ mutationFn: (_key: string) => bank.remitQuote({ fromAccountId: from, amountMinor: amountMinor as string, recipientKind: kind }) })
+  const quoteCurrent = quote.isSuccess && quote.variables === quoteKey
+  const tq = quoteCurrent ? quote.data?.quote : undefined
   const q = tq as Record<string, unknown> | undefined
   const canReview = !!acct && !!amountMinor && recipientOk && !quote.isPending
   const doReview = () => {
     track({ e: 'bank_send_amount_entered', p: { kind } })
-    quote.mutate(undefined, { onSuccess: (r) => {
+    quote.mutate(quoteKey, { onSuccess: (r) => {
       setNotFound(false); setReview(true)
       const v = gasView(r.quote?.gas)
       track({ e: 'bank_send_review_shown', p: { gasSufficient: v === 'ok' ? 'yes' : v === 'blocked' ? 'no' : v === 'none' ? 'not_required' : 'unknown' } })
-    } })
+    }, onError: () => { setNotFound(false); setReview(true) } })
   }
+  // Recipient, from-account (incl. default account changing after a refresh) or amount changed: drop the stale quote and, if the review is open, re-request.
+  useEffect(() => {
+    if (quote.isIdle || quote.isPending || quote.variables === quoteKey) return
+    quote.reset()
+    if (review && acct && amountMinor && recipientOk) quote.mutate(quoteKey)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [quoteKey])
 
   const goBack = () => {
     if (step === 'amount') { setStep(target?.kind === 'claim' ? 'claim' : 'who'); return }
@@ -333,10 +343,13 @@ export function Send() {
       <div className="pt-3 pb-28 max-w-xl mx-auto w-full">{body}</div>
       {picking && <AccountPickerSheet title="Send from" accounts={list} value={from} onPick={(id) => { setFromSel(id); quote.reset() }} onClose={() => setPicking(false)} />}
       {/* MONEY-PATH: a quote that says the wallet cannot pay the network fee BLOCKS the review: no Send button exists in this state. */}
-      {review && acct && target && tq?.gas && gasView(tq.gas) === 'blocked' && str(q?.sendAmountMinor) === amountMinor && (
+      {review && acct && target && quoteCurrent && tq?.gas && gasView(tq.gas) === 'blocked' && (
         <GasBlockSheet g={tq.gas} acct={acct} kind={kind} onClose={() => { setReview(false); quote.reset() }} onClaim={() => { setReview(false); quote.reset(); setTarget({ kind: 'claim' }); setStep('claim') }} />
       )}
-      {review && acct && target && !(tq?.gas && gasView(tq.gas) === 'blocked' && str(q?.sendAmountMinor) === amountMinor) && (
+      {review && acct && target && !quoteCurrent && quote.isPending && (
+        <Sheet onClose={() => { setReview(false); quote.reset() }} title="Review"><div className="py-8 text-center text-[14px] text-[var(--bk-ink-2)]">Checking the network fee…</div></Sheet>
+      )}
+      {review && acct && target && (quoteCurrent || quote.isError) && !(tq?.gas && gasView(tq.gas) === 'blocked') && (
         <MoneyAction
           intent={sendIntent}
           title="Review"

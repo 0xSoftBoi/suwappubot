@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { bank, formatSignedMinor, type BankAccount, type ReconcileReport } from '../../lib/bankApi'
@@ -43,25 +43,45 @@ export function AccountDetail() {
   const acct = useBankAccount(id)
   const rec = useReconcile(id)
   const [exact, setExact] = useState(false)
-  const sync = useMutation({
-    mutationFn: () => bank.syncDeposit(id as string),
-    onSuccess: () => { setCheckedAt(new Date().toISOString()); void qc.invalidateQueries({ queryKey: ['bank'] }) },
-  })
+  const sync = useMutation({ mutationFn: () => bank.syncDeposit(id as string) })
   const [checkedAt, setCheckedAt] = useState<string | null>(null)
   const [holdOpen, setHoldOpen] = useState(false)
   const sum = useSummary()
   const sa = sum.data?.accounts.find((x) => x.id === id)
   // Deposits are picked up automatically while this screen is open (and again when the app returns to the foreground).
-  const { mutate: syncNow, isPending: syncing } = sync
+  const inflight = useRef(false)
   useEffect(() => {
     if (!id) return
-    const run = () => { if (document.visibilityState === 'visible' && !syncing) syncNow() }
-    run()
-    const t = setInterval(run, 45_000)
-    document.addEventListener('visibilitychange', run)
-    return () => { clearInterval(t); document.removeEventListener('visibilitychange', run) }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id])
+    let alive = true
+    let delay = 45_000
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const schedule = () => { if (timer) clearTimeout(timer); if (alive) timer = setTimeout(run, delay) }
+    const run = async () => {
+      if (!alive || document.visibilityState !== 'visible' || inflight.current) { schedule(); return }
+      inflight.current = true
+      try {
+        const r = await bank.syncDeposit(id) as Record<string, unknown>
+        if (!alive) return
+        delay = 45_000
+        setCheckedAt(new Date().toISOString())
+        // Refresh only when the server says something was credited.
+        const body = (r?.data ?? r) as { creditedMinor?: unknown } | undefined
+        const credited = typeof body?.creditedMinor === 'string' && /^[1-9]\d*$/.test(body.creditedMinor)
+        if (credited) {
+          void qc.invalidateQueries({ queryKey: ['bank', 'account', id] })
+          void qc.invalidateQueries({ queryKey: ['bank', 'summary'] })
+          void qc.invalidateQueries({ queryKey: ['bank', 'feed'] })
+        }
+      } catch (e) {
+        delay = Math.min(delay * 2, 300_000) // exponential backoff on error and on 429, cap 5 min
+        void e
+      } finally { inflight.current = false; schedule() }
+    }
+    const onVis = () => { if (document.visibilityState === 'visible') { if (timer) clearTimeout(timer); void run() } }
+    void run()
+    document.addEventListener('visibilitychange', onVis)
+    return () => { alive = false; if (timer) clearTimeout(timer); document.removeEventListener('visibilitychange', onVis) }
+  }, [id, qc])
   const copy = async (t: string) => { try { await navigator.clipboard.writeText(t); a11yToast.success('Copied') } catch { a11yToast.error('Could not copy. Select the address and copy it manually.') } }
   const a: BankAccount | undefined = acct.data
   const dec = a && typeof a.decimals === 'number' ? a.decimals : null

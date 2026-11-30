@@ -122,7 +122,7 @@ export function initPostHog() {
   // Manual SPA pageviews with sanitised path only.
   for (const m of ['pushState', 'replaceState'] as const) {
     const orig = history[m]
-    history[m] = function (...args: Parameters<typeof orig>) {
+    history[m] = function (this: History, ...args: Parameters<typeof orig>) {
       const before = location.pathname
       const r = orig.apply(this, args)
       if (location.pathname !== before) capturePageview()
