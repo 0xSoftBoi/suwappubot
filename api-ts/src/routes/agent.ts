@@ -50,6 +50,9 @@ import { ipRateLimit, resolveRequestIp } from '../middleware/ipRateLimit'
 import { rateLimit } from '../middleware/rateLimit'
 import { BYPASS_TIERS, type ChargeResult, COST_WEIGHTS, CREDIT_USD_VALUE, meteredPayment, refundChargedCall } from '../middleware/x402Payment'
 import { logger } from '../lib/logger'
+import { findActiveSessionDelegation, parseSignedDelegation, SignedDelegationParseError } from '../lib/agentSessionLookup'
+import { buildRedeemSwapTx, SessionDelegationError } from '../lib/sessionDelegation'
+import type { AgentSessionDelegation } from '../db/schema/agentSessionDelegations'
 import { cacheAgentQuote, getCachedQuote } from '../lib/quoteCache'
 import { fetchTokenPrices, SUPPORTED_PRICE_SYMBOLS } from '../lib/prices'
 import { buildEvmSimulationReport, buildSolanaSimulationReport } from '../lib/swapSimulation'
@@ -3014,6 +3017,86 @@ async function refundSwapExecuteCharge(c: Context<AgentContext>, agent: Agent, r
 	}
 }
 
+// MONEY-PATH: optional session-key execution. Returns undefined (=> unchanged custody-signer
+// path) unless the flag is on AND an active on-chain delegation can legally carry this exact
+// swap. Never throws; every failure falls through to the existing path.
+async function maybeSessionExecution(a: {
+	agentId: number
+	walletAddress: string
+	isSolana: boolean
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	quote: any
+	fromChainId: unknown
+	toChainId: unknown
+}): Promise<
+	| { delegation_id: number; session_wallet_id: number; tx: { to: string; data: string; value: '0'; chain_id: number } }
+	| undefined
+> {
+	if (a.isSolana) return undefined
+	try {
+		const envResult = await runEffectEither(
+			Effect.gen(function* () {
+				return yield* EnvService
+			}),
+		)
+		if (Either.isLeft(envResult) || envResult.right.AGENT_SESSION_EXECUTION_ENABLED !== true) return undefined
+
+		const chainId = Number(a.fromChainId)
+		if (!Number.isInteger(chainId) || chainId <= 0 || Number(a.toChainId) !== chainId) return undefined
+		const txReq = a.quote?.transactionRequest
+		if (!txReq || typeof txReq.to !== 'string' || typeof txReq.data !== 'string') return undefined
+
+		let row: AgentSessionDelegation | null
+		try {
+			row = await findActiveSessionDelegation(a.agentId, chainId)
+		} catch (e) {
+			logger.warn(
+				{ event: 'session_execution_lookup_failed', agentId: a.agentId, chainId, error: String(e).slice(0, 200) },
+				'[swap/execute] session delegation lookup failed; using custody signer',
+			)
+			return undefined
+		}
+		if (!row) return undefined
+		const delegationId = row.id
+		const skip = (reason: string) => {
+			logger.info({ event: 'session_execution_skipped', agentId: a.agentId, chainId, delegationId, reason }, '[swap/execute] session execution skipped')
+			return undefined
+		}
+		if (row.ownerAddress.toLowerCase() !== a.walletAddress.toLowerCase()) return skip('OWNER_MISMATCH')
+
+		let value: bigint
+		try {
+			value = txReq.value === undefined || txReq.value === null || txReq.value === '' ? 0n : BigInt(txReq.value)
+		} catch {
+			return skip('INVALID_VALUE')
+		}
+		if (value > BigInt(row.perTxCapWei)) return skip('VALUE_EXCEEDS_CAP')
+
+		let built
+		try {
+			built = buildRedeemSwapTx({
+				chainId,
+				signedDelegation: parseSignedDelegation(row.swapDelegation),
+				lifiTx: { to: txReq.to as `0x${string}`, data: txReq.data as `0x${string}`, value },
+			})
+		} catch (e) {
+			if (e instanceof SessionDelegationError) return skip(e.code)
+			if (e instanceof SignedDelegationParseError) return skip('DELEGATION_PARSE_ERROR')
+			return skip('BUILD_ERROR')
+		}
+
+		logger.info({ event: 'session_execution_used', agentId: a.agentId, chainId, delegationId }, '[swap/execute] session execution selected')
+		return {
+			delegation_id: delegationId,
+			session_wallet_id: row.sessionWalletId,
+			tx: { to: built.to, data: built.data, value: '0', chain_id: chainId },
+		}
+	} catch (e) {
+		logger.warn({ event: 'session_execution_error', agentId: a.agentId, error: String(e).slice(0, 200) }, '[swap/execute] session execution check errored; using custody signer')
+		return undefined
+	}
+}
+
 // POST /v1/agent/swap/execute - Managed swap execution via Python pipeline
 agentRoutes.post('/swap/execute', async (c) => {
 	const agent = c.get('agent')
@@ -3316,6 +3399,17 @@ agentRoutes.post('/swap/execute', async (c) => {
 		? `agent_${agent.id}_${clientIdempotencyKey}_${requestFingerprint}`
 		: `agent_${agent.id}_${quote_id ?? approval_id}`
 
+	// All guards (recipient pin, policy gate, native cap) have passed on both entry paths
+	// (the approval path's fresh re-quote is what `quote` holds). Optional session-key path.
+	const sessionExecution = await maybeSessionExecution({
+		agentId: agent.id,
+		walletAddress,
+		isSolana,
+		quote,
+		fromChainId: evmFromChainId,
+		toChainId: evmToChainId,
+	})
+
 	// Set when a failure leaves the swap's on-chain outcome UNKNOWN (the request may
 	// have been received and broadcast). Such failures must NOT be refunded.
 	let internalOutcomeUnknown = false
@@ -3349,6 +3443,7 @@ agentRoutes.post('/swap/execute', async (c) => {
 							chain_type: isSolana ? 'solana' : 'evm',
 							idempotency_key: idempotencyKey,
 							quote_data: quoteData,
+							...(sessionExecution ? { session_execution: sessionExecution } : {}),
 						}),
 						signal: AbortSignal.timeout(30_000),
 					})
@@ -3469,6 +3564,7 @@ agentRoutes.post('/swap/execute', async (c) => {
 		swap_id: swapResult.swap_id,
 		status: swapResult.status,
 		tx_hash: swapResult.tx_hash,
+		execution: sessionExecution ? 'session_key' : 'custody_signer',
 		tracking: {
 			poll_url: `/v1/agent/swap/status/${swapResult.swap_id}`,
 			webhook_note: agent.callbackUrl

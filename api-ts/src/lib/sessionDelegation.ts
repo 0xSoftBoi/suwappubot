@@ -507,3 +507,34 @@ export function describePolicy(a: BuildSwapCaveatsArgs): PolicyDescription {
     contracts: { delegationManager: c.delegationManager, lifiDiamond: c.lifiDiamond },
   }
 }
+
+// ---------------------------------------------------------------------------
+// Owner self-execute encoders (EIP-7702 account: owner -> owner `execute`)
+// ---------------------------------------------------------------------------
+
+const deleGatorExecuteAbi = parseAbi(["function execute(bytes32 mode, bytes executionCalldata)"])
+
+/** ExecutionMode.BatchDefault = 0x01 followed by 31 zero bytes (callType 0x01, execType 0x00). */
+export const MODE_BATCH_DEFAULT: Hex = "0x0100000000000000000000000000000000000000000000000000000000000000"
+
+/**
+ * Calldata for `DeleGator.execute(mode, executionCalldata)` sent by the OWNER to ITSELF.
+ * One execution => single default mode with packed (target, value, data) exactly like the redeem
+ * encoder; several => batch default mode with abi.encode(Execution[]).
+ */
+export function encodeOwnerSelfExecute(execs: TxRequest[]): Hex {
+  if (execs.length === 0) throw new SessionDelegationError("INVALID_CAP", "no executions")
+  if (execs.length === 1) {
+    const e = execs[0]!
+    return encodeFunctionData({
+      abi: deleGatorExecuteAbi,
+      functionName: "execute",
+      args: [MODE_SINGLE_DEFAULT, encodePacked(["address", "uint256", "bytes"], [e.to, e.value, e.data])],
+    })
+  }
+  const executionCalldata = encodeAbiParameters(
+    [{ type: "tuple[]", components: [{ name: "target", type: "address" }, { name: "value", type: "uint256" }, { name: "callData", type: "bytes" }] }],
+    [execs.map((e) => ({ target: e.to, value: e.value, callData: e.data }))],
+  )
+  return encodeFunctionData({ abi: deleGatorExecuteAbi, functionName: "execute", args: [MODE_BATCH_DEFAULT, executionCalldata] })
+}
