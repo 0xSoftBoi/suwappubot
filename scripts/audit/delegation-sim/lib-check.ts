@@ -48,6 +48,7 @@ const addrPairs: [string, Address, Address][] = [
   ["AllowedTargets", C.enforcers.allowedTargets, ce.AllowedTargetsEnforcer], ["AllowedMethods", C.enforcers.allowedMethods, ce.AllowedMethodsEnforcer],
   ["AllowedCalldata", C.enforcers.allowedCalldata, ce.AllowedCalldataEnforcer], ["ValueLte", C.enforcers.valueLte, ce.ValueLteEnforcer],
   ["NativeTokenPeriodTransfer", C.enforcers.nativeTokenPeriodTransfer, ce.NativeTokenPeriodTransferEnforcer], ["ExactCalldata", C.enforcers.exactCalldata, ce.ExactCalldataEnforcer],
+  ["Timestamp", C.enforcers.timestamp, ce.TimestampEnforcer],
 ];
 for (const [n, a, b] of addrPairs) xcheck(`address ${n}`, a, b);
 const codeRows: string[] = [];
@@ -69,21 +70,28 @@ xcheck("ROOT_AUTHORITY", L.ROOT_AUTHORITY, SDK_ROOT as string);
 // ---- caveats vs SDK
 const now = Math.floor(Date.now() / 1000), periodStart = now - 3600;
 const perTx = parseEther("0.001"), daily = parseEther("0.0015");
-const swapCav = L.buildSwapCaveats({ chainId: CHAIN, owner: OWNER, perTxCapWei: perTx, dailyCapWei: daily, periodStart });
+const expiresAt = now + 30 * 86400;
+const swapCav = L.buildSwapCaveats({ chainId: CHAIN, owner: OWNER, perTxCapWei: perTx, dailyCapWei: daily, periodStart, expiresAt });
 const sdkSwapCav = createCaveatBuilder(env)
   .addCaveat("allowedTargets", { targets: [C.lifiDiamond] })
   .addCaveat("allowedMethods", { selectors: [...L.LIFI_NATIVE_IN_SELECTORS] })
   .addCaveat("allowedCalldata", { startIndex: L.LIFI_RECEIVER_CALLDATA_OFFSET, value: pad(OWNER, { size: 32 }) })
   .addCaveat("valueLte", { maxValue: perTx })
-  .addCaveat("nativeTokenPeriodTransfer", { periodAmount: daily, periodDuration: 86400, startDate: periodStart }).build();
-const names = ["AllowedTargets", "AllowedMethods", "AllowedCalldata", "ValueLte", "NativeTokenPeriodTransfer"];
+  .addCaveat("nativeTokenPeriodTransfer", { periodAmount: daily, periodDuration: 86400, startDate: periodStart })
+  .addCaveat("timestamp", { afterThreshold: 0, beforeThreshold: expiresAt }).build();
+const names = ["AllowedTargets", "AllowedMethods", "AllowedCalldata", "ValueLte", "NativeTokenPeriodTransfer", "Timestamp"];
+xcheck("timestamp terms == abi.encodePacked(uint128 0, uint128 expiresAt) (32 bytes)", swapCav[5].terms, `0x${"0".repeat(32)}${expiresAt.toString(16).padStart(32, "0")}`);
+xcheck("delegationExpiry(swap) decodes expiresAt", String(L.delegationExpiry({ caveats: swapCav })), String(expiresAt));
+xcheck("delegationExpiry(no timestamp caveat) == null", String(L.delegationExpiry({ caveats: swapCav.slice(0, 5) })), "null");
 swapCav.forEach((c, i) => { xcheck(`swap caveat[${i}] ${names[i]} enforcer`, c.enforcer, sdkSwapCav[i].enforcer); xcheck(`swap caveat[${i}] ${names[i]} terms`, c.terms, sdkSwapCav[i].terms); xcheck(`swap caveat[${i}] ${names[i]} args`, c.args, sdkSwapCav[i].args); });
 xcheck("swap caveat count", String(swapCav.length), String(sdkSwapCav.length));
 
 const topPer = parseEther("0.001"), topDaily = parseEther("0.002");
-const topCav = L.buildGasTopUpCaveats({ chainId: CHAIN, session: SESSION, perTopUpWei: topPer, dailyTopUpWei: topDaily, periodStart });
+const topCav = L.buildGasTopUpCaveats({ chainId: CHAIN, session: SESSION, perTopUpWei: topPer, dailyTopUpWei: topDaily, periodStart, expiresAt });
 const sdkTopCav = createCaveatBuilder(env).addCaveat("allowedTargets", { targets: [SESSION] }).addCaveat("exactCalldata", { calldata: "0x" }).addCaveat("valueLte", { maxValue: topPer })
-  .addCaveat("nativeTokenPeriodTransfer", { periodAmount: topDaily, periodDuration: 86400, startDate: periodStart }).build();
+  .addCaveat("nativeTokenPeriodTransfer", { periodAmount: topDaily, periodDuration: 86400, startDate: periodStart })
+  .addCaveat("timestamp", { afterThreshold: 0, beforeThreshold: expiresAt }).build();
+xcheck("topup caveat count", String(topCav.length), String(sdkTopCav.length));
 topCav.forEach((c, i) => { xcheck(`topup caveat[${i}] enforcer`, c.enforcer, sdkTopCav[i].enforcer); xcheck(`topup caveat[${i}] terms`, c.terms === "0x" ? "0x(empty)" : c.terms, sdkTopCav[i].terms === "0x" ? "0x(empty)" : sdkTopCav[i].terms); });
 xcheck("selector Multiple (live-quote 0x736eac0b)", L.LIFI_NATIVE_IN_SELECTORS[1], "0x736eac0b");
 
@@ -99,6 +107,7 @@ xcheck("digest (lib raw-sign over lib digest) == SDK signDelegation signature", 
 sdkDel.signature = sdkSig;
 xcheck("delegation hash (SDK hashDelegation of lib struct vs SDK struct)", hashDelegation({ ...signed, salt: toHex(signed.salt, { size: 32 }) } as any), hashDelegation(sdkDel as any));
 const sigV: Hex = L.attachSignature(unsigned, { r: sig.r, s: sig.s, v: sig.yParity + 27 }).signature;
+xcheck("delegationHash (lib) == SDK hashDelegation", L.delegationHash(signed, CHAIN), hashDelegation(sdkDel as any));
 xcheck("attachSignature v=27/28 == yParity", sigV, signed.signature);
 
 const redeemAbi = parseAbi(["function redeemDelegations(bytes[] _permissionContexts, bytes32[] _modes, bytes[] _executionCallDatas)"]);
@@ -150,16 +159,19 @@ const badSel = toFunctionSelector("swapTokensSingleV3ERC20ToNative(bytes32,strin
 const badSelTx: L.TxRequest = { ...qOwner, data: (badSel + qOwner.data.slice(10)) as Hex };
 expectThrow("selector outside allowlist", "SELECTOR_NOT_ALLOWED", () => L.buildRedeemSwapTx({ chainId: CHAIN, signedDelegation: signed, lifiTx: badSelTx }));
 expectThrow("unknown chain", "UNSUPPORTED_CHAIN", () => L.getDelegationContracts(1));
-expectThrow("perTx > daily", "INVALID_CAP", () => L.buildSwapCaveats({ chainId: CHAIN, owner: OWNER, perTxCapWei: daily + 1n, dailyCapWei: daily, periodStart }));
-expectThrow("non-checksummed owner", "INVALID_ADDRESS", () => L.buildSwapCaveats({ chainId: CHAIN, owner: OWNER.toLowerCase() as Address, perTxCapWei: perTx, dailyCapWei: daily, periodStart }));
-expectThrow("zero cap", "INVALID_CAP", () => L.buildSwapCaveats({ chainId: CHAIN, owner: OWNER, perTxCapWei: 0n, dailyCapWei: daily, periodStart }));
+expectThrow("perTx > daily", "INVALID_CAP", () => L.buildSwapCaveats({ chainId: CHAIN, owner: OWNER, perTxCapWei: daily + 1n, dailyCapWei: daily, periodStart, expiresAt }));
+expectThrow("expiry in the past", "INVALID_EXPIRY", () => L.buildSwapCaveats({ chainId: CHAIN, owner: OWNER, perTxCapWei: perTx, dailyCapWei: daily, periodStart, expiresAt: now - 1 }));
+expectThrow("expiry > 90 days", "INVALID_EXPIRY", () => L.buildSwapCaveats({ chainId: CHAIN, owner: OWNER, perTxCapWei: perTx, dailyCapWei: daily, periodStart, expiresAt: now + 91 * 86400 }));
+expectThrow("top-up expiry in the past", "INVALID_EXPIRY", () => L.buildGasTopUpCaveats({ chainId: CHAIN, session: SESSION, perTopUpWei: topPer, dailyTopUpWei: topDaily, periodStart, expiresAt: now }));
+expectThrow("non-checksummed owner", "INVALID_ADDRESS", () => L.buildSwapCaveats({ chainId: CHAIN, owner: OWNER.toLowerCase() as Address, perTxCapWei: perTx, dailyCapWei: daily, periodStart, expiresAt }));
+expectThrow("zero cap", "INVALID_CAP", () => L.buildSwapCaveats({ chainId: CHAIN, owner: OWNER, perTxCapWei: 0n, dailyCapWei: daily, periodStart, expiresAt }));
 
 // ---- simulation
 const DESIGNATOR = ("0xef0100" + C.eip7702StatelessDeleGator.slice(2).toLowerCase()) as Hex;
 const delegatorAbi = parseAbi(["function delegationManager() view returns (address)"]);
 const ownerOv = (code: Hex) => ({ [OWNER]: { balance: toHex(parseEther("1")), code }, [SESSION]: { balance: toHex(parseEther("0.01")) }, [ATTACKER]: { balance: toHex(1n) } });
-async function simRaw(calls: any[], code: Hex, preferred?: string) {
-  const res = await rpc("eth_simulateV1", [{ blockStateCalls: [{ stateOverrides: ownerOv(code), calls }], validation: false, traceTransfers: false }, "latest"], preferred);
+async function simRaw(calls: any[], code: Hex, preferred?: string, blockOverrides?: any) {
+  const res = await rpc("eth_simulateV1", [{ blockStateCalls: [{ ...(blockOverrides ? { blockOverrides } : {}), stateOverrides: ownerOv(code), calls }], validation: false, traceTransfers: false }, "latest"], preferred);
   return res[0];
 }
 let ownerCode: Hex = DESIGNATOR, codeMethod = "";
@@ -189,9 +201,9 @@ function usdcToOwner(c: any) {
 }
 const asCall = (t: L.TxRequest, from = SESSION, gas = 3_000_000) => ({ from, to: t.to, data: t.data, value: toHex(t.value), gas: toHex(gas) });
 
-async function run(id: string, desc: string, expect: "success" | "revert", match: RegExp | null, calls: any[], idx: number, paid?: (to: string[]) => boolean, ethCheck?: boolean) {
+async function run(id: string, desc: string, expect: "success" | "revert", match: RegExp | null, calls: any[], idx: number, paid?: (to: string[]) => boolean, blockOverrides?: any) {
   let c: any;
-  try { c = (await simRaw(calls, ownerCode, PREF)).calls[idx]; } catch (e: any) { lines.push(`| ${id} | ${desc} | ${expect} | RPC-ERROR ${e.message.slice(0, 80)} | **FAIL** |`); failures.push(id); return; }
+  try { c = (await simRaw(calls, ownerCode, PREF, blockOverrides)).calls[idx]; } catch (e: any) { lines.push(`| ${id} | ${desc} | ${expect} | RPC-ERROR ${e.message.slice(0, 80)} | **FAIL** |`); failures.push(id); return; }
   const ok = c.status === "0x1"; const reason = ok ? "-" : decodeRevert(c); const to = usdcToOwner(c);
   let pass = (expect === "success") === ok;
   if (pass && expect === "revert" && match && !match.test(reason)) pass = false;
@@ -223,6 +235,16 @@ await run("L10", "Gas top-up with non-empty calldata to SESSION (bypass)", "reve
 const dis = L.buildDisableDelegationCall(CHAIN, dDis);
 await run("L11", "disableDelegation by OWNER then redeem (this row = redeem)", "revert", /disabled|invalid-delegation/i, [asCall(dis, OWNER, 1_000_000), asCall(L.buildRedeemSwapTx({ chainId: CHAIN, signedDelegation: dDis, lifiTx: qOwner }))], 1);
 await run("L11-ctl", "Control: same delegation without disable succeeds", "success", null, [asCall(L.buildRedeemSwapTx({ chainId: CHAIN, signedDelegation: dDis, lifiTx: qOwner }))], 0);
+
+// expiry: delegation expiring in 1h; simulate at now+30s (ok) and now+2h (must revert with the TimestampEnforcer error)
+const expSoon = now + 3600;
+const dExp = await mk(L.buildSwapCaveats({ chainId: CHAIN, owner: OWNER, perTxCapWei: perTx, dailyCapWei: daily, periodStart, expiresAt: expSoon }), salt + 12n);
+const expTx = L.buildRedeemSwapTx({ chainId: CHAIN, signedDelegation: dExp, lifiTx: qOwner });
+const headTime = Number(BigInt((await rpc("eth_getBlockByNumber", ["latest", false])).timestamp));
+await run("L12", "Redeem BEFORE expiry (block.time override = head+30s < expiry)", "success", null, [asCall(expTx)], 0, (t) => t.includes("OWNER"), { time: toHex(Math.min(headTime + 30, expSoon - 60)) });
+await run("L13", "Redeem AFTER expiry (block.time override = expiry+1h)", "revert", /TimestampEnforcer/i, [asCall(expTx)], 0, undefined, { time: toHex(expSoon + 3600) });
+const dExpTop = await mk(L.buildGasTopUpCaveats({ chainId: CHAIN, session: SESSION, perTopUpWei: topPer, dailyTopUpWei: topDaily, periodStart, expiresAt: expSoon }), salt + 13n);
+await run("L14", "Gas top-up redeem AFTER expiry", "revert", /TimestampEnforcer/i, [asCall(L.buildRedeemGasTopUpTx({ chainId: CHAIN, signedDelegation: dExpTop, amountWei: parseEther("0.0005") }))], 0, undefined, { time: toHex(expSoon + 3600) });
 
 // ---- report
 const crossOk = cross.every((c) => c.ok);

@@ -34,7 +34,7 @@ const raw = async (digest: Hex) => { const s = await sign({ hash: digest, privat
 
 const seed = 50_000_000_000_000n;
 const periodStart = Math.floor(Date.now() / 1000);
-const plan = buildSessionPlan({ chainId: CHAIN, owner: OWNER, session: SESSION, perTxCapWei: parseEther("0.001"), dailyCapWei: parseEther("0.003"), periodStart, gasSeedWei: seed, swapSalt: 11n, gasSalt: 22n });
+const plan = buildSessionPlan({ chainId: CHAIN, owner: OWNER, session: SESSION, perTxCapWei: parseEther("0.001"), dailyCapWei: parseEther("0.003"), periodStart, gasSeedWei: seed, expiresAt: periodStart + 30 * 86400, swapSalt: 11n, gasSalt: 22n });
 const swapSig = await raw(plan.swapDigest), gasSig = await raw(plan.gasDigest);
 const swapD = attachSignature(plan.swap, swapSig), gasD = attachSignature(plan.gas, gasSig);
 check("swap delegation signature recovers to owner", (await recoverAddress({ hash: plan.swapDigest, signature: swapD.signature })) === OWNER);
@@ -64,8 +64,8 @@ const sim = await rpc("eth_simulateV1", [{
   blockStateCalls: [{
     stateOverrides: { [OWNER]: { balance: toHex(parseEther("1")), code: designator }, [SESSION]: { balance: toHex(parseEther("0.01")) } },
     calls: [
-      { from: OWNER, to: OWNER, value: "0x0", data: setupCalldata(SESSION, seed), gas: "0x493e0" },
-      { from: SESSION, to: redeem.to, value: "0x0", data: redeem.data, gas: "0x493e0" },
+      { from: OWNER, to: OWNER, value: "0x0", data: setupCalldata(SESSION, seed), gas: "0x7a120" },
+      { from: SESSION, to: redeem.to, value: "0x0", data: redeem.data, gas: "0x7a120" },
     ],
   }],
   validation: false, traceTransfers: true,
@@ -83,8 +83,8 @@ const sim2 = await rpc("eth_simulateV1", [{
   blockStateCalls: [{
     stateOverrides: { [OWNER]: { balance: toHex(parseEther("1")), code: designator }, [SESSION]: { balance: toHex(parseEther("0.01")) } },
     calls: [
-      { from: OWNER, to: OWNER, value: "0x0", data: rv.data, gas: "0x493e0" },
-      { from: SESSION, to: redeem.to, value: "0x0", data: redeem.data, gas: "0x493e0" },
+      { from: OWNER, to: OWNER, value: "0x0", data: rv.data, gas: "0x7a120" },
+      { from: SESSION, to: redeem.to, value: "0x0", data: redeem.data, gas: "0x7a120" },
     ],
   }],
   validation: false, traceTransfers: true,
