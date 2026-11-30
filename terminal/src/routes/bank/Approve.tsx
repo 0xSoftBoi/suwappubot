@@ -6,7 +6,7 @@ import { bankMode } from '../../lib/bankAuth'
 import type { ApprovalView } from '../../lib/bankApproval'
 import { telegramErrorHaptic, telegramSuccessHaptic } from '../../lib/telegramHaptics'
 import { BankShell } from '../../components/bank/BankShell'
-import { mmss, SummaryHero, SummaryLines, useCountdown } from '../../components/bank/ApprovalPanel'
+import { mmss, SummaryHero, SummaryLines, SummaryParties, useCountdown } from '../../components/bank/ApprovalPanel'
 import { humanError } from '../../components/bank/humanError'
 import { Button, Skeleton, usePrimary } from '../../components/bank/ui'
 
@@ -90,6 +90,7 @@ function Decision({ kind }: { kind: 'action' | 'login' }) {
         <div>
           <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">{v.summary.title}</p>
           <div className="mt-1"><SummaryHero s={v.summary} /></div>
+          <SummaryParties s={v.summary} />
           <SummaryLines s={v.summary} />
           <p className="mt-4 text-[14px] leading-5 text-[var(--bk-ink-2)]">Requested from {from(v)}</p>
           <p className="mt-1 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Only approve this if you asked for it just now.</p>
