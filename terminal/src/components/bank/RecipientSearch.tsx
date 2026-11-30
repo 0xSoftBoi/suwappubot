@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import type { RecipientAccountPublic } from '../../lib/bankApi'
 import { useRecentRecipients, useResolveRecipient } from '../../hooks/bank/useBankData'
 import { Avatar, Button, ErrorState, Icon, ListRow, Skeleton, inputClass, shortAddress } from './ui'
 
 /** What a resolved recipient gives the caller. Only fields the server returns for paying. */
 export type PickedRecipient =
-  | { kind: 'user'; handle: string; displayName: string; firstTime: boolean; accounts: RecipientAccountPublic[]; userId?: string }
+  | { kind: 'user'; handle: string; displayName: string; firstTime: boolean; accounts: RecipientAccountPublic[]; userId?: string; recipientRef?: string }
   | { kind: 'address'; address: string; firstTime: boolean }
 
 const HANDLE = /^@?[A-Za-z0-9_]{3,64}$/
@@ -29,9 +29,11 @@ function useDebounced<T>(v: T, ms: number): T {
  * Recipient lookup: one field, debounced exact-match resolve, recents. States: resolving, found, not found (claim link offer), error.
  * `children` render under the results (extra rows the screen wants, such as "Send as a claim link").
  */
-export function RecipientSearch({ value, onChange, onPick, onClaim, allowAddress = true, placeholder = 'Name, @username or address', label = 'Recipient' }: {
+export function RecipientSearch({ value, onChange, onPick, onClaim, allowAddress = true, placeholder = 'Name, @username or address', label = 'Recipient', children }: {
   value: string; onChange: (v: string) => void; onPick: (r: PickedRecipient) => void; onClaim?: (prefill?: string) => void
   allowAddress?: boolean; placeholder?: string; label?: string
+  /** Extra rows under the results. Hidden while a not-found message is up, so the claim-link offer is never doubled. */
+  children?: ReactNode
 }) {
   const trimmed = value.trim()
   const settled = useDebounced(trimmed, 350)
@@ -42,6 +44,7 @@ export function RecipientSearch({ value, onChange, onPick, onClaim, allowAddress
   const waiting = usable && (settled !== trimmed || q.isFetching)
   const r = q.data
   const showResult = usable && settled === trimmed
+  const notFound = showResult && !waiting && !!r && !r.found
   return (
     <div>
       <div className="px-4 relative">
@@ -57,9 +60,9 @@ export function RecipientSearch({ value, onChange, onPick, onClaim, allowAddress
       {showResult && !waiting && q.isError && <ErrorState what="Couldn't look that up." error={q.error} onRetry={() => void q.refetch()} />}
       {showResult && !waiting && r?.found && r.kind === 'user' && (
         <ListRow
-          onClick={() => onPick({ kind: 'user', handle: (r.handle ?? trimmed).replace(/^@/, ''), displayName: r.displayName, firstTime: r.firstTime, accounts: r.accounts ?? [], userId: r.userId })}
+          onClick={() => onPick({ kind: 'user', handle: (r.handle ?? trimmed).replace(/^@/, ''), displayName: r.displayName, firstTime: r.firstTime, accounts: r.accounts ?? [], userId: r.userId, recipientRef: r.recipientRef })}
           leading={<Avatar text={r.displayName} />} title={r.displayName}
-          meta={<>{r.handle ? `@${r.handle}` : 'On Suwappu'}{r.firstTime && <span className="text-[var(--bk-pending)]"> · First time sending</span>}</>} chevron />
+          meta={<>{r.handle ? `@${r.handle}` : 'On Suwappu'}{r.firstTime ? <span className="text-[var(--bk-pending)]"> · First time sending</span> : <span> · You've sent to them before</span>}</>} chevron />
       )}
       {showResult && !waiting && r?.found && r.kind === 'address' && (
         <ListRow onClick={() => onPick({ kind: 'address', address: r.address ?? trimmed, firstTime: r.firstTime })} leading={<Avatar icon="link" />} title={shortAddress(r.address ?? trimmed)}
@@ -77,12 +80,13 @@ export function RecipientSearch({ value, onChange, onPick, onClaim, allowAddress
           <p className="px-4 pt-6 pb-1 text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">Recent</p>
           {(recents.data ?? []).filter((x) => allowAddress || x.kind === 'user').map((x) => (
             <ListRow key={`${x.kind}${x.handle ?? x.address}`}
-              onClick={() => (x.kind === 'user' && x.handle ? onPick({ kind: 'user', handle: x.handle, displayName: x.name, firstTime: false, accounts: [], userId: x.userId }) : x.address ? onPick({ kind: 'address', address: x.address, firstTime: false }) : undefined)}
+              onClick={() => (x.kind === 'user' && x.handle ? onPick({ kind: 'user', handle: x.handle, displayName: x.name, firstTime: false, accounts: [], userId: x.userId, recipientRef: x.recipientRef }) : x.address ? onPick({ kind: 'address', address: x.address, firstTime: false }) : undefined)}
               leading={<Avatar text={x.name} icon={x.kind === 'address' ? 'link' : undefined} />} title={x.kind === 'address' && x.address ? shortAddress(x.address) : x.name}
               meta={x.handle ? `@${x.handle}` : 'Sent before'} />
           ))}
         </>
       )}
+      {!notFound && children}
       {trimmed === '' && recents.isError && <p className="px-4 pt-4 text-[13px] text-[var(--bk-ink-3)]">Recent recipients couldn't be loaded.</p>}
     </div>
   )

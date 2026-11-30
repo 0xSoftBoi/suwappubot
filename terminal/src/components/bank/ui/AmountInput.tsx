@@ -52,8 +52,9 @@ export function AmountInput({ value, onChange, asset, decimals, account, availab
   const sym = fiatSymbol(asset)
   const display = Math.min(decimals, sym ? 2 : decimals)
   const over = availableMinor != null && value !== '' && toMinor(value, decimals) > BigInt(availableMinor)
+  const maxOnly = availableMinor != null && over ? <button type="button" className="ml-2 text-[var(--bk-accent)] font-semibold" onClick={() => onChange(trimMax(availableMinor, decimals, decimals))}>Use max</button> : null
   const avail = availableMinor != null ? amountParts(availableMinor, decimals, asset) : null
-  const msg = error ?? (over ? `More than you have${account ? ` in ${account.label}` : ''}` : null)
+  const msg = error ?? (over ? <>{`More than is available${account ? ` in ${account.label}` : ''}`}{maxOnly}</> : null)
   return (
     <div className={`flex flex-col ${compact ? 'gap-3' : 'gap-4'}`}>
       {account && (
@@ -68,7 +69,7 @@ export function AmountInput({ value, onChange, asset, decimals, account, availab
           {sym}{value || '0'}{!sym && <span className="text-[var(--bk-ink-2)] text-[22px] ml-2">{asset}</span>}
         </p>
         <p className={`mt-1 min-h-[18px] text-[13px] leading-[18px] ${msg ? 'text-[var(--bk-fail)]' : 'text-[var(--bk-ink-2)]'}`}>
-          {msg ?? helper ?? (avail ? <button type="button" className="text-[var(--bk-accent)] font-semibold" onClick={() => onChange(trimMax(availableMinor!, decimals, display))}>Max {avail.symbol}{avail.whole}{avail.frac && '.' + avail.frac}</button> : null)}
+          {msg ?? helper ?? (avail ? <><span>Available {avail.symbol}{avail.whole}{avail.frac && '.' + avail.frac}</span> <button type="button" className="ml-2 text-[var(--bk-accent)] font-semibold min-h-[24px]" onClick={() => onChange(trimMax(availableMinor!, decimals, decimals))}>Use max</button></> : null)}
         </p>
       </div>
       <Keypad compact={compact} decimalsAllowed={decimals > 0} onKey={(k) => onChange(applyKey(value, k, decimals))} />

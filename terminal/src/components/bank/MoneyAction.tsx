@@ -18,11 +18,13 @@ function Overlay({ children }: { children: ReactNode }) {
 }
 
 /** Result of a submitted action that returned a transfer id: outcome follows the live transfer, not the submit response. */
-function LiveResult({ tid, amount, sentence, secondary, onClose }: { tid: string; amount?: ReactNode; sentence?: string; secondary?: ReactNode; onClose: () => void }) {
-  const s = useTransferPoll(tid).data?.status
+function LiveResult({ tid, amount, sentence, secondary, onClose, initial, primary, onRetry, onEdit }: { tid: string; amount?: ReactNode; sentence?: string; secondary?: ReactNode | ((o: Outcome) => ReactNode); onClose: () => void; initial?: string; primary?: { label: string; onClick: () => void }; onRetry?: () => void; onEdit?: () => void }) {
+  // MONEY-PATH (display): a terminal status already in the submit response is trusted; the poll takes over otherwise.
+  const polled = useTransferPoll(tid).data?.status
+  const s = isTerminalTransfer(polled) ? polled : isTerminalTransfer(initial) ? initial : polled
   const outcome: Outcome = s === 'failed' || s === 'reversed' ? 'failed' : isTerminalTransfer(s) ? 'done' : 'pending'
-  const text = outcome === 'failed' ? "This didn't go through. Check your balance before trying again." : outcome === 'done' ? sentence ?? 'Done. Your balance is updated.' : 'On its way. This can take a minute. You can close this and it keeps going.'
-  return <Overlay><ResultView outcome={outcome} amount={amount} sentence={text} tracker={<TransferTracker transferId={tid} onDone={onClose} bare />} onDone={onClose} secondary={secondary} /></Overlay>
+  const text = outcome === 'failed' ? "This didn't go through. Check your balance before trying again." : outcome === 'done' ? sentence ?? 'Done. Your balance is updated.' : 'On its way. This can take a minute.'
+  return <Overlay><ResultView outcome={outcome} amount={amount} sentence={text} tracker={outcome === 'pending' ? <TransferTracker transferId={tid} onDone={onClose} bare /> : undefined} onDone={onClose} secondary={typeof secondary === 'function' ? secondary(outcome) : secondary} primary={outcome === 'done' ? primary : undefined} onRetry={onRetry} onEdit={onEdit} /></Overlay>
 }
 
 /**
@@ -30,7 +32,7 @@ function LiveResult({ tid, amount, sentence, secondary, onClose }: { tid: string
  * survives closing/reopening it; it is replaced only after success or a definitive server rejection.
  * Optional `amount` / `lead` show the hero line; `successText` is the done sentence; `secondary` adds result actions.
  */
-export function MoneyAction({ intent, conflictIsDefinitive, title, rows, confirmLabel, note, run, onClose, trackId, renderResult, amount, lead, recipient, warning, destructive, successText, secondary }: {
+export function MoneyAction({ intent, conflictIsDefinitive, title, rows, confirmLabel, note, run, onClose, trackId, renderResult, amount, lead, recipient, warning, destructive, successText, secondary, resultPrimary, onRetry, onEdit }: {
   /**
    * REQUIRED stable fingerprint of the money intent, built by the caller from ids and exact base-unit amount strings only
    * (action, account ids, line id, vault/recipient address, asset, chain, amountMinor, ...). Never put live or display-only
@@ -55,7 +57,12 @@ export function MoneyAction({ intent, conflictIsDefinitive, title, rows, confirm
   warning?: ReactNode
   destructive?: boolean
   successText?: string
-  secondary?: ReactNode
+  secondary?: ReactNode | ((o: Outcome) => ReactNode)
+  /** Replaces Done as the primary on a done result (e.g. Share). */
+  resultPrimary?: { label: string; onClick: () => void }
+  /** Failed result: Try again / Edit return to the caller's form instead of closing. */
+  onRetry?: () => void
+  onEdit?: () => void
 }) {
   const qc = useQueryClient()
   // Same intent (explicit, caller-supplied) => same key across re-render, sheet close/reopen and ambiguous failures.
@@ -66,12 +73,12 @@ export function MoneyAction({ intent, conflictIsDefinitive, title, rows, confirm
   const tid = m.data && trackId ? trackId(m.data) : null
   const rec = (m.data ?? {}) as Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
   const status = m.data ? str(rec.status) ?? str(rec.transferStatus) ?? str((rec.run ?? rec.escrow ?? rec.stream ?? rec.invoice ?? rec.operation ?? {}).status) : undefined
-  if (done && tid) return <LiveResult tid={tid} amount={amount} sentence={successText} secondary={secondary} onClose={onClose} />
+  if (done && tid) return <LiveResult tid={tid} amount={amount} sentence={successText} secondary={secondary} onClose={onClose} initial={status} primary={resultPrimary} onRetry={onRetry} onEdit={onEdit} />
   if (done) {
     const st = moneyState(status)
     const outcome: Outcome = st === 'failed' ? 'failed' : st === 'done' ? 'done' : 'pending'
     const text = outcome === 'failed' ? "This didn't go through." : outcome === 'done' ? successText ?? 'Done.' : 'On its way. It will update here when it settles.'
-    return <Overlay><ResultView outcome={outcome} amount={amount} sentence={text} tracker={renderResult ? renderResult(m.data) : undefined} onDone={onClose} secondary={secondary} /></Overlay>
+    return <Overlay><ResultView outcome={outcome} amount={amount} sentence={text} tracker={renderResult ? renderResult(m.data) : undefined} onDone={onClose} secondary={typeof secondary === 'function' ? secondary(outcome) : secondary} primary={outcome === 'done' ? resultPrimary : undefined} onRetry={onRetry} onEdit={onEdit} /></Overlay>
   }
   return (
     <ConfirmSheet

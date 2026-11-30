@@ -16,9 +16,10 @@ const MARK: Record<Outcome, { icon: 'check' | 'clock' | 'cross'; cls: string }> 
 }
 
 /** Result step of every money flow. Success haptic fires only for a server-confirmed done. */
-export function ResultView({ outcome, amount, sentence, tracker, onDone, secondary }: { outcome: Outcome; amount?: ReactNode; sentence: string; tracker?: ReactNode; onDone: () => void; secondary?: ReactNode }) {
+export function ResultView({ outcome, amount, sentence, tracker, onDone, secondary, primary, onRetry, onEdit }: { outcome: Outcome; amount?: ReactNode; sentence: string; tracker?: ReactNode; onDone: () => void; secondary?: ReactNode; /** Replaces the default primary (e.g. Share); Done becomes a text button. */ primary?: { label: string; onClick: () => void }; /** Failed outcome: Try again goes here instead of onDone. */ onRetry?: () => void; onEdit?: () => void }) {
   useEffect(() => { if (outcome === 'done') telegramSuccessHaptic(); if (outcome === 'failed') telegramErrorHaptic() }, [outcome])
-  const native = useMainButton({ text: outcome === 'failed' ? 'Try again' : 'Done', onClick: onDone })
+  const pri = outcome === 'failed' ? { label: 'Try again', onClick: onRetry ?? onDone } : primary ?? { label: 'Done', onClick: onDone }
+  const native = useMainButton({ text: pri.label, onClick: pri.onClick })
   const m = MARK[outcome]
   return (
     <div className="px-4 pt-12 pb-8 flex flex-col">
@@ -27,7 +28,9 @@ export function ResultView({ outcome, amount, sentence, tracker, onDone, seconda
       <p className="mt-2 text-[15px] leading-[22px] text-[var(--bk-ink-2)] max-w-[34ch]">{sentence}</p>
       {tracker && <div className="mt-6">{tracker}</div>}
       <div className="mt-8 flex flex-col gap-1">
-        {!native && <Button block onClick={onDone}>{outcome === 'failed' ? 'Try again' : 'Done'}</Button>}
+        {!native && <Button block onClick={pri.onClick}>{pri.label}</Button>}
+        {outcome === 'failed' && onEdit && <Button variant="text" onClick={onEdit} className="self-center">Edit</Button>}
+        {outcome !== 'failed' && primary && <Button variant="text" onClick={onDone} className="self-center">Done</Button>}
         {secondary}
       </div>
     </div>

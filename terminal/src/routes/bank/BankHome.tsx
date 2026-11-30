@@ -1,13 +1,14 @@
 import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { bank, formatMinor, isMinor } from '../../lib/bankApi'
+import { bank, isMinor, type BankSummary, type SummaryAccount } from '../../lib/bankApi'
 import { useBankAssets } from '../../hooks/bank/useBankCore'
 import { useSummary } from '../../hooks/bank/useBankData'
 import { BankShell } from '../../components/bank/BankShell'
 import { ErrorBox } from '../../components/bank/BankUI'
 import { FeedList } from '../../components/bank/activity'
-import { HowCalculatedSheet, NeedsYou, StaleBanner, UpdatedLine, driftIds, excludedLine, usd } from '../../components/bank/overview'
+import { HeldSection, HowCalculatedSheet, NeedsYou, StaleBanner, UpdatedLine, excludedLine, syncOf, usd } from '../../components/bank/overview'
+import { moneyText } from '../../components/bank/format'
 import {
   ActionRow, AmountDisplay, Avatar, BalanceHero, Button, EmptyState, ErrorState, Field, Icon, ListRow, Section, Sheet, SkeletonList, StatusPill, chainName, inputClass, useHideBalances, useMainButton,
 } from '../../components/bank/ui'
@@ -62,6 +63,34 @@ function OpenAccount({ onClose }: { onClose: () => void }) {
   )
 }
 
+const MONTH_REASON: Record<string, string> = { earn_unavailable: "Yield isn't available right now." }
+
+/** Account row that wraps: available/hold and sync state need more than one truncated line at 360px. */
+function AccountRow({ a, s, hidden, onOpen }: { a: SummaryAccount; s: BankSummary; hidden: boolean; onOpen: () => void }) {
+  const hold = isMinor(a.holdsMinor) && BigInt(a.holdsMinor) > 0n && a.availableMinor !== a.balanceMinor
+  const sync = syncOf(s, a.id)
+  const warn = sync.state === 'drift' || sync.state === 'settling'
+  return (
+    <button type="button" onClick={onOpen} className="bk-focus group w-full text-left flex items-center gap-3 min-h-[60px] px-4 active:bg-[var(--bk-accent-wash)] transition-colors">
+      <Avatar text={a.name} />
+      <span className="flex-1 min-w-0 flex items-center gap-3 self-stretch py-2.5 border-b border-[var(--bk-line)] group-last:border-b-0">
+        <span className="flex-1 min-w-0">
+          <span className="block truncate text-[15px] leading-5 font-medium text-[var(--bk-ink)]">{a.name}</span>
+          <span className="block text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-0.5">{a.asset} on {chainName(a.chain)}</span>
+          {hold && <span className="block text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{moneyText(a.availableMinor, a.decimals, a.asset)} available · {moneyText(a.holdsMinor, a.decimals, a.asset)} on hold</span>}
+          {warn && <span className="block text-[13px] leading-[18px] text-[var(--bk-pending)]">{sync.state === 'drift' ? "May not match the network. We're checking this." : 'Settling'}</span>}
+          {a.reporting?.assumedPeg && <span className="block text-[12px] leading-4 text-[var(--bk-ink-3)]">Valued 1:1 with the dollar</span>}
+        </span>
+        <span className="shrink-0 flex flex-col items-end gap-1">
+          <AmountDisplay minor={a.balanceMinor} decimals={a.decimals} asset={a.asset} hidden={hidden} />
+          {a.status !== 'active' && <StatusPill status={a.status} />}
+        </span>
+        {warn && <Icon name={sync.state === 'drift' ? 'alert' : 'clock'} size={16} className="shrink-0 text-[var(--bk-pending)]" label={sync.state === 'drift' ? 'Out of sync' : 'Settling'} />}
+      </span>
+    </button>
+  )
+}
+
 export function BankHome() {
   const nav = useNavigate()
   const sum = useSummary()
@@ -70,21 +99,24 @@ export function BankHome() {
   const [showAll, setShowAll] = useState(false)
   const [how, setHow] = useState(false)
   const s = sum.data
-  const list = s?.accounts ?? []
-  const none = sum.isSuccess && list.length === 0
+  const all = s?.accounts ?? []
+  // Escrow / claim-link / pool accounts are shown under "Held", never as spendable accounts.
+  const list = all.filter((a) => a.bucket !== 'held')
+  const none = sum.isSuccess && all.length === 0
   const has = list.length > 0
-  const drift = s ? driftIds(s) : new Set<string>()
-  const names = new Map(list.map((a) => [a.id, a.name] as const))
+  const names = new Map(all.map((a) => [a.id, a.name] as const))
   const initial = firstName()?.charAt(0).toUpperCase()
   const month = s?.earn.earnedThisMonthMinor
   const earned = isMinor(month) && BigInt(month) > 0n
   const excluded = s ? excludedLine(s) : null
   const heroMeta = s && (
     <>
-      {earned
-        ? <span className="block text-[var(--bk-in)] font-medium">+{usd(month)} earned this month</span>
-        : s.earn.positions > 0 && month === null && s.earn.monthReason ? <span className="block text-[var(--bk-ink-3)]">{s.earn.monthReason}</span> : null}
+      {(s.held?.items.length ?? 0) > 0 && <span className="block text-[var(--bk-ink-2)]">Held money is not included</span>}
+      {s.total.assumedPegAssets.length > 0 && <span className="block text-[var(--bk-ink-2)]">{s.total.assumedPegAssets.join(', ')} valued 1:1 with the dollar (assumed)</span>}
       {excluded && <span className="block text-[var(--bk-ink-2)]">{excluded}</span>}
+      {earned
+        ? <span className="block text-[var(--bk-ink-2)]"><span className="text-[var(--bk-in)] font-medium">+{usd(month)}</span> yield accrued this month · not cash</span>
+        : s.earn.positions > 0 && month === null && s.earn.monthReason ? <span className="block text-[var(--bk-ink-3)]">Yield this month: {MONTH_REASON[s.earn.monthReason] ?? s.earn.monthReason}</span> : null}
       <UpdatedLine asOf={s.freshness.asOf} dataUpdatedAt={sum.dataUpdatedAt} fetching={sum.isFetching} />
     </>
   )
@@ -120,25 +152,21 @@ export function BankHome() {
           ]} />
         </div>
 
-        <NeedsYou />
+        <NeedsYou mode="critical" />
 
         {has && (
           <Section title="Accounts" action={<Button variant="text" onClick={() => setOpening(true)}>Open account</Button>}>
-            {shown.map((a) => {
-              const held = isMinor(a.holdsMinor) && BigInt(a.holdsMinor) > 0n && a.availableMinor !== a.balanceMinor
-              const off = drift.has(a.id)
-              return (
-                <ListRow key={a.id} onClick={() => nav(`/bank/accounts/${a.id}`)} leading={<Avatar text={a.name} />} title={a.name}
-                  meta={off ? <span className="text-[var(--bk-pending)]">Balance may not match the network</span> : held ? <span>{formatMinor(a.availableMinor, a.decimals)} available · {formatMinor(a.holdsMinor, a.decimals)} on hold</span> : `${a.asset} on ${chainName(a.chain)}`}
-                  trailing={<><AmountDisplay minor={a.balanceMinor} decimals={a.decimals} asset={a.asset} hidden={hidden} />{a.status !== 'active' && <StatusPill status={a.status} />}{off && <Icon name="alert" size={16} className="text-[var(--bk-pending)]" label="Out of sync" />}</>} />
-              )
-            })}
+            {shown.map((a) => <AccountRow key={a.id} a={a} s={s as BankSummary} hidden={hidden} onOpen={() => nav(`/bank/accounts/${a.id}`)} />)}
             {list.length > 4 && <div className="px-2"><Button variant="text" onClick={() => setShowAll((x) => !x)}>{showAll ? 'Show fewer' : `Show all ${list.length}`}</Button></div>}
           </Section>
         )}
 
-        {!none && <Section title="Activity" action={<Button variant="text" onClick={() => nav('/bank/activity')}>See all</Button>}>
-          <FeedList preview={6} accountNames={names} />
+        {s && <HeldSection s={s} hidden={hidden} />}
+
+        <NeedsYou mode="rest" />
+
+        {!none && <Section title="Recent activity" action={<Button variant="text" onClick={() => nav('/bank/activity')}>All activity</Button>}>
+          <FeedList preview={3} accountNames={names} />
         </Section>}
       </div>
       {how && s && <HowCalculatedSheet s={s} onClose={() => setHow(false)} />}
