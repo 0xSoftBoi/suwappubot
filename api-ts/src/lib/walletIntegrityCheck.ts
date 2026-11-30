@@ -20,6 +20,7 @@ export async function runWalletIntegrityCheck(databaseUrl: string | undefined): 
 		idle_timeout: 5,
 		connect_timeout: 10,
 		ssl: 'require',
+		connection: { statement_timeout: 20000 },
 	})
 	try {
 		const spoofed = await sql`
@@ -36,7 +37,14 @@ export async function runWalletIntegrityCheck(databaseUrl: string | undefined): 
 			   or lower(pa.wallet_address) <> lower(coalesce(a.metadata::jsonb->>'wallet_address', ''))
 			order by pa.id limit 50`
 		const total = await sql`select count(*)::int as n from polymarket_accounts`
-		const clean = spoofed.length === 0 && mismatched.length === 0
+		// Swaps whose recorded route pays the old quote placeholder address instead
+		// of the user's wallet (webapp /swap/execute signed placeholder-receiver quotes).
+		const placeholderSwaps = await sql`
+			select id, status, tx_hash, created_at from swap_transactions
+			where route_data ilike '%"toAddress":"0xd8da6bf26964af9d7eed9e03e53415d37aa96045"%'
+			   or route_data ilike '%"toAddress": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045"%'
+			order by id desc limit 50`
+		const clean = spoofed.length === 0 && mismatched.length === 0 && placeholderSwaps.length === 0
 		const payload = {
 			event: 'wallet_integrity_check',
 			clean,
@@ -45,6 +53,13 @@ export async function runWalletIntegrityCheck(databaseUrl: string | undefined): 
 			spoofedAgentIds: spoofed.map((r) => r.id),
 			polymarketAccounts: total[0]?.n ?? 0,
 			polymarketAccountsNotOnManagedWallet: mismatched.length,
+			swapsPaidToQuotePlaceholder: placeholderSwaps.length,
+			placeholderSwapRows: placeholderSwaps.map((r) => ({
+				id: r.id,
+				status: r.status,
+				txHash: r.tx_hash,
+				createdAt: r.created_at,
+			})),
 			mismatchedPolymarketRows: mismatched.map((r) => ({
 				id: r.id,
 				agentId: r.agent_id,
