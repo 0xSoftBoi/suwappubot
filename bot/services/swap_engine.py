@@ -4724,8 +4724,34 @@ class SwapEngine:
 
                 # Outcome-unknown broadcast: the tx may be live. Treat it like a
                 # broadcast swap (UNKNOWN + hash, reconciled by tx_poller), never FAILED.
-                if isinstance(e, SwapBroadcastUnknown) and not broadcast_tx_hash:
-                    broadcast_tx_hash = e.tx_hash
+                # Walk the cause chain: executors wrap errors, and a wrapped
+                # SwapBroadcastUnknown is just as live as a bare one.
+                #
+                # Only a hash whose leg IS the swap may be adopted. An approval
+                # or permit leg carries its own label: stamping its hash here
+                # would have tx_poller watch the approval mine (status 0x1) and
+                # write the row COMPLETED for a swap that was never broadcast.
+                # Those legs leave the row FAILED + NULL (retryable), which is
+                # correct: the swap never sent, and approve()/permit set an
+                # absolute allowance, so re-running is safe.
+                if not broadcast_tx_hash:
+                    _seen: set[int] = set()
+                    _cur: BaseException | None = e
+                    while _cur is not None and id(_cur) not in _seen:
+                        _seen.add(id(_cur))
+                        if isinstance(_cur, SwapBroadcastUnknown) and _cur.tx_hash:
+                            if getattr(_cur, "leg", "swap") == "swap":
+                                broadcast_tx_hash = _cur.tx_hash
+                            else:
+                                logger.error(
+                                    "Swap %s failed ambiguously on its %s leg (tx %s); not "
+                                    "adopting that hash as the swap's own.",
+                                    swap_id,
+                                    _cur.leg,
+                                    _cur.tx_hash,
+                                )
+                            break
+                        _cur = _cur.__cause__ or _cur.__context__
 
                 # Mark as failed — but only if nothing was broadcast.
                 #
@@ -5010,6 +5036,60 @@ class SwapEngine:
         # falls back to public RPC on any relay error).
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
         return await self._broadcast_evm_tx(web3, signed_tx_hex, chain, leg=SWAP_LEG)
+
+    async def _send_raw_swap_tx(self, web3: Web3, signed_tx_hex: str):
+        """Broadcast the SWAP leg of a signed EVM transaction.
+
+        Use this for every swap-leg broadcast instead of calling
+        ``web3.eth.send_raw_transaction`` directly. A bare call leaves no hash
+        behind when it raises, so the row is written FAILED with ``tx_hash``
+        NULL — which ``execute_swap``'s idempotency guard reads as "safe to
+        retry", and the next request (user retry, DCA, limit order) broadcasts
+        a second swap while the first one mines.
+
+        The hash is keccak of the signed payload, so it is known before the
+        send. A node JSON-RPC rejection that cannot mean "this tx already
+        landed" is re-raised as-is (nothing was accepted; marked so the retry
+        loop never re-signs). Anything else — timeout, dropped reply, 5xx,
+        "nonce too low" — raises ``SwapBroadcastUnknown`` with ``leg="swap"``,
+        so the row becomes UNKNOWN + hash and is reconciled from the chain
+        rather than re-sent. "already known" is success: the node holds this
+        exact transaction.
+
+        Returns ``HexBytes`` like the node does, so callers keep calling
+        ``.hex()`` unchanged. Approval and permit legs must NOT use this — an
+        approval's hash stamped on the swap row is false-completed by
+        tx_poller (see ``SwapBroadcastUnknown.leg``).
+        """
+        from hexbytes import HexBytes
+
+        raw_bytes = bytes.fromhex(signed_tx_hex.replace("0x", ""))
+        local = HexBytes(Web3.keccak(raw_bytes))
+        try:
+            return await asyncio.to_thread(lambda: web3.eth.send_raw_transaction(raw_bytes))
+        except Exception as send_exc:
+            text = str(send_exc).lower()
+            if any(
+                m in text
+                for m in (
+                    "already known",
+                    "alreadyknown",
+                    "known transaction",
+                    "already_exists",
+                    "already in the pool",
+                )
+            ):
+                return local
+            ambiguous = any(
+                m in text for m in ("nonce too low", "replacement transaction underpriced")
+            )
+            if self._is_definitive_node_rejection(send_exc) and not ambiguous:
+                send_exc._broadcast_attempted = True  # type: ignore[attr-defined]
+                raise
+            logger.error("Swap broadcast outcome unknown: %s (%s)", local.hex(), send_exc)
+            raise SwapBroadcastUnknown(
+                local.hex(), f"Last error: {str(send_exc)[:200]}", leg="swap"
+            ) from send_exc
 
     async def _broadcast_evm_tx(
         self, web3: Web3, signed_tx_hex: str, chain, *, leg: str = PREP_LEG
@@ -5396,9 +5476,7 @@ class SwapEngine:
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
         await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(f"Socket swap tx: {tx_hash.hex()}")
         return tx_hash.hex()
@@ -5564,9 +5642,7 @@ class SwapEngine:
         # Sign and send
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
         await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(f"CCIP transfer tx: {tx_hash.hex()}")
         return tx_hash.hex()
@@ -5699,9 +5775,7 @@ class SwapEngine:
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, swap_tx)
         await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(
             f"{venue.display_name} exactInputSingle: {tx_hash.hex()} "
@@ -5779,6 +5853,10 @@ class SwapEngine:
                     # Tempo gas is sub-$0.001; record against the daily budget.
                     tempo_fee_sponsor.record_sponsored_tx(user_id, fee_usd=0.001)
                     return tx_hash
+                except SwapBroadcastUnknown:
+                    # The sponsored tx may be live. Falling back to the
+                    # user-paid path below would broadcast a second swap.
+                    raise
                 except Exception as e:
                     logger.warning(
                         f"Tempo sponsored (gasless) swap failed; "
@@ -5907,9 +5985,7 @@ class SwapEngine:
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, swap_tx)
         await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
         logger.info(
             f"Tempo DEX swapExactAmountIn: {tx_hash.hex()} "
             f"({quote.from_token}→{quote.to_token}) — fire-and-monitor: swap receipt "
@@ -6062,7 +6138,51 @@ class SwapEngine:
 
         raw = tx.encode()
         await record_intended_hash(raw, leg=SWAP_LEG)
-        tx_hash = await asyncio.to_thread(lambda: web3.eth.send_raw_transaction(raw).hex())
+
+        # Recover the tx hash LOCALLY, before broadcasting, so an ambiguous
+        # failure below still carries an identifier the tx poller can resolve
+        # against real chain state.
+        #
+        # Use pytempo's own hash() rather than hand-rolling keccak(raw), for the
+        # same reason this function uses the SDK for the RLP layout and the
+        # domain-separated signatures: if Tempo changes the derivation, the SDK
+        # carries it. It is keccak256 of the full 0x76 || rlp([...]) envelope
+        # with the REAL fee_token and BOTH signatures present, which matches the
+        # node (tt_signed.rs compute_hash).
+        #
+        # ORDER MATTERS: this must stay below the fee-payer signing above. The
+        # fee_payer_signature is part of the hashed envelope, so hashing before
+        # the sponsor counter-signs yields an identifier that never exists on
+        # chain. The sender's signing digest (get_signing_hash) is a DIFFERENT
+        # preimage and is not the identifier.
+        # Spelled exactly as the node's own reply below (HexBytes.hex()), so
+        # the column never holds two spellings of one transaction.
+        from hexbytes import HexBytes
+
+        precomputed_hash = HexBytes(tx.hash()).hex()
+
+        # Everything above this point is pre-broadcast and safe to fall back on.
+        # Everything from here is not: an exception from send_raw_transaction
+        # does NOT mean the tx failed to propagate — a client-side read timeout
+        # raises after the raw tx already reached the node. Re-sending, or
+        # falling back to the user-paid approve+swap, would move the user's
+        # funds twice, so this is reported as outcome-unknown.
+        try:
+            tx_hash = await asyncio.to_thread(lambda: web3.eth.send_raw_transaction(raw).hex())
+        except Exception as send_exc:
+            text = str(send_exc).lower()
+            if "already known" in text or "already in the pool" in text:
+                tx_hash = precomputed_hash
+            elif self._is_definitive_node_rejection(send_exc) and "nonce too low" not in text:
+                # The node answered and refused it: nothing was accepted, so the
+                # caller's user-paid fallback is safe.
+                raise
+            else:
+                raise SwapBroadcastUnknown(
+                    precomputed_hash,
+                    f"Tempo gasless swap broadcast failed ambiguously: {str(send_exc)[:200]}",
+                    leg="swap",
+                ) from send_exc
         logger.info(
             f"Tempo gasless swap (type-0x76, fee payer {sponsor_address[:10]}…): "
             f"{tx_hash} ({token_in}→{token_out}) — fire-and-monitor: receipt NOT "
@@ -6194,9 +6314,7 @@ class SwapEngine:
 
         signed_send = await self.wallet_service.sign_evm_transaction(wallet, send_tx)
         await record_intended_hash(signed_send, leg=SWAP_LEG)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_send.replace("0x", "")))
-        )
+        tx_hash = await self._send_raw_swap_tx(web3, signed_send)
 
         logger.info(
             f"USDT0 send: {tx_hash.hex()} "
@@ -6313,9 +6431,7 @@ class SwapEngine:
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, send_tx)
         await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(
             f"Stargate V2 sendToken: {tx_hash.hex()} "
@@ -6631,11 +6747,7 @@ class SwapEngine:
 
         signed_deposit_hex = await self.wallet_service.sign_evm_transaction(wallet, deposit_tx)
         await record_intended_hash(signed_deposit_hex, leg=SWAP_LEG)
-        deposit_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(
-                bytes.fromhex(signed_deposit_hex.replace("0x", ""))
-            )
-        )
+        deposit_hash = await self._send_raw_swap_tx(web3, signed_deposit_hex)
 
         logger.info(f"Across deposit tx: {deposit_hash.hex()}")
         return deposit_hash.hex()
@@ -6737,11 +6849,7 @@ class SwapEngine:
 
         signed_transfer_hex = await self.wallet_service.sign_evm_transaction(wallet, transfer_tx)
         await record_intended_hash(signed_transfer_hex, leg=SWAP_LEG)
-        transfer_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(
-                bytes.fromhex(signed_transfer_hex.replace("0x", ""))
-            )
-        )
+        transfer_hash = await self._send_raw_swap_tx(web3, signed_transfer_hex)
 
         logger.info(f"Wormhole transfer tx: {transfer_hash.hex()}")
         return transfer_hash.hex()
@@ -7191,11 +7299,7 @@ class SwapEngine:
 
             signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
             await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
-            tx_hash = await asyncio.to_thread(
-                lambda: web3.eth.send_raw_transaction(
-                    bytes.fromhex(signed_tx_hex.replace("0x", ""))
-                )
-            )
+            tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
             logger.info(f"OKX DEX swap tx: {tx_hash.hex()}")
             return tx_hash.hex()
@@ -7339,9 +7443,7 @@ class SwapEngine:
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
         await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(f"1inch swap tx: {tx_hash.hex()}")
         return tx_hash.hex()
@@ -7504,9 +7606,7 @@ class SwapEngine:
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
         await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(f"0x swap tx: {tx_hash.hex()}")
         return tx_hash.hex()
@@ -7850,9 +7950,7 @@ class SwapEngine:
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
         await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info("0x Cross-Chain swap tx: %s", tx_hash.hex())
         return tx_hash.hex()
@@ -7999,9 +8097,7 @@ class SwapEngine:
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
         await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(f"KyberSwap swap tx: {tx_hash.hex()}")
         return tx_hash.hex()
@@ -8255,9 +8351,7 @@ class SwapEngine:
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
         await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(f"PropAMM (Titan) swap tx: {tx_hash.hex()}")
         return tx_hash.hex()
