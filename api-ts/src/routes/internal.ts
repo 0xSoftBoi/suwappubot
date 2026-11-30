@@ -1,5 +1,6 @@
 import { Effect, Either, Option } from 'effect'
 import { Hono } from 'hono'
+import { botCheckoutReturnUrls } from '../lib/billingReturnUrls'
 import { EnvService } from '../config/EnvService'
 import { runEffectEither } from '../runtime'
 import { SwapService, UserService, EventBus } from '../services'
@@ -295,15 +296,13 @@ internalRoutes.post('/billing/stripe/checkout', async (c) => {
 			}
 			const dbUserId = userOption.value.id
 
-			const baseUrl =
-				env.ALLOWED_ORIGINS?.split(',')[0]?.trim() || 'https://app.suwappu.bot'
+			const returnUrls = botCheckoutReturnUrls(env.TELEGRAM_BOT_USERNAME, tier)
 
 			const url = yield* stripeService.createCheckoutSession({
 				tier,
 				telegramId: String(telegramId),
 				userId: dbUserId,
-				successUrl: `${baseUrl}/premium?upgrade=success&tier=${tier}`,
-				cancelUrl: `${baseUrl}/premium`,
+				...returnUrls,
 			})
 
 			return { url }
