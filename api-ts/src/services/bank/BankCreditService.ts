@@ -106,7 +106,7 @@ export interface CreditMarket {
 
 export interface LineView {
 	line: BankCreditLine
-	health: (HealthMetrics & { liquidationPriceHuman: string | null; level: Level }) | null
+	health: (HealthMetrics & { liquidationPriceHuman: string | null; level: Level; suggestedMaxBorrowMinor: string; bufferBps: number; asOf: string }) | null
 	owed: { principalMinor: string; accruedInterestMinor: string; totalMinor: string } | null
 }
 
@@ -269,7 +269,10 @@ const marketState = (line: BankCreditLine, wallet: string) =>
 const healthFor = (line: BankCreditLine, params: MarketParams, pos: Awaited<ReturnType<typeof loadBluePosition>>, price: bigint) => {
 	const m = computeHealth(params, pos, price, line.collateralDecimals ?? 18)
 	const loan = findAsset(line.loanAsset, line.chain)
-	return { ...m, liquidationPriceHuman: liquidationPriceHuman(m.liquidationPrice, loan?.decimals ?? 6), level: levelOf(m) }
+	// Morpho Blue has no separate borrow LTV (only LLTV), so the suggestion keeps the same explicit safety buffer the draw guard enforces.
+	const cap = (BigInt(m.maxBorrowMinor) * BigInt(MAX_DRAW_LTV_OF_LLTV_BPS)) / 10_000n
+	const left = cap - BigInt(m.borrowAssetsMinor)
+	return { ...m, liquidationPriceHuman: liquidationPriceHuman(m.liquidationPrice, loan?.decimals ?? 6), level: levelOf(m), suggestedMaxBorrowMinor: (left > 0n ? left : 0n).toString(), bufferBps: 10_000 - MAX_DRAW_LTV_OF_LLTV_BPS, asOf: new Date().toISOString() }
 }
 
 /**

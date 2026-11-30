@@ -1,0 +1,593 @@
+/**
+ * BankOverviewService: READ-ONLY server-computed home-screen data (GET /summary, GET /inbox).
+ * Never writes, never moves funds. Money is integer base-unit strings (BigInt); the only float in the file is the
+ * Morpho APY percent that BankEarnService already returns, which is converted to integer basis points immediately.
+ *
+ * Owner scoping: every query is bound to (owner_type, owner_id). Org items are only included for orgs where the
+ * resolved actor has a bank_org_members row with a finance role (owner/admin/approver/accountant).
+ */
+import { type SQL, sql } from 'drizzle-orm'
+import { Context, Effect, Layer } from 'effect'
+import type { DbClient } from '../../db'
+import { BankEarnService } from './BankEarnService'
+import { BankLedgerService } from './BankLedgerService'
+import { resolveRate } from './BankBooksService'
+import { resolveActor } from './BankOrgService'
+import { type BankDeps, BankTransferService } from './BankTransferService'
+import { type OrgRole, convertMinor, validateDecision } from './bankOrgPure'
+import { BANK_ASSETS, findAsset, fromMinor } from './assets'
+import { type BankOwner, bankDb } from './db'
+import type { BankError } from './errors'
+import { type BankTx, totalHolds } from './holds'
+import { listOpsAlerts } from './opsAlerts'
+
+type Deps = BankDeps | BankTransferService | BankLedgerService | BankEarnService
+type Fx<A> = Effect.Effect<A, BankError, Deps>
+
+// ------------------------------------------------------------------ public shapes
+
+export interface RateInfo {
+	rate: string
+	rateSource: string
+	rateAsOf: string
+	assumedPeg: boolean
+}
+export interface SummaryAccount {
+	id: string
+	name: string
+	kind: string
+	status: string
+	asset: string
+	chain: string
+	decimals: number | null
+	balanceMinor: string
+	availableMinor: string
+	holdsMinor: string
+	reporting: ({ valueMinor: string } & RateInfo) | null
+}
+export interface EarnPositionSummary {
+	savingsAccountId: string
+	asset: string
+	chain: string
+	valueMinor: string
+	realizedYieldMinor: string
+	unrealizedYieldMinor: string
+	earnedThisMonthMinor: string | null
+	apyPct: string | null
+}
+export interface BankSummary {
+	accounts: SummaryAccount[]
+	accountsTruncated: boolean
+	total: {
+		currency: 'USD'
+		decimals: 2
+		totalMinor: string
+		excluded: Array<{ asset: string; chain: string; accountId: string; balanceMinor: string; reason: string }>
+		assumedPegAssets: string[]
+	}
+	earn: {
+		positions: number
+		earnedAllTimeMinor: string | null
+		earnedThisMonthMinor: string | null
+		blendedApyPct: string | null
+		reason: string | null
+		monthReason: string | null
+		byPosition: EarnPositionSummary[]
+	}
+	freshness: {
+		asOf: string
+		stale: boolean
+		staleReason: string | null
+		ratesAsOf: string | null
+		reconcile: Array<{ accountId: string; status: 'in_sync' | 'drift' | 'unknown'; lastCheckedAt: string | null; deltaMinor: string | null; basis: 'ledger_entries' | 'none' }>
+	}
+	partial: boolean
+	failedSources: string[]
+}
+
+export type InboxType =
+	| 'approval'
+	| 'invoice_due'
+	| 'invoice_overdue_receivable'
+	| 'claim_incoming'
+	| 'claim_expiring'
+	| 'credit_health'
+	| 'card_refund'
+	| 'transfer_stuck'
+	| 'payroll_funding'
+	| 'ops_alert'
+export const INBOX_TYPES: readonly InboxType[] = ['approval', 'invoice_due', 'invoice_overdue_receivable', 'claim_incoming', 'claim_expiring', 'credit_health', 'card_refund', 'transfer_stuck', 'payroll_funding', 'ops_alert']
+
+export interface InboxItem {
+	id: string
+	type: InboxType
+	title: string
+	subtitle: string
+	amountMinor?: string
+	asset?: string
+	decimals?: number
+	dueAt?: string
+	severity: 'info' | 'warn' | 'critical'
+	href: string
+	createdAt: string
+}
+export interface BankInbox {
+	items: InboxItem[]
+	counts: Record<InboxType, number>
+	partial: boolean
+	failedSources: InboxType[]
+	truncated: boolean
+}
+
+export interface BankOverviewServiceInterface {
+	readonly summary: (owner: BankOwner) => Fx<BankSummary>
+	readonly inbox: (owner: BankOwner) => Fx<BankInbox>
+}
+export class BankOverviewService extends Context.Tag('BankOverviewService')<BankOverviewService, BankOverviewServiceInterface>() {}
+
+// ------------------------------------------------------------------ helpers
+
+const MAX_ACCOUNTS = 200
+const MAX_INBOX = 100
+const PER_SOURCE = 25
+const STALE_RATE_MS = 15 * 60_000
+const REPORT_DECIMALS = 2
+const SEV_RANK = { critical: 2, warn: 1, info: 0 } as const
+
+const rowsOf = async <T>(db: DbClient, q: SQL): Promise<T[]> => {
+	const r = (await db.execute(q)) as unknown
+	return (Array.isArray(r) ? r : ((r as { rows?: unknown[] }).rows ?? [])) as T[]
+}
+const iso = (d: Date | string | null | undefined): string => (d ? new Date(d).toISOString() : new Date(0).toISOString())
+const inList = (xs: string[]): SQL => sql.join(xs.map((x) => sql`${x}`), sql`, `)
+const scopeSql = (typeCol: string, idCol: string, scopes: BankOwner[]): SQL =>
+	sql`(${sql.join(scopes.map((s) => sql`(${sql.raw(typeCol)} = ${s.ownerType} and ${sql.raw(idCol)} = ${s.ownerId})`), sql` or `)})`
+const dec = (asset: string, chain: string): number | undefined => findAsset(asset, chain)?.decimals
+const money = (minor: string, asset: string, chain: string): string => {
+	const d = dec(asset, chain)
+	return d === undefined ? `${minor} ${asset}` : `${fromMinor(BigInt(minor), d)} ${asset}`
+}
+const pctFromBps = (bps: bigint): string => {
+	const abs = bps < 0n ? -bps : bps
+	return `${bps < 0n ? '-' : ''}${abs / 100n}.${(abs % 100n).toString().padStart(2, '0')}`
+}
+
+/** Resolve USD rates for symbols (live price service; USD stablecoins fall back to a FLAGGED 1:1 peg; others stay null). */
+const resolveSymbols = (symbols: string[], now: Date, into: Map<string, RateInfo | null>): Effect.Effect<void> =>
+	Effect.forEach(
+		symbols.filter((s) => !into.has(s)),
+		(s) =>
+			Effect.either(resolveRate(s, 'USD')).pipe(
+				Effect.map((r) => {
+					if (r._tag === 'Right') into.set(s, { rate: r.right.rate, rateSource: r.right.source, rateAsOf: r.right.at.toISOString(), assumedPeg: false })
+					else if (BANK_ASSETS.find((a) => a.symbol === s)?.currency === 'USD') into.set(s, { rate: '1', rateSource: 'assumed_peg', rateAsOf: now.toISOString(), assumedPeg: true })
+					else into.set(s, null)
+				}),
+			),
+		{ concurrency: 4, discard: true },
+	)
+
+// ------------------------------------------------------------------ summary
+
+const earnSection = (owner: BankOwner, now: Date, rates: Map<string, RateInfo | null>): Fx<BankSummary['earn']> =>
+	Effect.gen(function* () {
+		const earn = yield* BankEarnService
+		const { positions } = yield* earn.positions(owner)
+		const empty = { positions: 0, earnedAllTimeMinor: '0', earnedThisMonthMinor: '0', blendedApyPct: null, reason: null, monthReason: null, byPosition: [] }
+		if (positions.length === 0) return { ...empty, reason: 'no earn positions' }
+		yield* resolveSymbols([...new Set(positions.map((p) => p.asset.toUpperCase()))], now, rates)
+
+		const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
+		const ids = positions.map((p) => p.savingsAccountId)
+		const facts = yield* bankDb(async (db) => {
+			const created = await rowsOf<{ id: string; created_at: Date }>(db, sql`select savings_account_id as id, created_at from bank_earn_positions where owner_type = ${owner.ownerType} and owner_id = ${owner.ownerId} and savings_account_id in (${inList(ids)})`)
+			const base = await rowsOf<{ id: string; v: string; p: string }>(db, sql`select distinct on (savings_account_id) savings_account_id as id, value_minor::text as v, principal_minor::text as p from bank_earn_snapshots where savings_account_id in (${inList(ids)}) and taken_at < ${monthStart.toISOString()}::timestamp order by savings_account_id, taken_at desc`)
+			const realized = await rowsOf<{ id: string; s: string }>(db, sql`select savings_account_id as id, coalesce(sum((metadata->>'realizedYieldMinor')::numeric), 0)::text as s from bank_earn_ops where owner_type = ${owner.ownerType} and owner_id = ${owner.ownerId} and kind = 'withdraw' and status = 'confirmed' and updated_at >= ${monthStart.toISOString()}::timestamp and savings_account_id in (${inList(ids)}) group by savings_account_id`)
+			return { created: new Map(created.map((r) => [r.id, new Date(r.created_at)])), base: new Map(base.map((r) => [r.id, BigInt(r.v) - BigInt(r.p)])), realized: new Map(realized.map((r) => [r.id, BigInt(r.s)])) }
+		})
+
+		const by: EarnPositionSummary[] = []
+		let allTime = 0n
+		let month = 0n
+		let allOk = true
+		let monthOk = true
+		const missing = new Set<string>()
+		const monthMissing = new Set<string>()
+		let wSum = 0n
+		let wApy = 0n
+		for (const p of positions) {
+			const d = dec(p.asset, p.chain)
+			const rate = rates.get(p.asset.toUpperCase())
+			const unreal = BigInt(p.yieldMinor)
+			const real = BigInt(p.realizedYieldMinor)
+			// Month earned = change in unrealised yield since the last snapshot before month start + yield realised on withdraw this month.
+			const baseUnreal = facts.base.get(p.savingsAccountId) ?? ((facts.created.get(p.savingsAccountId) ?? new Date(0)) >= monthStart ? 0n : null)
+			const monthAsset = baseUnreal === null ? null : unreal - baseUnreal + (facts.realized.get(p.savingsAccountId) ?? 0n)
+			const apyBps = p.apy === null || !Number.isFinite(p.apy) ? null : BigInt(Math.round(p.apy * 100))
+			by.push({ savingsAccountId: p.savingsAccountId, asset: p.asset, chain: p.chain, valueMinor: p.valueMinor, realizedYieldMinor: p.realizedYieldMinor, unrealizedYieldMinor: p.yieldMinor, earnedThisMonthMinor: monthAsset === null ? null : monthAsset.toString(), apyPct: apyBps === null ? null : pctFromBps(apyBps) })
+			if (!rate || d === undefined) {
+				allOk = false
+				missing.add(p.asset)
+				continue
+			}
+			allTime += convertMinor(unreal + real, d, rate.rate, REPORT_DECIMALS)
+			if (monthAsset === null) {
+				monthOk = false
+				monthMissing.add(p.asset)
+			} else month += convertMinor(monthAsset, d, rate.rate, REPORT_DECIMALS)
+			if (apyBps !== null) {
+				const v = convertMinor(BigInt(p.valueMinor), d, rate.rate, REPORT_DECIMALS)
+				if (v > 0n) {
+					wSum += v
+					wApy += v * apyBps
+				}
+			}
+		}
+		const byMonthNull = by.some((b) => b.earnedThisMonthMinor === null)
+		return {
+			positions: positions.length,
+			earnedAllTimeMinor: allOk ? allTime.toString() : null,
+			earnedThisMonthMinor: allOk && monthOk ? month.toString() : null,
+			blendedApyPct: wSum > 0n ? pctFromBps(wApy / wSum) : null,
+			reason: allOk ? (wSum > 0n ? null : 'no APY available for current positions') : `no USD rate for ${[...missing].join(', ')}`,
+			monthReason: !allOk ? `no USD rate for ${[...missing].join(', ')}` : byMonthNull || !monthOk ? `no snapshot before ${monthStart.toISOString().slice(0, 10)} for a position opened earlier (${[...monthMissing].join(', ') || 'unknown'}); month yield not derivable` : null,
+			byPosition: by,
+		}
+	})
+
+const summary = (owner: BankOwner): Fx<BankSummary> =>
+	Effect.gen(function* () {
+		const now = new Date()
+		const ledger = yield* BankLedgerService
+		const all = yield* ledger.getAccounts(owner) // owner-scoped by the ledger service
+		const accts = all.slice(0, MAX_ACCOUNTS)
+		const ids = accts.map((a) => a.id)
+
+		const facts = yield* bankDb(async (db) => {
+			const holds = new Map<string, bigint>()
+			for (const a of accts) holds.set(a.id, await totalHolds(a.id, db as unknown as BankTx))
+			const sums = new Map<string, { sum: bigint; last: Date | null }>()
+			if (ids.length) {
+				const r = await rowsOf<{ id: string; s: string; last: Date | null }>(db, sql`select account_id as id, coalesce(sum(case when direction = 'credit' then amount_minor else -amount_minor end), 0)::text as s, max(created_at) as last from bank_ledger_entries where account_id in (${inList(ids)}) group by account_id`)
+				for (const x of r) sums.set(x.id, { sum: BigInt(x.s), last: x.last })
+			}
+			return { holds, sums }
+		})
+
+		const rates = new Map<string, RateInfo | null>()
+		yield* resolveSymbols([...new Set(accts.map((a) => a.asset.toUpperCase()))], now, rates)
+
+		const excluded: BankSummary['total']['excluded'] = []
+		const pegged = new Set<string>()
+		let total = 0n
+		const outAccts: SummaryAccount[] = accts.map((a) => {
+			const bal = BigInt(a.balanceMinor)
+			const holds = facts.holds.get(a.id) ?? 0n
+			const d = dec(a.asset, a.chain)
+			const rate = rates.get(a.asset.toUpperCase()) ?? null
+			let reporting: SummaryAccount['reporting'] = null
+			if (rate && d !== undefined) {
+				const v = convertMinor(bal, d, rate.rate, REPORT_DECIMALS)
+				reporting = { valueMinor: v.toString(), ...rate }
+				total += v
+				if (rate.assumedPeg) pegged.add(a.asset)
+			} else if (bal !== 0n) excluded.push({ asset: a.asset, chain: a.chain, accountId: a.id, balanceMinor: a.balanceMinor, reason: d === undefined ? 'unsupported_asset' : 'no_rate' })
+			return { id: a.id, name: a.label ?? `${a.asset} ${a.kind}`, kind: a.kind, status: a.status, asset: a.asset, chain: a.chain, decimals: d ?? null, balanceMinor: a.balanceMinor, availableMinor: (bal - holds).toString(), holdsMinor: holds.toString(), reporting }
+		})
+
+		const failedSources: string[] = []
+		const earnR = yield* Effect.either(earnSection(owner, now, rates))
+		let earn: BankSummary['earn']
+		if (earnR._tag === 'Right') earn = earnR.right
+		else {
+			failedSources.push('earn')
+			earn = { positions: 0, earnedAllTimeMinor: null, earnedThisMonthMinor: null, blendedApyPct: null, reason: `earn data unavailable: ${earnR.left.message}`, monthReason: 'earn data unavailable', byPosition: [] }
+		}
+
+		const rateTimes = [...rates.values()].filter((r): r is RateInfo => !!r && !r.assumedPeg).map((r) => new Date(r.rateAsOf).getTime())
+		const ratesAsOf = rateTimes.length ? new Date(Math.min(...rateTimes)).toISOString() : null
+		const needLive = outAccts.some((a) => a.reporting?.assumedPeg || (!a.reporting && BigInt(a.balanceMinor) !== 0n))
+		let staleReason: string | null = null
+		if (ratesAsOf && now.getTime() - new Date(ratesAsOf).getTime() > STALE_RATE_MS) staleReason = 'rates older than 15 minutes'
+		else if (needLive) staleReason = 'live price feed unavailable for some assets'
+
+		return {
+			accounts: outAccts,
+			accountsTruncated: all.length > accts.length,
+			total: { currency: 'USD', decimals: 2, totalMinor: total.toString(), excluded, assumedPegAssets: [...pegged] },
+			earn,
+			freshness: {
+				asOf: now.toISOString(),
+				stale: staleReason !== null,
+				staleReason,
+				ratesAsOf,
+				reconcile: accts.map((a) => {
+					const s = facts.sums.get(a.id)
+					const sum = s?.sum ?? 0n
+					const delta = BigInt(a.balanceMinor) - sum
+					return { accountId: a.id, status: delta === 0n ? ('in_sync' as const) : ('drift' as const), lastCheckedAt: now.toISOString(), deltaMinor: delta.toString(), basis: 'ledger_entries' as const }
+				}),
+			},
+			partial: failedSources.length > 0,
+			failedSources,
+		}
+	})
+
+// ------------------------------------------------------------------ inbox
+
+interface Ctx {
+	owner: BankOwner
+	scopes: BankOwner[]
+	actorUserId: number | null
+	via: 'user' | 'agent'
+	memberships: Array<{ orgId: string; role: OrgRole; orgName: string }>
+}
+const FINANCE_ROLES = new Set<string>(['owner', 'admin', 'approver', 'accountant'])
+const ACTION_LABEL: Record<string, string> = { transfer: 'transfer', payroll_run: 'payroll run', new_payee: 'new payee' }
+
+type Src = (ctx: Ctx) => Effect.Effect<InboxItem[], BankError, Deps>
+
+const approvals: Src = (ctx) =>
+	bankDb(async (db) => {
+		if (ctx.actorUserId === null || ctx.memberships.length === 0) return []
+		const orgIds = ctx.memberships.map((m) => m.orgId)
+		const reqs = await rowsOf<{ id: string; org_id: string; action: string; payload: Record<string, unknown>; requested_by: number; status: string; required_approvals: number; approver_roles: OrgRole[]; expires_at: Date; created_at: Date }>(
+			db,
+			sql`select id, org_id, action, payload, requested_by, status, required_approvals, approver_roles, expires_at, created_at from bank_approval_requests where org_id in (${inList(orgIds)}) and status = 'pending' and expires_at > now() order by created_at desc limit 100`,
+		)
+		if (reqs.length === 0) return []
+		const decisions = await rowsOf<{ request_id: string; user_id: number; role: OrgRole; decision: 'approve' | 'reject' }>(db, sql`select request_id, user_id, role, decision from bank_approval_decisions where request_id in (${inList(reqs.map((r) => r.id))})`)
+		const now = new Date()
+		const mine = reqs.filter((r) => {
+			const m = ctx.memberships.find((x) => x.orgId === r.org_id)
+			if (!m) return false
+			return (
+				validateDecision({
+					status: r.status,
+					expiresAt: new Date(r.expires_at),
+					requestedBy: r.requested_by,
+					approverRoles: r.approver_roles,
+					decider: { userId: ctx.actorUserId!, role: m.role, via: ctx.via },
+					existing: decisions.filter((d) => d.request_id === r.id).map((d) => ({ userId: d.user_id, role: d.role, decision: d.decision })),
+					now,
+				}) === null
+			)
+		}).slice(0, PER_SOURCE)
+		// Asset lookup for amount-carrying payloads, scoped to the request's own org.
+		const acctIds = [...new Set(mine.map((r) => (typeof r.payload.from === 'string' ? r.payload.from : null)).filter((x): x is string => !!x))]
+		const runIds = [...new Set(mine.map((r) => (typeof r.payload.runId === 'string' ? r.payload.runId : null)).filter((x): x is string => !!x))]
+		const accts = acctIds.length ? await rowsOf<{ id: string; owner_id: string; asset: string; chain: string }>(db, sql`select id, owner_id, asset, chain from bank_accounts where owner_type = 'org' and id in (${inList(acctIds)})`) : []
+		const runs = runIds.length ? await rowsOf<{ id: string; owner_id: string; asset: string; chain: string }>(db, sql`select id, owner_id, asset, chain from bank_payroll_runs where owner_type = 'org' and id in (${inList(runIds)})`) : []
+		return mine.map((r): InboxItem => {
+			const p = r.payload
+			const amt = typeof p.amountMinor === 'string' ? p.amountMinor : typeof p.totalMinor === 'string' ? p.totalMinor : null
+			const ref = accts.find((a) => a.id === p.from && a.owner_id === r.org_id) ?? runs.find((x) => x.id === p.runId && x.owner_id === r.org_id)
+			const asset = typeof p.asset === 'string' ? p.asset : ref?.asset
+			const chain = typeof p.chain === 'string' ? p.chain : ref?.chain
+			const d = asset && chain ? dec(asset, chain) : undefined
+			const org = ctx.memberships.find((m) => m.orgId === r.org_id)?.orgName ?? 'Organisation'
+			const expires = new Date(r.expires_at)
+			return {
+				id: `approval:${r.id}`,
+				type: 'approval',
+				title: `Approve ${ACTION_LABEL[r.action] ?? r.action}`,
+				subtitle: `${org}${amt && asset && chain ? ` · ${money(amt, asset, chain)}` : ''}`,
+				...(amt && /^\d+$/.test(amt) ? { amountMinor: amt } : {}),
+				...(asset ? { asset } : {}),
+				...(d !== undefined ? { decimals: d } : {}),
+				dueAt: expires.toISOString(),
+				severity: expires.getTime() - now.getTime() < 12 * 3_600_000 ? 'critical' : 'warn',
+				href: '/bank/business',
+				createdAt: iso(r.created_at),
+			}
+		})
+	})
+
+const invoicesOwed: Src = (ctx) =>
+	bankDb(async (db) => {
+		const rows = await rowsOf<{ id: string; slug: string; amount: string; due: string; asset: string; chain: string; status: string; memo: string | null; due_at: Date | null; created_at: Date }>(
+			db,
+			sql`select id, slug, amount_minor::text as amount, (amount_minor - paid_minor)::text as due, asset, chain, status, memo, due_at, created_at from bank_invoices i where ${scopeSql('i.payer_owner_type', 'i.payer_owner_id', ctx.scopes)} and status in ('open','overdue','partially_paid') order by due_at asc nulls last limit ${PER_SOURCE}`,
+		)
+		const now = Date.now()
+		return rows.filter((r) => BigInt(r.due) > 0n).map((r): InboxItem => {
+			const dueMs = r.due_at ? new Date(r.due_at).getTime() : null
+			const overdue = r.status === 'overdue' || (dueMs !== null && dueMs < now)
+			return {
+				id: `invoice_due:${r.id}`, type: 'invoice_due', title: overdue ? 'Invoice overdue' : 'Invoice to pay',
+				subtitle: `${r.memo ?? r.slug} · ${money(r.due, r.asset, r.chain)} due`,
+				amountMinor: r.due, asset: r.asset, ...(dec(r.asset, r.chain) !== undefined ? { decimals: dec(r.asset, r.chain)! } : {}),
+				...(r.due_at ? { dueAt: iso(r.due_at) } : {}),
+				severity: overdue ? 'critical' : dueMs !== null && dueMs - now < 3 * 86_400_000 ? 'warn' : 'info',
+				href: '/bank/payments', createdAt: iso(r.created_at),
+			}
+		})
+	})
+
+const receivablesOverdue: Src = (ctx) =>
+	bankDb(async (db) => {
+		const rows = await rowsOf<{ id: string; slug: string; due: string; asset: string; chain: string; memo: string | null; due_at: Date | null; created_at: Date }>(
+			db,
+			sql`select id, slug, (amount_minor - paid_minor)::text as due, asset, chain, memo, due_at, created_at from bank_invoices i where ${scopeSql('i.payee_owner_type', 'i.payee_owner_id', ctx.scopes)} and (status = 'overdue' or (status in ('open','partially_paid') and due_at < now())) order by due_at asc nulls last limit ${PER_SOURCE}`,
+		)
+		const now = Date.now()
+		return rows.filter((r) => BigInt(r.due) > 0n).map((r): InboxItem => ({
+			id: `invoice_overdue_receivable:${r.id}`, type: 'invoice_overdue_receivable', title: 'Invoice unpaid and overdue',
+			subtitle: `${r.memo ?? r.slug} · ${money(r.due, r.asset, r.chain)} owed to you`,
+			amountMinor: r.due, asset: r.asset, ...(dec(r.asset, r.chain) !== undefined ? { decimals: dec(r.asset, r.chain)! } : {}),
+			...(r.due_at ? { dueAt: iso(r.due_at) } : {}),
+			severity: r.due_at && now - new Date(r.due_at).getTime() > 14 * 86_400_000 ? 'critical' : 'warn',
+			href: '/bank/payments', createdAt: iso(r.created_at),
+		}))
+	})
+
+const claimsIncoming: Src = (ctx) =>
+	bankDb(async (db) => {
+		if (ctx.owner.ownerType !== 'user' || !/^\d+$/.test(ctx.owner.ownerId)) return []
+		const [u] = await rowsOf<{ telegram_id: string | null; username: string | null }>(db, sql`select telegram_id::text as telegram_id, username from users where id = ${Number(ctx.owner.ownerId)}`)
+		if (!u || (!u.telegram_id && !u.username)) return []
+		// Only links bound to THIS identity (metadata.claimFor); open bearer links are never listed.
+		const rows = await rowsOf<{ id: string; amount: string; asset: string; chain: string; memo: string | null; exp: Date | null; created_at: Date }>(
+			db,
+			sql`select id, amount_minor::text as amount, send_asset as asset, send_chain as chain, memo, claim_expires_at as exp, created_at from bank_remittances
+				where status = 'awaiting_claim' and claim_expires_at > now() and not (sender_type = ${ctx.owner.ownerType} and sender_id = ${ctx.owner.ownerId})
+				and ((${u.telegram_id}::text is not null and metadata->'claimFor'->>'telegramId' = ${u.telegram_id}::text)
+					or (${u.username}::text is not null and lower(metadata->'claimFor'->>'username') = lower(${u.username}::text)))
+				order by claim_expires_at asc limit ${PER_SOURCE}`,
+		)
+		const now = Date.now()
+		return rows.map((r): InboxItem => ({
+			id: `claim_incoming:${r.id}`, type: 'claim_incoming', title: 'Money waiting for you',
+			subtitle: `${money(r.amount, r.asset, r.chain)}${r.memo ? ` · ${r.memo}` : ''}`,
+			amountMinor: r.amount, asset: r.asset, ...(dec(r.asset, r.chain) !== undefined ? { decimals: dec(r.asset, r.chain)! } : {}),
+			...(r.exp ? { dueAt: iso(r.exp) } : {}),
+			severity: r.exp && new Date(r.exp).getTime() - now < 24 * 3_600_000 ? 'warn' : 'info',
+			href: '/bank/claim', createdAt: iso(r.created_at),
+		}))
+	})
+
+const claimsExpiring: Src = (ctx) =>
+	bankDb(async (db) => {
+		const rows = await rowsOf<{ id: string; amount: string; asset: string; chain: string; ref: string | null; exp: Date; created_at: Date }>(
+			db,
+			sql`select id, amount_minor::text as amount, send_asset as asset, send_chain as chain, recipient_ref as ref, claim_expires_at as exp, created_at from bank_remittances r
+				where ${scopeSql('r.sender_type', 'r.sender_id', [ctx.owner])} and status = 'awaiting_claim' and claim_expires_at > now() and claim_expires_at < now() + interval '48 hours'
+				order by claim_expires_at asc limit ${PER_SOURCE}`,
+		)
+		const now = Date.now()
+		return rows.map((r): InboxItem => ({
+			id: `claim_expiring:${r.id}`, type: 'claim_expiring', title: 'Claim link expiring unclaimed',
+			subtitle: `${money(r.amount, r.asset, r.chain)}${r.ref ? ` · for ${r.ref}` : ''} · refunds to you on expiry`,
+			amountMinor: r.amount, asset: r.asset, ...(dec(r.asset, r.chain) !== undefined ? { decimals: dec(r.asset, r.chain)! } : {}),
+			dueAt: iso(r.exp), severity: new Date(r.exp).getTime() - now < 6 * 3_600_000 ? 'warn' : 'info',
+			href: '/bank/activity', createdAt: iso(r.created_at),
+		}))
+	})
+
+const creditHealth: Src = (ctx) =>
+	bankDb(async (db) => {
+		const rows = await rowsOf<{ id: string; kind: string; level: string; asset: string; chain: string; owed: string; created_at: Date; updated_at: Date }>(
+			db,
+			sql`select id, kind, last_level as level, loan_asset as asset, chain, (principal_minor + accrued_interest_minor)::text as owed, created_at, updated_at from bank_credit_lines l
+				where ${scopeSql('l.owner_type', 'l.owner_id', ctx.scopes)} and status = 'active' and last_level in ('warn','critical') order by updated_at desc limit ${PER_SOURCE}`,
+		)
+		// Amount to cure needs a live oracle price + Morpho position (chain RPC); not derivable here, so amountMinor is omitted and the outstanding debt is shown in the subtitle.
+		return rows.map((r): InboxItem => ({
+			id: `credit_health:${r.id}`, type: 'credit_health', title: r.level === 'critical' ? 'Credit line at risk of liquidation' : 'Credit line health low',
+			subtitle: `${r.kind} · ${money(r.owed, r.asset, r.chain)} outstanding`,
+			severity: r.level === 'critical' ? 'critical' : 'warn', href: '/bank/credit', createdAt: iso(r.updated_at),
+		}))
+	})
+
+const cardRefunds: Src = (ctx) =>
+	bankDb(async (db) => {
+		const rows = await rowsOf<{ id: string; amount: string; merchant: string | null; asset: string; chain: string; created_at: Date }>(
+			db,
+			sql`select t.id, t.amount_minor::text as amount, t.merchant_name as merchant, a.asset, a.chain, t.created_at
+				from bank_card_transactions t join bank_cards c on c.id = t.card_id join bank_accounts a on a.id = c.account_id
+				where ${scopeSql('c.owner_type', 'c.owner_id', ctx.scopes)} and t.type = 'refund' and t.settlement_status = 'pending'
+				order by t.created_at desc limit ${PER_SOURCE}`,
+		)
+		return rows.map((r): InboxItem => ({
+			id: `card_refund:${r.id}`, type: 'card_refund', title: 'Card refund pending',
+			subtitle: `${r.merchant ?? 'Merchant'} · ${money(r.amount, r.asset, r.chain)}`,
+			amountMinor: r.amount, asset: r.asset, ...(dec(r.asset, r.chain) !== undefined ? { decimals: dec(r.asset, r.chain)! } : {}),
+			severity: 'info', href: '/bank/cards', createdAt: iso(r.created_at),
+		}))
+	})
+
+const failedTransfers: Src = (ctx) =>
+	bankDb(async (db) => {
+		const rows = await rowsOf<{ id: string; type: string; amount: string; asset: string; chain: string; reason: string | null; created_at: Date }>(
+			db,
+			sql`select id, type, amount_minor::text as amount, asset, chain, failure_reason as reason, created_at from bank_transfers t
+				where ${scopeSql('t.owner_type', 't.owner_id', ctx.scopes)} and status = 'failed' and created_at > now() - interval '7 days'
+				order by created_at desc limit ${PER_SOURCE}`,
+		)
+		return rows.map((r): InboxItem => ({
+			id: `transfer_stuck:${r.id}`, type: 'transfer_stuck', title: 'Transfer failed',
+			subtitle: `${r.type} · ${money(r.amount, r.asset, r.chain)}${r.reason ? ` · ${r.reason.slice(0, 120)}` : ''}`,
+			amountMinor: r.amount, asset: r.asset, ...(dec(r.asset, r.chain) !== undefined ? { decimals: dec(r.asset, r.chain)! } : {}),
+			severity: 'warn', href: '/bank/activity', createdAt: iso(r.created_at),
+		}))
+	})
+
+const payrollFunding: Src = (ctx) =>
+	bankDb(async (db) => {
+		const rows = await rowsOf<{ id: string; label: string | null; status: string; total: string; asset: string; chain: string; bal: string | null; created_at: Date }>(
+			db,
+			sql`select r.id, r.label, r.status, r.total_minor::text as total, r.asset, r.chain, a.balance_minor::text as bal, r.created_at
+				from bank_payroll_runs r left join bank_accounts a on a.id = r.funding_account_id
+				where ${scopeSql('r.owner_type', 'r.owner_id', ctx.scopes)} and r.status in ('draft','approved') order by r.created_at desc limit ${PER_SOURCE}`,
+		)
+		return rows.map((r): InboxItem => {
+			const short = r.bal === null ? 0n : BigInt(r.total) - BigInt(r.bal)
+			const under = r.bal === null || short > 0n
+			return {
+				id: `payroll_funding:${r.id}`, type: 'payroll_funding',
+				title: under ? 'Payroll run needs funding' : r.status === 'approved' ? 'Payroll run approved, ready to execute' : 'Payroll run ready to execute',
+				subtitle: `${r.label ?? r.id} · ${money(r.total, r.asset, r.chain)}${under && r.bal !== null ? ` · short ${money(short.toString(), r.asset, r.chain)}` : ''}`,
+				amountMinor: under && r.bal !== null ? short.toString() : r.total, asset: r.asset, ...(dec(r.asset, r.chain) !== undefined ? { decimals: dec(r.asset, r.chain)! } : {}),
+				severity: under ? 'warn' : 'info', href: '/bank/payroll', createdAt: iso(r.created_at),
+			}
+		})
+	})
+
+const opsAlertItems: Src = (ctx) =>
+	listOpsAlerts(ctx.owner).pipe(
+		Effect.map((alerts) =>
+			alerts.slice(0, PER_SOURCE).map((a): InboxItem => ({
+				id: `ops_alert:${a.kind}:${a.id}`, type: 'ops_alert', title: 'Needs review: stuck operation',
+				subtitle: `${a.kind.replace('_', ' ')} · ${a.reason} · ${a.ageMinutes} min`,
+				...(/^\d+$/.test(a.amountMinor) ? { amountMinor: a.amountMinor } : {}),
+				severity: a.ageMinutes > 24 * 60 ? 'critical' : 'warn', href: '/bank/activity', createdAt: a.createdAt,
+			})),
+		),
+	)
+
+const SOURCES: Array<[InboxType, Src]> = [
+	['approval', approvals],
+	['invoice_due', invoicesOwed],
+	['invoice_overdue_receivable', receivablesOverdue],
+	['claim_incoming', claimsIncoming],
+	['claim_expiring', claimsExpiring],
+	['credit_health', creditHealth],
+	['card_refund', cardRefunds],
+	['transfer_stuck', failedTransfers],
+	['payroll_funding', payrollFunding],
+	['ops_alert', opsAlertItems],
+]
+
+const buildCtx = (owner: BankOwner): Effect.Effect<Ctx, never, Deps> =>
+	Effect.gen(function* () {
+		const base: Ctx = { owner, scopes: [owner], actorUserId: null, via: 'user', memberships: [] }
+		const actor = yield* Effect.either(resolveActor(owner))
+		if (actor._tag === 'Left') return base // e.g. unbound agent or partner owner: personal items only
+		const rows = yield* Effect.either(
+			bankDb((db) => rowsOf<{ org_id: string; role: OrgRole; name: string }>(db, sql`select m.org_id, m.role, o.name from bank_org_members m join bank_orgs o on o.id = m.org_id where m.user_id = ${actor.right.userId} limit 50`)),
+		)
+		const memberships = rows._tag === 'Right' ? rows.right.filter((r) => FINANCE_ROLES.has(r.role)).map((r) => ({ orgId: r.org_id, role: r.role, orgName: r.name })) : []
+		// Org-owned items (invoices, payroll, credit) are listed for human members only; an agent sees its own + approvals it may decide.
+		const orgScopes: BankOwner[] = actor.right.via === 'user' ? memberships.map((m) => ({ ownerType: 'org' as const, ownerId: m.orgId })) : []
+		return { owner, scopes: [owner, ...orgScopes], actorUserId: actor.right.userId, via: actor.right.via, memberships }
+	})
+
+const inbox = (owner: BankOwner): Fx<BankInbox> =>
+	Effect.gen(function* () {
+		const ctx = yield* buildCtx(owner)
+		const results = yield* Effect.forEach(SOURCES, ([type, src]) => Effect.either(src(ctx)).pipe(Effect.map((r) => ({ type, r }))), { concurrency: 5 })
+		const failedSources: InboxType[] = []
+		const items: InboxItem[] = []
+		const counts = Object.fromEntries(INBOX_TYPES.map((t) => [t, 0])) as Record<InboxType, number>
+		for (const { type, r } of results) {
+			if (r._tag === 'Left') failedSources.push(type)
+			else {
+				counts[type] = r.right.length
+				items.push(...r.right)
+			}
+		}
+		items.sort((a, b) => SEV_RANK[b.severity] - SEV_RANK[a.severity] || new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+		return { items: items.slice(0, MAX_INBOX), counts, partial: failedSources.length > 0, failedSources, truncated: items.length > MAX_INBOX }
+	})
+
+export const BankOverviewServiceLive = Layer.succeed(BankOverviewService, { summary, inbox })

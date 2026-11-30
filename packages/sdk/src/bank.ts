@@ -47,6 +47,7 @@ import type {
   BankFeeModelArgs,
   BankFxExecuteArgs,
   BankFxQuoteArgs,
+  BankInboxResponse,
   BankInvoiceCreateArgs,
   BankInvoiceListArgs,
   BankInvoicePayArgs,
@@ -58,6 +59,7 @@ import type {
   BankOrgCreateArgs,
   BankOrgInviteArgs,
   BankOrgTransferArgs,
+  BankSummaryResponse,
   BankOrgUpdateArgs,
   BankPayeeArgs,
   BankPayrollPoolArgs,
@@ -135,6 +137,7 @@ export class BankNamespace {
   readonly privacy: BankPrivacyNamespace;
   readonly segments: BankSegmentsNamespace;
   readonly ops: BankOpsNamespace;
+  readonly overview: BankOverviewNamespace;
 
   constructor(private readonly c: Suwappu) {
     this.accounts = new BankAccountsNamespace(this);
@@ -155,6 +158,7 @@ export class BankNamespace {
     this.privacy = new BankPrivacyNamespace(this);
     this.segments = new BankSegmentsNamespace(this);
     this.ops = new BankOpsNamespace(this);
+    this.overview = new BankOverviewNamespace(this);
   }
 
   /** @internal Throws TypeError unless `key` is a valid idempotency key. */
@@ -758,4 +762,12 @@ class BankSegmentsNamespace extends Sub {
 class BankOpsNamespace extends Sub {
   /** GET /ops/alerts — the owner's stuck transfers/ops (read-only). */
   alerts() { return this.b._call<BankRecord>("GET", "/ops/alerts"); }
+}
+
+// ---------------------------------------------------------------- overview
+class BankOverviewNamespace extends Sub {
+  /** GET /summary — server-computed balances, USD valuation (with rate provenance), earn and freshness (read-only). */
+  summary() { return this.b._call<BankSummaryResponse>("GET", "/summary"); }
+  /** GET /inbox — everything needing the owner's attention, sorted by severity (read-only). */
+  inbox() { return this.b._call<BankInboxResponse>("GET", "/inbox"); }
 }

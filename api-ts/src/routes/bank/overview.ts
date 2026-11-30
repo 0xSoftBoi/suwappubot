@@ -1,0 +1,18 @@
+import { Effect } from 'effect'
+import { BankOverviewService } from '../../services/bank/BankOverviewService'
+import type { BankRouteApp, BankRouteDeps } from './index'
+
+/** Read-only home-screen data. Owner comes from auth only (never from query/body). */
+export function register(app: BankRouteApp, deps: BankRouteDeps): void {
+	const { resolveOwner, run } = deps
+
+	app.get('/summary', async (c) => {
+		const owner = await resolveOwner(c)
+		return run(c, Effect.flatMap(BankOverviewService, (s) => s.summary(owner)))
+	})
+
+	app.get('/inbox', async (c) => {
+		const owner = await resolveOwner(c)
+		return run(c, Effect.flatMap(BankOverviewService, (s) => s.inbox(owner)))
+	})
+}

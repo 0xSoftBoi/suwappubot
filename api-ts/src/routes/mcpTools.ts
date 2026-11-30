@@ -276,6 +276,10 @@ export const BANK_TOOL_SPECS: BankToolSpec[] = [
 		required: ['asset', 'chains'] },
 	{ name: 'bank_ops_alerts', title: 'Bank Ops Alerts', method: 'GET', path: '/ops/alerts', readOnly: true,
 		description: "Stuck or failed transfers/operations for this agent (read-only; never auto-resolves money).", properties: {}, required: [] },
+	{ name: 'bank_summary', title: 'Bank Summary', method: 'GET', path: '/summary', readOnly: true,
+		description: 'Server-computed overview: every account with ledger/available balance and USD value (rate, source, as-of; non-priced assets listed in excluded), USD total, earn yield/APY, and freshness. Read-only.', properties: {}, required: [] },
+	{ name: 'bank_inbox', title: 'Bank Inbox', method: 'GET', path: '/inbox', readOnly: true,
+		description: 'Everything needing attention: approvals you can decide, invoices owed/overdue, claim links, credit-health warnings, card refunds, failed transfers, payroll funding, ops alerts. Sorted by severity. Read-only.', properties: {}, required: [] },
 ]
 
 const BANK_TOOLS = BANK_TOOL_SPECS.map((t) => ({

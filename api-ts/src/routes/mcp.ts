@@ -1962,6 +1962,8 @@ mcpRoutes.post('/', async (c) => {
 					case 'bank_agent_register_resource':
 					case 'bank_fee_model':
 					case 'bank_ops_alerts':
+					case 'bank_summary':
+					case 'bank_inbox':
 						result = await handleBankTool(name, args || {}, c, callAgent)
 						break
 					default:

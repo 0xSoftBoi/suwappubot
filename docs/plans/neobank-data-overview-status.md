@@ -89,7 +89,19 @@ export interface BankInbox {
 
 ## Status
 
-Done: (updated at end of run)
+Done:
+- `GET /summary`, `GET /inbox` in `api-ts/src/services/bank/BankOverviewService.ts` + `src/routes/bank/overview.ts`; registered in `routes/bank/index.ts` and `BankLayer`.
+- SDK: `client.bank.overview.summary()/inbox()`, types in `packages/sdk/src/types.ts` (`BankSummary`, `BankInbox`, ...). MCP: `bank_summary`, `bank_inbox` (`mcpTools.ts`, `mcp.ts`).
+- Index `ix_bank_remittances_awaiting_claim` (partial, awaiting_claim): drizzle `0047_bank_overview_idx.sql` + journal + `database/bank_ddl/remit_ramps.py`.
+- `bun run check` green; `check:openapi` in sync; `check:mcp` passes (bank tools are hand-written schemas like the rest).
+
+Inbox notes:
+- `credit_health` has no `amountMinor` (cure amount needs live oracle + Morpho RPC); subtitle shows outstanding debt. Level comes from stored `bank_credit_lines.last_level` (LTV monitor).
+- `claim_incoming` lists only links bound to the caller's telegram id/username; open bearer links are never listed. Href is `/bank/claim` (token is not recoverable).
+- Org items (invoices, payroll, credit) only for human members with owner/admin/approver/accountant role; agents get their own items plus approvals they may decide (bound agents only).
+- Approval amount: `payload.amountMinor` (transfer) or `payload.totalMinor` (payroll_run); `new_payee` carries no amount.
+- Payroll `payroll_funding`: draft/approved runs; `amountMinor` = shortfall when underfunded, else run total.
+- Not run live: no DB available here; queries typecheck only.
 
 Remaining / null-with-reason decisions:
 - `freshness.reconcile` uses the ledger-internal check (sum of ledger entries vs `balance_minor`); no persisted on-chain reconcile state exists, so on-chain drift is not covered (`basis`). Call `GET /accounts/:id/reconcile` for on-chain.

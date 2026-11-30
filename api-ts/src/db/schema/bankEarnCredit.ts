@@ -52,6 +52,7 @@ export const bankEarnOps = pgTable('bank_earn_ops', {
 }, (t) => ({
 	idem: uniqueIndex('ux_bank_earn_ops_idem').on(t.ownerType, t.ownerId, t.idempotencyKey),
 	statusIdx: index('ix_bank_earn_ops_status').on(t.status, t.updatedAt),
+	ownerCreatedIdx: index('ix_bank_earn_ops_owner_created').on(t.ownerType, t.ownerId, t.createdAt, t.id),
 }))
 
 export const bankEarnSettings = pgTable('bank_earn_settings', {
@@ -76,7 +77,7 @@ export const bankEarnSnapshots = pgTable('bank_earn_snapshots', {
 	valueMinor: num('value_minor').notNull(),
 	period: varchar('period', { length: 16 }).notNull(),
 	takenAt: timestamp('taken_at').defaultNow().notNull(),
-}, (t) => ({ uniq: uniqueIndex('ux_bank_earn_snap_period').on(t.savingsAccountId, t.vault, t.period) }))
+}, (t) => ({ uniq: uniqueIndex('ux_bank_earn_snap_period').on(t.savingsAccountId, t.vault, t.period), acctTakenIdx: index('ix_bank_earn_snap_acct_taken').on(t.savingsAccountId, t.takenAt) }))
 
 /** Credit line. kind: collateralized (Morpho Blue) | undercollateralized (lender pool) | receivable (pool, against an invoice). */
 export const bankCreditLines = pgTable('bank_credit_lines', {

@@ -13,6 +13,8 @@ import { register as payments } from './payments'
 import { register as payroll } from './payroll'
 import { register as fx } from './fx'
 import { register as segments } from './segments'
+import { register as overview } from './overview'
+import { register as feed } from './feed'
 import { register as chains } from './chains'
 import { register as platform } from './platform'
 import { register as agents } from './agents'
@@ -51,6 +53,8 @@ export const modules: Module[] = [
 	platform,
 	chains,
 	segments,
+	overview,
+	feed,
 	// <module register fns go here, one line each>
 ]
 

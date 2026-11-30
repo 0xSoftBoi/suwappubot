@@ -309,6 +309,20 @@
       "when": 1791900500000,
       "tag": "0046_bank_schedule_idempotency",
       "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1791900600000,
+      "tag": "0047_bank_overview_idx",
+      "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "7",
+      "when": 1791900700000,
+      "tag": "0048_bank_feed_idx",
+      "breakpoints": true
     }
   ]
 }

@@ -64,4 +64,5 @@ def statements(is_sqlite: bool) -> list[str]:
         "CREATE INDEX IF NOT EXISTS ix_bank_remittances_recipient ON bank_remittances(recipient_type, recipient_id, created_at)",
         "CREATE UNIQUE INDEX IF NOT EXISTS ux_bank_remittances_claim ON bank_remittances(claim_token_hash)",
         "CREATE INDEX IF NOT EXISTS ix_bank_remittances_corridor ON bank_remittances(corridor, status)",
+        "CREATE INDEX IF NOT EXISTS ix_bank_remittances_awaiting_claim ON bank_remittances(claim_expires_at) WHERE status = 'awaiting_claim'",
     ]

@@ -26,6 +26,8 @@ import { BankPayrollServiceLive } from './BankPayrollService'
 import { BankPayoutPoolServiceLive } from './BankPayoutPoolService'
 import { BankLedgerServiceLive } from './BankLedgerService'
 import { BankTransferServiceLive } from './BankTransferService'
+import { BankOverviewServiceLive } from './BankOverviewService'
+import { BankFeedServiceLive } from './BankFeedService'
 
 export const BankLayer = Layer.mergeAll(
 	BankLedgerServiceLive,
@@ -52,6 +54,8 @@ export const BankLayer = Layer.mergeAll(
 	BankPaymentNetworkServiceLive,
 	BankPaymentsChainServiceLive,
 	BankPrivacyServiceLive,
+	BankOverviewServiceLive,
+	BankFeedServiceLive,
 	// <module services register here, one line each>
 )
 

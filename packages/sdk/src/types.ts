@@ -1475,3 +1475,43 @@ export interface BankPaywallRecoverArgs { chain: string; nonce: string; signatur
 /** POST /pay/:slug/recover response: first call returns a challenge to sign; the signed call returns the retrieval token. */
 export interface BankPaywallRecoverResult { challenge?: string; expiresAt?: string; retrievalToken?: string }
 // ============================ end Bank section =============================
+
+// ---- Bank overview (GET /summary, GET /inbox) — read-only, server-computed. Money = integer base-unit strings.
+export interface BankRateInfo { rate: string; rateSource: string; rateAsOf: string; assumedPeg: boolean }
+export interface BankSummaryAccount {
+  id: string; name: string; kind: string; status: string; asset: string; chain: string; decimals: number | null;
+  balanceMinor: string; availableMinor: string; holdsMinor: string;
+  reporting: ({ valueMinor: string } & BankRateInfo) | null;
+}
+export interface BankSummary {
+  accounts: BankSummaryAccount[];
+  accountsTruncated: boolean;
+  total: {
+    currency: "USD"; decimals: 2; totalMinor: string;
+    excluded: Array<{ asset: string; chain: string; accountId: string; balanceMinor: string; reason: string }>;
+    assumedPegAssets: string[];
+  };
+  earn: {
+    positions: number; earnedAllTimeMinor: string | null; earnedThisMonthMinor: string | null; blendedApyPct: string | null;
+    reason: string | null; monthReason: string | null;
+    byPosition: Array<{ savingsAccountId: string; asset: string; chain: string; valueMinor: string; realizedYieldMinor: string; unrealizedYieldMinor: string; earnedThisMonthMinor: string | null; apyPct: string | null }>;
+  };
+  freshness: {
+    asOf: string; stale: boolean; staleReason: string | null; ratesAsOf: string | null;
+    reconcile: Array<{ accountId: string; status: "in_sync" | "drift" | "unknown"; lastCheckedAt: string | null; deltaMinor: string | null; basis: "ledger_entries" | "none" }>;
+  };
+  partial: boolean;
+  failedSources: string[];
+}
+export type BankInboxType = "approval" | "invoice_due" | "invoice_overdue_receivable" | "claim_incoming" | "claim_expiring" | "credit_health" | "card_refund" | "transfer_stuck" | "payroll_funding" | "ops_alert";
+export interface BankInboxItem {
+  id: string; type: BankInboxType; title: string; subtitle: string;
+  amountMinor?: string; asset?: string; decimals?: number; dueAt?: string;
+  severity: "info" | "warn" | "critical"; href: string; createdAt: string;
+}
+export interface BankInbox {
+  items: BankInboxItem[]; counts: Record<BankInboxType, number>;
+  partial: boolean; failedSources: BankInboxType[]; truncated: boolean;
+}
+export type BankSummaryResponse = BankEnvelope<BankSummary>;
+export type BankInboxResponse = BankEnvelope<BankInbox>;
