@@ -178,6 +178,7 @@ function qs(q?: Query): string {
 }
 
 interface ReqOpts {
+  signal?: AbortSignal
   query?: Query
   body?: unknown
   idempotencyKey?: string
@@ -221,12 +222,12 @@ async function req<T>(method: string, path: string, opts: ReqOpts = {}): Promise
   if (opts.idempotencyKey) headers['Idempotency-Key'] = opts.idempotencyKey
   const body = opts.body === undefined ? undefined : JSON.stringify(opts.idempotencyKey ? { ...(opts.body as object), idempotencyKey: opts.idempotencyKey } : opts.body)
   // Wallet-busy responses come back 429 or a transient 503. With an idempotency key it is safe (and required) to retry the SAME key; never mint a new one.
-  let res = await api.rawRequest(`${pre(path)}${path}${qs(opts.query)}`, { method, headers, body })
+  let res = await api.rawRequest(`${pre(path)}${path}${qs(opts.query)}`, { method, headers, body, signal: opts.signal })
   let parsed = await parse(res)
   for (let attempt = 0; opts.idempotencyKey && attempt < 3 && isTransient(res, parsed); attempt++) {
     const ra = Number(res.headers.get('Retry-After'))
     await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? Math.min(ra, 8) * 1000 : 800 * 2 ** attempt))
-    res = await api.rawRequest(`${pre(path)}${path}${qs(opts.query)}`, { method, headers, body })
+    res = await api.rawRequest(`${pre(path)}${path}${qs(opts.query)}`, { method, headers, body, signal: opts.signal })
     parsed = await parse(res)
   }
   if (!res.ok) throw toError(res, parsed)
@@ -427,7 +428,13 @@ export interface CreditLine {
 }
 export interface CreditLineView {
   line: CreditLine
-  health: (Json & { ltvBps?: number; healthFactorBps?: number; liquidationPriceHuman: string | null; level: 'ok' | 'warn' | 'critical' }) | null
+  health: (Json & { ltvBps?: number; healthFactorBps?: number; liquidationPriceHuman: string | null; level: 'ok' | 'warn' | 'critical'
+    /** Remaining safe borrow in loan-asset minor units (server keeps a buffer below the liquidation threshold). */
+    suggestedMaxBorrowMinor?: string
+    /** Safety buffer in basis points below the liquidation threshold. */
+    bufferBps?: number
+    /** When the server computed this health reading (ISO). */
+    asOf?: string }) | null
   owed: { principalMinor: string; accruedInterestMinor: string; totalMinor: string } | null
 }
 export interface CreditEvent { id: string; lineId: string; type: string; level?: string | null; ltvBps?: number | null; healthFactorBps?: number | null; createdAt: string }
@@ -454,6 +461,7 @@ export interface Remittance {
 }
 export interface Card {
   id: string; accountId: string; provider: string; type: string; status: string; currency: string; brand?: string | null
+  last4?: string | null
   expMonth?: number | null; expYear?: number | null; label?: string | null; rules?: CardRules | null; singleUse?: boolean
   /** Present only while a card shortfall is open (BankCardService CardShortfallView). amountMinor is in the card currency. */
   shortfall?: { amountMinor: string; asset: string; since: string; reason: string }
@@ -535,12 +543,73 @@ export interface AgentResource { id: string; slug: string; title: string; descri
 export interface SegmentProfile { segment: string; title: string; defaultCurrencies: string[]; features: Record<string, boolean>; limits: { perTxMinor: string; dailyMinor: string }; onboardingChecklist: string[]; notes?: string }
 export interface EffectiveFeatures { accountId: string; segment: string | null; features: Record<string, boolean>; limits: { perTxMinor: string; dailyMinor: string } | null; profile: SegmentProfile | null }
 
+// ---------------------------------------------------------------- overview + feed (server-computed; docs/plans/neobank-data-*-status.md)
+
+export interface RateInfo { rate: string; rateSource: string; rateAsOf: string; assumedPeg: boolean }
+export interface SummaryAccount {
+  id: string; name: string; kind: string; status: string; asset: string; chain: string; decimals: number | null
+  balanceMinor: string; availableMinor: string; holdsMinor: string
+  reporting: ({ valueMinor: string } & RateInfo) | null
+}
+export interface SummaryExcluded { asset: string; chain: string; accountId: string; balanceMinor: string; reason: string }
+export interface ReconcileStatus { accountId: string; status: 'in_sync' | 'drift' | 'unknown'; lastCheckedAt: string | null; deltaMinor: string | null; basis: 'ledger_entries' | 'none' }
+export interface BankSummary {
+  accounts: SummaryAccount[]
+  accountsTruncated: boolean
+  total: { currency: 'USD'; decimals: 2; totalMinor: string; excluded: SummaryExcluded[]; assumedPegAssets: string[] }
+  earn: {
+    positions: number; earnedAllTimeMinor: string | null; earnedThisMonthMinor: string | null; blendedApyPct: string | null
+    reason: string | null; monthReason: string | null
+    byPosition: Array<{ savingsAccountId: string; asset: string; chain: string; valueMinor: string; realizedYieldMinor: string; unrealizedYieldMinor: string; earnedThisMonthMinor: string | null; apyPct: string | null }>
+  }
+  freshness: { asOf: string; stale: boolean; staleReason: string | null; ratesAsOf: string | null; reconcile: ReconcileStatus[] }
+  partial: boolean
+  failedSources: string[]
+}
+
+export type InboxType =
+  | 'approval' | 'invoice_due' | 'invoice_overdue_receivable' | 'claim_incoming' | 'claim_expiring'
+  | 'credit_health' | 'card_refund' | 'transfer_stuck' | 'payroll_funding' | 'ops_alert'
+export interface InboxItem {
+  id: string; type: InboxType; title: string; subtitle: string; amountMinor?: string; asset?: string; decimals?: number
+  dueAt?: string; severity: 'info' | 'warn' | 'critical'; href: string; createdAt: string
+}
+export interface BankInbox { items: InboxItem[]; counts: Record<InboxType, number>; partial: boolean; failedSources: InboxType[]; truncated: boolean }
+
+export type FeedItemType =
+  | 'transfer' | 'fx' | 'earn_deposit' | 'earn_withdrawal' | 'earn_yield' | 'credit_draw' | 'credit_repayment'
+  | 'card_authorization' | 'card_settlement' | 'card_refund' | 'invoice_received' | 'invoice_paid'
+  | 'escrow_fund' | 'escrow_release' | 'escrow_refund' | 'stream_settlement' | 'payroll_payout'
+  | 'ramp_deposit' | 'ramp_cashout' | 'claim_link_sent' | 'claim_link_claimed'
+export interface FeedCounterparty { kind: 'user' | 'org' | 'merchant' | 'address' | 'vault' | 'self' | 'provider' | 'unknown'; name: string; handle?: string; address?: string }
+export interface FeedItem {
+  id: string; type: FeedItemType; direction: 'in' | 'out' | 'internal'; status: 'pending' | 'confirmed' | 'failed' | 'reversed'
+  amountMinor: string; asset: string; decimals: number | null; chain: string; accountId: string | null; occurredAt: string
+  counterparty: FeedCounterparty; title: string; memo?: string; feeMinor?: string; txHash?: string; explorerUrl?: string; href: string
+  ref: { table: string; id: string }
+}
+export interface FeedPage { items: FeedItem[]; nextCursor: string | null; hasMore: boolean; partial: boolean; failedSources: string[]; asOf: string }
+
+export interface RecipientAccountPublic { id: string; asset: string; chain: string }
+export interface RecipientResolution {
+  found: boolean; kind: 'user' | 'address' | 'unknown'; userId?: string; displayName: string; handle?: string
+  accounts?: RecipientAccountPublic[]; firstTime: boolean; address?: string
+}
+export interface RecentRecipient { kind: 'user' | 'address'; name: string; handle?: string; address?: string; userId?: string; lastSentAt: string; count: number }
+
 type Ok<T> = T & { success: true }
 
 // ---------------------------------------------------------------- endpoints
 
 export const bank = {
   assets: (q?: { chain?: string; currency?: string }) => get<Ok<{ assets: BankAsset[] }>>('/assets', q),
+
+  // overview + feed
+  summary: () => get<Ok<BankSummary>>('/summary'),
+  inbox: () => get<Ok<BankInbox>>('/inbox'),
+  feed: (q: { accountId?: string; types?: string; limit?: number; cursor?: string }) => get<Ok<FeedPage>>('/feed', q),
+  resolveRecipient: (q: string, signal?: AbortSignal) => req<Ok<RecipientResolution>>('GET', '/recipients/resolve', { query: { q }, signal }),
+  recentRecipients: (limit = 8) => get<Ok<{ recipients: RecentRecipient[] }>>('/recipients/recent', { limit }),
 
   // core
   accounts: () => get<Ok<{ accounts: BankAccount[] }>>('/accounts'),
