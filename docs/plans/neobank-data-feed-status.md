@@ -1,5 +1,34 @@
 # Neobank data feed: GET /feed, GET /recipients/resolve, GET /recipients/recent
 
+## CHANGED (round 4: gas) - additive only
+
+Suwappu does NOT sponsor gas. Every send that leaves a custody wallet is signed by the SENDER's wallet and paid in that wallet's native token (ETH on Base etc.); nothing is deducted from the sent amount. Same-wallet moves (incl. funding a claim-link escrow) are ledger-only: no gas.
+
+```ts
+// POST /remittance/quote -> quote +=
+networkFeePaidFrom: 'none' | 'wallet_native_balance' | 'fee_token'   // use this. 'fee_token' is reserved (Tempo is not a bank chain today)
+networkFee: 'paid_by_suwappu' | 'deducted' | 'none'                   // DEPRECATED in favour of networkFeePaidFrom ('deducted' is misleading); unchanged
+gas: {
+  required: boolean               // false for claim-link funding (same wallet)
+  nativeAsset: string             // 'ETH' | 'MATIC' | 'BNB' ...
+  nativeDecimals: number
+  balanceWei: string | null       // wallet native balance, base units
+  estimatedWei: string | null     // what the executor will require (estimateGas*1.2 x (gasPrice*1.5+tip)), same formula as chain.evmBuildCall
+  sufficient: boolean | null      // balance >= estimatedWei * 1.5 (GAS_QUOTE_SAFETY); null = unknown, see reason. Never true without reading both.
+  shortfallWei?: string           // when sufficient===false: (estimatedWei*1.5 - balanceWei)
+  asOfBlock: number | null
+  paidFrom: 'none' | 'wallet_native_balance' | 'fee_token'
+  reason?: string                 // 'same_wallet_ledger_only' | 'rpc_unavailable: ..' | 'gas_estimate_failed: ..' | 'gas_preflight_unsupported_for_solana' | 'no_wallet_address'
+}
+// GET /summary: accounts[i] +=
+gas: { nativeAsset: string; balanceWei: string; lowForSend: boolean } | null  // cached 60s per wallet; null on RPC failure/solana. lowForSend: balance < ~one ERC-20 transfer (65k gas ref, same buffers)
+// FeedFailureCode += 'INSUFFICIENT_GAS'  (failureReason.message: fixed safe text)
+type FeedFailureCode = 'INSUFFICIENT_FUNDS' | 'INSUFFICIENT_GAS' | 'REVERTED' | 'EXPIRED' | 'REJECTED' | 'UNKNOWN'
+```
+Live (local fork, agent wallet, 1 USDC, user kind): with 1 ETH -> `sufficient:true, estimatedWei:"135542500542170"`; with 0 ETH -> `sufficient:false, balanceWei:"0", shortfallWei:"203313750813255"`; claim -> `required:false, paidFrom:'none', reason:'same_wallet_ledger_only'`. Solana: `sufficient:null` + reason (unsupported). Wallet restored to its original balance after the test.
+Submit path: the executor ALREADY refuses before signing when native gas is short (evmBuildCall -> GasShortfallError, inside the wallet lock, nothing broadcast, transfer reversed). That failure text now classifies as `INSUFFICIENT_GAS` in the feed. No synchronous 422 pre-check was added (see neobank-gas-preflight-status.md).
+Source: `services/bank/gasPreflight.ts`, `BankRemittanceService.ts`, `BankFeedService.ts`, `BankOverviewService.ts`; SDK `BankGasPreflight`, `BankSummaryGas`.
+
 ## CHANGED (round 3) - additive only
 
 Envelope: `GET /feed` -> `{ success: true, items, nextCursor, hasMore, partial, failedSources, asOf }` (flat). `GET /recipients/resolve` -> `{ success: true, recipient: {...} }` (WRAPPED, unchanged). `GET /recipients/recent` -> `{ success: true, recipients: [...] }`.

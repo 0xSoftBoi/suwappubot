@@ -34,7 +34,10 @@ export interface RateInfo {
 	rateAsOf: string
 	assumedPeg: boolean
 }
+import { summaryGasFor, type SummaryGas } from './gasPreflight'
 export interface SummaryAccount {
+	/** Native-gas readiness of the wallet behind this account; null = unknown (RPC failure / non-EVM / no wallet). Cached 60s. */
+	gas: SummaryGas | null
 	id: string
 	name: string
 	kind: string
@@ -431,8 +434,12 @@ const summary = (owner: BankOwner): Fx<BankSummary> =>
 				const h = heldInfo(a as { kind: string; label: string | null; metadata?: unknown })
 				if (valued !== 0n || bal !== 0n) heldItems.push({ accountId: a.id, kind: h.kind, asset: a.asset, chain: a.chain, balanceMinor: a.balanceMinor, reporting, releaseCondition: h.releaseCondition })
 			}
-			return { id: a.id, name: a.label ?? `${a.asset} ${a.kind}`, kind: a.kind, status: a.status, asset: a.asset, chain: a.chain, decimals: d ?? null, balanceMinor: a.balanceMinor, availableMinor: (bal - holds).toString(), holdsMinor: holds.toString(), holds: holdList.map((h) => ({ kind: h.kind, amountMinor: h.amountMinor.toString(), releaseCondition: holdRelease(h.kind) })), displayName: displayNameFor(a as { kind: string; label: string | null; asset: string }, vaultLabels.get(a.id) ?? null), bucket: spendable ? 'spendable' : 'held', valueBasis: useValue ? 'current_value' : 'ledger_balance', valueAsOf: now.toISOString(), reporting }
+			return { gas: null, id: a.id, name: a.label ?? `${a.asset} ${a.kind}`, kind: a.kind, status: a.status, asset: a.asset, chain: a.chain, decimals: d ?? null, balanceMinor: a.balanceMinor, availableMinor: (bal - holds).toString(), holdsMinor: holds.toString(), holds: holdList.map((h) => ({ kind: h.kind, amountMinor: h.amountMinor.toString(), releaseCondition: holdRelease(h.kind) })), displayName: displayNameFor(a as { kind: string; label: string | null; asset: string }, vaultLabels.get(a.id) ?? null), bucket: spendable ? 'spendable' : 'held', valueBasis: useValue ? 'current_value' : 'ledger_balance', valueAsOf: now.toISOString(), reporting }
 		})
+
+		// Gas hint per wallet-backed account: cached 60s per wallet, 5s RPC timeout, never fatal (null on failure).
+		const gasList = yield* Effect.promise(() => Promise.all(accts.map((a) => summaryGasFor(a.chain, a.address ?? null))))
+		outAccts.forEach((o, ix) => { o.gas = gasList[ix] ?? null })
 
 		const rateTimes = [...rates.values()].filter((r): r is RateInfo => !!r && !r.assumedPeg).map((r) => new Date(r.rateAsOf).getTime())
 		const ratesAsOf = rateTimes.length ? new Date(Math.min(...rateTimes)).toISOString() : null

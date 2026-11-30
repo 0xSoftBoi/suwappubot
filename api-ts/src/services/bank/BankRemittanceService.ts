@@ -148,7 +148,11 @@ const claimExpiryFrom = (env: { BANK_REMIT_CLAIM_TTL_HOURS: number }, nowMs = Da
  * shares the sender's custody wallet) are ledger-only -> 'none'. Everything else is an on-chain ERC-20/SPL transfer signed by the SENDER's custody
  * wallet; its native gas comes out of that wallet's native balance (not sponsored by Suwappu, not subtracted from the sent amount) -> 'deducted'.
  */
+const networkFeePaidFromFor = (kind: 'user' | 'address' | 'claim' | 'payout' | undefined): 'none' | 'wallet_native_balance' => (kind === 'claim' ? 'none' : 'wallet_native_balance')
+/** @deprecated-in-favour networkFeePaidFrom ('deducted' wrongly suggests the sent amount shrinks; gas is paid from the wallet's native balance). Kept unchanged for existing clients. */
 const networkFeeFor = (kind: 'user' | 'address' | 'claim' | 'payout' | undefined): 'paid_by_suwappu' | 'deducted' | 'none' => (kind === 'claim' ? 'none' : 'deducted')
+
+import { gasNotRequired, gasPreflightForTransfer } from './gasPreflight'
 
 const impl: BankRemittanceServiceInterface = {
 	quote: (owner, i) =>
@@ -158,7 +162,11 @@ const impl: BankRemittanceServiceInterface = {
 			{ const sysErr = assertSpendable(acct); if (sysErr) return yield* Effect.fail(sysErr) } // MONEY-PATH
 			if (!POS_INT.test(i.amountMinor)) return yield* Effect.fail(bankErr('VALIDATION', 'amountMinor must be a positive integer string'))
 			const env = yield* EnvService
-			const truth = { feeAsset: acct.asset, networkFee: networkFeeFor(i.recipientKind), ...(i.recipientKind === 'claim' ? { claimExpiresAt: claimExpiryFrom(env).toISOString() } : {}) }
+			// MONEY-PATH-adjacent but READ-ONLY: RPC reads only; never throws (failures -> sufficient:null + reason). Claim funding is ledger-only (same custody wallet).
+			const gas = i.recipientKind === 'claim'
+				? gasNotRequired(acct.chain, 'same_wallet_ledger_only')
+				: yield* Effect.promise(() => gasPreflightForTransfer({ chain: acct.chain, assetSymbol: acct.asset, from: acct.address, amountMinor: i.amountMinor }))
+			const truth = { feeAsset: acct.asset, networkFee: networkFeeFor(i.recipientKind), networkFeePaidFrom: networkFeePaidFromFor(i.recipientKind), gas, ...(i.recipientKind === 'claim' ? { claimExpiresAt: claimExpiryFrom(env).toISOString() } : {}) }
 			if (!i.rail) return { sendAmountMinor: i.amountMinor, receiveAmountMinor: i.amountMinor, feeMinor: '0', feePayer: 'none' as const, rate: '1', asset: acct.asset, currency: acct.currency, route: ['internal'], eta: 'immediate', ...truth }
 			const ramp = yield* BankRampService
 			const r = yield* ramp.quote({ direction: 'offramp', rail: i.rail, asset: acct.asset, amountMinor: i.amountMinor, currency: i.currency } satisfies QuoteInput)

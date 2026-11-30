@@ -1200,9 +1200,17 @@ export interface BankRampOfframpArgs {
 
 // ---- remittance ----
 export type BankRemitQuoteArgs = BankAmountInput & { fromAccountId: string; rail?: BankRail; currency?: string; recipientKind?: "user" | "address" | "claim" | "payout" };
+export type BankNetworkFeePaidFrom = "none" | "wallet_native_balance" | "fee_token";
+export interface BankGasPreflight {
+  required: boolean; nativeAsset: string; nativeDecimals: number; balanceWei: string | null; estimatedWei: string | null;
+  /** null = unknown (see reason); never claims sufficient without reading both balance and estimate. */
+  sufficient: boolean | null; shortfallWei?: string; asOfBlock: number | null; paidFrom: BankNetworkFeePaidFrom; reason?: string;
+}
+export interface BankSummaryGas { nativeAsset: string; balanceWei: string; lowForSend: boolean }
 /** Extra truth fields on the /remittance/quote `quote` object (additive). */
 export interface BankRemitQuoteTruth {
-  feeAsset: string; feePayer: "sender" | "recipient" | "none"; networkFee: "paid_by_suwappu" | "deducted" | "none";
+  feeAsset: string; feePayer: "sender" | "recipient" | "none"; /** @deprecated use networkFeePaidFrom: 'deducted' is misleading (nothing is taken from the sent amount). */ networkFee: "paid_by_suwappu" | "deducted" | "none";
+  networkFeePaidFrom: BankNetworkFeePaidFrom; gas: BankGasPreflight;
   /** Only when recipientKind === "claim": same TTL the send path applies. */
   claimExpiresAt?: string;
 }
@@ -1488,6 +1496,7 @@ export interface BankPaywallRecoverResult { challenge?: string; expiresAt?: stri
 // ---- Bank overview (GET /summary, GET /inbox) — read-only, server-computed. Money = integer base-unit strings.
 export interface BankRateInfo { rate: string; rateSource: string; rateAsOf: string; assumedPeg: boolean }
 export interface BankSummaryAccount {
+  gas: BankSummaryGas | null;
   id: string; name: string; kind: string; status: string; asset: string; chain: string; decimals: number | null;
   balanceMinor: string; availableMinor: string; holdsMinor: string;
   /** Per-provider breakdown of `holdsMinor` (non-zero only; sums to holdsMinor). */
@@ -1560,7 +1569,7 @@ export interface BankFeedItem {
   occurredAt: string; counterparty: BankFeedCounterparty; title: string; memo?: string; feeMinor?: string;
   txHash?: string; explorerUrl?: string; href: string; ref: { table: string; id: string };
   /** Failed transfer items: stable code + fixed safe text (raw provider text is never returned). */
-  failureReason?: { code: "INSUFFICIENT_FUNDS" | "REVERTED" | "EXPIRED" | "REJECTED" | "UNKNOWN"; message: string };
+  failureReason?: { code: "INSUFFICIENT_FUNDS" | "INSUFFICIENT_GAS" | "REVERTED" | "EXPIRED" | "REJECTED" | "UNKNOWN"; message: string };
   /** `fx` items: the received leg. `final` false = quoted, not yet settled. */
   fx?: { toAmountMinor: string; toAsset: string; toDecimals: number | null; rate: string; final: boolean };
   /** `earn_yield` items: exact `amountMinor` is worth less than one cent. */

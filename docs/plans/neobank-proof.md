@@ -341,3 +341,38 @@ Reconcile state (`bank_reconcile_state`): Bob wallet 0x73c7..aC9E USDC `settling
 Open alerts: `invariant:stuck_transfers` (high, since 16:40:10), `overdue:0x73c7..|base|USDC` (warning, since 16:49:19), `drift:0x66ba..|base|USDC` (critical, since 16:45:10).
 
 Summaries (USD cents; per-account balance = available, holds 0 everywhere): A total 48243 (held 4395) accounts USDC main 295,750,000, EURC 80,000,000, savings 100,000,000, claim/escrow subs 15,000,000 / 5,000,000 / 20,000,000 / 2,000,000 / 2,000,000 / 0; B total 15167 (e331 151,750,000; 952829f4 0); C total 6496 (65,000,000).
+
+### Step 2: advancing the chain (17:14 UTC)
+`hardhat_mine 0xc` (12 blocks, tip 64326134 -> 64326146) then 1 block / 6 s while polling. Base needs 10 confirmations (`BankTransferService.ts:114,564`). The app's own `reconcile` job (`BANK_RECONCILE_SECONDS=5`, 5 s floor in `jobs.ts:89`) confirmed all 8 transfers within 6 s (`confirmed_at` 17:14:34). No internal function was called. Other jobs: invoice `payments` job (60 s) marked both invoices paid at 17:15:29; `reconcile-chain` (120 s, `integrity.ts:25`) flipped Bob's wallet to in_sync at 17:15:29 and resolved its overdue alert the same second; `ledger-invariants` (300 s, `integrity.ts:26`) resolved `stuck_transfers` at 17:21:03 (api-ts was restarted by another agent at ~17:16, which reset the 300 s timer, so the resolve came later than the 17:19:29 expected; not a bug).
+
+### Step 3: AFTER verdicts (tip 64326207)
+| check | result |
+|---|---|
+| 8 formerly submitted transfers | all `confirmed`, tx receipts status 0x1 (proof.py receipt rows: from/to/value match feed and DB) |
+| ledger entries per transfer | exactly 4 each: 2 `submit` (debit sender, credit clearing acct_153db5ad) + 2 `confirm` (debit clearing, credit recipient). Total entries 66 -> 82 = 8 x 2 new. No duplicate confirm entries (query: 0 rows). Clearing net per transfer 0; clearing account balance 33,500,000 -> 0 |
+| balance deltas | B e331 +29,000,000 (4x1M + 2x12.5M); B 952829f4 +1,500,000; C +3,000,000 (claim, once); A checking unchanged 295,750,000 (debited at submit, as designed); clearing -33,500,000; sum of deltas 0 |
+| global invariants | transfers with non-zero net: 0; accounts with balance_minor != Σ entries: 0 |
+| invoices | 7srQpmcbMiKQcQqc and oQa1F-aKnP1MdbW_ `paid`, paid 12,500,000, payment confirmed; public `/public/bank/invoices/<slug>` returns status paid, `amountDueMinor` 0, `paymentRequest: null` (pub_*.json). 2KNN.. open, GAhd.. overdue unchanged |
+| feed | every one of the 8 transfers shows `confirmed` for both parties (A out, B/C in) with identical amounts |
+| summaries (USD cents) | A 48252, B 18215, C 6796; proof.py recomputed totals match (floor-per-account sum); held A 4395 unchanged |
+| reconcile Bob 0x73c7 | settling_overdue (delta 30,500,000) -> in_sync delta 0 at 17:15:29; warn alert `overdue:0x73c7..` resolved 17:15:29.25 |
+| `stuck_transfers` alert | resolved 17:21:03 |
+| wallet C 0x66ba | after confirmation: ledger 68,000,000 vs on-chain 67,999,999, delta -1, explained 0, unexplained -1, status `drift` (count 21), critical alert still open |
+| proof.py (block 64326207) | 329 compared / 329 matched / 0 mismatched |
+
+### Step 4: repair of the drift
+17:22:29 impersonated funded address 0xcDAC..5C43 (set 1 ETH for gas), `USDC.transfer(C, 1)`, tx `0x2003ea828d2797c837bec93ca5ab1736c9b936611993c1d12814d2aaef64f2a3`, block 64326208, status 0x1. The next reconcile-chain run (17:24:03-04) set wallet C `in_sync` (delta 0, count reset to 0) and resolved `drift:0x66ba..|base|USDC` at 17:24:03.888 (opened 16:45:10). It recovered after ONE run, not two (the 2-run rule gates raising, not resolving; `DRIFT_CONFIRM_RUNS`, `integrity.ts:22`). Final proof.py (block 64326219): 339 / 339 / 0. README note updated.
+
+### Step 5: idempotent replay (user A, real `POST /webapp/bank/transfers`)
+Entries / transfers / balA / balB / clearing before and after every call: 82 / 27 / 295,750,000 / 180,750,000 / 0, unchanged each time.
+| request | response |
+|---|---|
+| same key `seed-midwalk-1796055965898`, exact original body incl. memo "mid-walk insert" | 200, original `xfer_c39e815f..` returned, no new entries |
+| same key, same amount but memo omitted | 409 CONFLICT (request hash covers memo; expected) |
+| same key, amount 2,000,000 | 409 CONFLICT, no entries |
+
+### Anomalies / notes
+1. Initial proof.py mismatches (4) were script defects (see Step 1), fixed in the script; no app defect.
+2. `bank_reconcile_state` for wallet C reported explained 3,000,000 / unexplained -1 while the claim transfer was in flight: the app correctly kept `drift` where the old band logic (`integrity.ts:219` in the earlier run) would have said settling. Improvement confirmed.
+3. Alert resolution latency depends on job timers that restart with the process (`jobs.ts:89`): `stuck_transfers` stayed open ~6.5 min after confirmation.
+4. Not verified: agent API (`/v1/agent/bank/*`), org/payroll, real mainnet finality/reorgs, KMS signer (stand-in :8099), rate sources.
