@@ -4994,6 +4994,23 @@ class SwapEngine:
 
     @staticmethod
     def _is_retryable_rpc_error(error: Exception) -> bool:
+        # A signer failure is not an RPC failure. Turnkey answers 429 when the
+        # organisation is over quota; matching "429" below used to report the
+        # chain's healthy RPC endpoint as quota-exhausted (6h circuit open) and
+        # re-run the whole swap three times. Walk the cause chain so a wrapped
+        # signer error is recognised too.
+        seen: set[int] = set()
+        cur: BaseException | None = error
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            text = str(cur).lower()
+            if (
+                type(cur).__name__ == "TurnkeyAPIError"
+                or "turnkey" in text
+                or "no backup key" in text
+            ):
+                return False
+            cur = cur.__cause__ or cur.__context__
         message = str(error).lower()
         return (
             "429" in message
