@@ -145,7 +145,7 @@ Denied (109): everything below. "Why" is the reason a Telegram approval is neede
 
 ## Verification
 
-Progress (2026-11-30): DONE and `bun run check` green: `middleware/bankAuth.ts`, `middleware/bankWebApproval.ts` (WEB_SAFE + `requireWebApproval`), `/session` + `/session/logout` in `routes/bank.ts`, CORS `X-Suwappu-Web`, `ClaimViewer.via='web'`, gateway rate limits in `app.ts`, `SESSION_COOKIE_DOMAIN` env. REMAINING: `check.ts` rerun for Mini App (see below), `check:openapi`, `check:mcp`.
+Progress (2026-11-30): DONE and `bun run check` green: `middleware/bankAuth.ts`, `middleware/bankWebApproval.ts` (WEB_SAFE + `requireWebApproval`), `/session` + `/session/logout` in `routes/bank.ts`, CORS `X-Suwappu-Web`, `ClaimViewer.via='web'`, gateway rate limits in `app.ts`, `SESSION_COOKIE_DOMAIN` env. Also run: `check.ts` for Mini App (174 PASS; the only non-rate-limit FAIL, "inbox A invoice due x2", is stale seed state: the second invoice was paid by earlier tests; inbox types are identical for cookie and init data; the `resolve` checks fail with 429 if run within a minute of another run, and pass alone: `bun check.ts fixes` clean), `check:openapi` green, `bun run check` green. `check:mcp` FAILS on `near_resolve_asset` and `perps_markets` (no Zod schema): unrelated to this WP (no MCP tool touched), needs its own owner. Python was not changed.
 
 Live run on the local stack (JWT minted with the stack's JWT_SECRET, HS256, claims userId/walletAddress/src/iat/exp like Python):
 - cookie `src:telegram` user 1: GET /summary 200, identical to the init-data response apart from `*AsOf` timestamps (both mounts); GET /session -> `{source:'web', user:{displayName:'Alice',handle:'alice_a'}, approvalsRequired:true, sessionExpiresAt}`.
