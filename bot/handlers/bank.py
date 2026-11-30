@@ -22,6 +22,8 @@ from bot.config.settings import settings
 # short URL-safe ids. Both also fit Telegram's /start payload alphabet.
 _CLAIM_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 _INVOICE_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+_APPROVAL_ID_RE = re.compile(r"^apr_[A-Za-z0-9_-]{32}$")
+_LOGIN_ID_RE = re.compile(r"^wlg_[A-Za-z0-9_-]{32}$")
 
 BANK_TEXT = (
     "🏛️ *Suwappu Bank*\n\n"
@@ -66,7 +68,7 @@ async def bank_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 def parse_bank_start_payload(payload: Optional[str]) -> Optional[tuple[str, str]]:
-    """Return ("claim"|"pay", value) for a valid bank deep-link payload, else None."""
+    """Return (kind, value) for a valid bank deep-link payload (claim|pay|approve|weblogin), else None."""
     if not payload:
         return None
     if payload.startswith("claim_"):
@@ -77,16 +79,40 @@ def parse_bank_start_payload(payload: Optional[str]) -> Optional[tuple[str, str]
         slug = payload[len("pay_") :]
         if _INVOICE_SLUG_RE.match(slug):
             return "pay", slug
+    elif payload.startswith("approve_"):
+        approval_id = payload[len("approve_") :]
+        if _APPROVAL_ID_RE.match(approval_id):
+            return "approve", approval_id
+    elif payload.startswith("weblogin_"):
+        login_id = payload[len("weblogin_") :]
+        if _LOGIN_ID_RE.match(login_id):
+            return "weblogin", login_id
     return None
 
 
 async def handle_bank_start_payload(update: Update, payload: Optional[str]) -> bool:
-    """Handle `/start claim_<token>` and `/start pay_<slug>`. True if handled."""
+    """Handle `/start claim_<token>`, `pay_<slug>`, `approve_<id>` and `weblogin_<id>`. True if handled."""
     parsed = parse_bank_start_payload(payload)
     if parsed is None:
         return False
     kind, value = parsed
-    if kind == "claim":
+    if kind == "approve":
+        text = (
+            "🔐 *Approval requested*\n\n"
+            "A browser session asked to do something with your Suwappu Bank. "
+            "Open it to review the details, then approve or decline. "
+            "Only approve if this was you."
+        )
+        button = _app_button("🔐 Review request", f"/bank/approve/{quote(value, safe='')}")
+    elif kind == "weblogin":
+        text = (
+            "🔑 *Browser sign-in*\n\n"
+            "A browser is asking to sign in to your Suwappu Bank. "
+            "Open it and check the code matches the one your browser shows. "
+            "Only approve if you started this sign-in."
+        )
+        button = _app_button("🔑 Review sign-in", f"/bank/approve/login/{quote(value, safe='')}")
+    elif kind == "claim":
         text = (
             "💸 *You have money waiting*\n\n"
             "Someone sent you funds with Suwappu Bank. Open the claim screen "

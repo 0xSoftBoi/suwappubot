@@ -16,14 +16,17 @@ Scope: layout and interaction only. No auth, API, request body, or intent/idempo
 - Detail: right-hand panel (`DetailPanel` in `ui/layout.tsx`, portals into the shell's `aside[data-slot=detail]`); on mobile it falls back to the bottom Sheet. Only FeedDetail uses it so far.
 - Desktop typing uses the same `applyKey` as the keypad; Enter calls `triggerPrimary()` (top registered primary, also registered without Telegram).
 
-## State of items
-1. Shell: DONE (top bar, rail with aria-current, main landmark, skip link, detail slot, document.title per route). Verified home at 1440.
-2. Sheet to dialog: DONE in code (centred 480px, trap, Escape rule kept, scrim click, focus return). Not yet screenshot-checked.
-3. Telegram-chrome audit: PARTLY. `triggerPrimary` + web registration done; per-screen audit of sites with no `!native` fallback (Payments new link/escrow, StreamsPanel new stream, fullscreen overlays MoneyAction/IssueCard/getPaidKit on desktop) NOT done.
-4. Home grid / Activity table + panel: NOT started (home is a single column; FeedDetail still a Sheet).
-5. Amount typing + recipient Enter: DONE in code (AmountInput, RecipientPicker); keyboard run not yet done.
-6. Pay page two columns: NOT started.
-7. A11y: PARTLY (landmarks, skip link, titles, aria-current, reduced motion exists). Pay page title and dialog audit pending.
+## State of items (final)
+1. Shell: DONE. Top bar with empty `data-slot="session"`, rail (Home, Activity, Send, Receive, Get paid + More list of every other route), main landmark, skip link, detail slot, document.title per route, aria-current.
+2. Sheet to dialog: DONE (centred 480px, focus trap, Escape rule kept, scrim click, focus return). Verified at 1440 (review dialog).
+3. Telegram-chrome audit: DONE. Every useMainButton/usePrimary site already has an in-page fallback (`!native` / StickyAction / footer); `triggerPrimary()` adds Enter. Full-screen overlays (MoneyAction, IssueCard, getPaidKit) get `.bk-overlay` on desktop. Share uses openTelegramLink / navigator.share / copy with "Copied" toast (unchanged).
+4. Home two-column grid (container query) and Activity table with toolbar, row click to right panel, "Show older": DONE.
+5. Amount typing (digits, . and ,, Backspace, Delete, paste, Enter) via `applyKey`; Enter in recipient field picks the resolved match: DONE.
+6. Pay page two columns (summary left, pay + QR right; stacked on mobile): DONE.
+7. A11y: DONE for landmarks, titles, skip link, aria-current, labelled dialogs, reduced motion (existing). Not audited: per-screen contrast beyond tokens (unchanged).
 
-## Remaining
-Items 3, 4, 6 above, contact sheets, keyboard-only run, final build/tsc check. Build is green as of last run.
+## Verification
+- Build green; tsc filtered to bank paths empty.
+- Mobile 390x844 before/after (Telegram stub): home/activity/account differ only by time-relative text (same diff vs a second after-run); convert, link, more, pay, receive pixel-identical; send visually identical.
+- Keyboard-only (1440): all PASS (skip link, tab to Send, Enter nav, recipient Enter, typed 25,5, Backspace, Enter to review, dialog centred 480px, focus trapped, Escape closes).
+- Shots: scratchpad/design/web/contact-{1440,1024,390}.png

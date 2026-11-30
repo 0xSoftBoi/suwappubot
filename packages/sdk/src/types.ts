@@ -1621,3 +1621,45 @@ export interface BankRecentRecipient {
 export type BankFeedResponse = BankEnvelope<BankFeed>;
 export type BankRecipientResolveResponse = BankEnvelope<{ recipient: BankRecipientResolution }>;
 export type BankRecentRecipientsResponse = BankEnvelope<{ recipients: BankRecentRecipient[] }>;
+
+// ---------------------------------------------------------------------------
+// Bank web approvals (browser session actions approved in Telegram) — /webapp/bank, /bank/app, /bank/web-login
+// ---------------------------------------------------------------------------
+export type BankWebApprovalStatus = "pending" | "approved" | "declined" | "consumed" | "expired" | "cancelled";
+export interface BankApprovalSummary {
+  title: string;
+  lines: { label: string; value: string }[];
+  amount?: { minor: string; asset: string; decimals: number };
+  risk: "money" | "config";
+  requestedFrom: { ua: string; ipMasked: string; at: string };
+}
+/** HTTP 202 for a gated web request sent without `X-Bank-Approval`. */
+export interface BankApprovalRequired {
+  approvalRequired: true;
+  approvalId: string;
+  expiresAt: string;
+  summary: BankApprovalSummary;
+  telegramDeepLink: string;
+  notified: boolean;
+}
+export type BankApprovalErrorCode =
+  | "APPROVAL_NOT_APPROVED" | "APPROVAL_EXPIRED" | "APPROVAL_MISMATCH" | "APPROVAL_USED"
+  | "APPROVAL_NOT_FOUND" | "APPROVAL_MINIAPP_ONLY" | "APPROVAL_NOT_PENDING" | "IDEMPOTENCY_KEY_REQUIRED";
+export interface BankApprovalView {
+  id: string;
+  kind: "action" | "login";
+  status: BankWebApprovalStatus;
+  expiresAt: string;
+  decidedAt?: string;
+  summary: BankApprovalSummary;
+  /** Login approvals only: the 6-char code the browser also shows. */
+  code?: string;
+}
+export type BankApprovalGetResponse = { success: true } & BankApprovalView;
+export type BankApprovalListResponse = { success: true; approvals: BankApprovalView[] };
+export type BankApprovalDecisionResponse = { success: true; approval: BankApprovalView };
+export type BankLoginApprovalViewResponse = BankApprovalGetResponse & { warning: string };
+export interface BankWebLoginStart { loginId: string; code: string; deepLink: string; expiresAt: string }
+export interface BankWebLoginPoll { status: BankWebApprovalStatus; expiresAt: string }
+export interface BankWebLoginComplete { success: true; sessionExpiresAt: string }
+export type BankWebLoginErrorCode = "LOGIN_BINDING_MISSING" | "LOGIN_NOT_APPROVED" | "LOGIN_EXPIRED" | "LOGIN_USED" | "LOGIN_NOT_FOUND" | "RATE_LIMITED";

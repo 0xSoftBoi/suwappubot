@@ -19,6 +19,7 @@ import { CHAINS } from './services/TokenService'
 import { adminGrowthRoutes } from './routes/adminGrowth'
 import { webEventRoutes } from './routes/webEvents'
 import { bankAgentRoutes, bankWebappRoutes } from './routes/bank'
+import { bankWebLoginRoutes } from './routes/bankWebLogin'
 import { bankX402PublicRoutes } from './routes/bank/agents'
 import { bankCardWebhookRoutes } from './routes/bank/cardWebhooks'
 import { bankPublicRoutes } from './routes/bank/payments'
@@ -249,6 +250,10 @@ export function createApp(config: AppConfig) {
 	// `/bank/app/*` is not under a python prefix and reaches api-ts today.
 	app.use('/bank/app/*', bodyLimit({ maxSize: 2 * 1024 * 1024 }))
 	app.route('/bank/app', bankWebappRoutes)
+	// Browser sign-in approved in Telegram (public; the approval is the credential). IP limited, tiny bodies.
+	app.use('/bank/web-login/*', bodyLimit({ maxSize: 4 * 1024 }))
+	app.use('/bank/web-login/*', ipRateLimit(30))
+	app.route('/bank/web-login', bankWebLoginRoutes)
 	// Bank provider webhooks (raw-body signature verified, no user auth).
 	app.use('/bank/webhooks/*', ipRateLimit(600)) // signature-authenticated ramp provider callbacks
 	app.route('/bank/webhooks', bankWebhookRoutes)

@@ -21,6 +21,7 @@ import { BankError } from '../services/bank/errors'
 import { classifyFailure } from '../services/bank/failureText'
 import type { BankOwner } from '../services/bank/db'
 import { type BankRouteApp, type BankRouteDeps, registerAll } from './bank/index'
+import { inboxApprovals, registerApprovals } from './bank/approvals'
 import { setRetryAfter } from './bank/retry'
 
 const run: BankRouteDeps['run'] = async (c, effect) => {
@@ -148,6 +149,8 @@ bankWebappRoutes.post('/session/logout', async (c) => {
 	clearSessionCookies(c, Either.isRight(env) ? env.right.SESSION_COOKIE_DOMAIN : undefined)
 	return c.json({ success: true })
 })
+bankWebappRoutes.use('/inbox', inboxApprovals(webappDeps))
+registerApprovals(bankWebappRoutes, webappDeps)
 registerAll(bankWebappRoutes, webappDeps)
 
 export const bankAgentRoutes: BankRouteApp = new Hono()

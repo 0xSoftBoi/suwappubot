@@ -137,7 +137,7 @@ export function bankAuth() {
 				return deny(c, 403, 'CSRF', 'Cross-site request rejected')
 			}
 			// 4. Approvals hook (WP-B). Default: denied unless the route is in WEB_SAFE.
-			const blocked = requireWebApproval(c)
+			const blocked = await requireWebApproval(c)
 			if (blocked) return blocked
 		}
 

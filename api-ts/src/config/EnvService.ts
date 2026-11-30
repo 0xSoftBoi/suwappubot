@@ -17,6 +17,8 @@ export const EnvSchema = Schema.Struct({
 
 	// Telegram
 	TELEGRAM_BOT_TOKEN: Schema.optional(Schema.String),
+	// Bot @username (no @) for bank approval / web-login deep links (t.me/<bot>?start=...). Same default as the Python settings.
+	TELEGRAM_BOT_USERNAME: Schema.optionalWith(Schema.String, { default: () => 'suwappubot' }),
 
 	// API Keys
 	ADMIN_API_KEY: Schema.optional(Schema.String),
