@@ -1,4 +1,4 @@
-# Neobank web final checks (interim, in progress)
+# Neobank web final checks
 
 Screenshots dir: /tmp/claude-0/-home-user-suwappubot/56f114d7-35df-54d5-b0c2-8208538647f9/scratchpad/design/webflow-final/approve-check/
 Script: .../webflow-final/check.cjs (web context creates approvals, Mini App context at 390x844 opens them, then declines).
@@ -15,10 +15,20 @@ Script: .../webflow-final/check.cjs (web context creates approvals, Mini App con
 
 Fixes made to Approve.tsx / ApprovalPanel.tsx in this verification: none needed.
 
-## Task 1: bound recipient id used at execution (R3 LOW)
+## Task 1: bound recipient id used at execution (R3 LOW) - DONE, MONEY-PATH
 
-State: code written, `bun run check` and `check:openapi` pass, `check:mcp` informational list (no failure). Live (a)-(d) NOT yet run; terminal build not yet run.
+Design: middleware (after the hash check on the ORIGINAL body and a successful consume) sets context `approvalBoundUserId` from `summary.binding` (`user:<id>`). `routes/bank/remittance.ts` /remittance/send adds a server-only `recipient.boundUserId` (never from the body; the route schema strips it). `BankRemittanceService.send` pays exactly that user id; if its own resolution disagrees it fails 409 `APPROVAL_CHANGED` (new BankErrorCode) before any remittance row/transfer. The approval stays consumed; the user must start again. Mini App sends carry no binding, so are unchanged. Added replay gate `POST /remittance/send` in `REPLAY_GATES` (webApprovals.ts) so a consumed approval replays the original remittance (previously only /transfers did; replay returned 403 APPROVAL_USED).
 
-Design: middleware (after hash check on ORIGINAL body and successful consume) sets context `approvalBoundUserId` from `summary.binding` (`user:<id>`). `routes/bank/remittance.ts` /remittance/send adds server-only `recipient.boundUserId` (never read from the body). `BankRemittanceService.send` pays exactly that user id; if its own resolution disagrees it fails 409 `APPROVAL_CHANGED` (new BankErrorCode) before any remittance row or transfer; approval stays consumed (user must start again). Mini App sends have no binding so are unaffected; idempotent replay returns the prior remittance before this code runs.
+Live (local stack, script live/r3.ts, API restarted):
+| Check | Result | Evidence |
+|---|---|---|
+| (a) web send @bob_b -> approve -> execute | PASS | 200, recipientId 2 (Bob's bound id) |
+| (b) bob_b remapped to Carol by SQL, resubmit | PASS | 409 APPROVAL_CHANGED, remittance count unchanged (33 -> 33), none to Carol; usernames restored (id 2 bob_b, id 3 carol_c) |
+| (c) Mini App send | PASS | 200, recipientId 2 |
+| (d) replay with same approval+key | PASS | 200, same remittance id |
 
-Convert "To" picker: `GET /accounts` (presentAccount in routes/bank/core.ts) now returns additive `selectable: boolean` (active, not system kind, label not remit:/escrow:/earn:). System accounts are still returned.
+Caveat: in (b) the earlier middleware re-check (bind) caught the remap first; the service-level mismatch check (the TOCTOU backstop between that check and execution) is code-reviewed and type-checked but not exercised live, since it needs a remap inside that millisecond window.
+
+Convert "To" picker: `GET /accounts` (presentAccount in routes/bank/core.ts) now returns additive `selectable: boolean` (active, not system kind, label not remit:/escrow:/earn:). Live: `A USD main` and `A Euro` true; all remit:/escrow:/earn: false. System accounts still returned. Client (terminal Convert/AccountSelect) does not yet filter on it; presentation follow-up.
+
+Builds: api-ts `bun run check` pass, `check:openapi` in sync, `check:mcp` exit 0 (informational list); `cd terminal && bun run build` green.

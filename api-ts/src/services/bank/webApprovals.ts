@@ -6,7 +6,7 @@ import { createHash, createHmac, hkdfSync, randomBytes, randomInt, timingSafeEqu
 import { and, eq, gt, inArray, isNull, lt, or, sql } from 'drizzle-orm'
 import { Effect } from 'effect'
 import { type DbClient, requireDb } from '../../db'
-import { type BankWebApproval, bankTransfers, bankWebApprovals, type WebApprovalStatus } from '../../db/schema'
+import { type BankWebApproval, bankRemittances, bankTransfers, bankWebApprovals, type WebApprovalStatus } from '../../db/schema'
 import { logger } from '../../lib/logger'
 import { runEffectEither } from '../../runtime'
 import { EnvService } from '../../config/EnvService'
@@ -207,6 +207,15 @@ export const REPLAY_GATES: Record<string, (db: DbClient, owner: Owner, key: stri
 			.select({ id: bankTransfers.id })
 			.from(bankTransfers)
 			.where(and(eq(bankTransfers.ownerType, owner.ownerType as 'user'), eq(bankTransfers.ownerId, owner.ownerId), eq(bankTransfers.idempotencyKey, key)))
+			.limit(1)
+		return !!r
+	},
+	// BankRemittanceService.send: looks up (sender, idempotency_key) first and returns the original remittance (CONFLICT on different terms).
+	'POST /remittance/send': async (db, owner, key) => {
+		const [r] = await db
+			.select({ id: bankRemittances.id })
+			.from(bankRemittances)
+			.where(and(eq(bankRemittances.senderType, owner.ownerType), eq(bankRemittances.senderId, owner.ownerId), eq(bankRemittances.idempotencyKey, key)))
 			.limit(1)
 		return !!r
 	},
