@@ -820,12 +820,19 @@ publicSwapRoutes.post('/execute', flexAuth(), async (c) => {
 			let broadcastAmbiguous = false
 
 			if (rpcUrls.length > 0) {
+				// broadcastRawTxTolerant only throws on a definitive rejection (an
+				// uncertain outcome returns a hash instead), so the tx did not land:
+				// settle the row as failed rather than leaving it pending forever.
 				const broadcastResult = yield* Effect.tryPromise({
 					try: async () => {
 						return await broadcastRawTxTolerant(rpcUrls, signedTransaction)
 					},
 					catch: (e) => new Error(`Failed to broadcast transaction: ${e}`),
-				})
+				}).pipe(
+					Effect.tapError((e) =>
+						swapService.updateSwapStatus(swapRecord.id, 'failed', undefined, e.message.slice(0, 500)).pipe(Effect.ignore),
+					),
+				)
 				txHash = broadcastResult.hash
 				broadcastAmbiguous = broadcastResult.ambiguous
 				logger.info('[PublicSwap] Transaction broadcast, txHash: %s', txHash)

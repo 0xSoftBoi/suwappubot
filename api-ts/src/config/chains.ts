@@ -352,9 +352,10 @@ export function getRpcUrl(chainId: number): string | null {
 // verified to answer eth_chainId are listed; chains without one have no
 // fallback (polygon-rpc.com currently answers 403 "tenant disabled", so the
 // Polygon fallback is PublicNode instead).
-// These are deliberately fixed constants, NOT env-configurable: a fallback is
-// only trusted after an eth_chainId match, and keeping it out of env avoids a
-// second operator-supplied URL (SSRF surface) beyond the primary overrides.
+// These are fixed constants. Since the RPC_ENDPOINT_LISTS merge the *_RPC_URL
+// overrides may also carry comma-separated lists, and swapSimulation uses the
+// next list entry as a fallback for chains without a constant here. Either kind
+// of fallback is only trusted after an eth_chainId match.
 const RPC_FALLBACK_ENDPOINTS: Record<string, string> = {
 	// cloudflare-eth.com answers eth_chainId but rejects eth_getBalance / eth_gasPrice / eth_call.
 	ethereum: 'https://eth.drpc.org',
@@ -492,6 +493,33 @@ export async function broadcastRawTxTolerant(
 export async function isTxKnown(chainId: number, hash: string): Promise<boolean> {
 	const urls = getRpcUrls(chainId)
 	return urls.length > 0 && (await findTxUrl(urls, hash)) !== null
+}
+
+/**
+ * Whether the network has a tx, told apart from "we could not find out":
+ *  - 'known'   some endpoint returned the tx or its receipt
+ *  - 'absent'  no endpoint has it AND at least one endpoint answered a clean
+ *              null for both the tx and the receipt lookup
+ *  - 'unknown' every endpoint errored / timed out / returned an RPC error
+ * Callers must not treat 'unknown' as 'absent': during an RPC outage a mined tx
+ * looks exactly like one that never landed. Never throws.
+ */
+export async function txPresence(chainId: number, hash: string): Promise<'known' | 'absent' | 'unknown'> {
+	let answeredAbsent = false
+	for (const url of getRpcUrls(chainId)) {
+		let cleanNulls = 0
+		for (const method of ['eth_getTransactionByHash', 'eth_getTransactionReceipt']) {
+			try {
+				const d = (await rpcOnce(url, method, [hash], RPC_TIMEOUT_MS)) as { result?: unknown; error?: unknown }
+				if (d && d.result) return 'known'
+				if (d && typeof d === 'object' && 'result' in d && d.result === null && !d.error) cleanNulls++
+			} catch {
+				/* not an answer */
+			}
+		}
+		if (cleanNulls === 2) answeredAbsent = true
+	}
+	return answeredAbsent ? 'absent' : 'unknown'
 }
 
 async function findTxUrl(urls: string[], hash: string): Promise<string | null> {
