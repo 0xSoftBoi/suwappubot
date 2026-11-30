@@ -977,7 +977,10 @@ export type BankErrorCode =
   | "RAIL_NO_PROVIDER"
   | "ISSUER_NOT_CONFIGURED"
   | "INSUFFICIENT_AVAILABLE"
-  | "LOCK_BUSY";
+  | "LOCK_BUSY"
+  | "RATE_LIMITED"
+  | "SOURCE_UNAVAILABLE"
+  | "INTERNAL";
 
 /** Every successful bank response is `{ success: true, ...payload }`. */
 export type BankEnvelope<T> = { success: true } & T;
@@ -1269,7 +1272,7 @@ export interface BankInvoicePayArgs {
 export interface BankEscrowMilestone { amountMinor: string; description?: string; deliverBy?: string }
 export interface BankEscrowCreateArgs {
   idempotencyKey: string;
-  payee: BankOwnerRef;
+  payee?: BankOwnerRef; /** opaque ref from resolveRecipient; exactly one of payee | payeeRef */ payeeRef?: string;
   payerAccountId: string;
   payeeAccountId: string;
   amountMinor?: string;
@@ -1481,7 +1484,16 @@ export interface BankRateInfo { rate: string; rateSource: string; rateAsOf: stri
 export interface BankSummaryAccount {
   id: string; name: string; kind: string; status: string; asset: string; chain: string; decimals: number | null;
   balanceMinor: string; availableMinor: string; holdsMinor: string;
+  /** 'spendable' accounts make up `total`; 'held' (escrow / claim-link / pool) only appear in `held`. */
+  bucket: "spendable" | "held";
+  /** Savings with an earn position are valued at the current vault asset value ("current_value"), everything else at ledger balance. */
+  valueBasis: "ledger_balance" | "current_value";
+  valueAsOf: string;
   reporting: ({ valueMinor: string } & BankRateInfo) | null;
+}
+export interface BankHeldItem {
+  accountId: string; kind: "escrow" | "claim_link" | "pool"; asset: string; chain: string; balanceMinor: string;
+  reporting: ({ valueMinor: string } & BankRateInfo) | null; releaseCondition: string;
 }
 export interface BankSummary {
   accounts: BankSummaryAccount[];
@@ -1491,6 +1503,11 @@ export interface BankSummary {
     excluded: Array<{ asset: string; chain: string; accountId: string; balanceMinor: string; reason: string }>;
     assumedPegAssets: string[];
   };
+  /** Money put INTO escrow / unclaimed claim links / payout pools: not spendable, may never return. Never folded into `total`. */
+  held: {
+    currency: "USD"; decimals: 2; totalMinor: string; items: BankHeldItem[];
+    excluded: Array<{ asset: string; chain: string; accountId: string; balanceMinor: string; reason: string }>;
+  };
   earn: {
     positions: number; earnedAllTimeMinor: string | null; earnedThisMonthMinor: string | null; blendedApyPct: string | null;
     reason: string | null; monthReason: string | null;
@@ -1498,7 +1515,8 @@ export interface BankSummary {
   };
   freshness: {
     asOf: string; stale: boolean; staleReason: string | null; ratesAsOf: string | null;
-    reconcile: Array<{ accountId: string; status: "in_sync" | "drift" | "unknown"; lastCheckedAt: string | null; deltaMinor: string | null; basis: "ledger_entries" | "none" }>;
+    reconcile: Array<{ accountId: string; status: "in_sync" | "drift" | "unknown"; lastCheckedAt: string | null; deltaMinor: string | null; basis: "ledger_entries" | "none";
+      onchain: { status: "in_sync" | "settling" | "drift" | "unknown"; checkedAt: string | null; reason: string | null } }>;
   };
   partial: boolean;
   failedSources: string[];
@@ -1537,11 +1555,13 @@ export interface BankFeed {
 }
 export interface BankFeedArgs { accountId?: string; orgId?: string; types?: BankFeedItemType[]; limit?: number; cursor?: string }
 export interface BankRecipientResolution {
-  found: boolean; kind: "user" | "address" | "unknown"; userId?: string; displayName: string; handle?: string;
-  accounts?: Array<{ id: string; asset: string; chain: string }>; firstTime: boolean; address?: string;
+  found: boolean; kind: "user" | "address" | "unknown"; displayName: string; handle?: string; address?: string; firstTime: boolean;
+  accounts: Array<{ id: string; asset: string; chain: string }>;
+  /** Opaque caller-bound 15-minute reference; pass as `payeeRef` to escrow-create instead of a user id. */
+  recipientRef?: string;
 }
 export interface BankRecentRecipient {
-  kind: "user" | "address"; name: string; handle?: string; address?: string; userId?: string; lastSentAt: string; count: number;
+  kind: "user" | "address"; name: string; handle?: string; address?: string; userId?: string; recipientRef?: string; lastSentAt: string; count: number;
 }
 export type BankFeedResponse = BankEnvelope<BankFeed>;
 export type BankRecipientResolveResponse = BankEnvelope<{ recipient: BankRecipientResolution }>;

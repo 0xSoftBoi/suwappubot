@@ -675,6 +675,7 @@ const buildCtx = (owner: BankOwner): Effect.Effect<Ctx, never, Deps> =>
 
 const inbox = (owner: BankOwner): Fx<BankInbox> =>
 	Effect.gen(function* () {
+		yield* Effect.try({ try: () => ownerRateLimit('inbox', owner, 60), catch: (e) => e as BankError })
 		const ctx = yield* buildCtx(owner)
 		const results = yield* Effect.forEach(SOURCES, ([type, src]) => Effect.either(src(ctx)).pipe(Effect.map((r) => ({ type, r }))), { concurrency: 5 })
 		const failedSources: InboxType[] = []

@@ -673,6 +673,7 @@ export class BankFeedService extends Context.Tag('BankFeedService')<
 export const BankFeedServiceLive = Layer.succeed(BankFeedService, {
 	feed: (owner, q) =>
 		Effect.gen(function* () {
+			yield* Effect.try({ try: () => ownerRateLimit('feed', owner, 120), catch: (e) => e as BankError })
 			const scope = yield* scopeOwner(owner, q.orgId)
 			return yield* bankDb((db) => buildFeed(db, scope, q))
 		}),

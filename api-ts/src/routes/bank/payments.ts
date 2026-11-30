@@ -4,6 +4,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { runEffectEither } from '../../runtime'
 import { BankError } from '../../services/bank/errors'
+import { BankFeedService } from '../../services/bank/BankFeedService'
 import { BankEscrowService } from '../../services/bank/BankEscrowService'
 import { BankCreditService } from '../../services/bank/BankCreditService'
 import { BankPaymentsService } from '../../services/bank/BankPaymentsService'
@@ -43,7 +44,9 @@ const InvoiceCreate = z.object({
 const InvoicePay = z.object({ invoiceId: id.optional(), slug: z.string().min(8).max(32).optional(), fromAccountId: id, amountMinor: minor.optional(), idempotencyKey: idem })
 const EscrowCreate = z.object({
 	idempotencyKey: idem,
-	payee: owner,
+	payee: owner.optional(),
+	/** Opaque caller-bound reference from GET /recipients/resolve (alternative to `payee`; exactly one is required). */
+	payeeRef: z.string().min(10).max(600).optional(),
 	payerAccountId: id,
 	payeeAccountId: id,
 	amountMinor: minor.optional(),
@@ -137,7 +140,12 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 		if (!b.ok) return b.res
 		const key = idemOf(c, b.data.idempotencyKey)
 		if (!key) return bad(c, { idempotencyKey: 'required (body field or Idempotency-Key header)' })
-		return run(c, Effect.gen(function* () { return yield* (yield* BankEscrowService).createEscrow(o, { ...b.data, idempotencyKey: key }) }))
+		if (!!b.data.payee === !!b.data.payeeRef) return bad(c, { payee: 'provide exactly one of payee or payeeRef' })
+		const { payeeRef, payee: rawPayee, ...rest } = b.data
+		return run(c, Effect.gen(function* () {
+			const payee = payeeRef ? yield* (yield* BankFeedService).resolvePayeeRef(o, payeeRef) : rawPayee!
+			return yield* (yield* BankEscrowService).createEscrow(o, { ...rest, payee, idempotencyKey: key })
+		}))
 	})
 	app.get('/escrows', async (c) => {
 		const o = await resolveOwner(c)
