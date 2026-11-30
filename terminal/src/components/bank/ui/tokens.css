@@ -83,6 +83,11 @@
   @media (pointer: fine) { .bk-keypad { display: none; } }
 }
 
+/* Full-screen step overlays: a 576px column on mobile, an opaque full-window surface with the same centred column on desktop. */
+@media (min-width: 900px) {
+  .bk-overlay { left: 0; right: 0; max-width: none !important; padding-inline: calc((100vw - 576px) / 2); background: var(--bk-canvas); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .bk-skel { animation: none; background: #16181d; }
   .bk-sheet { animation: bk-fade-in 120ms linear; }

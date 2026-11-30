@@ -105,7 +105,7 @@ export function IssueCard({ onClose }: { onClose: () => void }) {
   const off = m.isError && isNotAvailable(m.error)
 
   return createPortal(
-    <div className="bk fixed inset-0 z-[65] flex flex-col max-w-xl mx-auto" style={{ paddingTop: SAFE_TOP }}>
+    <div className="bk fixed inset-0 z-[65] flex flex-col max-w-xl mx-auto bk-overlay" style={{ paddingTop: SAFE_TOP }}>
       <header className="shrink-0 flex items-center gap-1 px-2 min-h-[48px]">
         <button type="button" aria-label={step === 0 ? 'Close' : 'Back'} onClick={back} className="bk-focus w-11 h-11 grid place-items-center"><Icon name={step === 0 ? 'cross' : 'back'} /></button>
         <h2 className="text-[15px] leading-5 font-semibold">Issue a card</h2>

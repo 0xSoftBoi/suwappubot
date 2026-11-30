@@ -4,7 +4,7 @@ import { a11yToast } from '@/lib/a11yToast'
 import type { FeedItem, FeedItemType, LedgerEntry } from '../../lib/bankApi'
 import { useFeed, type FeedFilter } from '../../hooks/bank/useBankData'
 import { exactMoneyText } from './format'
-import { AmountDisplay, Button, DateHeader, EmptyState, ErrorState, ReviewRow, Sheet, SkeletonList, TransactionRow, amountParts, chainName, groupByDate, rowTime, shortAddress, statusLabel, type IconName } from './ui'
+import { AmountDisplay, Button, DateHeader, EmptyState, ErrorState, ReviewRow, DetailPanel, StatusPill, moneyState, useDesktop, SkeletonList, TransactionRow, amountParts, chainName, groupByDate, rowTime, shortAddress, statusLabel, type IconName } from './ui'
 import { PartialRow, UpdatedLine } from './overview'
 import { track } from './track'
 
@@ -58,7 +58,7 @@ export function FeedDetail({ item, accountName, onClose }: { item: FeedItem; acc
   const fee = item.status !== 'failed' && item.feeMinor && item.feeMinor !== '0' ? exactMoneyText(item.feeMinor, item.decimals, item.asset) : null
   const nav = useNavigate()
   return (
-    <Sheet title={item.title} onClose={onClose}>
+    <DetailPanel title={item.title} onClose={onClose}>
       <div className="pb-3 flex flex-col items-start gap-1">
         <AmountDisplay size="lg" minor={item.amountMinor} decimals={item.decimals} asset={item.asset} full={exact || !!item.subCent} direction={undefined} state={item.status === 'failed' || item.status === 'reversed' ? 'failed' : item.status === 'pending' ? 'pending' : 'done'} />
         <Button variant="text" onClick={() => setExact((x) => !x)} className="!-ml-2 !min-h-[36px]">{exact ? 'Show rounded amount' : 'Show exact amount'}</Button>
@@ -96,7 +96,37 @@ export function FeedDetail({ item, accountName, onClose }: { item: FeedItem; acc
       )}
       {item.status === 'failed' && item.direction === 'out' && cp.kind === 'user' && <div className="pt-3"><Button block variant="secondary" onClick={() => nav('/bank/send')}>Try again</Button></div>}
       <p className="text-[11px] leading-4 text-[var(--bk-ink-3)] pt-3 break-all">Reference {item.id}</p>
-    </Sheet>
+    </DetailPanel>
+  )
+}
+
+
+const rowDate = (iso: string) => new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(iso))
+
+/** Desktop activity table. The description cell is the keyboard target; the whole row is clickable for the mouse. */
+function FeedTable({ items, accountNames, selected, onOpen }: { items: FeedItem[]; accountNames?: Map<string, string>; selected?: string; onOpen: (t: FeedItem) => void }) {
+  const th = 'py-2.5 px-3 text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]'
+  return (
+    <table className="mt-2 w-full border-collapse text-left">
+      <caption className="sr-only">Activity, newest first</caption>
+      <thead>
+        <tr><th scope="col" className={`${th} w-[132px]`}>Date</th><th scope="col" className={th}>Description</th><th scope="col" className={`${th} @max-[640px]:hidden`}>Account</th><th scope="col" className={`${th} w-[110px] @max-[640px]:hidden`}>Status</th><th scope="col" className={`${th} text-right`}>Amount</th></tr>
+      </thead>
+      <tbody>
+        {items.map((t) => (
+          <tr key={t.id} onClick={() => onOpen(t)} className={`cursor-pointer border-t border-[var(--bk-line)] transition-colors hover:bg-[var(--bk-raised)] ${selected === t.id ? 'bg-[var(--bk-accent-wash)]' : ''}`}>
+            <td className="py-3 px-3 align-top text-[13px] leading-5 text-[var(--bk-ink-2)] whitespace-nowrap">{rowDate(t.occurredAt)}</td>
+            <td className="py-3 px-3 align-top min-w-0">
+              <button type="button" onClick={(e) => { e.stopPropagation(); onOpen(t) }} className="bk-focus -mx-1 px-1 rounded-[6px] text-left text-[15px] leading-5 font-medium">{t.title}</button>
+              <span className="block text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{KIND_LABEL[t.type] ?? 'Activity'}{t.memo ? ` · ${t.memo}` : ''}</span>
+            </td>
+            <td className="py-3 px-3 align-top text-[13px] leading-5 text-[var(--bk-ink-2)] @max-[640px]:hidden">{t.accountId ? accountNames?.get(t.accountId) ?? '' : ''}</td>
+            <td className="py-3 px-3 align-top @max-[640px]:hidden"><StatusPill status={t.status} /></td>
+            <td className="py-3 px-3 align-top"><div className="flex justify-end"><AmountDisplay minor={t.amountMinor} decimals={t.decimals} asset={t.asset} full={!!t.subCent} direction={rowDir(t.direction)} state={moneyState(t.status)} /></div></td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   )
 }
 
@@ -130,6 +160,8 @@ export function FeedList({ filter, accountNames, preview = 0, emptyBody }: { fil
   const armed = !preview && !!q.hasNextPage && !q.isFetchingNextPage && !q.isFetchNextPageError
   const sentinel = useSentinel(() => void q.fetchNextPage(), armed)
   const asOf = pages[0]?.asOf
+  const table = useDesktop() && !preview
+  const openItem = (t: FeedItem) => { track({ e: 'bank_activity_item_opened', p: { type: t.type, status: t.status } }); setOpen(t) }
   return (
     <>
       {q.isLoading && <SkeletonList rows={preview || 6} />}
@@ -137,10 +169,11 @@ export function FeedList({ filter, accountNames, preview = 0, emptyBody }: { fil
       {q.isSuccess && items.length === 0 && !partial && <EmptyState icon="activity" title="Nothing here yet" body={emptyBody ?? 'Money you send, receive or spend will show up here, newest first.'} />}
       {!preview && <UpdatedLine asOf={asOf} dataUpdatedAt={q.dataUpdatedAt} fetching={q.isFetching && !q.isFetchingNextPage} onlyOld />}
       {q.isError && items.length > 0 && !q.isFetchNextPageError && <PartialRow what="Couldn't refresh your activity. What's shown may be out of date." onRetry={() => void q.refetch()} busy={q.isFetching} />}
-      {groupByDate(items, (t) => t.occurredAt).map((g) => (
+      {table && items.length > 0 && <FeedTable items={items} accountNames={accountNames} selected={open?.id} onOpen={openItem} />}
+      {!table && groupByDate(items, (t) => t.occurredAt).map((g) => (
         <div key={g.label}>
           <DateHeader>{g.label}</DateHeader>
-          {g.items.map((t) => <FeedRow key={t.id} item={t} onOpen={() => { track({ e: 'bank_activity_item_opened', p: { type: t.type, status: t.status } }); setOpen(t) }} />)}
+          {g.items.map((t) => <FeedRow key={t.id} item={t} onOpen={() => openItem(t)} />)}
         </div>
       ))}
       {partial && <PartialRow what="Some activity couldn't be loaded" onRetry={() => void q.refetch()} busy={q.isFetching} />}
@@ -148,7 +181,7 @@ export function FeedList({ filter, accountNames, preview = 0, emptyBody }: { fil
         <div ref={sentinel} className="px-4 pt-4 pb-2">
           {q.isFetchNextPageError
             ? <PartialRow what="Couldn't load older activity" onRetry={() => void q.fetchNextPage()} busy={q.isFetchingNextPage} />
-            : <Button block variant="secondary" loading={q.isFetchingNextPage} onClick={() => void q.fetchNextPage()}>Show older</Button>}
+            : <Button block variant="secondary" loading={q.isFetchingNextPage} onClick={() => void q.fetchNextPage()} className="min-[900px]:!w-auto min-[900px]:mx-auto min-[900px]:flex">Show older</Button>}
         </div>
       )}
       {open && <FeedDetail item={open} accountName={open.accountId ? accountNames?.get(open.accountId) : undefined} onClose={() => setOpen(null)} />}

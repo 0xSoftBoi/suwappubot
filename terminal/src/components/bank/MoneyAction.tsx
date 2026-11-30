@@ -20,7 +20,7 @@ function Report({ o, cb }: { o: 'done' | 'pending' | 'failed'; cb?: (o: 'done' |
 type Outcome = 'done' | 'pending' | 'failed'
 
 function Overlay({ children }: { children: ReactNode }) {
-  return createPortal(<div className="bk fixed inset-0 z-[65] overflow-y-auto max-w-xl mx-auto" style={{ paddingTop: SAFE_TOP }}>{children}</div>, document.body)
+  return createPortal(<div className="bk fixed inset-0 z-[65] overflow-y-auto max-w-xl mx-auto bk-overlay" style={{ paddingTop: SAFE_TOP }}>{children}</div>, document.body)
 }
 
 /** Result of a submitted action that returned a transfer id: outcome follows the live transfer, not the submit response. */
