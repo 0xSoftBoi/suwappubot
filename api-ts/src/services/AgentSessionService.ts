@@ -14,6 +14,7 @@ import {
 	parseSignature,
 	recoverAddress,
 	recoverTransactionAddress,
+	parseAbi,
 	serializeTransaction,
 	type Address,
 	type Hex,
@@ -36,9 +37,10 @@ import {
 	setupDelegatorImpl,
 	txDigest,
 	attachSignature,
+	localTxHash,
 } from '../lib/agentSessionSetup'
 import { logger } from '../lib/logger'
-import { describePolicy, getDelegationContracts } from '../lib/sessionDelegation'
+import { delegationExpiry, delegationHash, describePolicy, getDelegationContracts } from '../lib/sessionDelegation'
 import { writeAuditLog } from './audit'
 import { randomBytes } from 'crypto'
 
@@ -49,6 +51,11 @@ const FALLBACK_REVOKE_GAS = 250_000n
 /** Base charges an L1 data fee on top of gas*price that estimateFeesPerGas does not include. Fixed headroom (wei). */
 const L1_FEE_HEADROOM_WEI = 20_000_000_000_000n
 const PENDING_NO_TX_TIMEOUT_MS = 5 * 60_000
+/** A submitted tx with no receipt after this long, and gone from the node, is treated as dropped. */
+const TX_UNCONFIRMED_TIMEOUT_MS = 10 * 60_000
+const DEFAULT_TTL_DAYS = 30
+const DEFAULT_MAX_DAILY_CAP_WEI = 10n ** 18n
+const managerReadAbi = parseAbi(['function disabledDelegations(bytes32 _delegationHash) view returns (bool)'])
 
 export class SessionServiceError extends Error {
 	constructor(
@@ -72,6 +79,10 @@ export interface SessionDeps {
 	internalUrl: string
 	internalKey: string | undefined
 	gasSeedWei: bigint
+	/** Session lifetime in days (clamped 1..90). Default 30. */
+	ttlDays?: number
+	/** Ceiling for daily_cap_wei. Default 1 ETH. */
+	maxDailyCapWei?: bigint
 	/** Turnkey raw signing of a 32-byte digest (HASH_FUNCTION_NO_OP) by the owner key. */
 	signDigest: (subOrgId: string, owner: Address, digest: Hex) => Promise<{ signature: Hex }>
 	client?: PublicClient
@@ -96,6 +107,17 @@ function ownerOf(agent: SessionAgent) {
 	return { owner: getAddress(addr), subOrgId, internalUserId }
 }
 
+/** Scrub upstream/viem error text for server-side logs only: no URLs, no long hex (signatures, raw txs, keys), truncated. */
+export function scrub(e: unknown): string {
+	const raw = e instanceof Error ? ((e as { shortMessage?: string }).shortMessage ?? e.message) : String(e)
+	return raw.replace(/https?:\/\/\S+/gi, '[url]').replace(/0x[0-9a-fA-F]{40,}/g, '[hex]').replace(/\s+/g, ' ').slice(0, 200)
+}
+
+/** A broadcast error meaning the node already has this exact tx: it counts as submitted. */
+export function isAlreadyKnown(e: unknown): boolean {
+	return /already known|known transaction|already imported|already in (the )?(mempool|pool)|ALREADY_EXISTS/i.test(e instanceof Error ? `${(e as { shortMessage?: string }).shortMessage ?? ''} ${e.message}` : String(e))
+}
+
 type RawSig = { signature: Hex }
 function rsy(sig: RawSig): { r: Hex; s: Hex; yParity: number } {
 	const p = parseSignature(sig.signature)
@@ -115,10 +137,22 @@ async function failRow(deps: SessionDeps, agent: SessionAgent, orgId: string | n
 	logger.warn({ id, agentId: agent.id, reason }, 'agent_session: setup failed')
 }
 
+/** Turnkey raw signing with the upstream error replaced by a fixed string (detail goes to the server log only). */
+async function signSafe(deps: SessionDeps, subOrgId: string, owner: Address, digest: Hex): Promise<{ signature: Hex }> {
+	try {
+		return await deps.signDigest(subOrgId, owner, digest)
+	} catch (e) {
+		logger.warn({ err: scrub(e) }, 'agent_session: custody signer error')
+		throw new SessionServiceError(502, 'SIGNER_ERROR', 'Custody signer unavailable')
+	}
+}
+
 /** Sign a digest with Turnkey and PROVE it recovers to the owner before anything uses it. */
 async function signVerified(deps: SessionDeps, subOrgId: string, owner: Address, digest: Hex) {
-	const sig = await deps.signDigest(subOrgId, owner, digest)
-	const recovered = await recoverAddress({ hash: digest, signature: sig.signature })
+	const sig = await signSafe(deps, subOrgId, owner, digest)
+	const recovered = await recoverAddress({ hash: digest, signature: sig.signature }).catch(() => {
+		throw new SessionServiceError(502, 'SIGNER_ERROR', 'Custody signer returned an invalid signature')
+	})
 	if (recovered.toLowerCase() !== owner.toLowerCase()) throw new SessionServiceError(502, 'SIGNER_MISMATCH', 'Custody signer did not recover to the wallet address')
 	return sig
 }
@@ -131,9 +165,9 @@ async function callPythonSessionWallet(deps: SessionDeps, internalUserId: number
 		body: JSON.stringify({ user_id: internalUserId, agent_id: agentId }),
 		signal: AbortSignal.timeout(15_000),
 	}).catch((e) => {
-		throw new SessionServiceError(502, 'SESSION_WALLET_UNAVAILABLE', `Session wallet service unreachable: ${String(e)}`)
+		throw new SessionServiceError(502, 'SESSION_WALLET_UNAVAILABLE', (logger.warn({ err: scrub(e) }, 'agent_session: session wallet service unreachable'), 'Session wallet service unreachable'))
 	})
-	if (!res.ok) throw new SessionServiceError(502, 'SESSION_WALLET_UNAVAILABLE', `Session wallet service returned ${res.status}`)
+	if (!res.ok) throw new SessionServiceError(502, 'SESSION_WALLET_UNAVAILABLE', 'Session wallet service returned an error')
 	const j = (await res.json()) as { wallet_id?: number; address?: string }
 	if (typeof j.wallet_id !== 'number' || !j.address || !/^0x[0-9a-fA-F]{40}$/.test(j.address)) {
 		throw new SessionServiceError(502, 'SESSION_WALLET_UNAVAILABLE', 'Session wallet service returned a malformed response')
@@ -141,26 +175,48 @@ async function callPythonSessionWallet(deps: SessionDeps, internalUserId: number
 	return { walletId: j.wallet_id, address: getAddress(j.address) }
 }
 
-export function publicRow(r: AgentSessionDelegation) {
+const nowSec = () => Math.floor(Date.now() / 1000)
+
+/** Expiry of a stored row (decoded from the swap delegation's TimestampEnforcer caveat), or null. */
+function rowExpiry(r: AgentSessionDelegation): number | null {
+	if (!r.swapDelegation || r.swapDelegation === '{}') return null
+	try {
+		return delegationExpiry(parseStoredDelegation(r.swapDelegation))
+	} catch {
+		return null
+	}
+}
+
+/** 'active' rows past their on-chain expiry are reported (and must be treated) as 'expired'. */
+export function effectiveStatus(r: AgentSessionDelegation): string {
+	if (r.status !== 'active') return r.status
+	const exp = rowExpiry(r)
+	return exp !== null && nowSec() >= exp ? 'expired' : r.status
+}
+
+export function publicRow(r: AgentSessionDelegation, expiresAtOverride?: number) {
 	// Never expose delegation JSON (signatures) or any key material.
 	const owner = getAddress(r.ownerAddress)
+	const expiresAt = expiresAtOverride ?? rowExpiry(r)
 	const policy = describePolicy({
 		chainId: r.chainId,
 		owner,
 		perTxCapWei: BigInt(r.perTxCapWei),
 		dailyCapWei: BigInt(r.dailyCapWei),
 		periodStart: Math.floor(r.periodStart.getTime() / 1000),
+		expiresAt: expiresAt ?? 0,
 	})
 	return {
 		id: r.id,
 		chain: 'base',
 		chain_id: r.chainId,
-		status: r.status,
+		status: effectiveStatus(r),
 		owner_address: owner,
 		session_address: r.sessionAddress,
 		delegator_impl: r.delegatorImpl,
 		per_tx_cap_wei: r.perTxCapWei,
 		daily_cap_wei: r.dailyCapWei,
+		expires_at: expiresAt,
 		setup_tx_hash: r.setupTxHash,
 		revoke_tx_hash: r.revokeTxHash,
 		created_at: r.createdAt,
@@ -175,6 +231,11 @@ export async function createSession(
 	orgId: string | null,
 	input: { perTxCapWei: bigint; dailyCapWei: bigint },
 ) {
+	const maxDaily = deps.maxDailyCapWei ?? DEFAULT_MAX_DAILY_CAP_WEI
+	if (input.perTxCapWei > input.dailyCapWei || input.dailyCapWei > maxDaily) {
+		throw new SessionServiceError(400, 'CAP_ABOVE_CEILING', `Caps must satisfy per_tx_cap_wei <= daily_cap_wei <= ${maxDaily.toString()} wei (platform ceiling)`, { max_daily_cap_wei: maxDaily.toString() })
+	}
+	const ttlDays = Math.min(90, Math.max(1, Math.floor(deps.ttlDays ?? DEFAULT_TTL_DAYS) || DEFAULT_TTL_DAYS))
 	const { owner, subOrgId, internalUserId } = ownerOf(agent)
 	const chainId = SESSION_CHAIN_ID
 	const contracts = getDelegationContracts(chainId)
@@ -186,7 +247,8 @@ export async function createSession(
 	if (live.length) throw new SessionServiceError(409, 'SESSION_EXISTS', 'An active or pending session already exists for this chain. DELETE it first.')
 
 	const session = await callPythonSessionWallet(deps, internalUserId, agent.id)
-	const periodStartSec = Math.floor(Date.now() / 1000)
+	const periodStartSec = nowSec()
+	const expiresAt = periodStartSec + ttlDays * 86400
 	const [row] = await deps.db
 		.insert(agentSessionDelegations)
 		.values({
@@ -215,8 +277,12 @@ export async function createSession(
 		await setStatus(deps.db, row.id, 'failed')
 		throw new SessionServiceError(409, 'SESSION_EXISTS', 'A concurrent session setup is already in progress')
 	}
-	audit(agent, orgId, 'agent_session.create', { session_row: row.id, chain_id: chainId, owner, session: session.address, per_tx_cap_wei: row.perTxCapWei, daily_cap_wei: row.dailyCapWei })
+	audit(agent, orgId, 'agent_session.create', { session_row: row.id, chain_id: chainId, owner, session: session.address, per_tx_cap_wei: row.perTxCapWei, daily_cap_wei: row.dailyCapWei, expires_at: expiresAt })
 
+	// Stage 1: everything up to (and including) persisting the signed material. Nothing is broadcast, so any
+	// failure here is a clean 'failed'.
+	let serialized: Hex
+	let txHash: Hex
 	try {
 		const client = deps.client ?? getClient()
 		const plan = buildSessionPlan({
@@ -226,6 +292,7 @@ export async function createSession(
 			perTxCapWei: input.perTxCapWei,
 			dailyCapWei: input.dailyCapWei,
 			periodStart: periodStartSec,
+			expiresAt,
 			gasSeedWei: deps.gasSeedWei,
 			swapSalt: BigInt('0x' + randomBytes(16).toString('hex')),
 			gasSalt: BigInt('0x' + randomBytes(16).toString('hex')),
@@ -238,7 +305,7 @@ export async function createSession(
 		// EIP-7702 setup tx, sent by the owner to itself. Authority is also the sender => authorization nonce = N + 1.
 		const txNonce = await client.getTransactionCount({ address: owner, blockTag: 'pending' })
 		const authDigest = setupAuthorizationDigest(chainId, txNonce)
-		const authRaw = await deps.signDigest(subOrgId, owner, authDigest)
+		const authRaw = await signSafe(deps, subOrgId, owner, authDigest)
 		const authSig = rsy(authRaw)
 		const authorization = { chainId, address: setupDelegatorImpl(chainId), nonce: setupAuthorizationNonce(txNonce), ...authSig }
 		const recAuth = await recoverAuthorizationAddress({ authorization })
@@ -266,37 +333,51 @@ export async function createSession(
 		const balance = await client.getBalance({ address: owner })
 		const required = deps.gasSeedWei + gas * unsigned.maxFeePerGas + L1_FEE_HEADROOM_WEI
 		if (balance < required) {
-			const msg = `Owner balance ${balance} wei is below the ${required} wei needed (seed ${deps.gasSeedWei} + max fee + L1 headroom)`
 			await failRow(deps, agent, orgId, row.id, 'insufficient_balance')
-			throw new SessionServiceError(400, 'INSUFFICIENT_BALANCE', msg, { balance_wei: balance.toString(), required_wei: required.toString(), seed_wei: deps.gasSeedWei.toString() })
+			throw new SessionServiceError(400, 'INSUFFICIENT_BALANCE', `Owner balance ${balance} wei is below the ${required} wei needed (seed ${deps.gasSeedWei} + max fee + L1 headroom)`, {
+				balance_wei: balance.toString(),
+				required_wei: required.toString(),
+				seed_wei: deps.gasSeedWei.toString(),
+			})
 		}
 		const tx = buildSetupTx(unsigned, authSig)
-		const txRaw = await deps.signDigest(subOrgId, owner, txDigest(tx))
-		const txSig = rsy(txRaw)
-		const serialized = serializeTransaction(tx, { r: txSig.r, s: txSig.s, yParity: txSig.yParity })
+		const txSig = rsy(await signSafe(deps, subOrgId, owner, txDigest(tx)))
+		serialized = serializeTransaction(tx, { r: txSig.r, s: txSig.s, yParity: txSig.yParity }) as Hex
 		const recTx = await recoverTransactionAddress({ serializedTransaction: serialized as any })
 		if (recTx.toLowerCase() !== owner.toLowerCase()) throw new SessionServiceError(502, 'SIGNER_MISMATCH', 'Setup transaction signature did not recover to the wallet address')
 
-		// Persist signed delegations BEFORE broadcast so a crash after broadcast leaves a recoverable pending row.
+		// Persist the signed delegations AND the locally computed tx hash BEFORE broadcasting: whatever happens to the
+		// broadcast call, the row can be resolved from the receipt and the delegations can be revoked.
+		txHash = localTxHash(serialized)
 		await deps.db
 			.update(agentSessionDelegations)
-			.set({ swapDelegation: serializeStoredDelegation(swapDelegation), gasDelegation: serializeStoredDelegation(gasDelegation), updatedAt: new Date() })
+			.set({ swapDelegation: serializeStoredDelegation(swapDelegation), gasDelegation: serializeStoredDelegation(gasDelegation), setupTxHash: txHash, updatedAt: new Date() })
 			.where(eq(agentSessionDelegations.id, row.id))
-		const txHash = await client.sendRawTransaction({ serializedTransaction: serialized })
-		await deps.db.update(agentSessionDelegations).set({ setupTxHash: txHash, updatedAt: new Date() }).where(eq(agentSessionDelegations.id, row.id))
-		audit(agent, orgId, 'agent_session.setup_submitted', { session_row: row.id, setup_tx_hash: txHash })
-		logger.info({ id: row.id, agentId: agent.id, txHash }, 'agent_session: setup tx submitted')
-		const fresh = { ...row, setupTxHash: txHash as string }
-		return publicRow(fresh)
 	} catch (e) {
 		const reason = e instanceof SessionServiceError ? e.reason : 'setup_error'
-		// failRow is idempotent; insufficient-balance path already marked it.
 		const [cur] = await deps.db.select({ status: agentSessionDelegations.status }).from(agentSessionDelegations).where(eq(agentSessionDelegations.id, row.id)).limit(1)
 		if (cur?.status === 'pending') await failRow(deps, agent, orgId, row.id, reason)
 		if (e instanceof SessionServiceError) throw e
-		logger.error({ err: String(e), id: row.id }, 'agent_session: setup error')
+		logger.error({ err: scrub(e), id: row.id }, 'agent_session: setup error')
 		throw new SessionServiceError(502, 'SETUP_FAILED', 'Session setup failed; nothing is active. Check status and retry.')
 	}
+
+	// Stage 2: broadcast. From here the row is NEVER marked 'failed' by this function.
+	let broadcast: 'submitted' | 'unconfirmed' = 'submitted'
+	try {
+		const client = deps.client ?? getClient()
+		await client.sendRawTransaction({ serializedTransaction: serialized })
+	} catch (e) {
+		if (isAlreadyKnown(e)) {
+			logger.info({ id: row.id }, 'agent_session: setup tx already known to the node; counting as submitted')
+		} else {
+			broadcast = 'unconfirmed'
+			logger.warn({ id: row.id, err: scrub(e) }, 'agent_session: setup broadcast errored; row stays pending, GET resolves it from the receipt')
+		}
+	}
+	audit(agent, orgId, broadcast === 'submitted' ? 'agent_session.setup_submitted' : 'agent_session.setup_broadcast_unconfirmed', { session_row: row.id, setup_tx_hash: txHash })
+	logger.info({ id: row.id, agentId: agent.id, txHash, broadcast }, 'agent_session: setup tx handled')
+	return { ...publicRow({ ...row, setupTxHash: txHash }, expiresAt), broadcast }
 }
 
 async function readOnchain(client: PublicClient, owner: Address, session: Address, impl: Address) {
@@ -305,6 +386,20 @@ async function readOnchain(client: PublicClient, owner: Address, session: Addres
 		return { delegated: (code ?? '0x').toLowerCase() === `0xef0100${impl.slice(2)}`.toLowerCase(), session_gas_wei: bal.toString(), _bal: bal }
 	} catch {
 		return null
+	}
+}
+
+type TxState = 'confirmed' | 'pending' | 'failed' | 'unverified'
+/** Resolve a submitted tx: receipt first; with no receipt after the timeout and no sign of it in the node => dropped. */
+async function txState(client: PublicClient, hash: Hex, sinceMs: number): Promise<TxState> {
+	try {
+		const receipt = await client.getTransactionReceipt({ hash }).catch(() => null)
+		if (receipt) return receipt.status === 'success' ? 'confirmed' : 'failed'
+		if (Date.now() - sinceMs < TX_UNCONFIRMED_TIMEOUT_MS) return 'pending'
+		const tx = await client.getTransaction({ hash }).catch(() => null)
+		return tx ? 'pending' : 'failed'
+	} catch {
+		return 'unverified'
 	}
 }
 
@@ -323,28 +418,39 @@ export async function getSession(deps: SessionDeps, agent: SessionAgent, orgId: 
 	const owner = getAddress(r.ownerAddress)
 	const session = getAddress(r.sessionAddress)
 	const live = await readOnchain(client, owner, session, getAddress(r.delegatorImpl))
+	const sinceMs = (r.updatedAt ?? r.createdAt)?.getTime() ?? 0
 
 	if (r.status === 'pending') {
 		if (!r.setupTxHash) {
-			if (Date.now() - (r.createdAt?.getTime() ?? 0) > PENDING_NO_TX_TIMEOUT_MS) {
-				failureReason = 'setup transaction was never submitted'
-			}
+			if (Date.now() - (r.createdAt?.getTime() ?? 0) > PENDING_NO_TX_TIMEOUT_MS) failureReason = 'setup transaction was never submitted'
 		} else {
-			try {
-				const receipt = await client.getTransactionReceipt({ hash: r.setupTxHash as Hex }).catch(() => null)
-				if (receipt) {
-					if (receipt.status !== 'success') failureReason = 'setup transaction reverted'
-					else if (!live) failureReason = undefined // cannot verify now; stay pending
-					else if (!live.delegated) failureReason = 'owner account code does not match the delegator after setup'
-					else if (live._bal <= 0n) failureReason = 'session address has no gas balance after setup'
-					else {
-						await setStatus(deps.db, r.id, 'active')
-						audit(agent, orgId, 'agent_session.activate', { session_row: r.id, setup_tx_hash: r.setupTxHash })
-						r = { ...r, status: 'active' }
-					}
+			const st = await txState(client, r.setupTxHash as Hex, sinceMs)
+			if (st === 'confirmed') {
+				if (!live) {
+					// cannot verify the owner's code now; stay pending
+				} else if (!live.delegated) failureReason = 'owner account code does not match the delegator after setup'
+				else {
+					await setStatus(deps.db, r.id, 'active')
+					audit(agent, orgId, 'agent_session.activate', { session_row: r.id, setup_tx_hash: r.setupTxHash })
+					r = { ...r, status: 'active' }
 				}
-			} catch (e) {
-				logger.warn({ err: String(e), id: r.id }, 'agent_session: receipt check failed')
+			} else if (st === 'failed') {
+				// No receipt and gone from the node (or reverted). On-chain truth wins: if the owner is already delegated
+				// the setup effect exists, so the delegations may be live and the row must not be 'failed'.
+				if (live?.delegated) {
+					await setStatus(deps.db, r.id, 'active')
+					audit(agent, orgId, 'agent_session.activate', { session_row: r.id, setup_tx_hash: r.setupTxHash, via: 'onchain_code' })
+					r = { ...r, status: 'active' }
+				} else if (!live) {
+					// unverifiable: stay pending
+				} else {
+					// Only call it dropped if nothing from the owner is still queued (pending nonce == latest nonce).
+					const [latest, pend] = await Promise.all([
+						client.getTransactionCount({ address: owner, blockTag: 'latest' }).catch(() => null),
+						client.getTransactionCount({ address: owner, blockTag: 'pending' }).catch(() => null),
+					])
+					if (latest !== null && pend !== null && latest === pend) failureReason = 'setup transaction was not mined and is no longer pending'
+				}
 			}
 		}
 		if (failureReason) {
@@ -352,10 +458,26 @@ export async function getSession(deps: SessionDeps, agent: SessionAgent, orgId: 
 			r = { ...r, status: 'failed' }
 		}
 	}
+
+	let revoke: Record<string, unknown> | undefined
+	if (r.status === 'revoked') {
+		let state: TxState | 'not_submitted' = 'not_submitted'
+		if (r.revokeTxHash) state = await txState(client, r.revokeTxHash as Hex, sinceMs)
+		revoke = { revoke: state === 'failed' || state === 'unverified' || state === 'pending' || state === 'confirmed' ? state : 'not_submitted' }
+		if (state === 'confirmed' && r.swapDelegation !== '{}') {
+			try {
+				const h = delegationHash(parseStoredDelegation(r.swapDelegation), chainId)
+				revoke.swap_delegation_disabled = await client.readContract({ address: getDelegationContracts(chainId).delegationManager, abi: managerReadAbi, functionName: 'disabledDelegations', args: [h] })
+			} catch (e) {
+				logger.warn({ id: r.id, err: scrub(e) }, 'agent_session: disabledDelegations read failed')
+				revoke.swap_delegation_disabled = 'unverified'
+			}
+		}
+	}
 	return {
 		...publicRow(r),
 		...(failureReason ? { failure_reason: failureReason } : {}),
-		onchain: live ? { delegated: live.delegated, session_gas_wei: live.session_gas_wei } : { delegated: 'unverified', session_gas_wei: 'unverified' },
+		onchain: { ...(live ? { delegated: live.delegated, session_gas_wei: live.session_gas_wei } : { delegated: 'unverified', session_gas_wei: 'unverified' }), ...(revoke ?? {}) },
 	}
 }
 
@@ -364,22 +486,47 @@ export async function revokeSession(deps: SessionDeps, agent: SessionAgent, orgI
 	const [r] = await deps.db
 		.select()
 		.from(agentSessionDelegations)
-		.where(and(eq(agentSessionDelegations.agentId, agent.id), eq(agentSessionDelegations.chainId, chainId), inArray(agentSessionDelegations.status, ['active', 'pending'])))
+		.where(and(eq(agentSessionDelegations.agentId, agent.id), eq(agentSessionDelegations.chainId, chainId), inArray(agentSessionDelegations.status, ['active', 'pending', 'failed', 'revoked'])))
 		.orderBy(desc(agentSessionDelegations.id))
 		.limit(1)
-	if (!r) throw new SessionServiceError(404, 'SESSION_NOT_FOUND', 'No active or pending session for this chain')
-	// 1. API-side revoke FIRST so the session key stops being used even if the chain step fails.
-	await setStatus(deps.db, r.id, 'revoked', { revokedAt: new Date() })
-	audit(agent, orgId, 'agent_session.revoke', { session_row: r.id })
-
-	const onchain: { submitted: boolean; tx_hash?: string; error?: string } = { submitted: false }
-	try {
-		const { owner, subOrgId } = ownerOf(agent)
+	const hasSigned = !!r && r.swapDelegation !== '{}'
+	if (!r || (r.status === 'failed' && !hasSigned) || (r.status === 'revoked' && !hasSigned)) throw new SessionServiceError(404, 'SESSION_NOT_FOUND', 'No session to revoke for this chain')
+	if (r.status === 'pending') throw new SessionServiceError(409, 'SETUP_PENDING', 'setup still pending; wait for it to settle')
+	if (r.status === 'revoked') {
+		// Retry is allowed only if the earlier on-chain revoke never landed (not submitted, or reverted/dropped).
 		const client = deps.client ?? getClient()
-		if (!r.gasDelegation && r.swapDelegation === '{}') {
-			onchain.error = 'no signed delegation was ever stored; nothing to disable on-chain'
-			return { revoked_in_api: true, onchain }
-		}
+		const st: TxState | 'none' = r.revokeTxHash ? await txState(client, r.revokeTxHash as Hex, (r.updatedAt ?? r.createdAt)?.getTime() ?? 0) : 'none'
+		if (st === 'confirmed') throw new SessionServiceError(404, 'SESSION_NOT_FOUND', 'No session to revoke for this chain')
+		if (st === 'pending' || st === 'unverified') throw new SessionServiceError(409, 'REVOKE_PENDING', 'revoke transaction still pending; wait for it to settle')
+	}
+	// 1. API-side revoke FIRST so the session key stops being used even if the chain step fails.
+	if (r.status !== 'revoked') {
+		await setStatus(deps.db, r.id, 'revoked', { revokedAt: new Date() })
+		audit(agent, orgId, 'agent_session.revoke', { session_row: r.id, prior_status: r.status })
+	}
+
+	const onchain: { submitted: boolean; tx_hash?: string; reason?: string } = { submitted: false }
+	const bail = (reason: string, detail?: unknown) => {
+		onchain.reason = reason
+		audit(agent, orgId, 'agent_session.revoke_onchain_failed', { session_row: r.id, reason })
+		logger.warn({ id: r.id, reason, err: detail === undefined ? undefined : scrub(detail) }, 'agent_session: on-chain revoke not submitted; delegation may remain valid on-chain')
+		return { revoked_in_api: true, onchain }
+	}
+	if (!hasSigned) {
+		onchain.reason = 'NO_SIGNED_DELEGATION'
+		return { revoked_in_api: true, onchain }
+	}
+	let owner: Address
+	let subOrgId: string
+	try {
+		;({ owner, subOrgId } = ownerOf(agent))
+	} catch (e) {
+		return bail('WALLET_NOT_FOUND', e)
+	}
+	let serialized: Hex
+	let txHash: Hex
+	try {
+		const client = deps.client ?? getClient()
 		const swap = parseStoredDelegation(r.swapDelegation)
 		const gasD = r.gasDelegation ? parseStoredDelegation(r.gasDelegation) : null
 		const nonce = await client.getTransactionCount({ address: owner, blockTag: 'pending' })
@@ -394,19 +541,33 @@ export async function revokeSession(deps: SessionDeps, agent: SessionAgent, orgI
 			gas = FALLBACK_REVOKE_GAS
 		}
 		const tx = buildRevokeTx({ ...base1559, gas })
-		const sig = rsy(await deps.signDigest(subOrgId, owner, txDigest(tx)))
-		const serialized = serializeTransaction(tx, sig)
+		let sig: { r: Hex; s: Hex; yParity: number }
+		try {
+			sig = rsy(await deps.signDigest(subOrgId, owner, txDigest(tx)))
+		} catch (e) {
+			return bail('SIGNER_ERROR', e)
+		}
+		serialized = serializeTransaction(tx, sig) as Hex
 		const rec = await recoverTransactionAddress({ serializedTransaction: serialized as any })
-		if (rec.toLowerCase() !== owner.toLowerCase()) throw new Error('revoke transaction signature did not recover to the wallet address')
-		const txHash = await client.sendRawTransaction({ serializedTransaction: serialized })
+		if (rec.toLowerCase() !== owner.toLowerCase()) return bail('SIGNER_MISMATCH')
+		// Persist the locally computed hash BEFORE broadcasting (a thrown broadcast may still have propagated).
+		txHash = localTxHash(serialized)
 		await deps.db.update(agentSessionDelegations).set({ revokeTxHash: txHash, updatedAt: new Date() }).where(eq(agentSessionDelegations.id, r.id))
-		onchain.submitted = true
-		onchain.tx_hash = txHash
-		audit(agent, orgId, 'agent_session.revoke_onchain_submitted', { session_row: r.id, revoke_tx_hash: txHash })
 	} catch (e) {
-		onchain.error = e instanceof Error ? e.message : String(e)
-		audit(agent, orgId, 'agent_session.revoke_onchain_failed', { session_row: r.id, error: onchain.error })
-		logger.warn({ id: r.id, err: onchain.error }, 'agent_session: on-chain revoke failed; delegation remains valid on-chain')
+		return bail('RPC_ERROR', e)
 	}
+	onchain.tx_hash = txHash
+	try {
+		const client = deps.client ?? getClient()
+		await client.sendRawTransaction({ serializedTransaction: serialized })
+		onchain.submitted = true
+	} catch (e) {
+		if (isAlreadyKnown(e)) onchain.submitted = true
+		else {
+			onchain.reason = 'BROADCAST_UNCONFIRMED'
+			logger.warn({ id: r.id, err: scrub(e) }, 'agent_session: revoke broadcast errored; tx may still have propagated (GET resolves via receipt)')
+		}
+	}
+	audit(agent, orgId, onchain.submitted ? 'agent_session.revoke_onchain_submitted' : 'agent_session.revoke_onchain_unconfirmed', { session_row: r.id, revoke_tx_hash: txHash })
 	return { revoked_in_api: true, onchain }
 }

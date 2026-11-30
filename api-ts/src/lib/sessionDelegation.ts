@@ -15,6 +15,7 @@ import {
   encodeFunctionData,
   encodePacked,
   getAddress,
+  hashStruct,
   hashTypedData,
   isAddress,
   isAddressEqual,
@@ -383,6 +384,12 @@ export function delegationTypedData(d: Pick<Delegation, "delegate" | "delegator"
  */
 export function hashDelegationForSigning(d: Parameters<typeof delegationTypedData>[0], chainId: number): Hex {
   return hashTypedData(delegationTypedData(d, chainId))
+}
+
+/** DelegationManager's delegation hash (EIP-712 struct hash, signature excluded) = key of disabledDelegations(). */
+export function delegationHash(d: Pick<Delegation, "delegate" | "delegator" | "authority" | "caveats" | "salt">, chainId: number): Hex {
+  const t = delegationTypedData(d, chainId)
+  return hashStruct({ data: t.message, primaryType: "Delegation", types: t.types })
 }
 
 export interface RawSignature {

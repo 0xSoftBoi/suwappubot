@@ -92,7 +92,7 @@ agentSessionRoutes.post('/', async (c) => {
 	const agent = c.get('agent')
 	return withDeps(c, async (deps) => {
 		const out = await createSession(deps, agent as any, orgOf(c), { perTxCapWei: BigInt(parsed.data.per_tx_cap_wei), dailyCapWei: BigInt(parsed.data.daily_cap_wei) })
-		return c.json({ success: true, status: 'pending', setup_tx_hash: out.setup_tx_hash, session_address: out.session_address, policy: out.policy, note: 'Setup transaction submitted. Poll GET /v1/agent/wallet/session until status is active.' }, 202)
+		return c.json({ success: true, status: 'pending', setup_tx_hash: out.setup_tx_hash, session_address: out.session_address, expires_at: out.expires_at, policy: out.policy, note: out.broadcast === 'submitted' ? 'Setup transaction submitted. Poll GET /v1/agent/wallet/session until status is active.' : 'Setup transaction broadcast could not be confirmed; it may still land. Poll GET /v1/agent/wallet/session; the status resolves from the on-chain receipt.' }, 202)
 	})
 })
 
