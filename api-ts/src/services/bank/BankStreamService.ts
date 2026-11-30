@@ -19,6 +19,7 @@ import { type BankError, bankErr } from './errors'
 import { assertSpendable } from './systemDebit'
 import { guard, idemKey, type PayFx, parseMinor, sameOwner, subErr, toOwner, uid } from './paymentsCommon'
 import { accruedMinor, foldCheckpoint, settleAmount, type StreamAccrualState } from './streamMath'
+import { classifyFailure } from './failureText'
 
 const NON_RETRYABLE = new Set(['INSUFFICIENT_FUNDS', 'INSUFFICIENT_AVAILABLE', 'LIMIT_EXCEEDED', 'POLICY_BLOCKED', 'ACCOUNT_STATE', 'VALIDATION', 'FORBIDDEN', 'ASSET_UNSUPPORTED', 'NOT_FOUND'])
 
@@ -177,7 +178,7 @@ const settleCore = (id: string, opts: { force: boolean; override?: bigint; out?:
 			yield* bankDb((db) =>
 				db.update(bankStreams).set({ settleSeq: seq + 1, pendingMinor: null, lastError: (t.failureReason ?? 'transfer failed').slice(0, 500), updatedAt: new Date() }).where(and(eq(bankStreams.id, id), eq(bankStreams.settleSeq, seq))),
 			)
-			return yield* Effect.fail(bankErr('UPSTREAM', `Stream settlement failed: ${t.failureReason ?? 'transfer failed'}`))
+			return yield* Effect.fail(bankErr('UPSTREAM', `Stream settlement failed: ${classifyFailure(t.failureReason).message}`))
 		}
 		return 0n // submitted: intent stays; the next job tick replays the same key until it confirms
 	})

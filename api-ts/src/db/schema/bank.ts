@@ -118,6 +118,8 @@ export const bankTransfers = pgTable(
 		fromIdx: index('ix_bank_transfers_from').on(t.fromAccount),
 		toIdx: index('ix_bank_transfers_to').on(t.toAccount),
 		txIdx: index('ix_bank_transfers_tx').on(t.txHash),
+		fromCreatedIdx: index('ix_bank_transfers_from_created').on(t.fromAccount, t.createdAt, t.id),
+		toCreatedIdx: index('ix_bank_transfers_to_created').on(t.toAccount, t.createdAt, t.id),
 	}),
 )
 

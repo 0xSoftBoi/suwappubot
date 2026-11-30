@@ -42,6 +42,7 @@ import {
 	waitReceipt,
 } from './earnCreditChain'
 import { BankError, bankErr } from './errors'
+import { classifyFailure } from './failureText'
 
 type Fx<A> = Effect.Effect<A, BankError, BankDeps | BankTransferService>
 
@@ -189,7 +190,7 @@ export async function fetchVaults(chainId: number, chain: string, assetAddress: 
 	return built.filter((v): v is Vault => !!v && v.listed).sort((x, y) => (BigInt(y.totalAssetsMinor) > BigInt(x.totalAssetsMinor) ? 1 : -1))
 }
 
-async function fetchVault(chainId: number, chain: string, address: string): Promise<Vault | null> {
+export async function fetchVault(chainId: number, chain: string, address: string): Promise<Vault | null> {
 	return buildVault(chainId, chain, address)
 }
 
@@ -729,7 +730,7 @@ const runSweep = (opts?: { now?: Date }): Fx<{ checked: number; swept: number; s
 				const idle = bal - BigInt(s.floorMinor)
 				if (idle <= 0n || idle < BigInt(s.minSweepMinor)) return 'skipped' as const
 				const op = yield* deposit({ owner, idempotencyKey: `sweep:${s.accountId}:${period}`, accountId: s.accountId, vault: s.vault, amountMinor: idle.toString(), source: 'sweep' })
-				if (op.status === 'failed') return yield* Effect.fail(bankErr('UPSTREAM', op.failureReason ?? 'sweep deposit failed'))
+				if (op.status === 'failed') return yield* Effect.fail(bankErr('UPSTREAM', op.failureReason ? classifyFailure(op.failureReason).message : 'sweep deposit failed'))
 				yield* bankDb((db) => db.update(bankEarnSettings).set({ lastSweepPeriod: period, updatedAt: new Date() }).where(eq(bankEarnSettings.accountId, s.accountId)))
 				return 'swept' as const
 			}).pipe(

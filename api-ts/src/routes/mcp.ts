@@ -1172,6 +1172,9 @@ async function handleBankTool(name: string, args: Record<string, unknown>, c: Co
 		const v = c.req.header(h)
 		if (v) headers[h] = v
 	}
+	// In-process dispatch has no socket/proxy IP, so every MCP caller would share ipRateLimit's 'unknown' bucket. Key it per agent instead
+	// (header built here, never copied from the caller, so it cannot be spoofed).
+	headers['x-forwarded-for'] = `mcp-agent-${agent.id}`
 	if (typeof key === 'string') headers['idempotency-key'] = key
 	type BankToolResult = { isError?: boolean; content: Array<{ type: 'text'; text: string }> }
 	const send = async (): Promise<BankToolResult> => {
@@ -1962,6 +1965,11 @@ mcpRoutes.post('/', async (c) => {
 					case 'bank_agent_register_resource':
 					case 'bank_fee_model':
 					case 'bank_ops_alerts':
+					case 'bank_summary':
+					case 'bank_inbox':
+					case 'bank_feed':
+					case 'bank_resolve_recipient':
+					case 'bank_recent_recipients':
 						result = await handleBankTool(name, args || {}, c, callAgent)
 						break
 					default:

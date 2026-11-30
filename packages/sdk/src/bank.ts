@@ -47,6 +47,8 @@ import type {
   BankFeeModelArgs,
   BankFxExecuteArgs,
   BankFxQuoteArgs,
+  BankInboxResponse,
+  BankFeedArgs,
   BankInvoiceCreateArgs,
   BankInvoiceListArgs,
   BankInvoicePayArgs,
@@ -58,6 +60,7 @@ import type {
   BankOrgCreateArgs,
   BankOrgInviteArgs,
   BankOrgTransferArgs,
+  BankSummaryResponse,
   BankOrgUpdateArgs,
   BankPayeeArgs,
   BankPayrollPoolArgs,
@@ -82,6 +85,7 @@ import type {
   BankRecord,
   BankRemitClaimArgs,
   BankRemitQuoteArgs,
+  BankRemitQuoteTruth,
   BankRemitSendArgs,
   BankStatementArgs,
   BankStatementPage,
@@ -135,6 +139,7 @@ export class BankNamespace {
   readonly privacy: BankPrivacyNamespace;
   readonly segments: BankSegmentsNamespace;
   readonly ops: BankOpsNamespace;
+  readonly overview: BankOverviewNamespace;
 
   constructor(private readonly c: Suwappu) {
     this.accounts = new BankAccountsNamespace(this);
@@ -155,6 +160,7 @@ export class BankNamespace {
     this.privacy = new BankPrivacyNamespace(this);
     this.segments = new BankSegmentsNamespace(this);
     this.ops = new BankOpsNamespace(this);
+    this.overview = new BankOverviewNamespace(this);
   }
 
   /** @internal Throws TypeError unless `key` is a valid idempotency key. */
@@ -248,7 +254,7 @@ class BankAssetsNamespace extends Sub {
 // ---------------------------------------------------------------------- fx
 class BankFxNamespace extends Sub {
   /** POST /fx/quote */
-  quote(args: BankFxQuoteArgs) { return this.b._call<BankRecord>("POST", "/fx/quote", { json: args }); }
+  quote(args: BankFxQuoteArgs) { return this.b._call<{ quote: BankRecord }>("POST", "/fx/quote", { json: args }); }
   /** POST /fx/execute — `idempotencyKey` REQUIRED. */
   execute(args: BankFxExecuteArgs) {
     return this.b._call<BankRecord>("POST", "/fx/execute", { json: args, idempotencyKey: this.b._key(args.idempotencyKey) });
@@ -354,7 +360,7 @@ class BankRampsNamespace extends Sub {
 // -------------------------------------------------------------- remittance
 class BankRemittanceNamespace extends Sub {
   /** POST /remittance/quote */
-  quote(args: BankRemitQuoteArgs) { return this.b._call<BankRecord>("POST", "/remittance/quote", { json: args }); }
+  quote(args: BankRemitQuoteArgs) { return this.b._call<{ quote: BankRecord & Partial<BankRemitQuoteTruth> }>("POST", "/remittance/quote", { json: args }); }
   /** POST /remittance/send — `idempotencyKey` REQUIRED. */
   send(args: BankRemitSendArgs) {
     return this.b._call<BankRecord>("POST", "/remittance/send", { json: args, idempotencyKey: this.b._key(args.idempotencyKey) });
@@ -755,7 +761,35 @@ class BankSegmentsNamespace extends Sub {
 }
 
 // --------------------------------------------------------------------- ops
+export type BankSyncStatus = "in_sync" | "settling" | "drift" | "unknown";
+export interface BankAccountSyncStatus {
+  accountId: string; chain: string; asset: string; kind: string;
+  status: BankSyncStatus; reason: string | null;
+  checkedAt: string | null; ageSeconds: number | null; blockNumber: string | null;
+  /** The caller's own ledger balance (minor units), never the wallet total. */
+  ledgerMinor: string;
+}
+export interface BankIntegrityResponse { accounts: BankAccountSyncStatus[] }
 class BankOpsNamespace extends Sub {
   /** GET /ops/alerts — the owner's stuck transfers/ops (read-only). */
   alerts() { return this.b._call<BankRecord>("GET", "/ops/alerts"); }
+  /** GET /integrity — real on-chain sync status + age for the caller's own accounts (wallet-level status, own ledger figure only). */
+  integrity() { return this.b._call<BankIntegrityResponse>("GET", "/integrity"); }
+}
+
+// ---------------------------------------------------------------- overview
+class BankOverviewNamespace extends Sub {
+  /** GET /summary — server-computed balances, USD valuation (with rate provenance), earn and freshness (read-only). */
+  summary() { return this.b._call<BankSummaryResponse>("GET", "/summary"); }
+  /** GET /inbox — everything needing the owner's attention, sorted by severity (read-only). */
+  inbox() { return this.b._call<BankInboxResponse>("GET", "/inbox"); }
+  /** GET /feed — unified, cursor-paginated activity feed with resolved counterparties (read-only). */
+  feed(args: BankFeedArgs = {}) {
+    const { types, ...rest } = args;
+    return this.b._call<import("./types.js").BankFeed>("GET", "/feed", { params: { ...rest, ...(types?.length ? { types: types.join(",") } : {}) } });
+  }
+  /** GET /recipients/resolve — exact-match handle/telegram id/address -> recipient (no balances). */
+  resolveRecipient(q: string) { return this.b._call<{ recipient: import("./types.js").BankRecipientResolution }>("GET", "/recipients/resolve", { params: { q } }); }
+  /** GET /recipients/recent — your recent/frequent counterparties. */
+  recentRecipients(limit?: number) { return this.b._call<{ recipients: import("./types.js").BankRecentRecipient[] }>("GET", "/recipients/recent", { params: { limit } }); }
 }

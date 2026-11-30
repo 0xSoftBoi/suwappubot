@@ -1,25 +1,33 @@
-import { useEffect, useRef, type ReactNode, type ButtonHTMLAttributes, type InputHTMLAttributes } from 'react'
+/**
+ * Legacy adapter layer. Old names (BankPage, Card, Chip, Btn, ...) are kept so screens not yet moved to `ui/` still compile,
+ * but each one now renders through the new primitives and tokens. New code should import from './ui' directly.
+ */
+import type { ReactNode, ButtonHTMLAttributes, InputHTMLAttributes } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { BankShell } from './BankShell'
-import { bankErrorText, isNotAvailable } from '../../lib/bankApi'
+import { BankApiError } from '../../lib/bankApi'
+import { humanError } from './humanError'
+import { Button, EmptyState, Icon, Segmented, SkeletonList, StatusPill, TabBar, inputClass, Sheet as UiSheet, statusLabel, moneyState } from './ui'
 
-export function BankPage({ title, back = '/bank', children }: { title: string; back?: string | -1; children: ReactNode }) {
+/** `flush` drops the gutter so `ui` primitives (ListRow, Section) can run edge to edge. */
+export function BankPage({ title, back = '/bank', children, flush = false }: { title: string; back?: string | -1; children: ReactNode; flush?: boolean }) {
   const navigate = useNavigate()
   return (
     <BankShell title={title} onBack={() => (back === -1 ? navigate(-1) : navigate(back))}>
-      <div className="p-3 pb-24 space-y-3 max-w-xl mx-auto w-full">{children}</div>
+      <div className={`${flush ? 'pt-2' : 'px-4 pt-3 space-y-5'} pb-24 max-w-xl mx-auto w-full`}>{children}</div>
     </BankShell>
   )
 }
 
+/** A block on canvas separated by a hairline. Not a bordered box. */
 export function Card({ children, className = '' }: { children: ReactNode; className?: string }) {
-  return <div className={`bg-terminal-panel rounded-terminal-card p-4 border border-terminal-border min-w-0 ${className}`}>{children}</div>
+  return <div className={`min-w-0 py-3 border-t border-[var(--bk-line)] first:border-t-0 ${className}`}>{children}</div>
 }
 
 export function SectionTitle({ children, right }: { children: ReactNode; right?: ReactNode }) {
   return (
-    <div className="flex items-center justify-between px-1 pt-1">
-      <h2 className="font-display font-bold text-sm text-terminal-text">{children}</h2>
+    <div className="flex items-center justify-between min-h-[36px]">
+      <h2 className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">{children}</h2>
       {right}
     </div>
   )
@@ -27,94 +35,63 @@ export function SectionTitle({ children, right }: { children: ReactNode; right?:
 
 export function Row({ label, value, mono = false }: { label: string; value: ReactNode; mono?: boolean }) {
   return (
-    <div className="flex items-start justify-between gap-3 py-1.5 text-sm">
-      <span className="text-terminal-text-secondary shrink-0">{label}</span>
-      <span className={`text-right text-terminal-text min-w-0 break-words ${mono ? 'font-mono text-xs break-all' : 'font-medium'}`}>{value}</span>
+    <div className="flex items-start justify-between gap-4 py-2.5 text-[15px] leading-5">
+      <span className="text-[var(--bk-ink-2)] shrink-0">{label}</span>
+      <span className={`text-right min-w-0 break-words ${mono ? 'bk-mono text-[13px] break-all' : 'font-medium'}`}>{value}</span>
     </div>
   )
 }
 
-const TONE: Record<string, string> = {
-  good: 'bg-bull/15 text-bull',
-  warn: 'bg-terminal-warn/15 text-terminal-warn',
-  bad: 'bg-bear/15 text-bear',
-  neutral: 'bg-terminal-text-secondary/15 text-terminal-text-secondary',
-}
-const STATUS_TONE: Record<string, string> = {
-  confirmed: 'good', completed: 'good', paid: 'good', active: 'good', released: 'good', in_sync: 'good', approved: 'good', ok: 'good', claimed: 'good', funded: 'good', open: 'neutral',
-  failed: 'bad', rejected: 'bad', drift: 'bad', critical: 'bad', reversed: 'bad', canceled: 'bad', cancelled: 'bad', void: 'bad', frozen: 'warn', disputed: 'warn',
-  pending: 'warn', submitted: 'warn', processing: 'warn', pending_settlement: 'warn', warn: 'warn', draft: 'neutral', executing: 'warn', partial: 'warn', overdue: 'bad',
-}
+/** Status flag. Renders nothing for done states; unknown statuses read "Processing", never the raw enum. */
 export function Chip({ status, tone }: { status: string; tone?: 'good' | 'warn' | 'bad' | 'neutral' }) {
-  const t = tone ?? STATUS_TONE[status] ?? 'neutral'
-  return <span className={`inline-block text-[11px] font-semibold px-2 py-0.5 rounded-full whitespace-nowrap ${TONE[t]}`}>{status.replace(/_/g, ' ')}</span>
+  if (tone === 'good' || (!tone && moneyState(status) === 'done')) return null
+  if (tone === 'neutral' && !statusLabel(status)) return null
+  return <StatusPill status={status} />
 }
 
-export function Btn({ variant = 'primary', className = '', ...p }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'ghost' | 'danger' }) {
-  const v = variant === 'primary' ? 'bg-terminal-accent text-terminal-on-accent' : variant === 'danger' ? 'bg-bear/10 text-bear' : 'bg-terminal-bg-tertiary text-terminal-text'
-  return <button type="button" {...p} className={`min-h-[44px] px-4 rounded-terminal-control text-sm font-semibold transition-opacity disabled:opacity-50 disabled:cursor-not-allowed ${v} ${className}`} />
+export function Btn({ variant = 'primary', className = '', children, ...p }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'primary' | 'ghost' | 'danger' }) {
+  const v = variant === 'primary' ? 'primary' : variant === 'danger' ? 'destructive' : 'secondary'
+  return <Button variant={v} className={`!whitespace-normal ${v === 'destructive' ? '' : '!min-h-[44px] !h-auto py-2.5'} ${className}`} {...p}>{children}</Button>
 }
 
 export function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
   return (
     <label className="block">
-      <span className="block text-xs font-medium text-terminal-text-secondary mb-1">{label}</span>
+      <span className="block text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)] mb-1.5">{label}</span>
       {children}
-      {hint && <span className="block text-[11px] text-terminal-text-secondary mt-1">{hint}</span>}
+      {hint && <span className="block text-[12px] leading-4 text-[var(--bk-ink-2)] mt-1.5">{hint}</span>}
     </label>
   )
 }
 
-const inputCls = 'w-full min-h-[44px] pl-3 pr-8 py-2.5 leading-5 text-ellipsis rounded-terminal-control border border-terminal-border bg-terminal-panel text-sm text-terminal-text outline-none focus:border-terminal-accent'
 export function Input(p: InputHTMLAttributes<HTMLInputElement>) {
-  return <input {...p} className={`${inputCls} ${p.className ?? ''}`} />
+  return <input {...p} className={`${inputClass} ${p.className ?? ''}`} />
 }
-export function Select({ children, ...p }: React.SelectHTMLAttributes<HTMLSelectElement>) {
-  return <select {...p} className={`${inputCls} ${p.className ?? ''}`}>{children}</select>
-}
-
 export function Loading({ rows = 3 }: { rows?: number }) {
-  return (
-    <div className="space-y-2" role="status" aria-label="Loading">
-      {Array.from({ length: rows }).map((_, i) => (
-        <div key={i} className="h-16 rounded-terminal-card bg-terminal-bg-tertiary animate-pulse" />
-      ))}
-    </div>
-  )
+  return <div className="-mx-4"><SkeletonList rows={rows} /></div>
 }
 
 export function Empty({ title, hint, action }: { title: string; hint?: string; action?: ReactNode }) {
-  return (
-    <Card className="text-center">
-      <p className="text-sm font-semibold text-terminal-text">{title}</p>
-      {hint && <p className="text-xs text-terminal-text-secondary mt-1">{hint}</p>}
-      {action && <div className="mt-3">{action}</div>}
-    </Card>
-  )
+  return <div className="-mx-4"><EmptyState title={title} body={hint} action={action} /></div>
 }
 
+/** Inline, left-aligned. The raw error never renders; see humanError. */
 export function ErrorBox({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
-  const na = isNotAvailable(error)
+  if (import.meta.env.DEV && error) console.warn('[bank]', error)
   return (
-    <div role="alert" className={`rounded-terminal-card p-3 text-sm border break-words ${na ? 'bg-terminal-warn/10 border-terminal-warn/30 text-terminal-text' : 'bg-bear/10 border-bear/30 text-bear'}`}>
-      <p>{bankErrorText(error)}</p>
-      {onRetry && (
-        <button type="button" onClick={onRetry} className="mt-2 min-h-[36px] text-xs font-semibold underline">
-          Try again
-        </button>
-      )}
+    <div role="alert" className="flex gap-3 py-2">
+      <Icon name="alert" size={16} className="shrink-0 mt-[3px] text-[var(--bk-fail)]" />
+      <div className="min-w-0">
+        <p className="text-[15px] leading-5 text-[var(--bk-ink)] break-words">{humanError(error)}</p>
+        {error instanceof BankApiError && error.correlationId && <p className="text-[11px] leading-4 text-[var(--bk-ink-3)] break-all">Reference {error.correlationId}</p>}
+        {onRetry && <button type="button" onClick={onRetry} className="bk-focus min-h-[44px] -ml-2 px-2 text-[15px] font-semibold text-[var(--bk-accent)]">Try again</button>}
+      </div>
     </div>
   )
 }
 
 /** Renders loading / error / empty / data for any react-query result. */
-export function QueryState<T>({
-  query,
-  isEmpty,
-  empty,
-  rows,
-  children,
-}: {
+export function QueryState<T>({ query, isEmpty, empty, rows, children }: {
   query: { isLoading: boolean; isError: boolean; error: unknown; data: T | undefined; refetch: () => unknown }
   isEmpty?: (d: T) => boolean
   empty?: ReactNode
@@ -128,56 +105,20 @@ export function QueryState<T>({
   return <>{children(query.data)}</>
 }
 
+/** Kept for compatibility; the home no longer uses tiles. */
 export function QuickLink({ label, icon, onClick }: { label: string; icon: string; onClick: () => void }) {
   return (
-    <button type="button" onClick={onClick} className="flex flex-col items-center justify-center gap-1 min-h-[64px] rounded-terminal-control bg-terminal-bg-tertiary text-terminal-text">
+    <button type="button" onClick={onClick} className="bk-press bk-focus flex flex-col items-center justify-center gap-1 min-h-[64px] rounded-[var(--bk-r-control)] bg-[var(--bk-raised)]">
       <span aria-hidden className="text-lg leading-none">{icon}</span>
-      <span className="text-[11px] font-semibold">{label}</span>
+      <span className="text-[12px] font-semibold">{label}</span>
     </button>
   )
 }
 
+/** 2-4 tabs render as a Segmented control, more as a TabBar. Never pills. */
 export function Tabs<T extends string>({ tabs, value, onChange }: { tabs: Array<{ id: T; label: string }>; value: T; onChange: (t: T) => void }) {
-  return (
-    <div role="tablist" className="flex gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden -mx-1 px-1">
-      {tabs.map((t) => (
-        <button
-          key={t.id}
-          role="tab"
-          aria-selected={value === t.id}
-          type="button"
-          onClick={() => onChange(t.id)}
-          className={`min-h-[40px] px-3 rounded-full text-xs font-semibold whitespace-nowrap ${value === t.id ? 'bg-terminal-accent text-terminal-on-accent' : 'bg-terminal-bg-tertiary text-terminal-text'}`}
-        >
-          {t.label}
-        </button>
-      ))}
-    </div>
-  )
+  if (tabs.length <= 4) return <Segmented label="Sections" options={tabs} value={value} onChange={onChange} />
+  return <div className="-mx-4"><TabBar label="Sections" tabs={tabs} value={value} onChange={onChange} /></div>
 }
 
-/** Bottom sheet. Escape closes it; focus moves into the dialog on open and returns to the opener on close. Scrolls inside (dvh + safe-area) so the last control is always reachable. */
-export function Sheet({ title, onClose, children, dismissible = true }: { title: string; onClose: () => void; children: ReactNode; dismissible?: boolean }) {
-  const dialogRef = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && dismissible && onClose()
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose, dismissible])
-  useEffect(() => {
-    const opener = document.activeElement as HTMLElement | null
-    dialogRef.current?.focus()
-    return () => { if (opener && typeof opener.focus === 'function' && document.contains(opener)) opener.focus() }
-  }, [])
-  return (
-    <div className="fixed inset-0 z-[60] flex items-end justify-center bg-black/60" onClick={() => dismissible && onClose()}>
-      <div ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label={title} onClick={(e) => e.stopPropagation()} style={{ paddingBottom: 'max(1.5rem, env(safe-area-inset-bottom))', WebkitOverflowScrolling: 'touch' }} className="w-full max-w-xl bg-terminal-panel border-t border-terminal-border-active shadow-terminal-overlay rounded-t-terminal-card p-4 max-h-[85dvh] overflow-y-auto overscroll-contain outline-none">
-        <div className="flex items-center justify-between mb-2">
-          <h3 className="font-display font-bold text-base text-terminal-text">{title}</h3>
-          <button type="button" aria-label="Close" onClick={onClose} disabled={!dismissible} className="min-w-[44px] min-h-[44px] -mr-2 text-terminal-text-secondary disabled:opacity-40">✕</button>
-        </div>
-        {children}
-      </div>
-    </div>
-  )
-}
+export const Sheet = UiSheet

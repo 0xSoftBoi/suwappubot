@@ -10,9 +10,10 @@ export function useTransferPoll(transferId: string | null | undefined) {
     queryFn: async () => (await bank.getTransfer(transferId as string)).transfer,
     enabled: !!transferId,
     refetchInterval: (q) => {
-      if (q.state.status === 'error') return false
       const s = q.state.data?.status
-      return s && TERMINAL.has(s) ? false : 2500
+      if (s && TERMINAL.has(s)) return false
+      // Keep polling through errors with backoff (5s -> 20s) so a pending transfer never goes stale for good.
+      return q.state.status === 'error' ? Math.min(20000, 2500 * 2 ** Math.min(3, q.state.fetchFailureCount)) : 2500
     },
     retry: 2,
   })

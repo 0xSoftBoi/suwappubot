@@ -1,24 +1,52 @@
+import { ChoiceSelect } from '../../components/bank/AccountSelect'
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { bank, transferIdOf, fiatDecimals, formatMinor, parseToMinor, type ApprovalPolicy, type ApprovalRequest, type Bill, type CardBudget } from '../../lib/bankApi'
 import { useBankAssets } from '../../hooks/bank/useBankCore'
 import { useOrgData, usePayrollRuns } from '../../hooks/bank/useBankDomains'
-import { Btn, Card, Chip, Empty, ErrorBox, Field, Input, QueryState, Row, SectionTitle, Select } from '../../components/bank/BankUI'
+import { ErrorBox, Field, Input, QueryState, Sheet } from '../../components/bank/BankUI'
 import { AmountInput } from '../../components/bank/Amount'
-import { AccountSelect } from '../../components/bank/AccountSelect'
+import { Money } from '../../components/bank/Amount'
 import { MoneyAction } from '../../components/bank/MoneyAction'
+import { ConfirmSheet } from '../../components/bank/ConfirmSheet'
+import { humanizeKey } from '../../components/bank/humanError'
+import { AmountDisplay, Avatar, Button, EmptyState, ListRow, Section, Segmented, SkeletonList, StatusPill, ErrorState, Icon, chainName } from '../../components/bank/ui'
 import { a11yToast } from '@/lib/a11yToast'
+import { accountMeta, accountName, inDays, shortDate } from '../../components/bank/format'
+import { Band, CheckRow, Details, Line, PagePrimary, SecretRow, usePrimary } from '../../components/bank/ui'
+import { AccountSelect } from '../../components/bank/AccountSelect'
 
-const RULES: Array<ApprovalPolicy['ruleType']> = ['transfer_over', 'new_payee', 'payroll_run']
+const RULES: Array<{ id: ApprovalPolicy['ruleType']; label: string }> = [{ id: 'transfer_over', label: 'Transfer over' }, { id: 'new_payee', label: 'New payee' }, { id: 'payroll_run', label: 'Payroll run' }]
 const APPROVER_ROLES = ['owner', 'admin', 'approver'] as const
-const label = (s: string) => s.replace(/_/g, ' ')
-const copy = (t: string) => navigator.clipboard.writeText(t).then(() => a11yToast.success('Copied'), () => a11yToast.error('Could not copy'))
+const ROLE_WORD: Record<string, string> = { owner: 'owners', admin: 'admins', approver: 'approvers' }
+const list = (xs: string[]) => (xs.length <= 1 ? xs[0] ?? '' : `${xs.slice(0, -1).join(', ')} or ${xs[xs.length - 1]}`)
+const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`
 
-/** Policies editor: thresholds are in reporting-currency minor units (BankApprovalService.createPolicy). */
+/** A wrapping row for readable rules: title plus a sentence that may take two lines. */
+export function RuleRow({ title, children, onClick, trailing, leading }: { title: React.ReactNode; children?: React.ReactNode; onClick?: () => void; trailing?: React.ReactNode; leading?: React.ReactNode }) {
+  const Tag = onClick ? 'button' : 'div'
+  return (
+    <Tag type={onClick ? 'button' : undefined} onClick={onClick} className={`bk-focus w-full text-left flex items-center gap-3 min-h-[60px] px-4 ${onClick ? 'active:bg-[var(--bk-accent-wash)]' : ''}`}>
+      {leading}
+      <span className="flex-1 min-w-0 py-3 border-b border-[var(--bk-line)]">
+        <span className="block text-[15px] leading-5 font-medium">{title}</span>
+        {children && <span className="block text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-0.5">{children}</span>}
+      </span>
+      {trailing}
+    </Tag>
+  )
+}
+
+/* ------------------------------------------------------------------------------------------------ Policies */
+
+/** Policies editor: thresholds are in reporting-currency minor units (BankApprovalService.createPolicy). Shown as readable rules. */
 export function PoliciesEditor({ orgId, currency }: { orgId: string; currency: string }) {
   const qc = useQueryClient()
   const q = useOrgData('policies', orgId, bank.policies)
   const dec = fiatDecimals(currency)
+  const [adding, setAdding] = useState(false)
+  const [sel, setSel] = useState<ApprovalPolicy | null>(null)
+  const [removing, setRemoving] = useState(false)
   const [rule, setRule] = useState<ApprovalPolicy['ruleType']>('transfer_over')
   const [threshold, setThreshold] = useState('')
   const [needed, setNeeded] = useState('1')
@@ -28,93 +56,176 @@ export function PoliciesEditor({ orgId, currency }: { orgId: string; currency: s
   const n = Number(needed), h = Number(hours)
   const valid = roles.length > 0 && Number.isInteger(n) && n >= 1 && n <= 10 && Number.isInteger(h) && h >= 1 && h <= 720 && (rule !== 'transfer_over' || !!thr)
   const inv = () => void qc.invalidateQueries({ queryKey: ['bank', 'org', orgId] })
-  const add = useMutation({ mutationFn: () => bank.createPolicy(orgId, { ruleType: rule, ...(thr ? { thresholdMinor: thr } : {}), requiredApprovals: n, approverRoles: roles, expiryHours: h }), onSuccess: () => { inv(); setThreshold(''); a11yToast.success('Policy added') } })
-  const del = useMutation({ mutationFn: (id: string) => bank.deletePolicy(orgId, id), onSuccess: inv })
+  const add = useMutation({ mutationFn: () => bank.createPolicy(orgId, { ruleType: rule, ...(thr ? { thresholdMinor: thr } : {}), requiredApprovals: n, approverRoles: roles, expiryHours: h }), onSuccess: () => { inv(); setThreshold(''); setAdding(false); a11yToast.success('Rule added') } })
+  const del = useMutation({ mutationFn: (id: string) => bank.deletePolicy(orgId, id), onSuccess: () => { inv(); setRemoving(false); setSel(null) } })
+  const sentence = (p: ApprovalPolicy) => {
+    const money = p.thresholdMinor ? <Money minor={p.thresholdMinor} decimals={p.thresholdDecimals ?? dec} symbol={p.thresholdCurrency ?? currency} /> : null
+    const who = list(p.approverRoles.map((r) => ROLE_WORD[r] ?? r))
+    const head = p.ruleType === 'transfer_over' ? <>Transfers over {money} need</> : p.ruleType === 'new_payee' ? <>Paying someone new needs</> : <>Every payroll run needs</>
+    return <>{head} {plural(p.requiredApprovals, 'approval')} from {who}. Requests expire after {plural(p.expiryHours, 'hour')}.</>
+  }
+  const title = (p: ApprovalPolicy) => (p.ruleType === 'transfer_over' ? 'Large transfers' : p.ruleType === 'new_payee' ? 'New payees' : 'Payroll runs')
+  const primary = usePrimary(adding ? { text: 'Add rule', onClick: () => add.mutate(), enabled: valid, loading: add.isPending } : null)
   return (
-    <div className="space-y-2">
-      <SectionTitle>Approval policies</SectionTitle>
-      <QueryState query={q} rows={1} isEmpty={(d) => d.policies.length === 0} empty={<Empty title="No policies" hint="Without a policy nothing needs approval." />}>
-        {(d) => <>{d.policies.map((p) => (
-          <Card key={p.id} className="!p-3">
-            <div className="flex justify-between gap-2"><p className="text-sm font-semibold capitalize">{label(p.ruleType)}</p><Btn variant="danger" disabled={del.isPending} onClick={() => del.mutate(p.id)}>Remove</Btn></div>
-            {p.thresholdMinor && <Row label="Over" value={`${formatMinor(p.thresholdMinor, p.thresholdDecimals ?? dec)} ${p.thresholdCurrency ?? currency}`} />}
-            <Row label="Approvals needed" value={p.requiredApprovals} /><Row label="Approver roles" value={p.approverRoles.join(', ')} /><Row label="Expires after" value={`${p.expiryHours} h`} />
-          </Card>
-        ))}</>}
-      </QueryState>
-      {del.isError && <ErrorBox error={del.error} />}
-      <Card className="space-y-2">
-        <p className="text-sm font-semibold">Add a policy</p>
-        <Select aria-label="Rule" value={rule} onChange={(e) => setRule(e.target.value as typeof rule)}>{RULES.map((r) => <option key={r} value={r}>{label(r)}</option>)}</Select>
-        {rule === 'transfer_over' && <Field label={`Threshold (${currency})`}><Input inputMode="decimal" value={threshold} onChange={(e) => setThreshold(e.target.value)} /></Field>}
-        <div className="grid grid-cols-2 gap-2">
-          <Field label="Approvals needed"><Input inputMode="numeric" value={needed} onChange={(e) => setNeeded(e.target.value)} /></Field>
-          <Field label="Expires after (hours)"><Input inputMode="numeric" value={hours} onChange={(e) => setHours(e.target.value)} /></Field>
-        </div>
-        <div className="flex flex-wrap gap-2">{APPROVER_ROLES.map((r) => <label key={r} className="flex items-center gap-1 text-xs min-h-[36px]"><input type="checkbox" checked={roles.includes(r)} onChange={(e) => setRoles(e.target.checked ? [...roles, r] : roles.filter((x) => x !== r))} />{r}</label>)}</div>
-        {add.isError && <ErrorBox error={add.error} />}
-        <Btn className="w-full" disabled={!valid || add.isPending} onClick={() => add.mutate()}>Add policy</Btn>
-      </Card>
-    </div>
+    <>
+      <Section title="Approval rules" action={<Button variant="text" onClick={() => setAdding(true)}>Add rule</Button>}>
+        <QueryState query={q} rows={2} isEmpty={(d) => d.policies.length === 0} empty={<EmptyState icon="lock" title="Nothing needs approval yet" body="Add a rule and matching payments wait for a teammate to sign off before money moves." action={<Button variant="text" onClick={() => setAdding(true)}>Add a rule</Button>} />}>
+          {(d) => <>{d.policies.map((p) => <RuleRow key={p.id} title={title(p)} onClick={() => setSel(p)} leading={<Avatar icon="lock" />} trailing={<Icon name="chevron" size={18} className="shrink-0 mr-4 text-[var(--bk-ink-3)]" />}>{sentence(p)}</RuleRow>)}</>}
+        </QueryState>
+      </Section>
+      {sel && !removing && (
+        <Sheet title={title(sel)} onClose={() => setSel(null)}>
+          <p className="text-[15px] leading-[22px] pb-2">{sentence(sel)}</p>
+          <Line label="Approvals needed" value={sel.requiredApprovals} />
+          <Line label="Who can approve" value={sel.approverRoles.map((r) => humanizeKey(r)).join(', ')} />
+          <Line label="Expires after" value={plural(sel.expiryHours, 'hour')} />
+          <div className="pt-2"><Button variant="destructive" onClick={() => setRemoving(true)}>Remove this rule</Button></div>
+          <p className="text-[12px] leading-4 text-[var(--bk-ink-2)] pt-1">Without a rule, matching payments no longer wait for approval.</p>
+        </Sheet>
+      )}
+      {sel && removing && <ConfirmSheet title="Remove this rule" destructive rows={[{ label: 'Rule', value: title(sel) }]} note="Matching payments will no longer need approval." confirmLabel={`Remove rule`} pending={del.isPending} error={del.error} onConfirm={() => del.mutate(sel.id)} onClose={() => setRemoving(false)} editLabel="Keep rule" />}
+      {adding && (
+        <Sheet title="Add an approval rule" onClose={() => setAdding(false)} dismissible={!add.isPending} footer={primary ?? undefined}>
+          <div className="space-y-4">
+            <Segmented label="Rule" options={RULES} value={rule} onChange={setRule} />
+            {rule === 'transfer_over' && <Field label={`Larger than (${currency})`}><Input inputMode="decimal" placeholder="1,000.00" value={threshold} onChange={(e) => setThreshold(e.target.value)} /></Field>}
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="Approvals needed"><Input inputMode="numeric" value={needed} onChange={(e) => setNeeded(e.target.value)} /></Field>
+              <Field label="Expires after (hours)"><Input inputMode="numeric" value={hours} onChange={(e) => setHours(e.target.value)} /></Field>
+            </div>
+            <div>
+              <p className="text-[13px] font-medium text-[var(--bk-ink-2)] mb-1">Who can approve</p>
+              <div className="-mx-5">{APPROVER_ROLES.map((r) => <CheckRow key={r} title={humanizeKey(r)} checked={roles.includes(r)} onChange={(v) => setRoles(v ? [...roles, r] : roles.filter((x) => x !== r))} />)}</div>
+            </div>
+            {add.isError && <ErrorBox error={add.error} />}
+          </div>
+        </Sheet>
+      )}
+    </>
   )
 }
 
-/** Inbox actions + token request + payroll approval request (payload exactly { runId, totalMinor }, action payroll_run). */
+/* ------------------------------------------------------------------------------------------------ Approvals */
+
+type Decorated = { r: ApprovalRequest & { decisions?: Array<{ decision?: string }> }; title: string; amount: { minor: string; decimals: number | null; asset: string } | null }
+
+/** Inbox: the amount is the anchor. Approve and decline live in the detail sheet; decline and cancel ask first. */
 export function ApprovalsInbox({ orgId }: { orgId: string }) {
   const qc = useQueryClient()
   const q = useOrgData('approvals-all', orgId, (id) => bank.approvals(id))
   const runs = usePayrollRuns()
+  const assets = useBankAssets()
+  const accts = useQuery({ queryKey: ['bank', 'org', orgId, 'accounts'], queryFn: async () => (await bank.orgAccounts(orgId)).accounts ?? [], retry: 1 })
+  const [open, setOpen] = useState<string | null>(null)
+  const [ask, setAsk] = useState<null | 'reject' | 'cancel'>(null)
   const [comment, setComment] = useState('')
+  const [requesting, setRequesting] = useState(false)
   const [runId, setRunId] = useState('')
   const inv = () => void qc.invalidateQueries({ queryKey: ['bank', 'org', orgId] })
-  const decide = useMutation({ mutationFn: ({ id, ok }: { id: string; ok: boolean }) => (ok ? bank.approve(id, comment.trim() || undefined) : bank.reject(id, comment.trim() || undefined)), onSuccess: () => { inv(); setComment('') } })
-  const cancel = useMutation({ mutationFn: (id: string) => bank.cancelApproval(id), onSuccess: inv })
+  const close = () => { setOpen(null); setAsk(null); setComment('') }
+  const decide = useMutation({ mutationFn: ({ id, ok }: { id: string; ok: boolean }) => (ok ? bank.approve(id, comment.trim() || undefined) : bank.reject(id, comment.trim() || undefined)), onSuccess: (_d, v) => { inv(); close(); a11yToast.success(v.ok ? 'Approved' : 'Declined') } })
+  const cancel = useMutation({ mutationFn: (id: string) => bank.cancelApproval(id), onSuccess: () => { inv(); close(); a11yToast.success('Request cancelled') } })
   const token = useMutation({ mutationFn: (id: string) => bank.approvalToken(id) })
   const request = useMutation({
     mutationFn: async () => {
       const p = await bank.previewRun(runId)
       return bank.requestApproval(orgId, { action: 'payroll_run', payload: { runId, totalMinor: p.totalMinor } })
     },
-    onSuccess: inv,
+    onSuccess: () => { inv(); a11yToast.success('Approval requested'); setRequesting(false); setRunId('') },
   })
-  const reqs = (q.data?.requests ?? []) as unknown as Array<ApprovalRequest & { decisions?: unknown[] }>
+  const reqs = (q.data?.requests ?? []) as unknown as Array<ApprovalRequest & { decisions?: Array<{ decision?: string }> }>
+  const decimalsOf = (asset?: string, chain?: string) => assets.data?.find((a) => a.symbol === asset && (!chain || a.chain === chain))?.decimals ?? null
+  const decorate = (r: (typeof reqs)[number]): Decorated => {
+    const p = (r.payload ?? {}) as Record<string, unknown>
+    if (r.action === 'payroll_run') {
+      const run = (runs.data ?? []).find((x) => x.id === p.runId)
+      const m = typeof p.totalMinor === 'string' ? p.totalMinor : null
+      return { r, title: run?.label ? `Payroll: ${run.label}` : 'Payroll run', amount: m && run ? { minor: m, decimals: decimalsOf(run.asset, run.chain), asset: run.asset } : null }
+    }
+    const from = (accts.data ?? []).find((a) => a.id === p.from)
+    const m = typeof p.amountMinor === 'string' ? p.amountMinor : null
+    if (m && from) return { r, title: p.external ? 'Payment to an outside address' : 'Transfer between accounts', amount: { minor: m, decimals: from.decimals, asset: from.asset } }
+    return { r, title: humanizeKey(r.action), amount: null }
+  }
+  const items = reqs.map(decorate)
+  const waiting = items.filter((x) => x.r.status === 'pending')
+  const earlier = items.filter((x) => x.r.status !== 'pending')
+  const sel = items.find((x) => x.r.id === open) ?? null
+  const approvals = (x: Decorated) => (x.r.decisions ?? []).filter((d) => d.decision === 'approve').length
+  const row = (x: Decorated) => (
+    <ListRow key={x.r.id} onClick={() => { setOpen(x.r.id); token.reset() }} leading={<Avatar icon="invoice" />} title={x.title}
+      meta={x.r.status === 'pending' ? `${approvals(x)} of ${x.r.requiredApprovals} approvals${x.r.expiresAt ? ` · expires ${inDays(x.r.expiresAt)}` : ''}` : x.r.createdAt ? shortDate(x.r.createdAt) : undefined}
+      trailing={<>{x.amount && <AmountDisplay minor={x.amount.minor} decimals={x.amount.decimals} asset={x.amount.asset} />}<StatusPill status={x.r.status === 'pending' ? 'needs_approval' : x.r.status} /></>} chevron={!x.amount} />
+  )
+  const pending = sel?.r.status === 'pending'
+  const primary = usePrimary(sel && pending && !ask ? { text: sel.amount ? `Approve ${amountText(sel.amount)}` : 'Approve', onClick: () => decide.mutate({ id: sel.r.id, ok: true }), loading: decide.isPending } : requesting ? { text: 'Request approval', onClick: () => request.mutate(), enabled: !!runId, loading: request.isPending } : null)
   return (
-    <div className="space-y-2">
-      {(decide.isError || cancel.isError || token.isError) && <ErrorBox error={decide.error ?? cancel.error ?? token.error} />}
-      <QueryState query={q} isEmpty={() => reqs.length === 0} empty={<Empty title="No approval requests" />}>
-        {() => <>{reqs.map((r) => (
-          <Card key={r.id} className="!p-3 space-y-1">
-            <div className="flex justify-between gap-2"><p className="text-sm font-semibold capitalize">{label(r.action)}</p><Chip status={r.status} /></div>
-            <Row label="Approvals needed" value={r.requiredApprovals} />
-            {r.payload && 'totalMinor' in r.payload && <Row label="Run total (minor units)" value={String(r.payload.totalMinor)} mono />}
-            {r.expiresAt && <Row label="Expires" value={new Date(r.expiresAt).toLocaleString()} />}
-            {r.status === 'pending' && (
-              <div className="grid grid-cols-3 gap-2 pt-1">
-                <Btn disabled={decide.isPending} onClick={() => decide.mutate({ id: r.id, ok: true })}>Approve</Btn>
-                <Btn variant="danger" disabled={decide.isPending} onClick={() => decide.mutate({ id: r.id, ok: false })}>Reject</Btn>
-                <Btn variant="ghost" disabled={cancel.isPending} onClick={() => cancel.mutate(r.id)}>Cancel</Btn>
+    <>
+      {q.isLoading && <SkeletonList rows={3} />}
+      {q.isError && <ErrorState what="Couldn't load your approvals." error={q.error} onRetry={() => void q.refetch()} />}
+      {q.isSuccess && reqs.length === 0 && <EmptyState icon="check" title="Nothing waiting for you" body="When a payment or payroll run needs a second pair of eyes, it lands here with the amount up front." />}
+      {waiting.length > 0 && <Section title="Waiting for approval">{waiting.map(row)}</Section>}
+      {earlier.length > 0 && <Section title="Earlier">{earlier.map(row)}</Section>}
+      <Section title="Ask for approval"><ListRow onClick={() => setRequesting(true)} leading={<Avatar icon="people" />} title="Request approval for a payroll run" meta="Needed when a rule requires sign-off" chevron /></Section>
+      {sel && !ask && (
+        <Sheet title={sel.title} onClose={close} dismissible={!decide.isPending} footer={pending ? primary ?? undefined : undefined}>
+          {sel.amount && <div className="pb-3"><AmountDisplay size="lg" minor={sel.amount.minor} decimals={sel.amount.decimals} asset={sel.amount.asset} /></div>}
+          <Line label="Approvals" value={`${approvals(sel)} of ${sel.r.requiredApprovals}`} />
+          {sel.r.createdAt && <Line label="Requested" value={shortDate(sel.r.createdAt)} />}
+          {sel.r.expiresAt && pending && <Line label="Expires" value={inDays(sel.r.expiresAt)} />}
+          {!pending && <Line label="Status" value={sel.r.status === 'approved' ? 'Approved' : sel.r.status === 'rejected' ? 'Declined' : humanizeKey(sel.r.status)} />}
+          {pending && (
+            <div className="pt-3 space-y-1">
+              <Field label="Note for the requester (optional)"><Input value={comment} maxLength={280} onChange={(e) => setComment(e.target.value)} /></Field>
+              {(decide.isError || cancel.isError) && <ErrorBox error={decide.error ?? cancel.error} />}
+              <div className="flex flex-wrap gap-x-2 pt-1">
+                <Button variant="destructive" onClick={() => setAsk('reject')}>Decline</Button>
+                <Button variant="destructive" onClick={() => setAsk('cancel')}>Cancel request</Button>
               </div>
-            )}
-            {r.status === 'approved' && <Btn variant="ghost" className="w-full" disabled={token.isPending} onClick={() => token.mutate(r.id)}>Get approval token (requester only)</Btn>}
-          </Card>
-        ))}</>}
-      </QueryState>
-      <Field label="Comment for approve / reject (optional)"><Input value={comment} maxLength={280} onChange={(e) => setComment(e.target.value)} /></Field>
-      {token.data && (
-        <Card className="space-y-1"><p className="text-xs text-terminal-text-secondary">Approval token for {label(token.data.action)}. Valid for {Math.round(token.data.expiresInSeconds / 60)} minutes. Paste it where the action asks for it.</p><p className="font-mono text-[11px] break-all">{token.data.token}</p><Btn variant="ghost" className="w-full" onClick={() => void copy(token.data.token)}>Copy token</Btn></Card>
+            </div>
+          )}
+          {sel.r.status === 'approved' && (
+            <div className="pt-3 -mx-5">
+              {token.data ? (
+                <>
+                  <SecretRow label="Approval token" value={token.data.token} hint={`Valid for ${Math.max(1, Math.round(token.data.expiresInSeconds / 60))} minutes. Paste it where the action asks for it.`} />
+                </>
+              ) : (
+                <div className="px-5"><Button variant="secondary" block loading={token.isPending} onClick={() => token.mutate(sel.r.id)}>Get approval token</Button><p className="text-[12px] leading-4 text-[var(--bk-ink-2)] pt-1.5">Only the person who asked can get the token.</p>{token.isError && <ErrorBox error={token.error} />}</div>
+              )}
+            </div>
+          )}
+          <Details>Action: {sel.r.action}. Request {sel.r.id}.</Details>
+        </Sheet>
       )}
-      <Card className="space-y-2">
-        <p className="text-sm font-semibold">Request approval for a payroll run</p>
-        <Select aria-label="Payroll run" value={runId} onChange={(e) => setRunId(e.target.value)}><option value="">Choose a run</option>{(runs.data ?? []).map((r) => <option key={r.id} value={r.id}>{r.label || r.id} · {r.status}</option>)}</Select>
-        {request.isError && <ErrorBox error={request.error} />}
-        {request.data && <p className="text-xs">{request.data.required ? 'Approval requested.' : 'No policy matches this run, so no approval is needed.'}</p>}
-        <Btn className="w-full" disabled={!runId || request.isPending} onClick={() => request.mutate()}>{request.isPending ? 'Requesting…' : 'Request approval'}</Btn>
-      </Card>
-    </div>
+      {sel && ask === 'reject' && <ConfirmSheet title="Decline this request" destructive rows={[{ label: 'Request', value: sel.title }, ...(sel.amount ? [{ label: 'Amount', value: <Money minor={sel.amount.minor} decimals={sel.amount.decimals} symbol={sel.amount.asset} /> }] : [])]} note="The requester is told it was declined. Nothing is sent." confirmLabel="Decline" pending={decide.isPending} error={decide.error} onConfirm={() => decide.mutate({ id: sel.r.id, ok: false })} onClose={() => setAsk(null)} editLabel="Back" />}
+      {sel && ask === 'cancel' && <ConfirmSheet title="Cancel this request" destructive rows={[{ label: 'Request', value: sel.title }]} note="It will no longer wait for approval." confirmLabel="Cancel request" pending={cancel.isPending} error={cancel.error} onConfirm={() => cancel.mutate(sel.r.id)} onClose={() => setAsk(null)} editLabel="Back" />}
+      {requesting && (
+        <Sheet title="Request approval" onClose={() => setRequesting(false)} dismissible={!request.isPending} footer={primary ?? undefined}>
+          <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] pb-2">Choose the payroll run you want signed off.</p>
+          <div className="-mx-5 max-h-[40dvh] overflow-y-auto">
+            {(runs.data ?? []).length === 0 && <p className="px-5 py-3 text-[13px] text-[var(--bk-ink-2)]">No payroll runs yet. Create one under Payroll first.</p>}
+            {(runs.data ?? []).map((r) => <CheckRow key={r.id} title={r.label || 'Payroll run'} meta={`${shortDate(r.createdAt)}${r.createdAt ? ' · ' : ''}${r.status === 'draft' ? 'Draft' : humanizeKey(r.status)}`} checked={runId === r.id} onChange={() => setRunId(r.id)} />)}
+          </div>
+          {request.isError && <ErrorBox error={request.error} />}
+          {request.data && !request.data.required && <Band tone="plain">No rule matches this run, so no approval is needed.</Band>}
+        </Sheet>
+      )}
+    </>
   )
 }
 
-/** Vendors + bills (bill decimals come from /assets by asset+chain), schedule with confirm sheet. */
+const amountText = (a: { minor: string; decimals: number | null; asset: string }) => {
+  const t = formatMinor(a.minor, a.decimals, { maxFrac: a.decimals ?? 2, minFrac: 2 })
+  return /^(USD|USDC|USDT|DAI)$/.test(a.asset) ? `$${t}` : `${t} ${a.asset}`
+}
+
+/* ------------------------------------------------------------------------------------------------ Bills */
+
+const billPill = (b: Bill, overdue: boolean): string | null => (b.status === 'unpaid' ? (overdue ? 'overdue' : null) : b.status === 'pending_approval' ? 'needs_approval' : b.status === 'paying' ? 'processing' : b.status === 'paid' ? null : b.status)
+const isOverdue = (b: Bill) => b.status === 'unpaid' && new Date(b.dueDate).getTime() < Date.now() - 86_400_000
+
+/** Bills (decimals come from /assets by asset+chain). Tap a bill for details; schedule and cancel live there. */
 export function BillsPanel({ orgId }: { orgId: string }) {
   const qc = useQueryClient()
   const assets = useBankAssets()
@@ -123,94 +234,147 @@ export function BillsPanel({ orgId }: { orgId: string }) {
   const accts = useQuery({ queryKey: ['bank', 'org', orgId, 'accounts'], queryFn: async () => (await bank.orgAccounts(orgId)).accounts ?? [] })
   const inv = () => void qc.invalidateQueries({ queryKey: ['bank', 'org', orgId] })
   const dec = (b: { asset: string; chain: string }) => assets.data?.find((a) => a.symbol === b.asset && a.chain === b.chain)?.decimals ?? null
-  const [vn, setVn] = useState(''); const [ve, setVe] = useState(''); const [va, setVa] = useState(''); const [vc, setVc] = useState('')
-  const addV = useMutation({ mutationFn: () => bank.createVendor(orgId, { name: vn.trim(), ...(ve.trim() ? { email: ve.trim() } : {}), ...(va.trim() ? { payAddress: va.trim(), payChain: vc.trim() || undefined } : {}) }), onSuccess: () => { inv(); setVn(''); setVe(''); setVa(''); setVc('') } })
+  const vendorName = (id: string) => vendors.data?.vendors.find((v) => v.id === id)?.name ?? 'Vendor'
+  const [creating, setCreating] = useState(false)
   const [vendorId, setVendorId] = useState(''); const [ref, setRef] = useState(''); const [amount, setAmount] = useState(''); const [pair, setPair] = useState(''); const [due, setDue] = useState('')
   const a = assets.data?.find((x) => `${x.symbol}|${x.chain}` === pair)
   const minor = a ? parseToMinor(amount, a.decimals) : null
-  const addB = useMutation({ mutationFn: () => bank.createBill(orgId, { vendorId, ...(ref.trim() ? { reference: ref.trim() } : {}), amountMinor: minor as string, asset: (a as NonNullable<typeof a>).symbol, chain: (a as NonNullable<typeof a>).chain, dueDate: new Date(`${due}T00:00:00`).toISOString() }), onSuccess: () => { inv(); setAmount(''); setRef('') } })
-  const cancel = useMutation({ mutationFn: (id: string) => bank.cancelBill(orgId, id), onSuccess: inv })
-  const [sched, setSched] = useState<Bill | null>(null); const [from, setFrom] = useState(''); const [when, setWhen] = useState('')
+  const addB = useMutation({ mutationFn: () => bank.createBill(orgId, { vendorId, ...(ref.trim() ? { reference: ref.trim() } : {}), amountMinor: minor as string, asset: (a as NonNullable<typeof a>).symbol, chain: (a as NonNullable<typeof a>).chain, dueDate: new Date(`${due}T00:00:00`).toISOString() }), onSuccess: () => { inv(); setAmount(''); setRef(''); setCreating(false); a11yToast.success('Bill added') } })
+  const cancel = useMutation({ mutationFn: (id: string) => bank.cancelBill(orgId, id), onSuccess: () => { inv(); setSel(null); setCancelling(false) } })
+  const [sel, setSel] = useState<Bill | null>(null)
+  const [cancelling, setCancelling] = useState(false)
+  const [sched, setSched] = useState<Bill | null>(null)
+  const [from, setFrom] = useState(''); const [when, setWhen] = useState(''); const [review, setReview] = useState(false)
   const fromAcct = accts.data?.find((x) => x.id === from)
   const csv = useMutation({
     mutationFn: () => bank.booksCsv(orgId),
     onSuccess: (text) => { const el = document.createElement('a'); el.href = URL.createObjectURL(new Blob([text], { type: 'text/csv' })); el.download = 'books.csv'; el.click(); URL.revokeObjectURL(el.href) },
   })
+  const open = (bills.data?.bills ?? []).filter((b) => !['paid', 'cancelled'].includes(b.status))
+  const closed = (bills.data?.bills ?? []).filter((b) => ['paid', 'cancelled'].includes(b.status))
+  const canAct = (b: Bill) => ['unpaid', 'failed', 'scheduled', 'pending_approval'].includes(b.status)
+  const canSched = (b: Bill) => ['unpaid', 'failed'].includes(b.status)
+  const primary = usePrimary(creating ? { text: 'Add bill', onClick: () => addB.mutate(), enabled: !!vendorId && !!minor && !!due, loading: addB.isPending } : sched && !review ? { text: 'Review', onClick: () => setReview(true), enabled: !!fromAcct && !!when } : null)
+  const row = (b: Bill) => {
+    const pill = billPill(b, isOverdue(b))
+    return (
+      <ListRow key={b.id} onClick={() => setSel(b)} leading={<Avatar text={vendorName(b.vendorId)} />} title={vendorName(b.vendorId)}
+        meta={`${b.status === 'scheduled' && b.scheduledFor ? `Pays ${shortDate(b.scheduledFor)}` : `Due ${shortDate(b.dueDate)}`}${b.reference ? ` · ${b.reference}` : ''}`}
+        trailing={<><AmountDisplay minor={b.amountMinor} decimals={dec(b)} asset={b.asset} />{pill && <StatusPill status={pill} />}</>} />
+    )
+  }
   return (
-    <div className="space-y-3">
-      <SectionTitle>Bills</SectionTitle>
-      <QueryState query={bills} rows={1} isEmpty={(d) => d.bills.length === 0} empty={<Empty title="No bills" />}>
-        {(d) => <>{d.bills.map((b) => (
-          <Card key={b.id} className="!p-3 space-y-1">
-            <div className="flex justify-between gap-2"><p className="text-sm font-semibold tabular-nums">{formatMinor(b.amountMinor, dec(b))} {b.asset}</p><Chip status={b.status} /></div>
-            <Row label="Vendor" value={vendors.data?.vendors.find((v) => v.id === b.vendorId)?.name ?? b.vendorId} />
-            {b.reference && <Row label="Reference" value={b.reference} />}
-            <Row label="Due" value={new Date(b.dueDate).toLocaleDateString()} />
-            {b.scheduledFor && <Row label="Scheduled" value={new Date(b.scheduledFor).toLocaleDateString()} />}
-            {b.lastError && <p className="text-xs text-bear break-words">{b.lastError}</p>}
-            {['unpaid', 'failed', 'scheduled', 'pending_approval'].includes(b.status) && <div className="grid grid-cols-2 gap-2 pt-1">{['unpaid', 'failed'].includes(b.status) ? <Btn onClick={() => { setSched(b); setFrom(''); setWhen('') }}>Schedule</Btn> : <span />}<Btn variant="danger" disabled={cancel.isPending} onClick={() => cancel.mutate(b.id)}>Cancel</Btn></div>}
-          </Card>
-        ))}</>}
-      </QueryState>
-      {cancel.isError && <ErrorBox error={cancel.error} />}
-      {sched && (
-        <Card className="space-y-2">
-          <p className="text-sm font-semibold">Schedule payment of {formatMinor(sched.amountMinor, dec(sched))} {sched.asset}</p>
-          <Field label="Pay from"><AccountSelect accounts={(accts.data ?? []).filter((x) => x.asset === sched.asset && x.chain === sched.chain)} value={from} onChange={setFrom} /></Field>
-          <Field label="Pay on"><Input type="date" value={when} onChange={(e) => setWhen(e.target.value)} /></Field>
-          <div className="grid grid-cols-2 gap-2"><Btn variant="ghost" onClick={() => setSched(null)}>Close</Btn></div>
-          {fromAcct && when && (
-            <MoneyAction
-              title="Confirm scheduled bill payment"
-              rows={[
-                { label: 'Pay', value: `${formatMinor(sched.amountMinor, dec(sched))} ${sched.asset}` },
-                { label: 'To vendor', value: vendors.data?.vendors.find((v) => v.id === sched.vendorId)?.name ?? sched.vendorId },
-                { label: 'From', value: fromAcct.label || `${fromAcct.asset} on ${fromAcct.chain}` },
-                { label: 'On', value: new Date(`${when}T00:00:00`).toLocaleDateString() },
-                { label: 'Fee', value: 'None shown by the API' },
-              ]}
-              confirmLabel="Schedule payment"
-              note="The payment is sent automatically on that date, or sent for approval first if a policy requires it."
-              run={() => bank.scheduleBill(orgId, sched.id, { payFromAccountId: from, scheduledFor: new Date(`${when}T00:00:00`).toISOString() })}
-              renderResult={(r) => (r?.approvalRequired ? <p className="text-xs">This bill needs approval before it is paid.</p> : null)}
-              onClose={() => { setSched(null); inv() }}
-            />
+    <>
+      <Section title="Bills" action={<Button variant="text" onClick={() => setCreating(true)}>New bill</Button>}>
+        <QueryState query={bills} rows={3} isEmpty={(d) => d.bills.length === 0} empty={<EmptyState icon="invoice" title="No bills yet" body="Add what you owe a vendor, schedule the payment, and it goes out on the day." action={<Button variant="text" onClick={() => setCreating(true)}>Add a bill</Button>} />}>
+          {() => <>{open.map(row)}{open.length === 0 && <p className="px-4 py-3 text-[13px] text-[var(--bk-ink-2)]">Nothing to pay right now.</p>}</>}
+        </QueryState>
+      </Section>
+      {closed.length > 0 && <Section title="Paid and cancelled">{closed.slice(0, 10).map(row)}</Section>}
+      <Section title="Books"><ListRow onClick={csv.isPending ? undefined : () => csv.mutate()} leading={<Avatar icon="download" />} title={csv.isPending ? 'Preparing…' : 'Export books'} meta="Every booked entry as a CSV file" />{csv.isError && <ErrorBox error={csv.error} />}</Section>
+      {sel && !sched && !cancelling && (
+        <Sheet title={vendorName(sel.vendorId)} onClose={() => setSel(null)} footer={canSched(sel) ? undefined : undefined}>
+          <div className="pb-3"><AmountDisplay size="lg" minor={sel.amountMinor} decimals={dec(sel)} asset={sel.asset} /></div>
+          <Line label="Due" value={shortDate(sel.dueDate)} />
+          {sel.scheduledFor && <Line label="Pays on" value={shortDate(sel.scheduledFor)} />}
+          {sel.reference && <Line label="Reference" value={sel.reference} />}
+          <Line label="Network" value={accountMeta({ asset: sel.asset, chain: sel.chain })} />
+          {billPill(sel, isOverdue(sel)) && <Line label="Status" value={<StatusPill status={billPill(sel, isOverdue(sel)) as string} />} />}
+          {sel.lastError && <div className="pt-2"><Band tone="fail">The last payment attempt did not go through. You can schedule it again.</Band></div>}
+          {canAct(sel) && (
+            <div className="pt-3 space-y-1">
+              {canSched(sel) && <Button block onClick={() => { setSched(sel); setFrom(''); setWhen(''); setReview(false) }}>Schedule payment</Button>}
+              <Button variant="destructive" onClick={() => setCancelling(true)}>Cancel this bill</Button>
+            </div>
           )}
-        </Card>
+        </Sheet>
       )}
-      <Card className="space-y-2">
-        <p className="text-sm font-semibold">New bill</p>
-        <Select aria-label="Vendor" value={vendorId} onChange={(e) => setVendorId(e.target.value)}><option value="">Choose a vendor</option>{(vendors.data?.vendors ?? []).map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}</Select>
-        <Select aria-label="Asset" value={pair} onChange={(e) => setPair(e.target.value)}><option value="">Asset and network</option>{(assets.data ?? []).map((x) => <option key={`${x.symbol}|${x.chain}`} value={`${x.symbol}|${x.chain}`}>{x.symbol} on {x.chain}</option>)}</Select>
-        <Field label="Amount"><Input inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} /></Field>
-        <Field label="Reference (optional)"><Input value={ref} maxLength={120} onChange={(e) => setRef(e.target.value)} /></Field>
-        <Field label="Due date"><Input type="date" value={due} onChange={(e) => setDue(e.target.value)} /></Field>
-        {addB.isError && <ErrorBox error={addB.error} />}
-        <Btn className="w-full" disabled={!vendorId || !minor || !due || addB.isPending} onClick={() => addB.mutate()}>Create bill</Btn>
-      </Card>
-      <SectionTitle>Vendors</SectionTitle>
-      <QueryState query={vendors} rows={1} isEmpty={(d) => d.vendors.length === 0} empty={<Empty title="No vendors" />}>
-        {(d) => <Card className="divide-y divide-terminal-border !py-1">{d.vendors.map((v) => <div key={v.id} className="py-2 min-w-0"><p className="text-sm">{v.name}</p>{v.payAddress && <p className="font-mono text-[11px] break-all text-terminal-text-secondary">{v.payAddress}{v.payChain ? ` · ${v.payChain}` : ''}</p>}</div>)}</Card>}
-      </QueryState>
-      <SectionTitle>Books</SectionTitle>
-      <Card className="space-y-2"><p className="text-xs text-terminal-text-secondary">Download every booked entry as CSV.</p>{csv.isError && <ErrorBox error={csv.error} />}<Btn className="w-full" disabled={csv.isPending} onClick={() => csv.mutate()}>{csv.isPending ? 'Preparing…' : 'Download CSV'}</Btn></Card>
-      <Card className="space-y-2">
-        <Field label="Vendor name"><Input value={vn} maxLength={200} onChange={(e) => setVn(e.target.value)} /></Field>
-        <Field label="Email (optional)"><Input type="email" value={ve} onChange={(e) => setVe(e.target.value)} /></Field>
-        <Field label="Pay address (optional)"><Input value={va} maxLength={128} onChange={(e) => setVa(e.target.value)} /></Field>
-        {va.trim() && <Field label="Network of that address"><Input value={vc} maxLength={32} onChange={(e) => setVc(e.target.value)} /></Field>}
-        {addV.isError && <ErrorBox error={addV.error} />}
-        <Btn className="w-full" disabled={!vn.trim() || addV.isPending} onClick={() => addV.mutate()}>Add vendor</Btn>
-      </Card>
-    </div>
+      {sel && cancelling && <ConfirmSheet title="Cancel this bill" destructive rows={[{ label: 'Vendor', value: vendorName(sel.vendorId) }, { label: 'Amount', value: <Money minor={sel.amountMinor} decimals={dec(sel)} symbol={sel.asset} /> }]} note="It will not be paid. Nothing is sent." confirmLabel="Cancel bill" pending={cancel.isPending} error={cancel.error} onConfirm={() => cancel.mutate(sel.id)} onClose={() => setCancelling(false)} editLabel="Keep bill" />}
+      {sched && !review && (
+        <Sheet title="Schedule payment" onClose={() => setSched(null)} footer={primary ?? undefined}>
+          <div className="pb-3"><AmountDisplay size="lg" minor={sched.amountMinor} decimals={dec(sched)} asset={sched.asset} /><p className="text-[13px] text-[var(--bk-ink-2)] mt-1">to {vendorName(sched.vendorId)}</p></div>
+          <div className="space-y-4">
+            <Field label="Pay from"><AccountSelect accounts={(accts.data ?? []).filter((x) => x.asset === sched.asset && x.chain === sched.chain)} value={from} onChange={setFrom} title="Pay from" /></Field>
+            <Field label="Pay on"><Input type="date" min={new Date().toISOString().slice(0, 10)} value={when} onChange={(e) => setWhen(e.target.value)} /></Field>
+          </div>
+        </Sheet>
+      )}
+      {sched && review && fromAcct && when && (
+        <MoneyAction
+          intent={['bill-schedule', orgId, sched.id, from, when]}
+          title="Review scheduled payment"
+          lead="You pay"
+          amount={<AmountDisplay size="lg" minor={sched.amountMinor} decimals={dec(sched)} asset={sched.asset} />}
+          rows={[
+            { label: 'To', value: vendorName(sched.vendorId) },
+            { label: 'From', value: accountName(fromAcct) },
+            { label: 'On', value: shortDate(new Date(`${when}T00:00:00`).toISOString()) },
+            { label: 'Fee', value: 'None listed' },
+          ]}
+          confirmLabel={`Schedule ${amountText({ minor: sched.amountMinor, decimals: dec(sched), asset: sched.asset })}`}
+          note="The payment goes out on that date, or waits for approval first if a rule requires it."
+          successText={`Scheduled for ${shortDate(new Date(`${when}T00:00:00`).toISOString())}.`}
+          run={() => bank.scheduleBill(orgId, sched.id, { payFromAccountId: from, scheduledFor: new Date(`${when}T00:00:00`).toISOString() })}
+          renderResult={(r) => (r?.approvalRequired ? <p className="text-[13px] text-[var(--bk-ink-2)] px-4">This bill needs approval before it is paid.</p> : null)}
+          onClose={() => { setSched(null); setSel(null); setReview(false); inv() }}
+        />
+      )}
+      {creating && (
+        <Sheet title="New bill" onClose={() => setCreating(false)} dismissible={!addB.isPending} footer={primary ?? undefined}>
+          <div className="space-y-4">
+            <Field label="Vendor"><ChoiceSelect label="Vendor" placeholder="Choose a vendor" value={vendorId} onChange={setVendorId} options={(vendors.data?.vendors ?? []).map((v) => ({ id: v.id, title: v.name }))} /></Field>
+            {vendors.isSuccess && vendors.data.vendors.length === 0 && <p className="text-[13px] text-[var(--bk-ink-2)]">Add a vendor first, under the Vendors tab.</p>}
+            <Field label="Currency and network"><ChoiceSelect label="Currency and network" value={pair} onChange={setPair} options={(assets.data ?? []).map((x) => ({ id: `${x.symbol}|${x.chain}`, title: `${x.symbol} on ${chainName(x.chain)}` }))} /></Field>
+            <Field label="Amount"><AmountInput value={amount} onChange={setAmount} symbol={a?.symbol} decimals={a?.decimals ?? null} /></Field>
+            <Field label="Reference (optional)"><Input value={ref} maxLength={120} onChange={(e) => setRef(e.target.value)} /></Field>
+            <Field label="Due date"><Input type="date" value={due} onChange={(e) => setDue(e.target.value)} /></Field>
+            {addB.isError && <ErrorBox error={addB.error} />}
+          </div>
+        </Sheet>
+      )}
+    </>
   )
 }
+
+/* ------------------------------------------------------------------------------------------------ Vendors */
+
+export function VendorsPanel({ orgId }: { orgId: string }) {
+  const qc = useQueryClient()
+  const vendors = useOrgData('vendors', orgId, bank.vendors)
+  const [adding, setAdding] = useState(false)
+  const [vn, setVn] = useState(''); const [ve, setVe] = useState(''); const [va, setVa] = useState(''); const [vc, setVc] = useState('')
+  const addV = useMutation({ mutationFn: () => bank.createVendor(orgId, { name: vn.trim(), ...(ve.trim() ? { email: ve.trim() } : {}), ...(va.trim() ? { payAddress: va.trim(), payChain: vc.trim() || undefined } : {}) }), onSuccess: () => { void qc.invalidateQueries({ queryKey: ['bank', 'org', orgId] }); setVn(''); setVe(''); setVa(''); setVc(''); setAdding(false); a11yToast.success('Vendor added') } })
+  const primary = usePrimary(adding ? { text: 'Add vendor', onClick: () => addV.mutate(), enabled: !!vn.trim(), loading: addV.isPending } : null)
+  return (
+    <>
+      <Section title="Vendors" action={<Button variant="text" onClick={() => setAdding(true)}>Add vendor</Button>}>
+        <QueryState query={vendors} rows={3} isEmpty={(d) => d.vendors.length === 0} empty={<EmptyState icon="people" title="No vendors yet" body="Save the people and companies you pay, then add their bills." action={<Button variant="text" onClick={() => setAdding(true)}>Add a vendor</Button>} />}>
+          {(d) => <>{d.vendors.map((v) => <ListRow key={v.id} leading={<Avatar text={v.name} />} title={v.name} meta={v.payAddress ? `${v.payAddress.slice(0, 6)}…${v.payAddress.slice(-4)}${v.payChain ? ` · ${v.payChain}` : ''}` : v.email ?? 'No payment address'} />)}</>}
+        </QueryState>
+      </Section>
+      {adding && (
+        <Sheet title="Add a vendor" onClose={() => setAdding(false)} dismissible={!addV.isPending} footer={primary ?? undefined}>
+          <div className="space-y-4">
+            <Field label="Name"><Input value={vn} maxLength={200} onChange={(e) => setVn(e.target.value)} /></Field>
+            <Field label="Email (optional)"><Input type="email" value={ve} onChange={(e) => setVe(e.target.value)} /></Field>
+            <Field label="Payment address (optional)"><Input className="bk-mono" value={va} maxLength={128} onChange={(e) => setVa(e.target.value)} /></Field>
+            {va.trim() && <Field label="Network of that address"><Input value={vc} maxLength={32} onChange={(e) => setVc(e.target.value)} /></Field>}
+            {addV.isError && <ErrorBox error={addV.error} />}
+          </div>
+        </Sheet>
+      )}
+    </>
+  )
+}
+
+/* ------------------------------------------------------------------------------------------------ Card budgets */
 
 /** Card budgets per member/team. Caps are entered in the org reporting currency. */
 export function CardBudgets({ orgId, currency }: { orgId: string; currency: string }) {
   const qc = useQueryClient()
   const q = useOrgData('card-budgets', orgId, bank.cardBudgets)
   const dec = fiatDecimals(currency)
+  const [editing, setEditing] = useState(false)
   const [scope, setScope] = useState<'member' | 'team'>('member')
   const [scopeId, setScopeId] = useState('')
   // null = untouched (keep the saved value); a string = what the user typed (empty clears that cap).
@@ -225,32 +389,40 @@ export function CardBudgets({ orgId, currency }: { orgId: string; currency: stri
   const mR = resolve(monthly, existing?.monthlyCapMinor), pR = resolve(perTx, existing?.perTxCapMinor)
   const mM = mR.v, pM = pR.v
   const ok = !!scopeId.trim() && !!q.data && dec !== null && mR.ok && pR.ok && !!(mM || pM)
-  const save = useMutation({ mutationFn: () => bank.setCardBudget(orgId, { scope, scopeId: scopeId.trim(), monthlyCapMinor: mM, perTxCapMinor: pM, ...(existing?.categoryBudgets && Object.keys(existing.categoryBudgets).length ? { categoryBudgets: existing.categoryBudgets } : {}) }), onSuccess: () => { void qc.invalidateQueries({ queryKey: ['bank', 'org', orgId] }); setMonthly(null); setPerTx(null); a11yToast.success('Budget saved') } })
+  const save = useMutation({ mutationFn: () => bank.setCardBudget(orgId, { scope, scopeId: scopeId.trim(), monthlyCapMinor: mM, perTxCapMinor: pM, ...(existing?.categoryBudgets && Object.keys(existing.categoryBudgets).length ? { categoryBudgets: existing.categoryBudgets } : {}) }), onSuccess: () => { void qc.invalidateQueries({ queryKey: ['bank', 'org', orgId] }); setMonthly(null); setPerTx(null); setEditing(false); a11yToast.success('Budget saved') } })
+  const primary = usePrimary(editing ? { text: 'Save budget', onClick: () => save.mutate(), enabled: ok, loading: save.isPending } : null)
+  const capText = (v: string | null | undefined) => (v === '0' ? 'Spending blocked' : v ? <Money minor={v} decimals={dec} symbol={currency} /> : 'No cap')
+  const edit = (b?: CardBudget) => { setScope(b?.scope ?? 'member'); setScopeId(b?.scopeId ?? ''); setMonthly(null); setPerTx(null); setEditing(true) }
   return (
-    <div className="space-y-2">
-      <SectionTitle>Card budgets</SectionTitle>
-      <QueryState query={q} rows={1} isEmpty={(d) => d.budgets.length === 0} empty={<Empty title="No card budgets" />}>
-        {(d) => <>{d.budgets.map((b: CardBudget, i) => (
-          <Card key={b.id ?? i} className="!p-3">
-            <p className="text-sm font-semibold capitalize">{b.scope} {b.scopeId}</p>
-            <Row label="Monthly cap" value={b.monthlyCapMinor === '0' ? '0 (no spending allowed)' : b.monthlyCapMinor ? `${formatMinor(b.monthlyCapMinor, dec)} ${currency}` : 'None (no cap)'} />
-            <Row label="Per purchase" value={b.perTxCapMinor === '0' ? '0 (no spending allowed)' : b.perTxCapMinor ? `${formatMinor(b.perTxCapMinor, dec)} ${currency}` : 'None (no cap)'} />
-          </Card>
-        ))}</>}
-      </QueryState>
-      <Card className="space-y-2">
-        <Select aria-label="Scope" value={scope} onChange={(e) => { setScope(e.target.value as 'member' | 'team'); setMonthly(null); setPerTx(null) }}><option value="member">Member (user id)</option><option value="team">Team</option></Select>
-        <Field label={scope === 'member' ? 'Member user id' : 'Team name'}><Input value={scopeId} maxLength={64} onChange={(e) => { setScopeId(e.target.value); setMonthly(null); setPerTx(null) }} /></Field>
-        <div className="grid grid-cols-2 gap-2"><Field label={`Monthly (${currency})`}><Input inputMode="decimal" value={monthly ?? ''} placeholder={existing?.monthlyCapMinor ? `Current ${formatMinor(existing.monthlyCapMinor, dec)}${existing.monthlyCapMinor === '0' ? ' (blocks all spending)' : ''}` : ''} onChange={(e) => setMonthly(e.target.value)} /></Field><Field label={`Per purchase (${currency})`}><Input inputMode="decimal" value={perTx ?? ''} placeholder={existing?.perTxCapMinor ? `Current ${formatMinor(existing.perTxCapMinor, dec)}${existing.perTxCapMinor === '0' ? ' (blocks all spending)' : ''}` : ''} onChange={(e) => setPerTx(e.target.value)} /></Field></div>
-        {existing && <p className="text-[11px] text-terminal-text-secondary">This member or team already has a budget. Leave a box untouched to keep its current cap. Clear a box to remove that cap (no limit). A cap of 0 means no spending is allowed. Category budgets are kept.</p>}
-        {save.isError && <ErrorBox error={save.error} />}
-        <Btn className="w-full" disabled={!ok || save.isPending} onClick={() => save.mutate()}>Save budget</Btn>
-      </Card>
-    </div>
+    <>
+      <Section title="Card budgets" action={<Button variant="text" onClick={() => edit()}>Set budget</Button>}>
+        <QueryState query={q} rows={2} isEmpty={(d) => d.budgets.length === 0} empty={<EmptyState icon="card" title="No card budgets yet" body="Cap what a teammate or team can spend on company cards each month or per purchase." action={<Button variant="text" onClick={() => edit()}>Set a budget</Button>} />}>
+          {(d) => <>{d.budgets.map((b: CardBudget, i) => (
+            <RuleRow key={b.id ?? i} title={`${b.scope === 'team' ? 'Team' : 'Member'} ${b.scopeId}`} onClick={() => edit(b)} leading={<Avatar icon="card" />}>Monthly {capText(b.monthlyCapMinor)} · Per purchase {capText(b.perTxCapMinor)}</RuleRow>
+          ))}</>}
+        </QueryState>
+      </Section>
+      {editing && (
+        <Sheet title="Card budget" onClose={() => setEditing(false)} dismissible={!save.isPending} footer={primary ?? undefined}>
+          <div className="space-y-4">
+            <Segmented label="Applies to" options={[{ id: 'member', label: 'A member' }, { id: 'team', label: 'A team' }]} value={scope} onChange={(v) => { setScope(v); setMonthly(null); setPerTx(null) }} />
+            <Field label={scope === 'member' ? 'Member user id' : 'Team name'}><Input value={scopeId} maxLength={64} onChange={(e) => { setScopeId(e.target.value); setMonthly(null); setPerTx(null) }} /></Field>
+            <div className="grid grid-cols-2 gap-3">
+              <Field label={`Monthly (${currency})`}><Input inputMode="decimal" value={monthly ?? ''} placeholder={existing?.monthlyCapMinor ? `Now ${formatMinor(existing.monthlyCapMinor, dec)}` : 'No cap'} onChange={(e) => setMonthly(e.target.value)} /></Field>
+              <Field label={`Per purchase (${currency})`}><Input inputMode="decimal" value={perTx ?? ''} placeholder={existing?.perTxCapMinor ? `Now ${formatMinor(existing.perTxCapMinor, dec)}` : 'No cap'} onChange={(e) => setPerTx(e.target.value)} /></Field>
+            </div>
+            {existing && <p className="text-[12px] leading-4 text-[var(--bk-ink-2)]">This one already has a budget. Leave a box alone to keep its cap. Clear a box to remove that cap. A cap of 0 blocks all spending. Category budgets are kept.</p>}
+            {save.isError && <ErrorBox error={save.error} />}
+          </div>
+        </Sheet>
+      )}
+    </>
   )
 }
 
-/** Org transfer. When a policy requires approval the API returns a request instead of moving money; once approved the requester gets a token (Approvals tab) and resubmits with it. */
+/* ------------------------------------------------------------------------------------------------ Org transfer */
+
+/** Org transfer. When a rule requires approval the API returns a request instead of moving money; once approved the requester gets a token (Approvals) and resubmits with it. */
 export function OrgTransfer({ orgId, currency }: { orgId: string; currency: string }) {
   const accts = useQuery({ queryKey: ['bank', 'org', orgId, 'accounts'], queryFn: async () => (await bank.orgAccounts(orgId)).accounts ?? [], retry: 1 })
   const [from, setFrom] = useState('')
@@ -260,48 +432,59 @@ export function OrgTransfer({ orgId, currency }: { orgId: string; currency: stri
   const [amt, setAmt] = useState('')
   const [memo, setMemo] = useState('')
   const [tok, setTok] = useState('')
+  const [hasTok, setHasTok] = useState(false)
   const [review, setReview] = useState(false)
-  const list = accts.data ?? []
-  const a = list.find((x) => x.id === from)
+  const l = accts.data ?? []
+  const a = l.find((x) => x.id === from)
   const aDec = typeof a?.decimals === 'number' && Number.isInteger(a.decimals) ? a.decimals : null
   const minor = aDec !== null ? parseToMinor(amt, aDec) : null
   const destOk = mode === 'account' ? !!toAcct && toAcct !== from : addr.trim().length >= 20
-  const toAccount = list.find((x) => x.id === toAcct)
+  const toAccount = l.find((x) => x.id === toAcct)
+  const ready = !!a && !!minor && minor !== '0' && destOk
+  const sendLabel = a && minor ? `Send ${amountText({ minor, decimals: aDec, asset: a.asset })}` : 'Send'
   return (
-    <div className="space-y-3">
-      <Card className="space-y-3">
-        <p className="text-sm font-semibold">Send from a business account</p>
-        <p className="text-xs text-terminal-text-secondary">Transfers over your approval policy threshold (set in {currency}) are held for approval. Request it, get it approved, then paste the approval token below and send again.</p>
-        {accts.isError && <ErrorBox error={accts.error} onRetry={() => void accts.refetch()} />}
-        <Field label="From"><AccountSelect accounts={list} value={from} onChange={(v) => { setFrom(v); setToAcct('') }} /></Field>
-        {a && aDec === null && <p className="text-xs text-terminal-warn">This account's precision is not available, so amounts cannot be entered safely. Nothing was sent.</p>}
-        <Select aria-label="Destination type" value={mode} onChange={(e) => setMode(e.target.value as typeof mode)}><option value="account">Another business account</option><option value="external">External address</option></Select>
-        {mode === 'account' ? <AccountSelect accounts={list.filter((x) => !a || (x.asset === a.asset && x.chain === a.chain))} value={toAcct} onChange={setToAcct} exclude={from} /> : <Field label="Address"><Input value={addr} maxLength={128} onChange={(e) => setAddr(e.target.value.trim())} /></Field>}
-        <Field label="Amount">{a ? <AmountInput value={amt} onChange={setAmt} symbol={a.asset} decimals={aDec} /> : <p className="text-xs text-terminal-text-secondary">Pick an account first.</p>}</Field>
-        <Field label="Memo (optional)"><Input value={memo} maxLength={140} onChange={(e) => setMemo(e.target.value)} /></Field>
-        <Field label="Approval token (only if this transfer was approved)"><Input value={tok} autoComplete="off" onChange={(e) => setTok(e.target.value.trim())} /></Field>
-        <Btn className="w-full" disabled={!a || !minor || minor === '0' || !destOk} onClick={() => setReview(true)}>Review</Btn>
-      </Card>
+    <>
+      <div className="px-4 pb-1"><p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Move money from a business account. Transfers over your approval limit (set in {currency}) wait for sign-off first.</p></div>
+      {accts.isLoading && <SkeletonList rows={2} />}
+      {accts.isError && <ErrorState what="Couldn't load your business accounts." error={accts.error} onRetry={() => void accts.refetch()} />}
+      {accts.isSuccess && l.length === 0 && <EmptyState icon="bank" title="No business accounts yet" body="Open an account for this business and you can send from it here." />}
+      {l.length > 0 && (
+        <div className="px-4 space-y-5 pt-3">
+          <Field label="From"><AccountSelect accounts={l} value={from} onChange={(v) => { setFrom(v); setToAcct('') }} title="Send from" /></Field>
+          {a && aDec === null && <Band>This account's precision is not available, so amounts cannot be entered safely. Nothing was sent.</Band>}
+          <Segmented label="Send to" options={[{ id: 'account', label: 'Our account' }, { id: 'external', label: 'Outside address' }]} value={mode} onChange={setMode} />
+          {mode === 'account'
+            ? <Field label="To"><AccountSelect accounts={l.filter((x) => !a || (x.asset === a.asset && x.chain === a.chain))} value={toAcct} onChange={setToAcct} exclude={from} title="Send to" placeholder="Choose a business account" /></Field>
+            : <Field label="Address"><Input className="bk-mono" value={addr} maxLength={128} placeholder="0x…" onChange={(e) => setAddr(e.target.value.trim())} /></Field>}
+          <Field label="Amount">{a ? <AmountInput value={amt} onChange={setAmt} symbol={a.asset} decimals={aDec} /> : <p className="text-[13px] text-[var(--bk-ink-2)]">Pick the account to send from first.</p>}</Field>
+          <Field label="Memo (optional)"><Input value={memo} maxLength={140} onChange={(e) => setMemo(e.target.value)} /></Field>
+          {hasTok ? <Field label="Approval token" hint="Paste the token you got after this transfer was approved."><Input className="bk-mono" value={tok} autoComplete="off" onChange={(e) => setTok(e.target.value.trim())} /></Field> : <Button variant="text" onClick={() => setHasTok(true)}>I have an approval token</Button>}
+        </div>
+      )}
+      {l.length > 0 && <PagePrimary spec={{ text: 'Review', onClick: () => setReview(true), enabled: ready }} />}
       {review && a && aDec !== null && minor && (
         <MoneyAction
           key={tok}
-          title="Confirm business transfer"
+          intent={['org-transfer', orgId, a.id, mode === 'account' ? toAcct : null, mode === 'external' ? addr.toLowerCase() : null, minor, memo.trim(), !!tok]}
+          title="Review transfer"
+          lead="You send"
+          amount={<AmountDisplay size="lg" minor={minor} decimals={aDec} asset={a.asset} />}
           rows={[
-            { label: 'Send', value: `${formatMinor(minor, aDec)} ${a.asset}` },
-            { label: 'Network', value: a.chain },
-            { label: 'From', value: a.label || a.kind },
-            { label: 'To', value: mode === 'account' ? (toAccount ? `${toAccount.label || toAccount.kind} (${toAcct})` : toAcct) : addr, mono: mode === 'external' },
+            { label: 'From', value: accountName(a) },
+            { label: 'To', value: mode === 'account' ? (toAccount ? accountName(toAccount) : toAcct) : `${addr.slice(0, 6)}…${addr.slice(-4)}`, mono: false },
+            { label: 'Network', value: chainName(a.chain) },
             ...(memo.trim() ? [{ label: 'Memo', value: memo.trim() }] : []),
-            { label: 'Approval', value: tok ? 'Token attached' : 'Held for approval if your policy requires it' },
-            { label: 'Fee', value: 'None shown by the API' },
+            { label: 'Approval', value: tok ? 'Approval token attached' : 'Waits for approval if a rule requires it' },
+            { label: 'Fee', value: 'None listed' },
           ]}
-          confirmLabel="Send"
+          confirmLabel={sendLabel}
           trackId={transferIdOf.orgTransfer}
           run={(k) => bank.orgTransfer(orgId, { fromAccountId: a.id, ...(mode === 'account' ? { toAccountId: toAcct } : { toExternal: { address: addr } }), amountMinor: minor, ...(memo.trim() ? { memo: memo.trim() } : {}), ...(tok ? { approvalToken: tok } : {}) }, k)}
-          renderResult={(r) => (r?.approvalRequired ? <div className="space-y-1"><p className="text-sm font-semibold">Approval needed, nothing was sent</p><p className="text-xs break-words">{String(r.reason)}</p><p className="text-xs text-terminal-text-secondary">Request {r.request?.id}. After an approver signs off, open Approvals, tap Get token, then paste it here and send again.</p></div> : null)}
+          renderResult={(r) => (r?.approvalRequired ? <div className="px-4 space-y-1"><p className="text-[15px] font-semibold">Needs approval. Nothing was sent.</p><p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Ask an approver to sign off in Approvals. Then get the token there and send again.</p></div> : null)}
           onClose={() => { setReview(false); void accts.refetch() }}
         />
       )}
-    </div>
+    </>
   )
 }
+

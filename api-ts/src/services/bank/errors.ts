@@ -4,6 +4,9 @@ export type BankErrorCode =
 	| 'VALIDATION'
 	| 'NOT_FOUND'
 	| 'FORBIDDEN'
+	| 'CLAIM_USERNAME_REQUIRED'
+	| 'CLAIM_USERNAME_MISMATCH'
+	| 'CLAIM_TELEGRAM_REQUIRED'
 	| 'CONFLICT'
 	| 'INSUFFICIENT_FUNDS'
 	| 'LIMIT_EXCEEDED'
@@ -26,11 +29,16 @@ export type BankErrorCode =
 	| 'ISSUER_NOT_CONFIGURED'
 	| 'INSUFFICIENT_AVAILABLE'
 	| 'LOCK_BUSY'
+	| 'RATE_LIMITED'
+	| 'SOURCE_UNAVAILABLE'
 
 const STATUS: Record<BankErrorCode, number> = {
 	VALIDATION: 400,
 	NOT_FOUND: 404,
 	FORBIDDEN: 403,
+	CLAIM_USERNAME_REQUIRED: 403,
+	CLAIM_USERNAME_MISMATCH: 403,
+	CLAIM_TELEGRAM_REQUIRED: 403,
 	CONFLICT: 409,
 	INSUFFICIENT_FUNDS: 422,
 	LIMIT_EXCEEDED: 422,
@@ -52,6 +60,8 @@ const STATUS: Record<BankErrorCode, number> = {
 	RAIL_NO_PROVIDER: 422,
 	ISSUER_NOT_CONFIGURED: 503,
 	INSUFFICIENT_AVAILABLE: 422,
+	SOURCE_UNAVAILABLE: 503, // retryable: a read source failed; the same request can be retried (never skipped silently)
+	RATE_LIMITED: 429, // per-owner read-endpoint limiter; retry after the window
 	LOCK_BUSY: 503, // retryable (Retry-After set by routes/bank.ts): a per-wallet lock could not be acquired in time; retry with the SAME idempotency key
 }
 
@@ -63,11 +73,13 @@ export class BankError extends Data.TaggedError('BankError')<{
 	/** Stable machine-readable refusal reason (e.g. credit/receivables refusals); clients match on this, not on `message`. */
 	readonly reason?: string
 	readonly cause?: unknown
+	/** Set on DB failures: the server-side log line carries the detail; clients only ever see this id. */
+	readonly correlationId?: string
 }> {
 	get status(): number {
 		return STATUS[this.code]
 	}
 }
 
-export const bankErr = (code: BankErrorCode, message: string, extra?: { missing?: string; reason?: string; cause?: unknown }) =>
+export const bankErr = (code: BankErrorCode, message: string, extra?: { missing?: string; reason?: string; cause?: unknown; correlationId?: string }) =>
 	new BankError({ code, message, ...extra })

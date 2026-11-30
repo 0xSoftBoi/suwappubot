@@ -1,11 +1,16 @@
 import { formatMinor, isKnownDecimals } from '../../lib/bankApi'
 import { Input } from './BankUI'
 import { isDecimalInput } from '../../lib/bankValidate'
+import { amountParts } from './ui'
 
-export function Money({ minor, decimals, symbol, className = '' }: { minor: string | null | undefined; decimals: number | null | undefined; symbol?: string; className?: string }) {
-  return <span className={`tabular-nums ${className}`}>{formatMinor(minor, decimals)}{symbol ? ` ${symbol}` : ''}</span>
+/** Inline money text at display precision (2 decimals for dollars and other fiat-pegged assets). `full` shows every decimal. Inherits the surrounding type size. */
+export function Money({ minor, decimals, symbol, full = false, className = '' }: { minor: string | null | undefined; decimals: number | null | undefined; symbol?: string; full?: boolean; className?: string }) {
+  const p = amountParts(minor, decimals, symbol, full)
+  const text = p ? `${p.symbol ?? ''}${p.whole}${p.frac ? '.' + p.frac : ''}${p.code ? ' ' + p.code : ''}` : symbol ? formatMinor(minor, decimals) : '--'
+  return <span className={`bk-num whitespace-nowrap ${className}`}>{text}</span>
 }
 
+/** Legacy text amount field. New flows use ui/AmountInput (keypad). */
 export function AmountInput({ value, onChange, symbol, decimals, ariaLabel }: { value: string; onChange: (v: string) => void; symbol?: string; decimals: number | null | undefined; ariaLabel?: string }) {
   return (
     <div className="relative">
@@ -19,11 +24,11 @@ export function AmountInput({ value, onChange, symbol, decimals, ariaLabel }: { 
           const v = e.target.value.replace(',', '.')
           if (v === '' || isDecimalInput(v)) onChange(v)
         }}
-        className="pr-16"
+        className="bk-num pr-16"
       />
-      {symbol && <span aria-hidden className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-semibold text-terminal-text-secondary">{symbol}</span>}
+      {symbol && <span aria-hidden className="absolute right-3 top-1/2 -translate-y-1/2 text-[13px] font-semibold text-[var(--bk-ink-2)]">{symbol}</span>}
       {isKnownDecimals(decimals) && value.includes('.') && value.split('.')[1].length > decimals && (
-        <p className="text-[11px] text-bear mt-1">{symbol ?? 'This asset'} supports at most {decimals} decimals.</p>
+        <p className="text-[12px] leading-4 text-[var(--bk-fail)] mt-1.5">{symbol ?? 'This asset'} supports at most {decimals} decimals.</p>
       )}
     </div>
   )

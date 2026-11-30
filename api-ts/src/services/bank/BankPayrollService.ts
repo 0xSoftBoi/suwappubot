@@ -40,6 +40,7 @@ import { type BankError, bankErr } from './errors'
 import { assertSpendable } from './systemDebit'
 import { guard, idemKey, ownerKey, type PayFx, parseMinor, sameOwner, subErr, toOwner, uid } from './paymentsCommon'
 import { firstRun, localDateOf, nextAfter, parseLocalDate, periodBounds, type ScheduleSpec, validateSpec } from './payrollSchedule'
+import { classifyFailure } from './failureText'
 
 const TRANSIENT = new Set(['UPSTREAM', 'DB', 'SIGNING_UNAVAILABLE', 'WALLET_UNAVAILABLE'])
 const running = new Set<string>()
@@ -698,7 +699,7 @@ export const BankPayrollServiceLive = Layer.succeed(BankPayrollService, {
 				if (t.status === 'failed' || t.status === 'reversed') {
 					// Release the cap used by this advance so the worker can retry with a new key.
 					yield* bankDb((db) => db.update(bankWageAdvances).set({ amountMinor: '0', transferId: t.id }).where(eq(bankWageAdvances.id, adv.id)))
-					return yield* Effect.fail(bankErr('UPSTREAM', `Advance failed: ${t.failureReason ?? 'transfer failed'}`))
+					return yield* Effect.fail(bankErr('UPSTREAM', `Advance failed: ${classifyFailure(t.failureReason).message}`))
 				}
 				transferId = t.id
 				yield* bankDb((db) => db.update(bankWageAdvances).set({ transferId: t.id }).where(eq(bankWageAdvances.id, adv.id)))

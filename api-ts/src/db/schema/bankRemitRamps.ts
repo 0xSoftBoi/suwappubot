@@ -2,6 +2,7 @@
  * Suwappu Bank M4 (Remittance) + M5 (Ramps) tables. Money = integer minor units in numeric(78,0).
  * Mirrors drizzle/0028_bank_remit_ramps.sql and database/bank_ddl/remit_ramps.py (ADR 0003).
  */
+import { sql } from 'drizzle-orm'
 import { index, jsonb, numeric, pgTable, text, timestamp, uniqueIndex, varchar } from 'drizzle-orm/pg-core'
 
 export const bankRampCustomers = pgTable(
@@ -176,6 +177,8 @@ export const bankRemittances = pgTable(
 		recipient: index('ix_bank_remittances_recipient').on(t.recipientType, t.recipientId, t.createdAt),
 		claim: uniqueIndex('ux_bank_remittances_claim').on(t.claimTokenHash),
 		corridor: index('ix_bank_remittances_corridor').on(t.corridor, t.status),
+		// Inbox: unclaimed links by expiry (partial: only awaiting_claim rows).
+		awaitingClaim: index('ix_bank_remittances_awaiting_claim').on(t.claimExpiresAt).where(sql`${t.status} = 'awaiting_claim'`),
 	}),
 )
 

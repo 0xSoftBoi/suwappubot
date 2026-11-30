@@ -13,6 +13,8 @@ import { register as payments } from './payments'
 import { register as payroll } from './payroll'
 import { register as fx } from './fx'
 import { register as segments } from './segments'
+import { register as overview } from './overview'
+import { register as feed } from './feed'
 import { register as chains } from './chains'
 import { register as platform } from './platform'
 import { register as agents } from './agents'
@@ -22,6 +24,7 @@ import { register as cards } from './cards'
 import { register as earn } from './earn'
 import { register as credit } from './credit'
 import { register as business } from './business'
+import { register as integrity } from './integrity'
 
 export type BankRouteApp = Hono<{ Variables: { agent?: Agent } }>
 
@@ -51,6 +54,9 @@ export const modules: Module[] = [
 	platform,
 	chains,
 	segments,
+	overview,
+	feed,
+	integrity,
 	// <module register fns go here, one line each>
 ]
 
