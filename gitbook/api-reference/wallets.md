@@ -84,6 +84,24 @@ wallets = res.json()
 
 If no wallet exists yet, `wallets` is an empty array with a hint to create one.
 
+## Chain-enforced session limits (beta, Base, ETH-in swaps only)
+
+Optional and disabled unless the deployment enables it (otherwise these endpoints return 404). A one-time setup turns your agent wallet into a chain-limited smart account (EIP-7702) and gives a separate session key a signed delegation. The session key, not your custody key, then signs swaps.
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/v1/agent/wallet/session` | POST | Body `{ "chain": "base", "per_tx_cap_wei": "...", "daily_cap_wei": "..." }`. Returns `202` with status `pending` and the setup transaction hash |
+| `/v1/agent/wallet/session?chain=base` | GET | Status, caps, addresses, tx hashes, policy and live `onchain` state. Resolves `pending` to `active` or `failed` |
+| `/v1/agent/wallet/session?chain=base` | DELETE | Revoke (see the caveat below) |
+
+**What the chain enforces** (by the delegation contracts, not by the API): the session key can only call the Li.Fi diamond on Base; only native-in swap selectors; the swap output receiver must be your wallet; native value per transaction is at most `per_tx_cap_wei`; native value per 24-hour window is at most `daily_cap_wei`.
+
+**What it does not enforce:** ERC-20 input amounts (those swap paths are blocked, not capped), slippage or minimum output, the number of calls within the daily cap, any other chain, and Solana.
+
+**Setup needs the wallet's custody signer once** (to sign the delegations and the setup transaction). Your wallet must hold the small gas seed plus transaction fees on Base, otherwise setup fails with `400` (`reason: INSUFFICIENT_BALANCE`).
+
+**Revoke caveat:** `DELETE` marks the session revoked in the API immediately, so the API stops using the session key. It then submits an on-chain `disableDelegation` from your wallet. If that on-chain step fails (the response shows `onchain.submitted: false` with an error, for example when the custody signer is unavailable), the delegation **remains valid on-chain for whoever holds the session key** until it is disabled. Check `onchain.submitted` and retry or revoke on-chain yourself.
+
 ## Wallet policies
 
 Record wallet policies using these endpoints. Only `spending_limit` is enforced, by the API, as a per-transaction cap on native token value (wei); it does not cap ERC-20 amounts, is not a time-window limit, and your agent key can delete it. While a `spending_limit` is set, prediction-market orders (`POST /v1/agent/predict/order`) are blocked with `403 POLICY_VIOLATION`, because a native-value cap cannot be evaluated for them; if the policy lookup fails they return `503 POLICY_CHECK_UNAVAILABLE`. Managed swap execution also only pays out to the agent's own managed wallet. `whitelist` policies are stored but NOT enforced yet.

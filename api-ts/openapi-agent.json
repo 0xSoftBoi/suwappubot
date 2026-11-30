@@ -3218,6 +3218,245 @@
           }
         }
       }
+    },
+    "/wallet/session": {
+      "post": {
+        "summary": "Create chain-enforced session (beta)",
+        "operationId": "createWalletSession",
+        "description": "Beta, Base only, ETH-in swaps only. Disabled (404) unless the deployment enables AGENT_SESSION_EXECUTION_ENABLED. One-time setup: the wallet's custody signer signs two delegations and an EIP-7702 setup transaction (sent by the owner to itself, also seeding the session address with a small gas amount). Returns 202 with status pending; poll GET until active. The chain enforces: Li.Fi diamond only, native-in swap selectors only, swap receiver pinned to the owner, per-tx and per-day native value caps. NOT enforced: ERC-20 amounts, slippage, number of calls, other chains. Needs the owner to hold the gas seed plus fees (else 400, reason INSUFFICIENT_BALANCE). 409 if an active or pending session exists.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "chain",
+                  "per_tx_cap_wei",
+                  "daily_cap_wei"
+                ],
+                "properties": {
+                  "chain": {
+                    "type": "string",
+                    "enum": [
+                      "base"
+                    ]
+                  },
+                  "per_tx_cap_wei": {
+                    "type": "string",
+                    "description": "Digits only, >0, <= daily, <= 1e19"
+                  },
+                  "daily_cap_wei": {
+                    "type": "string"
+                  }
+                }
+              },
+              "example": {
+                "chain": "base",
+                "per_tx_cap_wei": "1000000000000000",
+                "daily_cap_wei": "3000000000000000"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Setup transaction submitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {
+                  "success": true,
+                  "status": "pending",
+                  "setup_tx_hash": "0x...",
+                  "session_address": "0x...",
+                  "policy": {
+                    "chainId": 8453
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error or INSUFFICIENT_BALANCE (reason field)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Feature not enabled, no managed wallet, or no session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Active or pending session exists (reason SESSION_EXISTS)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "502": {
+            "description": "Signer, session-wallet service or RPC failure; the row is marked failed and nothing is active",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "Get chain-enforced session status (beta)",
+        "operationId": "getWalletSession",
+        "description": "Beta, Base only, ETH-in swaps only. Disabled (404) unless the deployment enables AGENT_SESSION_EXECUTION_ENABLED. Returns caps, addresses, status, tx hashes and policy (never signatures or key material). A pending session is resolved against the setup receipt and on-chain account code. `onchain` is read live; values are 'unverified' on RPC failure.",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "base"
+              ],
+              "default": "base"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {
+                  "success": true,
+                  "session": {
+                    "status": "active",
+                    "onchain": {
+                      "delegated": true,
+                      "session_gas_wei": "50000000000000"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error or INSUFFICIENT_BALANCE (reason field)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Feature not enabled, no managed wallet, or no session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Revoke chain-enforced session (beta)",
+        "operationId": "revokeWalletSession",
+        "description": "Beta, Base only, ETH-in swaps only. Disabled (404) unless the deployment enables AGENT_SESSION_EXECUTION_ENABLED. Marks the session revoked in the API immediately (the API stops using the session key), then submits an owner-signed on-chain disableDelegation. If the on-chain step fails (response onchain.submitted=false), the delegation REMAINS VALID ON-CHAIN for anyone holding the session key until the owner disables it.",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "base"
+              ],
+              "default": "base"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Revoked in API; see onchain for the chain step",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {
+                  "success": true,
+                  "revoked_in_api": true,
+                  "onchain": {
+                    "submitted": true,
+                    "tx_hash": "0x..."
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error or INSUFFICIENT_BALANCE (reason field)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Feature not enabled, no managed wallet, or no session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
     }
   },
   "components": {

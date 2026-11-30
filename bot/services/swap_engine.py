@@ -4891,6 +4891,12 @@ class SwapEngine:
             raise SwapError("redeem execution target does not match the Li.Fi route")
         if ex_value != _parse_int(lifi_tx.get("value"), 0):
             raise SwapError("redeem execution value does not match the Li.Fi route")
+        try:
+            lifi_data = bytes.fromhex(str(lifi_tx.get("data") or "").removeprefix("0x"))
+        except ValueError as e:
+            raise SwapError("Li.Fi route calldata is not hex") from e
+        if bytes(ex[52:]) != lifi_data:
+            raise SwapError("redeem execution calldata does not match the Li.Fi route")
 
         def _load():
             from bot.models.agent_session_delegation import AgentSessionDelegation
