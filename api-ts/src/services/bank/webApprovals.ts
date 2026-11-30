@@ -97,7 +97,7 @@ export async function createOrReuseApproval(db: DbClient, a: {
 		const same = pend.find((p) => p.method === a.method && p.path === a.path && p.bodyHash === a.bodyHash && (p.idempotencyKey ?? null) === a.idempotencyKey)
 		if (same) return { row: same, reused: true }
 		if (pend.length >= MAX_PENDING) throw new ApprovalLimitError('TOO_MANY_PENDING', `You already have ${MAX_PENDING} approvals waiting in Telegram. Decide or cancel one first.`)
-		const since = (ms: number) => sql<number>`count(*) filter (where ${bankWebApprovals.createdAt} > ${new Date(now.getTime() - ms)})`
+		const since = (ms: number) => sql<number>`count(*) filter (where ${bankWebApprovals.createdAt} > ${new Date(now.getTime() - ms).toISOString()}::timestamptz)`
 		const [cnt] = await tx.select({ d: since(86_400_000), m: since(600_000) }).from(bankWebApprovals).where(own)
 		if (Number(cnt?.m ?? 0) >= MAX_PER_10_MIN || Number(cnt?.d ?? 0) >= MAX_PER_DAY) throw new ApprovalLimitError('APPROVAL_RATE_LIMITED', 'Too many approval requests; try again later')
 		const [row] = await tx
