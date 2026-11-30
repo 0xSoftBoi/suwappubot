@@ -27,6 +27,8 @@ import {
 import { a11yToast } from '@/lib/a11yToast'
 
 type Role = 'payee' | 'payer'
+import { WebGate } from '../../components/bank/TelegramOnly'
+import { TELEGRAM_ONLY_PAYMENT_TABS } from '../../lib/bankWebCapabilities'
 type Tab = 'invoices' | 'escrow' | 'streams'
 
 interface Item { description: string; quantity: number; unitAmountMinor: string }
@@ -567,8 +569,8 @@ export function Payments() {
         </div>
       )}
       {tab === 'invoices' && <Invoices showRoles={!!raw} />}
-      {tab === 'escrow' && <Escrows />}
-      {tab === 'streams' && <StreamsPanel />}
+      {tab === 'escrow' && <WebGate {...TELEGRAM_ONLY_PAYMENT_TABS.escrow} inline><Escrows /></WebGate>}
+      {tab === 'streams' && <WebGate {...TELEGRAM_ONLY_PAYMENT_TABS.streams} inline><StreamsPanel /></WebGate>}
     </BankPage>
   )
 }

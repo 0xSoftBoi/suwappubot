@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { bankMode } from '../../lib/bankAuth'
+import { CLAIM_LINKS_HINT } from '../../lib/bankWebCapabilities'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { QRCodeSVG } from '../../lib/QRCodeSVG'
@@ -281,9 +283,11 @@ export function Send() {
     if (step === 'who') {
       return (
         <div>
-          <RecipientSearch value={query} onChange={setQuery} onPick={pick} onClaim={(h) => startClaim(h)}>
+          <RecipientSearch value={query} onChange={setQuery} onPick={pick} onClaim={bankMode() === 'web' ? undefined : (h) => startClaim(h)}>
             <div className="mt-4 border-t border-[var(--bk-line)]">
-              <ListRow onClick={() => startClaim()} leading={<Avatar icon="link" />} title="Send as a claim link" meta="Share it in any chat. Bind it to a username for safety." chevron />
+              {bankMode() === 'web'
+                ? <p className="px-4 py-3 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{CLAIM_LINKS_HINT}</p>
+                : <ListRow onClick={() => startClaim()} leading={<Avatar icon="link" />} title="Send as a claim link" meta="Share it in any chat. Bind it to a username for safety." chevron />}
             </div>
           </RecipientSearch>
         </div>

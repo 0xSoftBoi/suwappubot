@@ -12,6 +12,8 @@ import { ApproveAction, ApproveLogin } from './Approve'
 import { bankMode } from '../../lib/bankAuth'
 import { OpenInTelegramClaim } from '../../components/bank/WebAuth'
 import { Skeleton } from '../../components/bank/ui'
+import { WebGate } from '../../components/bank/TelegramOnly'
+import { TELEGRAM_ONLY_AREAS } from '../../lib/bankWebCapabilities'
 
 const lz = <K extends string>(f: () => Promise<Record<K, React.ComponentType>>, k: K) => lazy(() => f().then((m) => ({ default: m[k] })))
 const Earn = lz(() => import('./Earn'), 'Earn')
@@ -60,17 +62,17 @@ export function BankRoutes() {
         <Route path="claim/:token" element={<ClaimGate />} />
         <Route path="claim" element={<ClaimGate />} />
         <Route path="convert" element={<Convert />} />
-        <Route path="earn" element={<Earn />} />
-        <Route path="credit" element={<Credit />} />
-        <Route path="add" element={<Ramps />} />
-        <Route path="cashout" element={<Ramps />} />
-        <Route path="cards" element={<Cards />} />
+        <Route path="earn" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/earn']}><Earn /></WebGate>} />
+        <Route path="credit" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/credit']}><Credit /></WebGate>} />
+        <Route path="add" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/add']}><Ramps /></WebGate>} />
+        <Route path="cashout" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/cashout']}><Ramps /></WebGate>} />
+        <Route path="cards" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/cards']}><Cards /></WebGate>} />
         <Route path="payments" element={<Payments />} />
-        <Route path="payroll" element={<Payroll />} />
-        <Route path="business" element={<Business />} />
-        <Route path="agents" element={<Agents />} />
-        <Route path="privacy" element={<Privacy />} />
-        <Route path="developers" element={<Developers />} />
+        <Route path="payroll" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/payroll']}><Payroll /></WebGate>} />
+        <Route path="business" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/business']}><Business /></WebGate>} />
+        <Route path="agents" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/agents']}><Agents /></WebGate>} />
+        <Route path="privacy" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/privacy']}><Privacy /></WebGate>} />
+        <Route path="developers" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/developers']}><Developers /></WebGate>} />
         <Route path="settings" element={<BankSettings />} />
         <Route path="*" element={<Navigate to="/bank" replace />} />
       </Routes>

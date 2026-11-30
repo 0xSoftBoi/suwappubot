@@ -31,6 +31,10 @@ const APPROVAL_TEXT: Record<string, string> = {
   LOGIN_BINDING_MISSING: 'This sign-in was started in a different browser window. Get a new code.',
   LOGIN_NOT_APPROVED: "That sign-in hasn't been approved in Telegram.",
   LOGIN_EXPIRED: 'That code expired. Get a new one.',
+  APPROVAL_CHANGED: 'The recipient changed after you approved, so it was stopped. Nothing was sent. Start again.',
+  TOO_MANY_PENDING: 'You already have requests waiting in Telegram. Approve or decline them first, then try again.',
+  APPROVAL_RATE_LIMITED: "You've asked for approval too many times for now. Wait a few minutes and try again.",
+  UNKNOWN_FIELD: "We couldn't submit this safely from a browser. Reload the page, or do it in Telegram.",
   LOGIN_USED: 'That sign-in was already used. Get a new code.',
 }
 

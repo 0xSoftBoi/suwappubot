@@ -29,6 +29,24 @@ export function SummaryHero({ s }: { s: ApprovalSummary }) {
   )
 }
 
+/** Who gets it and which account pays, straight from the server summary. Addresses are shown in full, monospace, wrapping. */
+export function SummaryParties({ s }: { s: ApprovalSummary }) {
+  if (!s.to && !s.fromAccount) return null
+  const isAddr = s.to?.kind === 'address'
+  return (
+    <div className="rounded-[var(--bk-r-control)] bg-[var(--bk-surface-2,rgba(127,127,127,.08))] px-3 py-2.5 mb-2" data-testid="approval-parties">
+      {s.fromAccount && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Paying from <span className="font-medium text-[var(--bk-ink)]">{s.fromAccount}</span></p>}
+      {s.to && (
+        <div className={s.fromAccount ? 'mt-1.5' : ''}>
+          <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">To{s.to.chain ? ` (${s.to.chain})` : ''}</p>
+          <p className={`text-[15px] leading-[22px] font-medium text-[var(--bk-ink)] ${isAddr ? 'font-mono break-all text-[14px]' : 'break-words'}`}>{s.to.display}</p>
+          {s.to.telegram && !isAddr && !s.to.display.includes(s.to.telegram) && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{s.to.telegram}</p>}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function SummaryLines({ s }: { s: ApprovalSummary }) {
   return <div>{s.lines.map((l, i) => <ReviewRow key={`${l.label}-${i}`} label={l.label} value={l.value} />)}</div>
 }
@@ -41,6 +59,7 @@ export function ApprovalBody({ ap }: { ap: ActiveApproval }) {
     <div>
       <p className="text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]">{ap.summary.title}</p>
       <div className="mt-1"><SummaryHero s={ap.summary} /></div>
+      <SummaryParties s={ap.summary} />
       <SummaryLines s={ap.summary} />
       <div className="mt-3 flex items-center gap-2.5 rounded-[var(--bk-r-control)] bg-[var(--bk-pending-wash)] px-3 py-2.5 text-[var(--bk-pending)]" role="status" aria-live="polite">
         <span aria-hidden className="w-4 h-4 shrink-0 rounded-full border-2 border-current border-r-transparent animate-spin" />

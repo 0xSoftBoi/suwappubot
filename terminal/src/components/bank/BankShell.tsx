@@ -10,6 +10,7 @@ import { ApprovalHost } from './ApprovalPanel'
 import { SessionBar, SessionCheck, SignIn } from './WebAuth'
 import { PersimmonMark } from '../brand/PersimmonLogo'
 import { DetailSlotContext, Icon, hasTelegramChrome, useBackButton, useTelegramCanvas } from './ui'
+import { isTelegramOnlyTarget, isWeb } from '../../lib/bankWebCapabilities'
 import { RAIL_MAIN, RAIL_MORE, type NavItem } from './nav'
 
 /**
@@ -121,6 +122,7 @@ function RailLink({ it, pathname, search, small = false }: { it: NavItem; pathna
       >
         <Icon name={it.icon} size={small ? 18 : 20} className={on ? 'text-[var(--bk-accent)]' : ''} />
         <span className="truncate">{it.title}</span>
+        {isWeb() && isTelegramOnlyTarget(it.to) && <span className="ml-auto shrink-0 text-[10px] leading-4 font-medium text-[var(--bk-ink-2)] opacity-80">In Telegram</span>}
         {external && <span className="sr-only">(leaves the bank)</span>}
       </Link>
     </li>

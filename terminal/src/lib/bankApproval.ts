@@ -6,6 +6,9 @@ export interface ApprovalSummary {
   lines: { label: string; value: string }[]
   amount?: { minor: string; asset: string; decimals: number }
   risk: 'money' | 'config'
+  to?: { kind: 'user' | 'address' | 'own_account' | 'account' | 'invoice'; display: string; telegram: string; chain?: string }
+  fromAccount?: string
+  binding?: string
   requestedFrom: { ua: string; ipMasked: string; at: string }
 }
 export type ApprovalStatus = 'pending' | 'approved' | 'declined' | 'consumed' | 'expired' | 'cancelled'
