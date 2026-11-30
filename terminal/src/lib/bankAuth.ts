@@ -78,6 +78,12 @@ export function loadSession(fetcher: () => Promise<BankSessionInfo>): Promise<vo
   return inflight
 }
 
+/** Reactive hasBankCredential(): screens that sit ABOVE the shell must re-render when the browser session becomes live. */
+export function useHasBankCredential(): boolean {
+  useSyncExternalStore(subscribe, snap, snap)
+  return hasBankCredential()
+}
+
 export function useBankSessionState(): SessionState { return useSyncExternalStore(subscribe, snap, snap) }
 
 /** Local-only reset after logout (cookie already cleared server side). */

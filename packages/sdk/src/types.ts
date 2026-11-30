@@ -1644,7 +1644,8 @@ export interface BankApprovalRequired {
 }
 export type BankApprovalErrorCode =
   | "APPROVAL_NOT_APPROVED" | "APPROVAL_EXPIRED" | "APPROVAL_MISMATCH" | "APPROVAL_USED"
-  | "APPROVAL_NOT_FOUND" | "APPROVAL_MINIAPP_ONLY" | "APPROVAL_NOT_PENDING" | "IDEMPOTENCY_KEY_REQUIRED";
+  | "APPROVAL_NOT_FOUND" | "APPROVAL_MINIAPP_ONLY" | "APPROVAL_NOT_PENDING" | "IDEMPOTENCY_KEY_REQUIRED"
+  | "MINIAPP_ONLY" | "REQUEST_TOO_LONG" | "INITDATA_STALE" | "INITDATA_REPLAY";
 export interface BankApprovalView {
   id: string;
   kind: "action" | "login";
@@ -1652,14 +1653,19 @@ export interface BankApprovalView {
   expiresAt: string;
   decidedAt?: string;
   summary: BankApprovalSummary;
-  /** Login approvals only: the 6-char code the browser also shows. */
-  code?: string;
+  /** Login approvals only: wrong-code attempts left (the code is never returned; the approver types it). */
+  attemptsLeft?: number;
 }
 export type BankApprovalGetResponse = { success: true } & BankApprovalView;
 export type BankApprovalListResponse = { success: true; approvals: BankApprovalView[] };
 export type BankApprovalDecisionResponse = { success: true; approval: BankApprovalView };
-export type BankLoginApprovalViewResponse = BankApprovalGetResponse & { warning: string };
-export interface BankWebLoginStart { loginId: string; code: string; deepLink: string; expiresAt: string }
-export interface BankWebLoginPoll { status: BankWebApprovalStatus; expiresAt: string }
+export type BankLoginWarningKey = "LOGIN_WARN_TYPE_CODE" | "LOGIN_WARN_ONLY_IF_STARTED" | "LOGIN_WARN_READ_ACCESS" | "LOGIN_WARN_MONEY_NEEDS_APPROVAL" | "LOGIN_WARN_NEVER_SHARE";
+export type BankLoginApprovalViewResponse = BankApprovalGetResponse & { attemptsLeft: number; warnings: { key: BankLoginWarningKey; text: string }[]; warning: string };
+/** POST /approvals/login/:id/approve body. Errors: 400 LOGIN_CODE_INVALID {attemptsLeft}, 403 LOGIN_CODE_LOCKED, 429 RATE_LIMITED, 403 INITDATA_STALE, 409 INITDATA_REPLAY. */
+export interface BankLoginApproveBody { code: string }
+export interface BankWebSessionView { id: string; createdAt: string; lastSeenAt: string; expiresAt: string; ua: string | null; ipMasked: string | null }
+export type BankWebSessionsResponse = { success: true; sessions: BankWebSessionView[] };
+export interface BankWebLoginStart { loginId: string; /** 'XXXX-XXXX' */ code: string; deepLink: string; expiresAt: string }
+export interface BankWebLoginPoll { status: BankWebApprovalStatus; expiresAt: string; locked?: true }
 export interface BankWebLoginComplete { success: true; sessionExpiresAt: string }
-export type BankWebLoginErrorCode = "LOGIN_BINDING_MISSING" | "LOGIN_NOT_APPROVED" | "LOGIN_EXPIRED" | "LOGIN_USED" | "LOGIN_NOT_FOUND" | "RATE_LIMITED";
+export type BankWebLoginErrorCode = "LOGIN_BINDING_MISSING" | "LOGIN_NOT_APPROVED" | "LOGIN_EXPIRED" | "LOGIN_USED" | "LOGIN_CODE_INVALID" | "LOGIN_CODE_LOCKED" | "LOGIN_NOT_FOUND" | "RATE_LIMITED";

@@ -1,3 +1,131 @@
+# SECURITY ROUND (supersedes the cookie/session text below)
+
+**Decision:** the generic Telegram-widget `suwappu_auth` session is NO LONGER accepted by the bank. Bank web access = bot-approved login only, via the dedicated cookie `suwappu_bank_web` (host-only, HttpOnly, Secure, SameSite=Strict, Path=/bank, 12h), token `src:'bank_web'`, `aud:'suwappu-bank-web'`, `jti` = `bank_web_sessions.id`, signed with an HKDF-derived key (`src/lib/bankWebToken.ts`). `bankAuth` accepts it only on `/bank/app`, requires a live session row on every request (in-memory cache 15 s: revocation takes effect immediately on the revoking instance and within 15 s on others). Logout / Mini App revoke / revoke-all revoke the row. Everything in the WP-A text below about `suwappu_auth`, `src:'telegram'`, logout clearing `suwappu_auth` and "logout does not revoke" is OBSOLETE.
+
+## Every token verifier rejects the bank token (different signing key -> signature failure)
+| Verifier | Where | Result |
+|---|---|---|
+| flexAuth (cookie + Bearer), trustedSpend/requireProofOfPossession (read flexAuth's `authUser`) | `middleware/flexAuth.ts:180,304` `verifyAuthJwt(token, JWT_SECRET)` | live: `POST /public/swap/execute` with the token as `suwappu_auth` / Bearer -> 403 (a generic `src:telegram` JWT on the same route is accepted: 400 validation) |
+| agentFlexAuth | via flexAuth | live: `/v1/agent/approvals` token as cookie/Bearer -> 403 (control generic JWT -> 200); `/v1/agent/bank/accounts` -> 401 |
+| bankAuth on `/webapp/bank` | cookie ignored off `/bank/app`; Bearer never read | live 401 (cookie, Bearer, suwappu_auth) |
+| adminSessionAuth | `middleware/adminSessionAuth.ts:119` raw JWT_SECRET | rejects (code review; not live) |
+| webapp.ts recovery/dual-auth | `routes/webapp.ts:1929` `jwt.verify(token, jwtSecret)` | rejects (code review) |
+| publicSwap | `routes/publicSwap.ts` raw JWT_SECRET | rejects (code review) |
+| Python `decode_jwt_token` (cookie `suwappu_auth` or Bearer) | `api/main.py:1087` `jwt.decode(token, JWT_SECRET)` | rejects (code review; Python not running locally) |
+| Python webapp resolver | `api/webapp.py:67` `jwt.decode(token, secret)` | rejects (code review) |
+Also: the cookie is `Path=/bank`, so it is never sent to Python/other routes by a browser. Forged token signed with the raw JWT_SECRET (src/aud correct) -> 401 on the bank (live).
+
+## Web GET classification (fail closed: unlisted GET = MINIAPP_ONLY)
+Source of truth `middleware/bankWebPolicy.ts` (`MINIAPP_ONLY` any method, `WEB_OK_GET` exact list). Table generated from the registered routes of `bankWebappRoutes` (103 GETs). Non-GET: WEB_SAFE list else Telegram approval, except MINIAPP_ONLY routes (any method: `/platform/*`, `/privacy/*` except GET announcements, `/cards/:id/reveal-key`, `/ramps/kyc*`, `/remittance/claim/:token`, `/web-sessions*`). Known accepted exception: approval-gated `POST /remittance/send` returns the claim token once to the browser that the user approved in Telegram.
+
+| Method | Route (mount-relative) | Class | Why |
+|---|---|---|---|
+| GET | `/agents/pay/:slug` | miniapp_only | x402 paywall proxy (all methods) |
+| GET | `/approvals` | miniapp_only | Mini App approvals list |
+| GET | `/approvals/login/:loginId` | miniapp_only | login approval review (Mini App) |
+| GET | `/cards/reveal-config` | miniapp_only | card reveal client config |
+| GET | `/platform/config` | miniapp_only | developer / partner API (/platform/*): keys, webhooks, customer exports |
+| GET | `/platform/connector/camt053/:cid/:accountId` | miniapp_only | developer / partner API (/platform/*): keys, webhooks, customer exports |
+| GET | `/platform/customers` | miniapp_only | developer / partner API (/platform/*): keys, webhooks, customer exports |
+| GET | `/platform/customers/:cid/accounts` | miniapp_only | developer / partner API (/platform/*): keys, webhooks, customer exports |
+| GET | `/platform/events` | miniapp_only | developer / partner API (/platform/*): keys, webhooks, customer exports |
+| GET | `/platform/stablecoin/reserve/:asset` | miniapp_only | developer / partner API (/platform/*): keys, webhooks, customer exports |
+| GET | `/platform/transfers` | miniapp_only | developer / partner API (/platform/*): keys, webhooks, customer exports |
+| GET | `/platform/usage` | miniapp_only | developer / partner API (/platform/*): keys, webhooks, customer exports |
+| GET | `/privacy/compliance-export` | miniapp_only | returns stealth viewSecret |
+| GET | `/ramps/kyc/:provider` | miniapp_only | KYC PII + provider refresh |
+| GET | `/remittance/claim/:token` | miniapp_only | claim token in path |
+| GET | `/web-sessions` | miniapp_only | manage signed-in browsers |
+| GET | `/accounts` | web_ok | read-only view, no key material |
+| GET | `/accounts/:id` | web_ok | read-only view, no key material |
+| GET | `/accounts/:id/features` | web_ok | read-only view, no key material |
+| GET | `/accounts/:id/reconcile` | web_ok | read-only view, no key material |
+| GET | `/accounts/:id/statement` | web_ok | read-only view, no key material |
+| GET | `/agents/directory` | web_ok | read-only view, no key material |
+| GET | `/agents/mandates` | web_ok | read-only view, no key material |
+| GET | `/agents/resources` | web_ok | read-only view, no key material |
+| GET | `/approvals/:id` | web_ok | read-only view, no key material |
+| GET | `/assets` | web_ok | read-only view, no key material |
+| GET | `/cards` | web_ok | read-only view, no key material |
+| GET | `/cards/:id` | web_ok | read-only view, no key material |
+| GET | `/cards/:id/authorizations` | web_ok | read-only view, no key material |
+| GET | `/cards/:id/transactions` | web_ok | read-only view, no key material |
+| GET | `/credit/events` | web_ok | read-only view, no key material |
+| GET | `/credit/lines` | web_ok | read-only view, no key material |
+| GET | `/credit/lines/:id` | web_ok | read-only view, no key material |
+| GET | `/credit/markets` | web_ok | read-only view, no key material |
+| GET | `/credit/refunds/pending` | web_ok | read-only view, no key material |
+| GET | `/credit/score` | web_ok | read-only view, no key material |
+| GET | `/earn/history` | web_ok | read-only view, no key material |
+| GET | `/earn/positions` | web_ok | read-only view, no key material |
+| GET | `/earn/settings` | web_ok | read-only view, no key material |
+| GET | `/earn/vaults` | web_ok | read-only view, no key material |
+| GET | `/escrows` | web_ok | read-only view, no key material |
+| GET | `/escrows/:id` | web_ok | read-only view, no key material |
+| GET | `/feed` | web_ok | read-only view, no key material |
+| GET | `/inbox` | web_ok | read-only view, no key material |
+| GET | `/integrity` | web_ok | read-only view, no key material |
+| GET | `/network/.well-known/suwappu-pay/:handle` | web_ok | read-only view, no key material |
+| GET | `/network/address/:handle` | web_ok | read-only view, no key material |
+| GET | `/ops/alerts` | web_ok | read-only view, no key material |
+| GET | `/orgs` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/accounts` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/approval-policies` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/approval-requests` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/audit` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/bills` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/books/categories` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/books/entries` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/books/export.csv` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/books/journal` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/card-budgets` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/collections/ageing` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/collections/dunning` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/members` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/treasury` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/treasury/fx-exposure` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/treasury/policies` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/treasury/runway` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/treasury/sweep-plan` | web_ok | read-only view, no key material |
+| GET | `/orgs/:orgId/vendors` | web_ok | read-only view, no key material |
+| GET | `/payments/invoices` | web_ok | read-only view, no key material |
+| GET | `/payments/invoices/:id` | web_ok | read-only view, no key material |
+| GET | `/payments/request/parse` | web_ok | read-only view, no key material |
+| GET | `/payroll/ewa/schedules/:id/:payeeId` | web_ok | read-only view, no key material |
+| GET | `/payroll/my-payouts` | web_ok | read-only view, no key material |
+| GET | `/payroll/payees` | web_ok | read-only view, no key material |
+| GET | `/payroll/pools` | web_ok | read-only view, no key material |
+| GET | `/payroll/pools/:id` | web_ok | read-only view, no key material |
+| GET | `/payroll/pools/receivables` | web_ok | read-only view, no key material |
+| GET | `/payroll/runs` | web_ok | read-only view, no key material |
+| GET | `/payroll/runs/:id` | web_ok | read-only view, no key material |
+| GET | `/payroll/runs/:id/receipts` | web_ok | read-only view, no key material |
+| GET | `/payroll/schedules` | web_ok | read-only view, no key material |
+| GET | `/privacy/announcements` | web_ok | read-only view, no key material |
+| GET | `/ramps/external-accounts` | web_ok | read-only view, no key material |
+| GET | `/ramps/providers` | web_ok | read-only view, no key material |
+| GET | `/ramps/rails` | web_ok | read-only view, no key material |
+| GET | `/ramps/transfers` | web_ok | read-only view, no key material |
+| GET | `/ramps/transfers/:id` | web_ok | read-only view, no key material |
+| GET | `/ramps/virtual-accounts` | web_ok | read-only view, no key material |
+| GET | `/recipients/recent` | web_ok | read-only view, no key material |
+| GET | `/recipients/resolve` | web_ok | read-only view, no key material |
+| GET | `/remittance` | web_ok | read-only view, no key material |
+| GET | `/remittance/:id` | web_ok | read-only view, no key material |
+| GET | `/remittance/corridors` | web_ok | read-only view, no key material |
+| GET | `/remittance/identity` | web_ok | read-only view, no key material |
+| GET | `/segments` | web_ok | read-only view, no key material |
+| GET | `/segments/:segment` | web_ok | read-only view, no key material |
+| GET | `/session` | web_ok | read-only view, no key material |
+| GET | `/streams` | web_ok | read-only view, no key material |
+| GET | `/streams/:id` | web_ok | read-only view, no key material |
+| GET | `/summary` | web_ok | read-only view, no key material |
+| GET | `/transfers` | web_ok | read-only view, no key material |
+| GET | `/transfers/:id` | web_ok | read-only view, no key material |
+
+---
+
 # Neobank web auth (WP-A) — status
 
 Scope: section 1 of `neobank-web-version.md` + the approvals hook (`requireWebApproval`, deny-by-default). Approvals themselves are WP-B.

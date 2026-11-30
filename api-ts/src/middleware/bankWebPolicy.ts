@@ -3,7 +3,7 @@
  *  1. MINIAPP_ONLY (any method): secret/key/PII-export routes and Mini App management routes. A web session gets 403 MINIAPP_ONLY.
  *  2. Any other GET/HEAD must match WEB_OK_GET (the reviewed list, one entry per route). A GET added later and not listed here is DENIED.
  *  3. Non-GET: unchanged (WEB_SAFE list, else Telegram approval) in bankWebApproval.ts.
- * Full table with rationale: docs/plans/neobank-web-auth-status.md. `bankWebPolicyAudit()` (used by the live check) lists every registered GET with its class.
+ * Full table with rationale: docs/plans/neobank-web-auth-status.md.
  */
 
 /** Patterns are mount-relative; `:x` matches exactly one segment, a trailing `/*` matches the prefix and anything below. */
@@ -41,6 +41,8 @@ export const WEB_OK_GET: readonly string[] = [
 	'/ramps/rails', '/ramps/providers', '/ramps/external-accounts', '/ramps/virtual-accounts', '/ramps/transfers', '/ramps/transfers/:id',
 	'/remittance', '/remittance/identity', '/remittance/corridors', '/remittance/:id',
 	'/segments', '/segments/:segment',
+	// business (org) reads: books, members, treasury views; no key material
+	'/orgs', '/orgs/:orgId', '/orgs/:orgId/accounts', '/orgs/:orgId/approval-policies', '/orgs/:orgId/approval-requests', '/orgs/:orgId/audit', '/orgs/:orgId/bills', '/orgs/:orgId/books/categories', '/orgs/:orgId/books/entries', '/orgs/:orgId/books/export.csv', '/orgs/:orgId/books/journal', '/orgs/:orgId/card-budgets', '/orgs/:orgId/collections/ageing', '/orgs/:orgId/collections/dunning', '/orgs/:orgId/members', '/orgs/:orgId/treasury', '/orgs/:orgId/treasury/fx-exposure', '/orgs/:orgId/treasury/policies', '/orgs/:orgId/treasury/runway', '/orgs/:orgId/treasury/sweep-plan', '/orgs/:orgId/vendors',
 ]
 
 const toRegex = (p: string): RegExp => {
