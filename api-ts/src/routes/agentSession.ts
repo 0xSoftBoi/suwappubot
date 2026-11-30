@@ -14,6 +14,7 @@ import { EnvService } from '../config/EnvService'
 import type { Agent } from '../db'
 import { requireDb } from '../db'
 import { agentError } from '../lib/agentError'
+import { logger } from '../lib/logger'
 
 import { agentFlexAuth } from '../middleware/agentFlexAuth'
 import { rateLimit } from '../middleware/rateLimit'
@@ -33,6 +34,13 @@ agentSessionRoutes.get('*', requireScope('trade:read'))
 agentSessionRoutes.post('*', requireScope('swap:execute'))
 agentSessionRoutes.delete('*', requireScope('swap:execute'))
 
+const warned = new Set<string>()
+function warnOnce(name: string, value: string) {
+	if (warned.has(name)) return
+	warned.add(name)
+	logger.warn({ env: name, valueLen: String(value).length }, 'agent_session: unparseable env setting; using the built-in default')
+}
+
 async function loadDeps(): Promise<Either.Either<SessionDeps, unknown>> {
 	return runEffectEither(
 		Effect.gen(function* () {
@@ -40,17 +48,33 @@ async function loadDeps(): Promise<Either.Either<SessionDeps, unknown>> {
 			if (env.AGENT_SESSION_EXECUTION_ENABLED !== 'true') return null
 			const db = yield* requireDb
 			const turnkey = yield* TurnkeyService
-			let seed: bigint
+			let seed = 50_000_000_000_000n
 			try {
-				seed = BigInt(env.AGENT_SESSION_GAS_SEED_WEI)
+				const s = BigInt(env.AGENT_SESSION_GAS_SEED_WEI)
+				if (s <= 0n) throw new Error('non-positive')
+				seed = s
 			} catch {
-				seed = 50_000_000_000_000n
+				warnOnce('AGENT_SESSION_GAS_SEED_WEI', env.AGENT_SESSION_GAS_SEED_WEI)
+			}
+			let ttlDays: number | undefined
+			if (/^\s*\d+\s*$/.test(env.AGENT_SESSION_TTL_DAYS)) ttlDays = Number.parseInt(env.AGENT_SESSION_TTL_DAYS, 10)
+			else warnOnce('AGENT_SESSION_TTL_DAYS', env.AGENT_SESSION_TTL_DAYS)
+			// Unparseable => undefined => service default (1 ETH); never widened.
+			let maxDailyCapWei: bigint | undefined
+			try {
+				const m = BigInt(env.AGENT_SESSION_MAX_DAILY_CAP_WEI)
+				if (m <= 0n) throw new Error('non-positive')
+				maxDailyCapWei = m
+			} catch {
+				warnOnce('AGENT_SESSION_MAX_DAILY_CAP_WEI', env.AGENT_SESSION_MAX_DAILY_CAP_WEI)
 			}
 			const deps: SessionDeps = {
 				db,
 				internalUrl: env.INTERNAL_API_URL,
 				internalKey: env.INTERNAL_API_KEY,
 				gasSeedWei: seed,
+					ttlDays,
+					maxDailyCapWei,
 				signDigest: (subOrgId, owner, digest) =>
 					runEffect(turnkey.signRawPayload(subOrgId, digest.slice(2), owner, 'HASH_FUNCTION_NO_OP', 'PAYLOAD_ENCODING_HEXADECIMAL')).then((r) => ({ signature: r.signature as `0x${string}` })),
 			}

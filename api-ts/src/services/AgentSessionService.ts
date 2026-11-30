@@ -53,6 +53,8 @@ const L1_FEE_HEADROOM_WEI = 20_000_000_000_000n
 const PENDING_NO_TX_TIMEOUT_MS = 5 * 60_000
 /** A submitted tx with no receipt after this long, and gone from the node, is treated as dropped. */
 const TX_UNCONFIRMED_TIMEOUT_MS = 10 * 60_000
+const NO_GAS_REASON = 'session key has no gas after setup; the delegation may be live on-chain, revoke this session (DELETE) to disable its delegation'
+const STUCK_PENDING_MS = 30 * 60_000
 const DEFAULT_TTL_DAYS = 30
 const DEFAULT_MAX_DAILY_CAP_WEI = 10n ** 18n
 const managerReadAbi = parseAbi(['function disabledDelegations(bytes32 _delegationHash) view returns (bool)'])
@@ -429,6 +431,7 @@ export async function getSession(deps: SessionDeps, agent: SessionAgent, orgId: 
 				if (!live) {
 					// cannot verify the owner's code now; stay pending
 				} else if (!live.delegated) failureReason = 'owner account code does not match the delegator after setup'
+				else if (live._bal <= 0n) failureReason = NO_GAS_REASON
 				else {
 					await setStatus(deps.db, r.id, 'active')
 					audit(agent, orgId, 'agent_session.activate', { session_row: r.id, setup_tx_hash: r.setupTxHash })
@@ -437,10 +440,14 @@ export async function getSession(deps: SessionDeps, agent: SessionAgent, orgId: 
 			} else if (st === 'failed') {
 				// No receipt and gone from the node (or reverted). On-chain truth wins: if the owner is already delegated
 				// the setup effect exists, so the delegations may be live and the row must not be 'failed'.
-				if (live?.delegated) {
+				// `delegated` alone proves nothing about THIS session's gas seed (earlier session, or a 7702 authorization
+				// that applied while the tx reverted): require the session key to hold gas too.
+				if (live?.delegated && live._bal > 0n) {
 					await setStatus(deps.db, r.id, 'active')
 					audit(agent, orgId, 'agent_session.activate', { session_row: r.id, setup_tx_hash: r.setupTxHash, via: 'onchain_code' })
 					r = { ...r, status: 'active' }
+				} else if (live?.delegated) {
+					failureReason = NO_GAS_REASON
 				} else if (!live) {
 					// unverifiable: stay pending
 				} else {
@@ -474,29 +481,77 @@ export async function getSession(deps: SessionDeps, agent: SessionAgent, orgId: 
 			}
 		}
 	}
+	// No active/pending row, but an older un-revoked one that DELETE would act on: surface it (id-free summary).
+	let unrevokedPrevious: Record<string, unknown> | undefined
+	if (r.status !== 'active' && r.status !== 'pending') {
+		try {
+			const sel = (await selectRevocable(deps, agent, client)).row
+			if (sel && sel.id !== r.id) {
+				unrevokedPrevious = { status: effectiveStatus(sel), session_address: sel.sessionAddress, setup_tx_hash: sel.setupTxHash, created_at: sel.createdAt }
+			}
+		} catch (e) {
+			logger.warn({ err: scrub(e) }, 'agent_session: unrevoked-previous lookup failed')
+		}
+	}
 	return {
 		...publicRow(r),
 		...(failureReason ? { failure_reason: failureReason } : {}),
+		...(unrevokedPrevious ? { unrevoked_previous: true, unrevoked_previous_session: unrevokedPrevious } : {}),
 		onchain: { ...(live ? { delegated: live.delegated, session_gas_wei: live.session_gas_wei } : { delegated: 'unverified', session_gas_wei: 'unverified' }), ...(revoke ?? {}) },
 	}
 }
 
-export async function revokeSession(deps: SessionDeps, agent: SessionAgent, orgId: string | null) {
-	const chainId = SESSION_CHAIN_ID
-	const [r] = await deps.db
+/**
+ * Which row DELETE acts on: (i) an 'active' row, else (ii) the newest row with stored signed delegations whose
+ * on-chain revoke is not confirmed. `pendingUnsigned` is set when no row qualifies but a setup is mid-flight.
+ */
+async function selectRevocable(deps: SessionDeps, agent: SessionAgent, client: PublicClient): Promise<{ row: AgentSessionDelegation | null; pendingUnsigned: boolean }> {
+	const rows = await deps.db
 		.select()
 		.from(agentSessionDelegations)
-		.where(and(eq(agentSessionDelegations.agentId, agent.id), eq(agentSessionDelegations.chainId, chainId), inArray(agentSessionDelegations.status, ['active', 'pending', 'failed', 'revoked'])))
+		.where(and(eq(agentSessionDelegations.agentId, agent.id), eq(agentSessionDelegations.chainId, SESSION_CHAIN_ID)))
 		.orderBy(desc(agentSessionDelegations.id))
-		.limit(1)
-	const hasSigned = !!r && r.swapDelegation !== '{}'
-	if (!r || (r.status === 'failed' && !hasSigned) || (r.status === 'revoked' && !hasSigned)) throw new SessionServiceError(404, 'SESSION_NOT_FOUND', 'No session to revoke for this chain')
-	if (r.status === 'pending') throw new SessionServiceError(409, 'SETUP_PENDING', 'setup still pending; wait for it to settle')
-	if (r.status === 'revoked') {
-		// Retry is allowed only if the earlier on-chain revoke never landed (not submitted, or reverted/dropped).
+		.limit(50)
+	const active = rows.find((x) => x.status === 'active')
+	if (active) return { row: active, pendingUnsigned: false }
+	for (const x of rows) {
+		if (x.swapDelegation === '{}') continue
+		if (x.status === 'revoked' && x.revokeTxHash) {
+			const st = await txState(client, x.revokeTxHash as Hex, (x.updatedAt ?? x.createdAt)?.getTime() ?? 0)
+			if (st === 'confirmed') continue
+		} else if (x.status === 'revoked' && !x.revokeTxHash) {
+			// revoked in the API only; on-chain disable never submitted => still revocable
+		} else if (x.status !== 'pending' && x.status !== 'failed') continue
+		return { row: x, pendingUnsigned: false }
+	}
+	return { row: null, pendingUnsigned: rows.some((x) => x.status === 'pending') }
+}
+
+export async function revokeSession(deps: SessionDeps, agent: SessionAgent, orgId: string | null) {
+	const chainId = SESSION_CHAIN_ID
+	const sel = await selectRevocable(deps, agent, deps.client ?? getClient())
+	const r = sel.row
+	if (!r) {
+		if (sel.pendingUnsigned) throw new SessionServiceError(409, 'SETUP_PENDING', 'setup still pending; wait for it to settle')
+		throw new SessionServiceError(404, 'SESSION_NOT_FOUND', 'No session to revoke for this chain')
+	}
+	const hasSigned = r.swapDelegation !== '{}'
+	if (r.status === 'pending') {
+		// Escape hatch: broadcast hash recorded, no receipt, and stuck for > 30 minutes => allow revoke.
+		const stuck = !!r.setupTxHash && Date.now() - ((r.updatedAt ?? r.createdAt)?.getTime() ?? Date.now()) > STUCK_PENDING_MS
+		let noReceipt = false
+		if (stuck) {
+			const client = deps.client ?? getClient()
+			noReceipt = await client
+				.getTransactionReceipt({ hash: r.setupTxHash as Hex })
+				.then(() => false)
+				.catch((e) => /not found|could not be found/i.test(String((e as Error)?.name ?? '') + String((e as Error)?.message ?? '')))
+		}
+		if (!noReceipt) throw new SessionServiceError(409, 'SETUP_PENDING', 'setup still pending; wait for it to settle')
+	}
+	if (r.status === 'revoked' && r.revokeTxHash) {
 		const client = deps.client ?? getClient()
-		const st: TxState | 'none' = r.revokeTxHash ? await txState(client, r.revokeTxHash as Hex, (r.updatedAt ?? r.createdAt)?.getTime() ?? 0) : 'none'
-		if (st === 'confirmed') throw new SessionServiceError(404, 'SESSION_NOT_FOUND', 'No session to revoke for this chain')
+		const st = await txState(client, r.revokeTxHash as Hex, (r.updatedAt ?? r.createdAt)?.getTime() ?? 0)
 		if (st === 'pending' || st === 'unverified') throw new SessionServiceError(409, 'REVOKE_PENDING', 'revoke transaction still pending; wait for it to settle')
 	}
 	// 1. API-side revoke FIRST so the session key stops being used even if the chain step fails.
