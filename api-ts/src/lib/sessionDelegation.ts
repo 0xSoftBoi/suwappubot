@@ -44,6 +44,7 @@ export type SessionDelegationErrorCode =
   | "CALLDATA_TOO_SHORT"
   | "VALUE_EXCEEDS_CAP"
   | "DELEGATION_MISMATCH"
+  | "INVALID_EXPIRY"
 
 /** Typed error thrown by every validator/pre-check in this module. */
 export class SessionDelegationError extends Error {
@@ -72,6 +73,8 @@ export interface DelegationContracts {
     readonly nativeTokenPeriodTransfer: Address
     /** ExactCalldataEnforcer: terms == the exact calldata allowed (empty terms => calldata must be empty). */
     readonly exactCalldata: Address
+    /** TimestampEnforcer: terms = abi.encodePacked(uint128 afterThreshold, uint128 beforeThreshold); 0 = unbounded on that side. */
+    readonly timestamp: Address
   }
   readonly lifiDiamond: Address
 }
@@ -92,6 +95,7 @@ export const DELEGATION_CONTRACTS: Readonly<Record<number, DelegationContracts>>
       valueLte: "0x92Bf12322527cAA612fd31a0e810472BBB106A8F",
       nativeTokenPeriodTransfer: "0x9BC0FAf4Aca5AE429F4c06aEEaC517520CB16BD9",
       exactCalldata: "0x99F2e9bF15ce5eC84685604836F71aB835DBBdED",
+      timestamp: "0x1046bb45C8d673d4ea75321280DB34899413c069",
     },
     lifiDiamond: "0x1231DEB6f5749EF6cE6943a275A1D3E7486F4EaE",
   },
@@ -109,6 +113,9 @@ export const ROOT_AUTHORITY: Hex = "0xffffffffffffffffffffffffffffffffffffffffff
 
 /** Seconds in the daily window used by the period caveat. */
 export const DAY_SECONDS = 86400
+
+/** A session may live at most this long (seconds). */
+export const MAX_SESSION_LIFETIME_SECONDS = 90 * DAY_SECONDS
 
 // ---------------------------------------------------------------------------
 // Li.Fi selectors
@@ -187,6 +194,14 @@ function requirePeriodStart(v: number) {
   if (!Number.isSafeInteger(v) || v < 0 || v >= 2 ** 32) throw new SessionDelegationError("INVALID_PERIOD_START", `periodStart must be unix seconds (uint32): ${v}`)
 }
 
+/** expiresAt (unix seconds) must be an integer in the future and at most 90 days ahead. */
+function requireExpiry(expiresAt: number, nowSec?: number) {
+  const now = nowSec ?? Math.floor(Date.now() / 1000)
+  if (!Number.isSafeInteger(expiresAt)) throw new SessionDelegationError("INVALID_EXPIRY", "expiresAt must be an integer (unix seconds)")
+  if (expiresAt <= now) throw new SessionDelegationError("INVALID_EXPIRY", "expiresAt must be in the future")
+  if (expiresAt > now + MAX_SESSION_LIFETIME_SECONDS) throw new SessionDelegationError("INVALID_EXPIRY", "expiresAt must be at most 90 days ahead")
+}
+
 const u256 = (v: bigint): Hex => pad(toHex(v), { size: 32 })
 
 // Caveat term encoders (mirror the enforcers' terms layouts).
@@ -194,6 +209,8 @@ const allowedTargetsTerms = (targets: Address[]): Hex => concat(targets)
 const allowedMethodsTerms = (selectors: readonly Hex[]): Hex => concat(selectors)
 const allowedCalldataTerms = (startIndex: number, value: Hex): Hex => concat([u256(BigInt(startIndex)), value])
 const valueLteTerms = (max: bigint): Hex => u256(max)
+/** afterThreshold = 0 (no lower bound); beforeThreshold = expiresAt. Mirrors the SDK's createTimestampTerms. */
+const timestampTerms = (expiresAt: number): Hex => encodePacked(["uint128", "uint128"], [0n, BigInt(expiresAt)])
 const periodTerms = (amount: bigint, duration: number, start: number): Hex => concat([u256(amount), u256(BigInt(duration)), u256(BigInt(start))])
 
 // ---------------------------------------------------------------------------
@@ -207,6 +224,10 @@ export interface BuildSwapCaveatsArgs {
   dailyCapWei: bigint
   /** Unix seconds when the first daily window starts (windows repeat every 86400s). */
   periodStart: number
+  /** Unix seconds after which the chain refuses every redeem (TimestampEnforcer). Future, <= 90 days ahead. */
+  expiresAt: number
+  /** Test seam for "now" (unix seconds). */
+  nowSec?: number
 }
 
 /**
@@ -216,6 +237,7 @@ export interface BuildSwapCaveatsArgs {
  *  3. AllowedCalldata: calldata bytes [100,132) == left-padded OWNER (swap receiver is the owner).
  *  4. ValueLte: msg value of the inner call <= perTxCapWei.
  *  5. NativeTokenPeriodTransfer: cumulative native value per 86400s window <= dailyCapWei.
+ *  6. Timestamp: block.timestamp must be before expiresAt.
  * NOT enforced: ERC-20 amounts, other Li.Fi selectors/facets (blocked by 2), other chains,
  * Solana, slippage/minAmountOut, number of calls.
  */
@@ -227,12 +249,14 @@ export function buildSwapCaveats(a: BuildSwapCaveatsArgs): Caveat[] {
   requireUint256("dailyCapWei", a.dailyCapWei)
   if (a.perTxCapWei > a.dailyCapWei) throw new SessionDelegationError("INVALID_CAP", "perTxCapWei must be <= dailyCapWei")
   requirePeriodStart(a.periodStart)
+  requireExpiry(a.expiresAt, a.nowSec)
   return [
     { enforcer: c.enforcers.allowedTargets, terms: allowedTargetsTerms([c.lifiDiamond]), args: CAVEAT_ARGS },
     { enforcer: c.enforcers.allowedMethods, terms: allowedMethodsTerms(LIFI_NATIVE_IN_SELECTORS), args: CAVEAT_ARGS },
     { enforcer: c.enforcers.allowedCalldata, terms: allowedCalldataTerms(LIFI_RECEIVER_CALLDATA_OFFSET, pad(owner, { size: 32 })), args: CAVEAT_ARGS },
     { enforcer: c.enforcers.valueLte, terms: valueLteTerms(a.perTxCapWei), args: CAVEAT_ARGS },
     { enforcer: c.enforcers.nativeTokenPeriodTransfer, terms: periodTerms(a.dailyCapWei, DAY_SECONDS, a.periodStart), args: CAVEAT_ARGS },
+    { enforcer: c.enforcers.timestamp, terms: timestampTerms(a.expiresAt), args: CAVEAT_ARGS },
   ]
 }
 
@@ -242,6 +266,8 @@ export interface BuildGasTopUpCaveatsArgs {
   perTopUpWei: bigint
   dailyTopUpWei: bigint
   periodStart: number
+  expiresAt: number
+  nowSec?: number
 }
 
 /**
@@ -254,6 +280,7 @@ export interface BuildGasTopUpCaveatsArgs {
  *     (eth_getCode verified in lib-check.ts); this is NOT omitted.
  *  3. ValueLte: value per top-up <= perTopUpWei.
  *  4. NativeTokenPeriodTransfer: cumulative value per 86400s window <= dailyTopUpWei.
+ *  5. Timestamp: block.timestamp must be before expiresAt.
  * NOT enforced: how often the top-up is requested within the daily cap.
  */
 export function buildGasTopUpCaveats(a: BuildGasTopUpCaveatsArgs): Caveat[] {
@@ -264,12 +291,29 @@ export function buildGasTopUpCaveats(a: BuildGasTopUpCaveatsArgs): Caveat[] {
   requireUint256("dailyTopUpWei", a.dailyTopUpWei)
   if (a.perTopUpWei > a.dailyTopUpWei) throw new SessionDelegationError("INVALID_CAP", "perTopUpWei must be <= dailyTopUpWei")
   requirePeriodStart(a.periodStart)
+  requireExpiry(a.expiresAt, a.nowSec)
   return [
     { enforcer: c.enforcers.allowedTargets, terms: allowedTargetsTerms([session]), args: CAVEAT_ARGS },
     { enforcer: c.enforcers.exactCalldata, terms: "0x", args: CAVEAT_ARGS },
     { enforcer: c.enforcers.valueLte, terms: valueLteTerms(a.perTopUpWei), args: CAVEAT_ARGS },
     { enforcer: c.enforcers.nativeTokenPeriodTransfer, terms: periodTerms(a.dailyTopUpWei, DAY_SECONDS, a.periodStart), args: CAVEAT_ARGS },
+    { enforcer: c.enforcers.timestamp, terms: timestampTerms(a.expiresAt), args: CAVEAT_ARGS },
   ]
+}
+
+/**
+ * Expiry (unix seconds) of a delegation, decoded from its TimestampEnforcer caveat (beforeThreshold).
+ * Returns null when there is no timestamp caveat, the terms are malformed, or beforeThreshold is 0
+ * (unbounded). Pure; safe on stored/parsed delegations.
+ */
+export function delegationExpiry(delegation: { caveats?: ReadonlyArray<{ enforcer: string; terms: string }> } | null | undefined): number | null {
+  if (!delegation || !Array.isArray(delegation.caveats)) return null
+  const stamp = Object.values(DELEGATION_CONTRACTS).map((c) => c.enforcers.timestamp.toLowerCase())
+  const cav = delegation.caveats.find((x) => typeof x?.enforcer === "string" && stamp.includes(x.enforcer.toLowerCase()))
+  if (!cav || typeof cav.terms !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(cav.terms)) return null
+  const before = BigInt("0x" + cav.terms.slice(2 + 32))
+  if (before === 0n || before > BigInt(Number.MAX_SAFE_INTEGER)) return null
+  return Number(before)
 }
 
 // ---------------------------------------------------------------------------
@@ -478,12 +522,12 @@ export interface PolicyDescription {
   chainId: number
   enforcedOnChain: string[]
   notEnforced: string[]
-  limits: { perTxCapWei: string; dailyCapWei: string; windowSeconds: number; periodStart: number }
+  limits: { perTxCapWei: string; dailyCapWei: string; windowSeconds: number; periodStart: number; expiresAt: number }
   contracts: { delegationManager: Address; lifiDiamond: Address }
 }
 
 /** Plain summary of what the swap delegation does and does not guarantee, for API responses. */
-export function describePolicy(a: BuildSwapCaveatsArgs): PolicyDescription {
+export function describePolicy(a: Omit<BuildSwapCaveatsArgs, "nowSec">): PolicyDescription {
   const c = getDelegationContracts(a.chainId)
   return {
     chainId: a.chainId,
@@ -493,6 +537,7 @@ export function describePolicy(a: BuildSwapCaveatsArgs): PolicyDescription {
       `Swap output receiver must be the owner ${a.owner} (calldata bytes [100,132) pinned)`,
       `Native value per transaction <= ${a.perTxCapWei} wei`,
       `Native value per ${DAY_SECONDS}s window <= ${a.dailyCapWei} wei (window starts ${a.periodStart})`,
+      `Every delegation stops working on-chain at expiry (${new Date(a.expiresAt * 1000).toISOString()}); expiry cannot be extended, only replaced by a new session`,
       "Owner can revoke at any time with DelegationManager.disableDelegation",
     ],
     notEnforced: [
@@ -502,8 +547,10 @@ export function describePolicy(a: BuildSwapCaveatsArgs): PolicyDescription {
       "Solana (no delegation on Solana)",
       "Slippage / minimum output / route quality",
       "Number of calls within the daily cap",
+      "Minimum output: a holder of the session key can lose up to the daily cap per day through bad swaps until expiry",
+      "Protection against a stolen agent API key or the platform custody signer (both can still create/revoke sessions or sign for the wallet)",
     ],
-    limits: { perTxCapWei: a.perTxCapWei.toString(), dailyCapWei: a.dailyCapWei.toString(), windowSeconds: DAY_SECONDS, periodStart: a.periodStart },
+    limits: { perTxCapWei: a.perTxCapWei.toString(), dailyCapWei: a.dailyCapWei.toString(), windowSeconds: DAY_SECONDS, periodStart: a.periodStart, expiresAt: a.expiresAt },
     contracts: { delegationManager: c.delegationManager, lifiDiamond: c.lifiDiamond },
   }
 }

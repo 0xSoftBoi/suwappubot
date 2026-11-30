@@ -611,6 +611,7 @@ class WalletService:
         chain_type: str,
         name: str = "Default Wallet",
         is_default: bool = False,
+        is_active: bool = True,
     ) -> Wallet:
         """
         Save a wallet to the database with encrypted private key.
@@ -667,6 +668,7 @@ class WalletService:
                 chain_type=chain_type,
                 name=name,
                 is_default=is_default,
+                is_active=is_active,
             )
             session.add(wallet)
             session.flush()

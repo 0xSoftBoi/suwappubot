@@ -194,13 +194,11 @@ export const CreateWalletSchema = z.object({
 	chain_type: z.enum(['evm', 'solana']).optional().default('evm'),
 })
 
-/** Sane ceiling for session-key caps: 10 ETH in wei. */
-const SESSION_CAP_MAX_WEI = 10n ** 19n
+/** Upper bound is enforced at the service against AGENT_SESSION_MAX_DAILY_CAP_WEI (env-driven); only sanity here. */
 const sessionWeiString = z
 	.string()
 	.regex(/^[0-9]{1,30}$/, 'digits only (wei)')
 	.refine((v) => BigInt(v) > 0n, 'must be > 0')
-	.refine((v) => BigInt(v) <= SESSION_CAP_MAX_WEI, 'must be <= 10 ETH (1e19 wei)')
 
 /** POST /v1/agent/wallet/session body. */
 export const CreateWalletSessionSchema = z

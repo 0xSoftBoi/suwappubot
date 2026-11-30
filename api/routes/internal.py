@@ -73,6 +73,12 @@ async def sign_transaction(
         if not wallet:
             raise HTTPException(status_code=404, detail="Wallet not found")
 
+        # Session-key wallets (inactive, "session_*") are only ever used by the
+        # swap engine's session-execution path; never sign for them here.
+        if not wallet.is_active or (wallet.name or "").startswith("session_"):
+            logger.warning("Internal sign refused for session/inactive wallet %s", wallet.id)
+            raise HTTPException(status_code=403, detail="Wallet is not signable via this route")
+
         # Ownership enforcement: the caller must prove the wallet belongs to the
         # user it claims to act for. Without this, possession of the internal key
         # let the caller sign a transaction for ANY wallet_id.
@@ -418,10 +424,9 @@ async def create_agent_session_wallet(
             chain_type="evm",
             name=f"session_{request.agent_id}_{secrets.token_hex(4)}",
             is_default=False,
+            is_active=False,
         )
         wallet_id = created.id
-        with get_session() as session:
-            session.query(Wallet).filter(Wallet.id == wallet_id).update({"is_active": False})
         pk = None  # noqa: F841
     except Exception as e:
         logger.error(f"Session wallet creation failed for agent {request.agent_id}: {type(e)}")

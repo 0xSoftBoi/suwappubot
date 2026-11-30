@@ -283,6 +283,10 @@ export const EnvSchema = Schema.Struct({
 	// owner to the fresh session address in the setup tx (default 0.00005 ETH).
 	AGENT_SESSION_EXECUTION_ENABLED: Schema.optionalWith(Schema.String, { default: () => 'false' }),
 	AGENT_SESSION_GAS_SEED_WEI: Schema.optionalWith(Schema.String, { default: () => '50000000000000' }),
+	// Session lifetime in days (clamped 1..90; the chain enforces expiry via TimestampEnforcer).
+	AGENT_SESSION_TTL_DAYS: Schema.optionalWith(Schema.String, { default: () => '30' }),
+	// Ceiling for a session's daily cap in wei (default 1 ETH). per_tx <= daily <= this.
+	AGENT_SESSION_MAX_DAILY_CAP_WEI: Schema.optionalWith(Schema.String, { default: () => '1000000000000000000' }),
 
 	// OpenTelemetry tracing — fully optional, OFF by default. Unset/false = no
 	// SDK init, no exporter, no network calls, no added latency (see lib/otel.ts).

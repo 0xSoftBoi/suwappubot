@@ -4811,6 +4811,58 @@ class SwapEngine:
     def _redeem_selector() -> bytes:
         return Web3.keccak(text="redeemDelegations(bytes[],bytes32[],bytes[])")[:4]
 
+    @staticmethod
+    def _check_permission_context(
+        ctx_bytes: bytes, stored_json: str, session_address: str, owner_address: str
+    ) -> None:
+        """Require the redeem permission context to be exactly the stored delegation."""
+        import json as _json
+        from eth_abi import decode as abi_decode
+
+        def _hex(v) -> bytes:
+            s = str(v or "")
+            s = s[2:] if s.lower().startswith("0x") else s
+            return bytes.fromhex(s)
+
+        def _args_ok(b: bytes) -> bool:  # args are not part of the signed hash
+            return b in (b"", b"\x00")
+
+        try:
+            decoded = abi_decode(
+                ["(address,address,bytes32,(address,bytes,bytes)[],uint256,bytes)[]"],
+                bytes(ctx_bytes),
+            )[0]
+            if len(decoded) != 1:
+                raise ValueError("expected exactly one delegation in the permission context")
+            delegate, delegator, authority, caveats, salt, signature = decoded[0]
+            stored = _json.loads(stored_json)
+            ok = (
+                str(delegate).lower() == str(stored["delegate"]).lower()
+                and str(delegator).lower() == str(stored["delegator"]).lower()
+                and str(delegate).lower() == str(session_address).lower()
+                and str(delegator).lower() == str(owner_address).lower()
+                and bytes(authority) == _hex(stored["authority"])
+                and int(salt) == int(str(stored["salt"]))
+                and bytes(signature) == _hex(stored["signature"])
+                and len(caveats) == len(stored["caveats"])
+            )
+            if ok:
+                for (enf, terms, args), sc in zip(caveats, stored["caveats"]):
+                    if (
+                        str(enf).lower() != str(sc["enforcer"]).lower()
+                        or bytes(terms) != _hex(sc["terms"])
+                        or not _args_ok(bytes(args))
+                        or not _args_ok(_hex(sc.get("args")))
+                    ):
+                        ok = False
+                        break
+        except SwapError:
+            raise
+        except Exception as e:
+            raise SwapError(f"cannot verify session permission context: {e}") from e
+        if not ok:
+            raise SwapError("redeem permission context does not match the stored delegation")
+
     async def _load_session_context(
         self,
         quote: SwapQuote,
@@ -4835,6 +4887,9 @@ class SwapEngine:
         chain = get_chain_by_name(quote.from_chain)
         if chain is None or chain.chain_type != ChainType.EVM:
             raise SwapError("session execution supports only EVM chains")
+        to_chain_cfg = get_chain_by_name(quote.to_chain)
+        if to_chain_cfg is None or to_chain_cfg.chain_id != chain.chain_id:
+            raise SwapError("session execution supports only same-chain swaps")
 
         try:
             delegation_id = int(session_execution["delegation_id"])
@@ -4880,6 +4935,10 @@ class SwapEngine:
             _ctxs, _modes, executions = abi_decode(
                 ["bytes[]", "bytes32[]", "bytes[]"], data_bytes[4:]
             )
+            if len(_modes) != 1 or bytes(_modes[0]) != b"\x00" * 32:
+                raise ValueError("execution mode must be single/default (32 zero bytes)")
+            if len(_ctxs) != 1:
+                raise ValueError("expected exactly one permission context")
             if len(executions) != 1 or len(executions[0]) < 52:
                 raise ValueError("expected exactly one single-mode execution")
             ex = executions[0]
@@ -4936,6 +4995,14 @@ class SwapEngine:
         if per_tx_cap is not None and int(quote.from_amount) > int(per_tx_cap):
             raise SwapError("swap amount exceeds the delegation per-tx cap")
 
+        # Bind the permission context to the stored delegation.
+        self._check_permission_context(
+            _ctxs[0],
+            d.swap_delegation,
+            session_address=sw.address,
+            owner_address=str(owner_wallet["address"]),
+        )
+
         return {
             "delegation_id": d.id,
             "session_wallet": sw,
@@ -4986,6 +5053,18 @@ class SwapEngine:
         except Exception as e:
             if self._is_retryable_rpc_error(e):
                 raise
+            err_text = str(e)
+            for enforcer, sentence in (
+                ("NativeTokenPeriodTransferEnforcer", "periodic native-token limit reached"),
+                ("ValueLteEnforcer", "per-transaction value limit exceeded"),
+                ("AllowedTargetsEnforcer", "call target is not allowed by the delegation"),
+                ("AllowedMethodsEnforcer", "call method is not allowed by the delegation"),
+                ("AllowedCalldataEnforcer", "call data is not allowed by the delegation"),
+                ("TimestampEnforcer", "delegation is outside its valid time window"),
+                ("CannotUseADisabledDelegation", "delegation has been disabled"),
+            ):
+                if enforcer in err_text:
+                    raise SwapError(f"SESSION_LIMIT:{enforcer}: {sentence}") from e
             raise SwapError(
                 f"Session redeem pre-flight failed (the chain would revert it): {str(e)[:200]}"
             ) from e

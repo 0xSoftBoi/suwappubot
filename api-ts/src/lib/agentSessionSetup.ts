@@ -27,6 +27,9 @@ export interface SessionPlanArgs {
   perTxCapWei: bigint
   dailyCapWei: bigint
   periodStart: number
+  /** Unix seconds: both delegations stop working on-chain after this (TimestampEnforcer). */
+  expiresAt: number
+  nowSec?: number
   gasSeedWei: bigint
   swapSalt: bigint
   gasSalt: bigint
@@ -46,14 +49,14 @@ export function buildSessionPlan(a: SessionPlanArgs): SessionPlan {
     owner: a.owner,
     session: a.session,
     salt: a.swapSalt,
-    caveats: buildSwapCaveats({ chainId: a.chainId, owner: a.owner, perTxCapWei: a.perTxCapWei, dailyCapWei: a.dailyCapWei, periodStart: a.periodStart }),
+    caveats: buildSwapCaveats({ chainId: a.chainId, owner: a.owner, perTxCapWei: a.perTxCapWei, dailyCapWei: a.dailyCapWei, periodStart: a.periodStart, expiresAt: a.expiresAt, nowSec: a.nowSec }),
   })
   const gas = buildDelegation({
     chainId: a.chainId,
     owner: a.owner,
     session: a.session,
     salt: a.gasSalt,
-    caveats: buildGasTopUpCaveats({ chainId: a.chainId, session: a.session, perTopUpWei: a.gasSeedWei, dailyTopUpWei: a.gasSeedWei * 4n, periodStart: a.periodStart }),
+    caveats: buildGasTopUpCaveats({ chainId: a.chainId, session: a.session, perTopUpWei: a.gasSeedWei, dailyTopUpWei: a.gasSeedWei * 4n, periodStart: a.periodStart, expiresAt: a.expiresAt, nowSec: a.nowSec }),
   })
   return { swap, gas, swapDigest: hashDelegationForSigning(swap, a.chainId), gasDigest: hashDelegationForSigning(gas, a.chainId) }
 }
@@ -117,6 +120,11 @@ export function buildSetupTx(a: SetupTxArgs, authSig: { r: Hex; s: Hex; yParity:
 /** keccak256 of the unsigned serialized tx = the digest to sign. */
 export function txDigest(tx: TransactionSerializableEIP7702 | TransactionSerializableEIP1559): Hex {
   return keccak256(serializeTransaction(tx))
+}
+
+/** Transaction hash of a signed serialized tx (keccak256 of the raw bytes), computable BEFORE broadcast. */
+export function localTxHash(serialized: Hex): Hex {
+  return keccak256(serialized)
 }
 
 /** Normalise a Turnkey/raw signature to {r,s,yParity}. */
