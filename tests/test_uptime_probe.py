@@ -102,15 +102,19 @@ def test_endpoints_file_covers_every_public_service():
     names = {ep["name"] for ep in prod}
 
     # Names must match the Railway service names so scripts/status.py can join
-    # these onto the services it discovers from the control plane.
+    # these onto the services it discovers from the control plane. The `webapp`
+    # service no longer exists (the Mini App is the terminal); its public host,
+    # app.suwappu.bot, is still probed as `app-domain` because Stripe returns and
+    # old links land there.
     assert {
         "python-api",
         "api-ts",
         "terminal",
         "showcase",
-        "webapp",
         "suwappu-bridge",
+        "app-domain",
     } <= names
+    assert "webapp" not in names, "the webapp Railway service was removed; probe app-domain"
     for ep in prod:
         assert ep["url"].startswith("https://"), f"{ep['name']} must be probed over TLS"
 
