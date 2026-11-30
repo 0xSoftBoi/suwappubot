@@ -309,6 +309,13 @@
       "when": 1791900500000,
       "tag": "0046_bank_schedule_idempotency",
       "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1791900600000,
+      "tag": "0047_agent_session_delegations",
+      "breakpoints": true
     }
   ]
 }
