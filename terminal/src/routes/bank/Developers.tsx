@@ -13,18 +13,21 @@ import { CheckRow, CopyRow, PagePrimary, SecretRow, ToggleRow } from '../../comp
 const obj = (v: unknown): Array<[string, string]> => Object.entries((v ?? {}) as Record<string, unknown>).filter(([, x]) => ['string', 'number', 'boolean'].includes(typeof x)).map(([k, x]) => [k, String(x)])
 const secretKey = (k: string) => /secret|token|apikey|api_key|private|password/i.test(k)
 
+/** No owner-scoped GET exists for the published address, so the last published `handle@domain` is remembered on this device. */
+const ADDR_KEY = 'bank.payAddress'
+
 /** Payment address (handle): publishing requires choosing which accounts to advertise. */
 function PaymentAddress() {
   const accounts = useBankAccounts()
   const [handle, setHandle] = useState(''); const [inst, setInst] = useState(''); const [domain, setDomain] = useState('')
   const [picked, setPicked] = useState<string[]>([])
-  const [editing, setEditing] = useState(false); const [done, setDone] = useState('')
+  const [editing, setEditing] = useState(false); const [done, setDone] = useState(() => { try { return localStorage.getItem(ADDR_KEY) ?? '' } catch { return '' } })
   const [kyc, setKyc] = useState<'none' | 'basic' | 'full'>('basic')
   const [tr, setTr] = useState(false); const [sanc, setSanc] = useState(false); const [jur, setJur] = useState('')
   const jurList = jur.split(',').map((x) => x.trim().toUpperCase()).filter(Boolean)
   const jurOk = jurList.every((j) => /^[A-Z]{2}$/.test(j))
   const ok = handle.trim().length >= 2 && !!inst.trim() && picked.length > 0 && jurOk
-  const m = useMutation({ mutationFn: () => bank.setNetworkAddress({ handle: handle.trim(), institutionName: inst.trim(), ...(domain.trim() ? { domain: domain.trim() } : {}), accountIds: picked, compliance: { kycLevel: kyc, travelRuleSupported: tr, sanctionsScreened: sanc, jurisdictions: jurList } }), onSuccess: () => { setDone(handle.trim()); setEditing(false); a11yToast.success('Payment address published') } })
+  const m = useMutation({ mutationFn: () => bank.setNetworkAddress({ handle: handle.trim(), institutionName: inst.trim(), ...(domain.trim() ? { domain: domain.trim() } : {}), accountIds: picked, compliance: { kycLevel: kyc, travelRuleSupported: tr, sanctionsScreened: sanc, jurisdictions: jurList } }), onSuccess: (res) => { const dom = (res as { document?: { institution?: { domain?: string } } }).document?.institution?.domain; const full = dom ? `${handle.trim()}@${dom}` : handle.trim(); setDone(full); try { localStorage.setItem(ADDR_KEY, full) } catch { /* private mode */ } setEditing(false); a11yToast.success('Payment address published') } })
   if (!editing) return (
     <Section title="Payment address">
       {done ? (

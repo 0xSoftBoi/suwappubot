@@ -81,7 +81,7 @@ export function Gallery() {
 
   if (view === 'receive') return (
     <div className="pt-5 pb-10">
-      <div className="px-4 pb-5"><Segmented label="Receive" options={[{ id: 'vaults', label: 'Crypto' }, { id: 'positions', label: 'Bank transfer' }]} value={seg === 'sweep' ? 'vaults' : seg} onChange={(v) => setSeg(v)} /></div>
+      <div className="px-4 pb-5"><Segmented label="Receive" options={[{ id: 'vaults', label: 'Crypto' }]} value="vaults" onChange={(v) => setSeg(v)} /></div>
       <QRBlock value="ethereum:0x8a3F21c0D9e4b7a6F0c2E1d5B3a9C7e4F6d2B1a0@8453" address="0x8a3F21c0D9e4b7a6F0c2E1d5B3a9C7e4F6d2B1a0" network="Only send USDC on Base to this address." onCopy={() => setToast('Address copied')} onShare={() => {}} />
       <Toast message={toast} onDone={() => setToast(null)} />
     </div>

@@ -241,7 +241,7 @@ function AddMoney({ go }: { go: (v: View) => void }) {
             <p className="mt-1.5 text-[12px] leading-4 text-[var(--bk-ink-2)]">{currencyName(cur)} bank details</p>
           </div>
           {create.isError && <ErrorState what="Couldn't create bank details." error={create.error} />}
-          <div className="px-4"><Button block loading={create.isPending} disabled={!accountId} onClick={() => create.mutate()}>Create bank details</Button></div>
+          <div className="px-4"><Button block loading={create.isPending} disabled={!accountId || needsKyc || (!off && kyc.isLoading)} onClick={() => create.mutate()}>Create bank details</Button></div>
         </div>
       </Section>
       <div className="px-2 mt-2"><Button variant="text" onClick={() => nav('/bank/receive')}>Receive crypto instead</Button></div>

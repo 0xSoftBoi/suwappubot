@@ -34,8 +34,8 @@ export function statusLabel(status: string | null | undefined): string | null {
 const CHAINS: Record<string, string> = { base: 'Base', tempo: 'Tempo', ethereum: 'Ethereum', arbitrum: 'Arbitrum', optimism: 'Optimism', polygon: 'Polygon', solana: 'Solana', bsc: 'BNB Chain', avalanche: 'Avalanche', tron: 'Tron' }
 export const chainName = (slug: string | null | undefined) => (slug ? CHAINS[slug] ?? slug.charAt(0).toUpperCase() + slug.slice(1) : '')
 
-const FIAT_SYMBOL: Record<string, string> = { USD: '$', EUR: '€', GBP: '£', JPY: '¥', SGD: 'S$', AUD: 'A$', CAD: 'C$' }
-const PEG: Record<string, string> = { USDC: 'USD', USDT: 'USD', PYUSD: 'USD', USDG: 'USD', DAI: 'USD', pathUSD: 'USD', EURC: 'EUR', EURT: 'EUR' }
+const FIAT_SYMBOL: Record<string, string> = { USD: '$', EUR: '€', GBP: '£', JPY: '¥', SGD: 'S$', AUD: 'A$', CAD: 'C$', BRL: 'R$', MXN: 'MX$' }
+const PEG: Record<string, string> = { USDC: 'USD', USDT: 'USD', PYUSD: 'USD', USDG: 'USD', DAI: 'USD', pathUSD: 'USD', EURC: 'EUR', EURT: 'EUR', BRZ: 'BRL', XSGD: 'SGD', MXNB: 'MXN', JPYC: 'JPY' }
 
 /** Fiat symbol for an asset pegged to (or equal to) a fiat currency, else null. */
 export function fiatSymbol(asset: string | null | undefined): string | null {

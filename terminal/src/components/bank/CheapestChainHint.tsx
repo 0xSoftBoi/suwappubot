@@ -26,7 +26,7 @@ export function CheapestChainHint({ acct, accounts = [], amountMinor: typed, onS
   const dec = assets.data?.find((a) => a.symbol === acct.asset && a.chain === m.recommended?.chain)?.decimals ?? null
   const same = m.recommended.chain === acct.chain
   // The sending account decides the network the review shows. Only suggest a cheaper network when the user can actually send from it, and let them switch.
-  const cheaper = same ? undefined : [...accounts].filter((a) => a.asset === acct.asset && a.chain === m.recommended?.chain && a.status === 'active').sort((x, y) => (BigInt(y.balanceMinor) > BigInt(x.balanceMinor) ? 1 : -1))[0]
+  const cheaper = same ? undefined : [...accounts].filter((a) => a.asset === acct.asset && a.chain === m.recommended?.chain && a.status === 'active' && (a.kind === 'checking' || a.kind === 'treasury') && /^\d+$/.test(a.balanceMinor) && !!typed && /^\d+$/.test(typed) && BigInt(a.balanceMinor) >= BigInt(typed)).sort((x, y) => (BigInt(y.balanceMinor) > BigInt(x.balanceMinor) ? 1 : -1))[0]
   if (!same && (!cheaper || !onSwitch)) return null
   const fee = rec?.feeMinor ? amountParts(rec.feeMinor, dec, acct.asset) : null
   const tiny = !!fee && fee.whole === '0' && /^0*$/.test(fee.frac)

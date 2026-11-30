@@ -302,9 +302,9 @@ function TestSheet({ card, decimals, ccy, rules, onClose }: { card: BankCard; de
     }),
   })
   const s = sim.data?.simulation as Record<string, unknown> | undefined
-  const approved = s ? s.decision === 'approve' || s.decision === 'approved' || s.allowed === true : false
-  const known = s ? approved || s.allowed === false || !!s.decision : false
-  const reasons = s ? [...(Array.isArray(s.reasons) ? s.reasons : []), ...(Array.isArray(s.violations) ? s.violations : [])].map(plainReason).filter((x): x is string => !!x) : []
+  const approved = s ? s.approved === true || s.decision === 'approve' || s.decision === 'approved' || s.allowed === true : false
+  const known = s ? approved || typeof s.approved === 'boolean' || s.allowed === false || !!s.decision : false
+  const reasons = s ? [...(typeof s.reason === 'string' ? [s.reason] : []), ...(Array.isArray(s.reasons) ? s.reasons : []), ...(Array.isArray(s.violations) ? s.violations : [])].map(plainReason).filter((x): x is string => !!x) : []
   const can = !!rules && !!parseToMinor(amt, decimals) && !sim.isPending
   return (
     <SaveSheet title="Test a purchase" label="Test it" onClose={onClose} canSave={can} saving={sim.isPending} onSave={() => sim.mutate()}

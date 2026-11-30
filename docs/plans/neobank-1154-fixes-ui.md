@@ -27,26 +27,25 @@ State as of this update: P1 edits were applied and `bun run build` + tsc filter 
 
 | id | verdict | severity | fix | file:line |
 |----|---------|----------|-----|-----------|
-| C15b | - | - | - | - |
-| C16 | PENDING | | | |
-| C21 | PENDING | | | |
-| C22 | PENDING | | | |
+| C16 | CONFIRMED | MONEY | FIXED: Business.tsx took reporting currency/decimals only from treasury, defaulting to USD and 6 decimals when treasury failed (amounts off by 10^4). Now currency comes from whichever of treasury/runway/fx carries it, decimals mirror api-ts currencyDecimals; runway/mix suppressed when currency unknown | terminal/src/routes/bank/Business.tsx:23,78-82 |
+| C21 | CONFIRMED | MINOR | FIXED (callsites): masked monetary meta on home hero (yield accrued) and account-detail hero (on hold / balance); Gallery fixture left | BankHome.tsx:~120, AccountDetail.tsx:~102 |
+| C22 | CONFIRMED (read) | CORRECTNESS | NOT YET FIXED: level defaults to 'ok' so missing health shows Healthy | Credit.tsx:46,60 |
 | C23 | PENDING | | | |
 | C24 | PENDING | | | |
 | C25 | PENDING | | | |
 | C26 | PENDING | | | |
 | C27 | PENDING | | | |
-| C28 | PENDING | | | |
-| C29 | PENDING | | | |
+| C28 | CONFIRMED | CORRECTNESS | FIXED: API enum BankAccountKind = checking/savings/credit/escrow/pool/treasury; BankEarnService:226 rejects savings/pool/escrow/credit, so only checking/treasury are valid. Preselect and picker now filtered; unset if none | Earn.tsx (isEarnSource, earnable) |
+| C29 | CONFIRMED | MONEY | FIXED: server yieldMinor = value - principal (can be negative); totals regex accepted only unsigned so loss positions vanished. Now signed parse + signedMoney display | Earn.tsx (totals, signedMoney, VaultSheet, positions list) |
 | C36 | PENDING | | | |
 | C40 | PENDING | | | |
-| C41 | PENDING | | | |
+| C41 | CONFIRMED | MINOR | FIXED: hold-detail line masked when hidden | BankHome.tsx:~80 |
 | C42 | PENDING | | | |
-| C43 | PENDING | | | |
+| C43 | CONFIRMED | MONEY (source account of a send; MONEY-PATH-adjacent, no submit/idempotency code touched) | FIXED: Account detail passes ?from=id; Send honours it only if it is one of the user's accounts | AccountDetail.tsx:~114, Send.tsx:~145,165 |
 | C54 | PENDING | | | |
 | C57 | PENDING | | | |
-| C59 | PENDING | | | |
-| C60 | PENDING | | | |
+| C59 | CONFIRMED (read: PEG/FIAT_SYMBOL lack BRZ/XSGD/MXNB/JPYC; api-ts assets.ts lists them as BRL/SGD/MXN/JPY) | CORRECTNESS | NOT YET FIXED | ui/money.ts:37-38 |
+| C60 | CONFIRMED | MINOR | FIXED: HeldRow takes hidden, HeldSection passes it | components/bank/overview.tsx:198-221 |
 | C18 | PENDING | | | |
 | C19 | PENDING | | | |
 | C20 | PENDING | | | |

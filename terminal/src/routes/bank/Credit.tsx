@@ -71,9 +71,9 @@ function LineBlock({ v, markets, onAct }: { v: CreditLineView; markets: CreditMa
       )}
 
       <div className="mt-5">
-        <div className="flex items-center justify-between mb-2"><span className="text-[15px] leading-5 font-semibold">{LEVEL_WORD[level]}</span><span className="bk-num text-[13px] text-[var(--bk-ink-2)]">Loan is {bpsPct(ltv)}{max !== null && ` of ${bpsPct(max)} allowed`}</span></div>
+        <div className="flex items-center justify-between mb-2"><span className="text-[15px] leading-5 font-semibold">{h ? LEVEL_WORD[level] : "Can't check right now"}</span><span className="bk-num text-[13px] text-[var(--bk-ink-2)]">Loan is {bpsPct(ltv)}{max !== null && ` of ${bpsPct(max)} allowed`}</span></div>
         <Meter ratio={ratio} tone={LEVEL_TONE[level]} label="Loan compared to the liquidation limit" />
-        <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-2.5">{lead} {max !== null ? `If your loan reaches ${bpsPct(max)} of what ${tok} is worth, ` : 'If you reach the limit, '}some of your collateral is sold automatically to repay it.{price && ` With ${tok} that would happen near $${price}.`}</p>
+        <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-2.5">{h ? lead : "We can't check the health of this loan right now, so borrowing and collateral changes are paused. You can still repay."} {max !== null ? `If your loan reaches ${bpsPct(max)} of what ${tok} is worth, ` : 'If you reach the limit, '}some of your collateral is sold automatically to repay it.{price && ` With ${tok} that would happen near $${price}.`}</p>
         {room && <p className="text-[13px] leading-[18px] text-[var(--bk-ink)] mt-2">Until liquidation risk: about {moneyText(room, dec, v.line.loanAsset)} more. Borrowing that much would put your collateral at risk, so borrow well below it. A price drop shrinks this room.</p>}
       </div>
 
@@ -82,7 +82,7 @@ function LineBlock({ v, markets, onAct }: { v: CreditLineView; markets: CreditMa
         <ReviewRow label="Backed by" value={v.line.collateralToken ?? '--'} />
       </div>
       <div className="grid grid-cols-3 mt-4 h-11 rounded-[var(--bk-r-control)] border border-[var(--bk-line-strong)] bg-[var(--bk-sunk)] overflow-hidden divide-x divide-[var(--bk-line-strong)]">
-        {([['draw', 'Borrow more'], ['repay', 'Repay'], ['withdraw', 'Collateral']] as const).map(([m, t]) => <button key={m} type="button" onClick={() => onAct(m)} className="bk-press bk-focus text-[14px] font-medium px-1">{t}</button>)}
+        {([['draw', 'Borrow more'], ['repay', 'Repay'], ['withdraw', 'Collateral']] as const).map(([m, t]) => <button key={m} type="button" disabled={!h && m !== 'repay'} onClick={() => onAct(m)} className="bk-press bk-focus text-[14px] font-medium px-1 disabled:text-[var(--bk-ink-3)]">{t}</button>)}
       </div>
     </div>
   )

@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { bank, formatMinor, isMinor, parseToMinor, type PayrollPreview, type PayrollRunExt } from '../../lib/bankApi'
 import { useBankAccounts, useBankAssets } from '../../hooks/bank/useBankCore'
+import { useIdempotencyKey } from '../../hooks/bank/useIdempotencyKey'
 import { usePayees, usePayrollRun, usePayrollRuns, usePayrollSchedules } from '../../hooks/bank/useBankDomains'
 import { BankPage, ErrorBox, Field, Input, QueryState, Sheet } from '../../components/bank/BankUI'
 import { AmountInput } from '../../components/bank/Amount'
@@ -186,9 +187,12 @@ function NewRun({ onClose, onCreated }: { onClose: () => void; onCreated: (id: s
   const items = chosen.map((p) => ({ payeeId: p.id, amountMinor: fa?.decimals != null ? parseToMinor(amounts[p.id] ?? '', fa.decimals) : null }))
   const amountsOk = !!fa && items.length > 0 && items.every((i) => i.amountMinor)
   const total = items.reduce((s, i) => s + (i.amountMinor ? BigInt(i.amountMinor) : 0n), 0n).toString()
+  // MONEY-PATH: one key per run-creation intent, reused on retry so a lost response cannot create a second draft run.
+  const idem = useIdempotencyKey(['payroll-create', fund, label.trim(), ...items.map((i) => `${i.payeeId}:${i.amountMinor}`)].join('|'))
   const create = useMutation({
-    mutationFn: () => bank.createRun({ fundingAccountId: fund, label: label.trim() || undefined, items }),
-    onSuccess: (r) => { void qc.invalidateQueries({ queryKey: ['bank', 'payroll-runs'] }); const id = (r as Record<string, any>).run?.id; onClose(); if (id) onCreated(id) }, // eslint-disable-line @typescript-eslint/no-explicit-any
+    mutationFn: () => bank.createRun({ fundingAccountId: fund, label: label.trim() || undefined, items }, idem.current()),
+    onError: (e) => idem.settle(e),
+    onSuccess: (r) => { idem.reset(); void qc.invalidateQueries({ queryKey: ['bank', 'payroll-runs'] }); const id = (r as Record<string, any>).run?.id; onClose(); if (id) onCreated(id) }, // eslint-disable-line @typescript-eslint/no-explicit-any
   })
   const primary = usePrimary(stepN === 1 ? { text: 'Next', onClick: () => setStepN(2), enabled: !!fa && picked.length > 0 } : stepN === 2 ? { text: 'Review', onClick: () => setStepN(3), enabled: amountsOk } : { text: 'Create run', onClick: () => create.mutate(), loading: create.isPending })
   return (
