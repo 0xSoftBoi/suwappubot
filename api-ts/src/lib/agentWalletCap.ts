@@ -130,7 +130,7 @@ export function checkNativeValue(cap: NativeCap, txValue: unknown): NativeCapVer
 			reason: 'unparseable_policy',
 			message:
 				'A spending-limit policy on this wallet could not be interpreted, so the transaction was blocked. ' +
-				'Delete it (DELETE /v1/agent/wallet/policy/:policyId) and recreate it.',
+				'Review the wallet policies with GET /v1/agent/wallet/policies.',
 		}
 	}
 	const v = parseTxValue(txValue)
@@ -175,10 +175,32 @@ export function getCachedCap(subOrgId: string, now = Date.now()): NativeCap | nu
 }
 
 export function setCachedCap(subOrgId: string, cap: NativeCap, now = Date.now()): void {
+	// "No cap" is never cached: another replica may have just created one, and
+	// a cached miss would let a swap or order through. A found cap (the safe
+	// direction) is cached.
+	if (cap.kind === 'none') {
+		capCache.delete(subOrgId)
+		return
+	}
 	if (capCache.size > 5000) capCache.clear()
 	capCache.set(subOrgId, { cap, at: now })
 }
 
+// Policy mutations bump a per-wallet generation. A policy read that was in
+// flight across a create/delete carries the old generation, so its (possibly
+// pre-write) result is neither cached nor returned: the lookup re-reads.
+const capGen = new Map<string, number>()
+let capEpoch = 0
+
+export function capGeneration(subOrgId: string): string {
+	return `${capEpoch}:${capGen.get(subOrgId) ?? 0}`
+}
+
 export function invalidateCachedCap(subOrgId: string): void {
 	capCache.delete(subOrgId)
+	if (capGen.size > 5000) {
+		capGen.clear()
+		capEpoch++
+	}
+	capGen.set(subOrgId, (capGen.get(subOrgId) ?? 0) + 1)
 }

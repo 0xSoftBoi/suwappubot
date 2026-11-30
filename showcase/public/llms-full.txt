@@ -6143,7 +6143,7 @@ If no wallet exists yet, `wallets` is an empty array with a hint to create one.
 
 ## Wallet policies
 
-Record wallet policies using these endpoints. Only `spending_limit` is enforced, by the API, as a per-transaction cap on native token value (wei); it does not cap ERC-20 amounts, is not a time-window limit, and your agent key can delete it. `whitelist` policies are stored but NOT enforced yet.
+Record wallet policies using these endpoints. Only `spending_limit` is enforced, by the API, as a per-transaction cap on native token value (wei); it does not cap ERC-20 amounts, is not a time-window limit, and your agent key can delete it. While a `spending_limit` is set, prediction-market orders (`POST /v1/agent/predict/order`) are blocked with `403 POLICY_VIOLATION`, because a native-value cap cannot be evaluated for them; if the policy lookup fails they return `503 POLICY_CHECK_UNAVAILABLE`. Managed swap execution also only pays out to the agent's own managed wallet. `whitelist` policies are stored but NOT enforced yet.
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|

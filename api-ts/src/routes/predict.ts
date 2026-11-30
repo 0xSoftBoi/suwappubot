@@ -5,10 +5,13 @@ import type { Agent } from '../db'
 import { ExternalServiceError, mapErrorToResponse, ValidationError } from '../errors'
 import { buildClobAuthMessage, buildOrderTypedData, hashEip712Order, resolveBuilderCode, ZERO_BYTES32, type ClobOrderData } from '../lib/polymarket-eip712'
 import { logger } from '../lib/logger'
+import { agentError } from '../lib/agentError'
+import { lookupAgentNativeCap } from '../lib/agentWalletCapLookup'
 import { agentBearerAuth, regionGate } from '../middleware'
 import { runEffectEither } from '../runtime'
 import { PolymarketService } from '../services/PolymarketService'
 import { PolymarketCredentialService } from '../services/PolymarketCredentialService'
+import { writeAuditLog } from '../services/audit'
 import { TurnkeyService } from '../services/TurnkeyService'
 import { formatZodErrors, PlaceOrderSchema } from './validators'
 
@@ -232,6 +235,57 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 
 	const orderParams = parsed.data
 	const agentId = String(agent.id)
+
+	// MONEY-PATH. Fail-closed wallet cap gate. Prediction orders move USDC via
+	// signed EIP-712 payloads, so a native-value cap cannot be evaluated for
+	// them: block placement entirely while any cap policy exists. Same lookup as
+	// POST /v1/agent/swap/execute (lib/agentWalletCapLookup.ts).
+	const capSubOrgId = managedSubOrgId(agent)
+	if (capSubOrgId) {
+		const looked = await lookupAgentNativeCap(capSubOrgId)
+		if (Either.isLeft(looked)) {
+			logger.error(
+				{ event: 'policy_gate_fail_closed', stage: 'predict_wallet_cap', agentId, error: String(looked.left) },
+				'[policy] cap lookup errored for prediction order (fail closed)',
+			)
+			writeAuditLog({
+				userId: 0,
+				orgId: null,
+				agentId: agent.uuid ?? agentId,
+				eventType: 'policy.eval_error',
+				details: { stage: 'predict_wallet_cap', error: String(looked.left).slice(0, 300), failClosed: true },
+			})
+			c.header('Retry-After', '5')
+			return c.json(
+				{
+					success: false,
+					status: 'error',
+					code: 'POLICY_CHECK_UNAVAILABLE',
+					error_code: 'POLICY_CHECK_UNAVAILABLE',
+					retryable: true,
+					error:
+						'Spend-policy check is temporarily unavailable, so this order was not processed. Nothing was signed or sent. Retry shortly.',
+				},
+				503,
+			)
+		}
+		if (looked.right.kind !== 'none') {
+			writeAuditLog({
+				userId: 0,
+				orgId: null,
+				agentId: agent.uuid ?? agentId,
+				eventType: 'policy.wallet_native_cap_blocked',
+				details: { reason: 'prediction_order_blocked_under_cap', capKind: looked.right.kind },
+			})
+			return agentError(
+				c,
+				403,
+				'POLICY_VIOLATION',
+				'A native-value spending cap cannot be evaluated for prediction orders, so they are blocked while a wallet spending cap is set.',
+				{ hint: 'Prediction orders are unavailable on a wallet with a spending_limit policy.' },
+			)
+		}
+	}
 
 	const result = await runEffectEither(
 		Effect.gen(function* () {

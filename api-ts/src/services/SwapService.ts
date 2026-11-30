@@ -223,7 +223,7 @@ export interface SwapServiceInterface {
 
 	readonly createSwapRecord: (
 		swap: NewSwapTransaction,
-	) => Effect.Effect<SwapTransaction, DatabaseError, DrizzleService>
+	) => Effect.Effect<SwapTransaction & { replayed?: boolean }, DatabaseError, DrizzleService>
 
 	readonly updateSwapStatus: (
 		swapId: number,
@@ -819,7 +819,9 @@ export const SwapServiceLive = Layer.succeed(SwapService, {
 						new DatabaseError({ message: `Idempotency check failed: ${e}`, cause: e }),
 				})
 				const existingRecord = existing[0]
-				if (existingRecord) return existingRecord
+				// `replayed` tells execution routes this row already existed, so they
+				// must return it and NOT sign or broadcast again.
+				if (existingRecord) return { ...existingRecord, replayed: true as const }
 			}
 
 			const result = yield* Effect.tryPromise({
