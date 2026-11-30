@@ -50,7 +50,7 @@ export function BankShell({ title, onBack, children, bare = false, home = false 
   return (
     <TerminalThemeScope>
       <div
-        className="bk h-[100dvh] w-full overflow-y-auto overflow-x-hidden overscroll-contain font-sans flex flex-col min-[900px]:overflow-y-hidden"
+        className={`bk h-[100dvh] w-full overflow-y-auto overflow-x-hidden overscroll-contain font-sans flex flex-col ${chrome ? 'min-[900px]:overflow-y-hidden' : ''}`}
         style={{ WebkitOverflowScrolling: 'touch', paddingBottom: 'env(safe-area-inset-bottom)', paddingLeft: 'env(safe-area-inset-left)', paddingRight: 'env(safe-area-inset-right)' }}
       >
         <a href="#bk-main" className="bk-focus sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[90] focus:rounded-[12px] focus:bg-[var(--bk-accent)] focus:px-4 focus:py-2.5 focus:text-[15px] focus:font-semibold focus:text-[var(--bk-on-accent)]">Skip to content</a>

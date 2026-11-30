@@ -5,6 +5,17 @@ export function telegramInitData(): string {
   return (typeof window !== 'undefined' && window.Telegram?.WebApp?.initData) || ''
 }
 
+/**
+ * THE single "inside Telegram" predicate. The SDK script in index.html defines window.Telegram.WebApp (with MainButton, BackButton...)
+ * in ordinary browsers too, so object presence means nothing: a real Mini App has non-empty signed initData.
+ */
+export function isTelegramMiniApp(): boolean { return telegramInitData().length > 0 }
+
+/** window.Telegram.WebApp only inside a real Mini App; undefined in ordinary browsers. */
+export function telegramWebApp(): unknown {
+  return isTelegramMiniApp() ? window.Telegram?.WebApp : undefined
+}
+
 /** Local development hosts (same set the terminal App treats as local). */
 export function isLocalHost(): boolean {
   if (typeof window === 'undefined') return false
@@ -22,7 +33,7 @@ export type BankMode = 'miniapp' | 'web'
  * web = no init data: cookie session (`credentials: 'include'`, `X-Suwappu-Web: 1`). Init data is never sent in web mode.
  */
 export function bankMode(): BankMode {
-  return telegramInitData().length > 0 ? 'miniapp' : 'web'
+  return isTelegramMiniApp() ? 'miniapp' : 'web'
 }
 
 // ---------------------------------------------------------------- web session store (memory only; the cookie is HttpOnly)

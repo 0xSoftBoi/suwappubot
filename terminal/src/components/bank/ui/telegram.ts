@@ -3,6 +3,7 @@
  * Outside Telegram `hasTelegramChrome()` is false and callers render the in-page fallback (StickyAction).
  */
 import { useEffect, useRef } from 'react'
+import { telegramWebApp } from '../../../lib/bankAuth'
 
 interface TgButton {
   show: () => void; hide: () => void; onClick: (cb: () => void) => void; offClick: (cb: () => void) => void
@@ -11,7 +12,8 @@ interface TgButton {
 }
 interface TgChrome { BackButton?: TgButton; MainButton?: TgButton; setHeaderColor?: (c: string) => void; setBackgroundColor?: (c: string) => void; enableClosingConfirmation?: () => void; disableClosingConfirmation?: () => void; HapticFeedback?: { notificationOccurred: (t: 'error' | 'success' | 'warning') => void } }
 
-const tg = (): TgChrome | undefined => (typeof window === 'undefined' ? undefined : (window.Telegram?.WebApp as unknown as TgChrome | undefined))
+// Only a real Mini App (non-empty initData) counts; the SDK object also exists in ordinary browsers.
+const tg = (): TgChrome | undefined => telegramWebApp() as TgChrome | undefined
 export const hasTelegramChrome = () => !!tg()?.MainButton
 
 /** Paint Telegram's header and background to the bank canvas. Call once from the shell. */
