@@ -629,6 +629,10 @@ class WalletService:
         Returns:
             Created Wallet object
         """
+        if is_default and not is_active:
+            # A hidden wallet must never become (or displace) the default.
+            raise ValueError("an inactive wallet cannot be the default wallet")
+
         # Determine encryption scheme based on settings
         use_v2 = settings.wallet_encryption_scheme == SCHEME_KMS_AESGCM_V2
 

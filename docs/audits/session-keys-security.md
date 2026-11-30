@@ -1,5 +1,7 @@
 # Session-key feature security audit (read-only, diff origin/main...HEAD)
 
+> **Status after the fix rounds in PR #1155 (read this first).** This audit describes the code as first built. Since then: the cap ceiling is `AGENT_SESSION_MAX_DAILY_CAP_WEI` (default 1 ETH), not 10 ETH (F1, F4); with an active session the API no longer falls back to the custody signer for swaps from that chain — it refuses, and `NOT_ELIGIBLE_AND_OVER_CAP` no longer exists (F2); delegations carry a TimestampEnforcer expiry (30 days default, 90 max), so F4 reduces to "no minimum output and no call-count limit until expiry"; revoke is confirmed on-chain and error text no longer reaches callers. Still open: the agent API key sets and removes its own limits, and the custody signer on the servers is unconstrained.
+
 Encoding (lib/sessionDelegation.ts) assumed correct per brief. All findings below are system-level.
 
 ## F1 [HIGH] api-ts/src/services/AgentSessionService.ts (createSession) + routes/agentSession.ts:73 — caps are self-set by the same key that swaps

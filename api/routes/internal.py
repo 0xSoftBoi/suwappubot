@@ -406,7 +406,7 @@ async def create_agent_session_wallet(
                 Wallet.user_id == request.user_id,
                 Wallet.is_active.is_(False),
                 Wallet.wallet_provider == "local",
-                Wallet.name.like(f"session_{int(request.agent_id)}_%"),
+                Wallet.name.startswith(f"session_{int(request.agent_id)}_", autoescape=True),
             )
             .order_by(Wallet.id.asc())
             .all()
