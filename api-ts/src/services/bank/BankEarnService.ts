@@ -189,7 +189,7 @@ export async function fetchVaults(chainId: number, chain: string, assetAddress: 
 	return built.filter((v): v is Vault => !!v && v.listed).sort((x, y) => (BigInt(y.totalAssetsMinor) > BigInt(x.totalAssetsMinor) ? 1 : -1))
 }
 
-async function fetchVault(chainId: number, chain: string, address: string): Promise<Vault | null> {
+export async function fetchVault(chainId: number, chain: string, address: string): Promise<Vault | null> {
 	return buildVault(chainId, chain, address)
 }
 

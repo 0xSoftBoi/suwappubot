@@ -39,6 +39,32 @@ export interface FeedCounterparty {
 	handle?: string
 	address?: string
 }
+export type FeedFailureCode = 'INSUFFICIENT_FUNDS' | 'REVERTED' | 'EXPIRED' | 'REJECTED' | 'UNKNOWN'
+const FAILURE_TEXT: Record<FeedFailureCode, string> = {
+	INSUFFICIENT_FUNDS: 'Not enough available funds to complete this transfer.',
+	REVERTED: 'The network rejected this transaction when it ran. No funds were lost.',
+	EXPIRED: 'The transaction expired before it was confirmed. No funds were lost.',
+	REJECTED: 'The transfer was declined or blocked before completing.',
+	UNKNOWN: 'The transfer did not complete.',
+}
+/** Maps stored failure text to a stable code. The raw text is never returned. */
+export const classifyFailure = (raw: unknown): { code: FeedFailureCode; message: string } => {
+	const t = typeof raw === 'string' ? raw : ''
+	const code: FeedFailureCode = /insufficient|exceeds .*balance|not enough/i.test(t) ? 'INSUFFICIENT_FUNDS'
+		: /revert/i.test(t) ? 'REVERTED'
+		: /expired|never reached|blockhash|timed? ?out/i.test(t) ? 'EXPIRED'
+		: /reject|declin|block|denied|policy|replaced|dropped|authorization/i.test(t) ? 'REJECTED'
+		: 'UNKNOWN'
+	return { code, message: FAILURE_TEXT[code] }
+}
+const decRate = (fromMinor: bigint, fromDec: number, toMinor: bigint, toDec: number): string => {
+	if (fromMinor <= 0n) return '0'
+	const scaled = (toMinor * 10n ** BigInt(fromDec) * 10n ** 8n) / (fromMinor * 10n ** BigInt(toDec))
+	const str = scaled.toString().padStart(9, '0')
+	const frac = str.slice(-8).replace(/0+$/, '')
+	return frac ? `${str.slice(0, -8)}.${frac}` : str.slice(0, -8)
+}
+
 export interface FeedItem {
 	id: string
 	type: FeedItemType
@@ -54,6 +80,12 @@ export interface FeedItem {
 	title: string
 	memo?: string
 	feeMinor?: string
+	/** Failed items only (transfers): stable machine code + fixed safe text. Never raw provider/RPC text. */
+	failureReason?: { code: FeedFailureCode; message: string }
+	/** `fx` items: the second (received) leg. `final` false = quoted amount, not yet settled. */
+	fx?: { toAmountMinor: string; toAsset: string; toDecimals: number | null; rate: string; final: boolean }
+	/** `earn_yield` items: true when the exact `amountMinor` is worth less than one cent (UI must show the exact amount, not "+$0.00"). */
+	subCent?: boolean
 	txHash?: string
 	explorerUrl?: string
 	href: string
@@ -150,7 +182,7 @@ const SOURCES: Source[] = [
 			for (const col of ['from_account', 'to_account']) {
 				const r = await rows(
 					x.db,
-					sql`select t.id, ${TS('t.created_at')} as ts, t.type, t.from_account, t.to_account, t.to_external, t.amount_minor::text as amount_minor, t.asset, t.chain, t.status, t.tx_hash, t.memo, t.metadata, t.owner_type, t.owner_id
+					sql`select t.id, ${TS('t.created_at')} as ts, t.type, t.from_account, t.to_account, t.to_external, t.amount_minor::text as amount_minor, t.asset, t.chain, t.status, t.tx_hash, t.failure_reason, t.memo, t.metadata, t.owner_type, t.owner_id
 						from bank_transfers t where t.${sql.raw(col)} in (${inList(x.ids)}) and coalesce(t.metadata->>'partnerFee','') <> 'true' ${cur('t.created_at', 't.id', x.c)}
 						order by t.created_at desc, t.id collate "C" desc limit ${x.n + 1}`,
 				)
@@ -572,6 +604,19 @@ const enrich = async (db: DbClient, pre: Pre[], _accts: Map<string, Acct>): Prom
 		if (pay0?.name && it.type === 'payroll_payout' && out) it.counterparty = { kind: 'unknown', name: pay0.name as string }
 		const fee = feeM.get(p.raw.id)
 		if (fee?.fee) it.feeMinor = fee.fee as string
+		if (it.status === 'failed' && p.raw.src === 'transfers') it.failureReason = classifyFailure(p.raw.row.failure_reason)
+		if (it.type === 'fx' && p.raw.src === 'transfers') {
+			const fxm = (m.fx ?? {}) as { toAsset?: unknown; quotedToMinor?: unknown; receivedMinor?: unknown }
+			const toMinorS = typeof fxm.receivedMinor === 'string' ? fxm.receivedMinor : typeof fxm.quotedToMinor === 'string' ? fxm.quotedToMinor : null
+			if (typeof fxm.toAsset === 'string' && toMinorS && /^\d+$/.test(toMinorS)) {
+				const toDec = findAsset(fxm.toAsset, it.chain)?.decimals ?? null
+				it.fx = { toAmountMinor: toMinorS, toAsset: fxm.toAsset, toDecimals: toDec, rate: it.decimals !== null && toDec !== null ? decRate(BigInt(it.amountMinor), it.decimals, BigInt(toMinorS), toDec) : '', final: typeof fxm.receivedMinor === 'string' }
+			}
+		}
+		if (it.type === 'earn_yield') {
+			const a = findAsset(it.asset, it.chain)
+			it.subCent = !!a && a.currency === 'USD' && BigInt(it.amountMinor) < 10n ** BigInt(Math.max(a.decimals - 2, 0))
+		}
 	}
 }
 

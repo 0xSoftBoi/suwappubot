@@ -9,7 +9,7 @@
 import { type SQL, sql } from 'drizzle-orm'
 import { Context, Effect, Layer } from 'effect'
 import type { DbClient } from '../../db'
-import { BankEarnService } from './BankEarnService'
+import { BankEarnService, fetchVault } from './BankEarnService'
 import { BankLedgerService } from './BankLedgerService'
 import { resolveRate } from './BankBooksService'
 import { resolveActor } from './BankOrgService'
@@ -18,7 +18,7 @@ import { type OrgRole, parseRate, validateDecision } from './bankOrgPure'
 import { BANK_ASSETS, findAsset, fromMinor } from './assets'
 import { type BankOwner, bankDb } from './db'
 import { type BankError, bankErr } from './errors'
-import { type BankTx, holdProviderNames, totalHolds } from './holds'
+import { type BankTx, holdBreakdown, holdProviderNames } from './holds'
 import { syncStatusForAccounts } from './integrity'
 import { ownerRateLimit } from './ownerRateLimit'
 import { listOpsAlerts } from './opsAlerts'
@@ -45,6 +45,10 @@ export interface SummaryAccount {
 	balanceMinor: string
 	availableMinor: string
 	holdsMinor: string
+	/** Per-provider breakdown of `holdsMinor` (non-zero only; kinds are the holds registry's provider names). Sum equals `holdsMinor`. */
+	holds: Array<{ kind: string; amountMinor: string; releaseCondition: string }>
+	/** Human label for system-named accounts (`earn:<id>` -> "Savings · <vault>", escrow/claim/pool). `name` is unchanged. */
+	displayName: string
 	/** 'spendable' accounts make up `total`; 'held' accounts (escrow / claim-link / pool) are reported only in `held`. */
 	bucket: 'spendable' | 'held'
 	/** What `reporting` was computed from: the ledger balance, or (savings with an earn position) the current vault asset value. */
@@ -106,7 +110,7 @@ export interface BankSummary {
 		staleReason: string | null
 		ratesAsOf: string | null
 		/** status/deltaMinor/basis = ledger-internal check (balance vs ledger entries). `onchain` = real on-chain reconcile of the account's wallet (integrity.ts). */
-		reconcile: Array<{ accountId: string; status: 'in_sync' | 'drift' | 'unknown'; lastCheckedAt: string | null; deltaMinor: string | null; basis: 'ledger_entries' | 'none'; onchain: { status: 'in_sync' | 'settling' | 'drift' | 'unknown'; overdue?: boolean; checkedAt: string | null; reason: string | null } }>
+		reconcile: Array<{ accountId: string; status: 'in_sync' | 'drift' | 'unknown'; lastCheckedAt: string | null; deltaMinor: string | null; basis: 'ledger_entries' | 'none'; onchain: { status: 'in_sync' | 'settling' | 'drift' | 'unknown'; overdue?: boolean; checkedAt: string | null; reason: string | null; inFlightInMinor: string; inFlightOutMinor: string } }>
 	}
 	partial: boolean
 	failedSources: string[]
@@ -279,8 +283,8 @@ const earnSection = (owner: BankOwner, now: Date, rates: Map<string, RateInfo | 
  * canonical provider sum (holds.ts totalHolds, the same formula every debit path uses) runs only for those. If a provider is
  * registered that this pre-filter does not know, every account is evaluated (never a false zero).
  */
-const holdsFor = async (db: DbClient, ids: string[]): Promise<Map<string, bigint>> => {
-	const out = new Map<string, bigint>(ids.map((i) => [i, 0n]))
+const holdsFor = async (db: DbClient, ids: string[]): Promise<Map<string, Array<{ kind: string; amountMinor: bigint }>>> => {
+	const out = new Map<string, Array<{ kind: string; amountMinor: bigint }>>(ids.map((i) => [i, []]))
 	if (ids.length === 0) return out
 	let cand = ids
 	if (holdProviderNames().every((n) => KNOWN_HOLD_PROVIDERS.has(n))) {
@@ -299,8 +303,45 @@ const holdsFor = async (db: DbClient, ids: string[]): Promise<Map<string, bigint
 		)
 		cand = r.map((x) => x.id)
 	}
-	for (const id of cand) out.set(id, await totalHolds(id, db as unknown as BankTx))
+	for (const id of cand) out.set(id, await holdBreakdown(id, db as unknown as BankTx))
 	return out
+}
+
+const HOLD_RELEASE: Record<string, string> = {
+	'pending-transfer': 'Released when the pending transfer settles or fails.',
+	card: 'Released when the card authorization is captured or expires.',
+	card_shortfall: 'Released once the card shortfall is repaid.',
+	escrow: 'Released when the escrow is funded or cancelled.',
+	'agent-pay': 'Released when the agent payment settles or is cancelled.',
+	stream: 'Released when the next stream settlement runs or the stream ends.',
+	collateral: 'Released when the linked credit line is repaid or closed.',
+	receivable_collection: 'Released when the receivable is collected or the credit line closes.',
+}
+const holdRelease = (kind: string): string => HOLD_RELEASE[kind] ?? 'Released when the underlying operation completes.'
+
+const vaultNames = new Map<string, { name: string; at: number }>()
+const vaultName = async (chain: string, asset: string, vault: string): Promise<string | null> => {
+	const key = `${chain}:${vault.toLowerCase()}`
+	const hit = vaultNames.get(key)
+	if (hit && Date.now() - hit.at < 6 * 3600_000) return hit.name
+	const a = findAsset(asset, chain)
+	if (!a || a.chainId === null) return null
+	try {
+		const v = await Promise.race([fetchVault(a.chainId, chain, vault), new Promise<null>((r) => setTimeout(() => r(null), 1500))])
+		if (!v?.name) return null
+		vaultNames.set(key, { name: v.name, at: Date.now() })
+		return v.name
+	} catch {
+		return null
+	}
+}
+const displayNameFor = (a: { kind: string; label: string | null; asset: string }, vault: string | null): string => {
+	const l = a.label ?? ''
+	if (l.startsWith('earn:') || a.kind === 'savings') return vault ? `Savings · ${vault}` : 'Savings'
+	if (l.startsWith('escrow:') || a.kind === 'escrow') return l.startsWith('remit:') ? 'Claim link' : 'Escrow'
+	if (l.startsWith('remit:')) return 'Claim link'
+	if (a.kind === 'pool') return 'Payout pool'
+	return a.label ?? `${a.asset} ${a.kind}`
 }
 
 const heldInfo = (a: { kind: string; label: string | null; metadata?: unknown }): { kind: HeldItem['kind']; releaseCondition: string } => {
@@ -326,8 +367,28 @@ const summary = (owner: BankOwner): Fx<BankSummary> =>
 				const r = await rowsOf<{ id: string; s: string; last: Date | null }>(db, sql`select account_id as id, coalesce(sum(case when direction = 'credit' then amount_minor else -amount_minor end), 0)::text as s, max(created_at) as last from bank_ledger_entries where account_id in (${inList(ids)}) group by account_id`)
 				for (const x of r) sums.set(x.id, { sum: BigInt(x.s), last: x.last })
 			}
-			return { holds, sums }
+			const flight = new Map<string, { in: bigint; out: bigint }>()
+			const vaults = new Map<string, string>()
+			if (ids.length) {
+				const l = inList(ids)
+				const fo = await rowsOf<{ id: string; s: string }>(db, sql`select from_account as id, coalesce(sum(amount_minor), 0)::text as s from bank_transfers where from_account in (${l}) and status in ('pending','submitted') group by from_account`)
+				for (const x of fo) flight.set(x.id, { in: flight.get(x.id)?.in ?? 0n, out: BigInt(x.s) })
+				const fi = await rowsOf<{ id: string; s: string }>(db, sql`select to_account as id, coalesce(sum(amount_minor), 0)::text as s from bank_transfers where to_account in (${l}) and status in ('pending','submitted') group by to_account`)
+				for (const x of fi) flight.set(x.id, { in: BigInt(x.s), out: flight.get(x.id)?.out ?? 0n })
+				const vr = await rowsOf<{ id: string; vault: string }>(db, sql`select savings_account_id as id, vault from bank_earn_positions where savings_account_id in (${l})`)
+				for (const x of vr) vaults.set(x.id, x.vault)
+			}
+			return { holds, sums, flight, vaults }
 		})
+		const vaultLabels = new Map<string, string>()
+		yield* Effect.promise(() =>
+			Promise.all(
+				accts.filter((a) => facts.vaults.has(a.id)).map(async (a) => {
+					const n = await vaultName(a.chain, a.asset, facts.vaults.get(a.id) as string)
+					if (n) vaultLabels.set(a.id, n)
+				}),
+			),
+		)
 
 		const rates = new Map<string, RateInfo | null>()
 		yield* resolveSymbols([...new Set(accts.map((a) => a.asset.toUpperCase()))], now, rates)
@@ -354,7 +415,8 @@ const summary = (owner: BankOwner): Fx<BankSummary> =>
 			const useValue = a.kind === 'savings' && posValue.has(a.id)
 			const valued = BigInt(useValue ? (posValue.get(a.id) as string) : a.balanceMinor)
 			const bal = BigInt(a.balanceMinor)
-			const holds = facts.holds.get(a.id) ?? 0n
+			const holdList = facts.holds.get(a.id) ?? []
+			const holds = holdList.reduce((x, h) => x + h.amountMinor, 0n)
 			const d = dec(a.asset, a.chain)
 			const rate = rates.get(a.asset.toUpperCase()) ?? null
 			let reporting: SummaryAccount['reporting'] = null
@@ -369,7 +431,7 @@ const summary = (owner: BankOwner): Fx<BankSummary> =>
 				const h = heldInfo(a as { kind: string; label: string | null; metadata?: unknown })
 				if (valued !== 0n || bal !== 0n) heldItems.push({ accountId: a.id, kind: h.kind, asset: a.asset, chain: a.chain, balanceMinor: a.balanceMinor, reporting, releaseCondition: h.releaseCondition })
 			}
-			return { id: a.id, name: a.label ?? `${a.asset} ${a.kind}`, kind: a.kind, status: a.status, asset: a.asset, chain: a.chain, decimals: d ?? null, balanceMinor: a.balanceMinor, availableMinor: (bal - holds).toString(), holdsMinor: holds.toString(), bucket: spendable ? 'spendable' : 'held', valueBasis: useValue ? 'current_value' : 'ledger_balance', valueAsOf: now.toISOString(), reporting }
+			return { id: a.id, name: a.label ?? `${a.asset} ${a.kind}`, kind: a.kind, status: a.status, asset: a.asset, chain: a.chain, decimals: d ?? null, balanceMinor: a.balanceMinor, availableMinor: (bal - holds).toString(), holdsMinor: holds.toString(), holds: holdList.map((h) => ({ kind: h.kind, amountMinor: h.amountMinor.toString(), releaseCondition: holdRelease(h.kind) })), displayName: displayNameFor(a as { kind: string; label: string | null; asset: string }, vaultLabels.get(a.id) ?? null), bucket: spendable ? 'spendable' : 'held', valueBasis: useValue ? 'current_value' : 'ledger_balance', valueAsOf: now.toISOString(), reporting }
 		})
 
 		const rateTimes = [...rates.values()].filter((r): r is RateInfo => !!r && !r.assumedPeg).map((r) => new Date(r.rateAsOf).getTime())
@@ -405,7 +467,7 @@ const summary = (owner: BankOwner): Fx<BankSummary> =>
 						lastCheckedAt: now.toISOString(),
 						deltaMinor: delta.toString(),
 						basis: 'ledger_entries' as const,
-						onchain: { status: oc?.status ?? ('unknown' as const), ...(oc?.overdue ? { overdue: true } : {}), checkedAt: oc?.checkedAt ?? null, reason: oc ? oc.reason : 'on-chain status unavailable' },
+						onchain: { status: oc?.status ?? ('unknown' as const), ...(oc?.overdue ? { overdue: true } : {}), checkedAt: oc?.checkedAt ?? null, reason: oc ? oc.reason : 'on-chain status unavailable', inFlightInMinor: (facts.flight.get(a.id)?.in ?? 0n).toString(), inFlightOutMinor: (facts.flight.get(a.id)?.out ?? 0n).toString() },
 					}
 				}),
 			},

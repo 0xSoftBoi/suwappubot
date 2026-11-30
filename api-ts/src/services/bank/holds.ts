@@ -43,6 +43,16 @@ export const totalHolds = async (accountId: string, tx: BankTx, consumes?: Consu
 	return total
 }
 
+/** Read-only per-provider breakdown of the same sum `totalHolds` computes (non-zero providers only; `kind` = provider name). */
+export const holdBreakdown = async (accountId: string, tx: BankTx): Promise<Array<{ kind: string; amountMinor: bigint }>> => {
+	const out: Array<{ kind: string; amountMinor: bigint }> = []
+	for (const [name, fn] of providers) {
+		const v = await fn(accountId, tx, undefined)
+		if (v !== 0n) out.push({ kind: name, amountMinor: v })
+	}
+	return out
+}
+
 /**
  * MONEY-PATH: server-side validation of `consumesHold`. The named provider's total for this account, with and without the hold,
  * must differ by at least `amount` — i.e. the hold exists, is active, belongs to THIS account and covers the debit.
