@@ -88,13 +88,15 @@ export async function createOrReuseApproval(db: DbClient, a: {
 	summary: ApprovalSummary
 	ip: string | null
 	ua: string | null
+	/** The web session kind that creates this approval (a wallet-created one is bound to that wallet, lower-case). */
+	requester?: { authMethod: 'telegram' | 'wallet'; wallet: string | null }
 }): Promise<{ row: BankWebApproval; reused: boolean }> {
 	return db.transaction(async (tx) => {
 		await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`bank-web-approval:${a.owner.ownerType}:${a.owner.ownerId}`}))`)
 		const now = new Date()
 		const own = and(eq(bankWebApprovals.ownerType, a.owner.ownerType), eq(bankWebApprovals.ownerId, a.owner.ownerId), eq(bankWebApprovals.kind, 'action'))
 		const pend = await tx.select().from(bankWebApprovals).where(and(own, eq(bankWebApprovals.status, 'pending'), gt(bankWebApprovals.expiresAt, now)))
-		const same = pend.find((p) => p.method === a.method && p.path === a.path && p.bodyHash === a.bodyHash && (p.idempotencyKey ?? null) === a.idempotencyKey)
+		const same = pend.find((p) => p.method === a.method && p.path === a.path && p.bodyHash === a.bodyHash && (p.idempotencyKey ?? null) === a.idempotencyKey && (p.requesterWallet ?? null) === (a.requester?.wallet?.toLowerCase() ?? null))
 		if (same) return { row: same, reused: true }
 		if (pend.length >= MAX_PENDING) throw new ApprovalLimitError('TOO_MANY_PENDING', `You already have ${MAX_PENDING} approvals waiting in Telegram. Decide or cancel one first.`)
 		const since = (ms: number) => sql<number>`count(*) filter (where ${bankWebApprovals.createdAt} > ${new Date(now.getTime() - ms).toISOString()}::timestamptz)`

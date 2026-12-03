@@ -6,7 +6,7 @@
  * - Every money-moving POST takes an idempotency key that the caller generates once per user
  *   intent (see hooks/bank/useIdempotencyKey) and reuses on retry.
  */
-import { DEV_BYPASS, bankMode, markSessionUnavailable, markSignedOut, telegramInitData, type BankSessionInfo } from './bankAuth'
+import { DEV_BYPASS, bankMode, currentApprovalMethod, markSessionUnavailable, markSignedOut, telegramInitData, type BankSessionInfo } from './bankAuth'
 import { approvalStore, type ApprovalRequired202, type ApprovalView } from './bankApproval'
 
 /**
@@ -293,7 +293,7 @@ let approvalQueue: Promise<unknown> = Promise.resolve()
 function awaitApprovalAndResend(first: ApprovalRequired202, send: (extra?: Record<string, string>) => Promise<{ res: Response; parsed: unknown }>): Promise<{ res: Response; parsed: unknown }> {
   const run = async () => {
     const id = first.approvalId
-    approvalStore.begin({ id, expiresAt: first.expiresAt, summary: first.summary, deepLink: first.telegramDeepLink, notified: first.notified !== false })
+    approvalStore.begin({ id, expiresAt: first.expiresAt, summary: first.summary, deepLink: first.telegramDeepLink, notified: first.notified !== false, method: currentApprovalMethod() })
     const fail = (code: string, message: string) => new BankApiError(message, 409, code)
     try {
       let delay = 1800
@@ -992,6 +992,26 @@ export const bankWebLogin = {
   start: () => loginReq<WebLoginStart>('POST', '/start', {}),
   poll: (loginId: string) => loginReq<WebLoginPoll>('GET', `/${encodeURIComponent(loginId)}`),
   complete: (loginId: string) => loginReq<{ success: true; sessionExpiresAt: string }>('POST', '/complete', { loginId }),
+}
+
+// ---------------------------------------------------------------- wallet sign-in + wallet approvals (WP-W4)
+// Client for WP-W1/W2. Shapes follow docs/plans/neobank-wallet-version.md; align with docs/plans/neobank-wallet-api-status.md when it lands.
+
+export interface WalletChallenge { message: string; expiresAt?: string }
+export interface WalletTypedData {
+  domain: Record<string, unknown>
+  types: Record<string, { name: string; type: string }[]>
+  primaryType: string
+  message: Record<string, unknown>
+}
+export const bankWalletLogin = {
+  /** The message is returned verbatim and must be signed EXACTLY as is. */
+  challenge: (address: string, chainId: number) => loginReq<WalletChallenge>('POST', '/wallet/challenge', { address, chainId }),
+  verify: (message: string, signature: string) => loginReq<{ success?: boolean; sessionExpiresAt?: string }>('POST', '/wallet/verify', { message, signature }),
+}
+export const bankWalletApprovals = {
+  typedData: (id: string) => get<{ typedData?: WalletTypedData } & Partial<WalletTypedData>>(`/approvals/${encodeURIComponent(id)}/typed-data`).then((r) => (r.typedData ?? r) as WalletTypedData),
+  approve: (id: string, signature: string) => post<unknown>(`/approvals/${encodeURIComponent(id)}/approve-wallet`, { signature }),
 }
 
 export const bankSession = {

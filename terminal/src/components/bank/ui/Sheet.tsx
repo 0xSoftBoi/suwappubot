@@ -84,7 +84,7 @@ export function ConfirmSheet({ title, lead, amount, recipient, children, warning
 }) {
   useEffect(() => { if (destructive) warningHaptic() }, [destructive])
   const native = useMainButton({ text: confirmLabel, onClick: onConfirm, loading: submitting, destructive })
-  if (approval) return <Sheet title="Approve in Telegram" onClose={onEdit} dismissible={false} stickyFooter footer={approval.footer}>{approval.body}</Sheet>
+  if (approval) return <Sheet title={approval.title ?? 'Approve in Telegram'} onClose={onEdit} dismissible={false} stickyFooter footer={approval.footer}>{approval.body}</Sheet>
   return (
     <Sheet
       title={title}

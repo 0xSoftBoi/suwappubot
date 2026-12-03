@@ -17,11 +17,11 @@ const TOUCH_EVERY_MS = 60_000
 
 const live = new Map<string, { until: number; owner: string; touched: number }>()
 
-export async function createSession(a: { ownerId: string; ua: string | null; ipMasked: string; loginApprovalId: string; now: Date }): Promise<{ id: string; expiresAt: Date }> {
+export async function createSession(a: { ownerId: string; ua: string | null; ipMasked: string; loginApprovalId: string; now: Date; wallet?: { address: string; chainId: number } }): Promise<{ id: string; expiresAt: Date }> {
 	const db = await getDb()
 	const id = newSessionId()
 	const expiresAt = new Date(a.now.getTime() + BANK_WEB_SESSION_SECONDS * 1000)
-	await db.insert(bankWebSessions).values({ id, ownerId: a.ownerId, expiresAt, ua: a.ua?.slice(0, 400) ?? null, ipMasked: a.ipMasked.slice(0, 64), loginApprovalId: a.loginApprovalId })
+	await db.insert(bankWebSessions).values({ id, ownerId: a.ownerId, expiresAt, ua: a.ua?.slice(0, 400) ?? null, ipMasked: a.ipMasked.slice(0, 64), loginApprovalId: a.loginApprovalId, ...(a.wallet ? { authMethod: 'wallet' as const, walletAddress: a.wallet.address.toLowerCase(), walletChainId: a.wallet.chainId } : {}) })
 	// Cap: keep the newest MAX_ACTIVE_SESSIONS active sessions, revoke the older ones.
 	const active = await db
 		.select({ id: bankWebSessions.id })

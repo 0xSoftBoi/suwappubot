@@ -12,6 +12,7 @@ import { ApproveAction, ApproveLogin } from './Approve'
 import { bankMode } from '../../lib/bankAuth'
 import { OpenInTelegramClaim } from '../../components/bank/WebAuth'
 import { Skeleton } from '../../components/bank/ui'
+import { BankWalletProvider } from '../../components/bank/wallet/BankWalletProvider'
 import { WebGate } from '../../components/bank/TelegramOnly'
 import { TELEGRAM_ONLY_AREAS } from '../../lib/bankWebCapabilities'
 
@@ -77,5 +78,6 @@ export function BankRoutes() {
         <Route path="*" element={<Navigate to="/bank" replace />} />
       </Routes>
     </Suspense>
+    </BankWalletProvider>
   )
 }

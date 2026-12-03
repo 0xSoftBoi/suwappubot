@@ -27,7 +27,7 @@ import { WEB_SAFE } from './bankWebPolicy'
  *  - GET /:loginId: status only, and only to the browser holding the binding cookie (others get 404).
  *  - POST /complete: needs the binding cookie AND an approved, unexpired, unconsumed row (one atomic UPDATE); mints a 12h session.
  */
-export const PUBLIC_UNAUTHENTICATED: readonly string[] = ['POST /bank/web-login/start', 'GET /bank/web-login/:loginId', 'POST /bank/web-login/complete']
+export const PUBLIC_UNAUTHENTICATED: readonly string[] = ['POST /bank/web-login/start', 'GET /bank/web-login/:loginId', 'POST /bank/web-login/complete', 'POST /bank/web-login/wallet/challenge', 'POST /bank/web-login/wallet/verify']
 
 const MOUNTS = ['/webapp/bank', '/bank/app'] as const
 
@@ -51,6 +51,7 @@ const MAX_ROUTE = 200
 const MAX_KEY = 160
 
 const DECIDE_RE = /^\/approvals\/(?:login\/)?[^/]+\/(?:approve|decline)$/
+const WALLET_DECIDE_RE = /^\/approvals\/[^/]+\/(?:approve-wallet|decline)$/
 const CANCEL_RE = /^\/approvals\/[^/]+\/cancel$/
 
 /** Segments that look like ids (contain a digit or are long) become `:id`. */
@@ -110,7 +111,11 @@ export async function requireWebApproval(c: Context): Promise<Response | null> {
 		if (inv.s !== 'draft' && inv.s !== 'open') return fail(c, 409, 'INVOICE_STATE', `Invoice is ${inv.s}`)
 		return null
 	}
-	// Decisions are Mini App only: a browser session can never approve anything (and cannot create an approval for it).
+	// Decisions: Mini App, or (WP-W2) a WALLET session via approve-wallet (EIP-712 signature) / decline. The handlers re-check owner, wallet and state.
+	if (method === 'POST' && WALLET_DECIDE_RE.test(rel)) {
+		if (c.get('bankAuth')?.authMethod === 'wallet') return null
+		return fail(c, 403, 'APPROVAL_WALLET_ONLY', 'Only a wallet sign-in can approve with a wallet signature')
+	}
 	if (method === 'POST' && DECIDE_RE.test(rel)) return fail(c, 403, 'APPROVAL_MINIAPP_ONLY', 'Approvals can only be decided inside Telegram')
 	if (method === 'POST' && CANCEL_RE.test(rel)) return null // handler: owner-scoped cancel of the session's own pending approval
 	const entry = WEB_APPROVABLE[`${method} ${relC}`]
@@ -183,12 +188,15 @@ export async function requireWebApproval(c: Context): Promise<Response | null> {
 	if (isRefusal(built)) return c.json({ success: false, error: built.refuse.code, error_code: built.refuse.code, message: built.refuse.message }, built.refuse.status)
 	let created
 	try {
-		created = await createOrReuseApproval(db, { owner, method, route, path, bodyHash, idempotencyKey, summary: built, ip, ua })
+		const ba = c.get('bankAuth')
+		const requester = ba?.authMethod === 'wallet' && ba.walletAddress ? { authMethod: 'wallet' as const, wallet: ba.walletAddress } : { authMethod: 'telegram' as const, wallet: null }
+		created = await createOrReuseApproval(db, { owner, method, route, path, bodyHash, idempotencyKey, summary: built, ip, ua, requester })
 	} catch (e) {
 		if (e instanceof ApprovalLimitError) return fail(c, 429, e.code, e.message)
 		throw e
 	}
 	const { row, reused } = created
+	// notifyApproval is a no-op (false) for a user without a Telegram id: wallet-only users decide in the web UI with their wallet.
 	const notified = reused ? false : await notifyApproval(userId, row.id, built)
 	return c.json(
 		{ approvalRequired: true, approvalId: row.id, expiresAt: row.expiresAt.toISOString(), summary: row.summary, telegramDeepLink: await deepLinkFor('approve', row.id), notified, reused },

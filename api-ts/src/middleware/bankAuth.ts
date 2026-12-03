@@ -36,6 +36,11 @@ export interface BankAuthContext {
 	sessionExpiresAt?: number
 	displayName?: string
 	handle?: string
+	/** Web only: how this session was signed in. A wallet session has a fixed wallet + chain and decides approvals by EIP-712 signature. */
+	authMethod?: 'telegram' | 'wallet'
+	/** Wallet session: lower-case 0x address. */
+	walletAddress?: string
+	walletChainId?: number
 }
 
 declare module 'hono' {
@@ -70,17 +75,17 @@ async function resolveWebSession(token: string): Promise<WebResolve> {
 			if (Option.isNone(user) || user.value.telegramId == null) return yield* Effect.fail(new Error('Unknown user'))
 			const u = user.value
 			const displayName = [u.firstName, u.lastName].filter(Boolean).join(' ').trim() || (u.username ? `@${u.username}` : 'Suwappu user')
-			return { ...claims, displayName, handle: u.username ?? undefined }
+			return { ...claims, displayName, handle: u.telegramId == null ? undefined : (u.username ?? undefined) }
 		}),
 	)
 	if (Either.isLeft(r)) {
 		logger.debug({ reason: r.left instanceof Error ? r.left.message : 'unknown' }, '[bankAuth] web session rejected')
 		return invalid
 	}
-	const { userId, iat, exp, jti, displayName, handle } = r.right
+	const { userId, iat, exp, jti, displayName, handle, authMethod, walletAddress, walletChainId } = r.right
 	const now = Math.floor(Date.now() / 1000)
 	if (iat > now + IAT_SKEW_SECONDS || now - iat > BANK_WEB_SESSION_SECONDS) {
-		return { ok: false, status: 401, error: 'SESSION_EXPIRED', message: 'Session expired. Log in with Telegram again.' }
+		return { ok: false, status: 401, error: 'SESSION_EXPIRED', message: 'Session expired. Sign in again.' }
 	}
 	// Server-side revocation: a live row is required on EVERY web request (<= 15 s in-memory cache; see services/bank/webSessions.ts).
 	let live = false
@@ -92,7 +97,7 @@ async function resolveWebSession(token: string): Promise<WebResolve> {
 	if (!live) return { ok: false, status: 401, error: 'SESSION_REVOKED', message: 'This session ended. Log in with Telegram again.' }
 	return {
 		ok: true,
-		auth: { source: 'web', userId, sessionId: jti, iat, exp, sessionExpiresAt: Math.min(exp, iat + BANK_WEB_SESSION_SECONDS) * 1000, displayName, ...(handle ? { handle } : {}) },
+		auth: { source: 'web', userId, sessionId: jti, iat, exp, sessionExpiresAt: Math.min(exp, iat + BANK_WEB_SESSION_SECONDS) * 1000, displayName, authMethod, ...(handle ? { handle } : {}), ...(authMethod === 'wallet' ? { walletAddress, walletChainId } : {}) },
 	}
 }
 

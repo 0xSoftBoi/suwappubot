@@ -15,6 +15,7 @@ export type BankErrorCode =
 	| 'ACCOUNT_STATE'
 	| 'ASSET_UNSUPPORTED'
 	| 'WALLET_UNAVAILABLE'
+	| 'CUSTODY_WALLET_REQUIRED'
 	| 'SIGNING_UNAVAILABLE'
 	| 'UPSTREAM'
 	| 'DB'
@@ -48,6 +49,7 @@ const STATUS: Record<BankErrorCode, number> = {
 	ACCOUNT_STATE: 409,
 	ASSET_UNSUPPORTED: 400,
 	WALLET_UNAVAILABLE: 409,
+	CUSTODY_WALLET_REQUIRED: 409, // wallet-only user (no Telegram id) with no Suwappu custody wallet yet (WP-W3 creates it on opt-in)
 	SIGNING_UNAVAILABLE: 503,
 	UPSTREAM: 502,
 	DB: 500,

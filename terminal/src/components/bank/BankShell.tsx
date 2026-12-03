@@ -8,6 +8,8 @@ import { TELEGRAM_BOT_URL } from '../../lib/botLink'
 import { useBankSession } from '../../hooks/bank/useBankSession'
 import { ApprovalHost } from './ApprovalPanel'
 import { SessionBar, SessionCheck, SignIn } from './WebAuth'
+import { WalletSessionGuard } from './wallet/WalletSession'
+import { WalletHome } from './wallet/WalletHome'
 import { PersimmonMark } from '../brand/PersimmonLogo'
 import { DetailSlotContext, Icon, hasTelegramChrome, useBackButton, useTelegramCanvas } from './ui'
 import { isTelegramOnlyTarget, isWeb } from '../../lib/bankWebCapabilities'
@@ -57,7 +59,7 @@ export function BankShell({ title, onBack, children, bare = false, home = false 
         <a href="#bk-main" className="bk-focus sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-3 focus:z-[90] focus:rounded-[12px] focus:bg-[var(--bk-accent)] focus:px-4 focus:py-2.5 focus:text-[15px] focus:font-semibold focus:text-[var(--bk-on-accent)]">Skip to content</a>
         {web && (signedIn || checking) && unavailable && <p role="status" className="shrink-0 px-4 py-1.5 text-center text-[13px] leading-[18px] bg-[var(--bk-pending-wash)] text-[var(--bk-pending)]">Can't reach Suwappu Bank right now. Retrying…</p>}
         {chrome && <TopBar />}
-        {chrome && web && <p className="shrink-0 px-4 py-1.5 text-center text-[12px] leading-4 text-[var(--bk-ink-2)] bg-[var(--bk-raised)] min-[900px]:hidden">Money moves need your approval in Telegram</p>}
+        {chrome && web && <p className="shrink-0 px-4 py-1.5 text-center text-[12px] leading-4 text-[var(--bk-ink-2)] bg-[var(--bk-raised)] min-[900px]:hidden">Money moves need your approval {sess.authMethod === 'wallet' && sess.approvalMethod === 'wallet' ? 'in your wallet' : 'in Telegram'}</p>}
         {!bare && !home && signedIn && (
           <header style={{ paddingTop: SAFE_TOP }} className="sticky top-0 z-20 shrink-0 bg-[var(--bk-canvas)] min-[900px]:hidden">
             <div className="flex items-center min-h-[48px] px-2">
@@ -78,11 +80,12 @@ export function BankShell({ title, onBack, children, bare = false, home = false 
                   <h1 className="min-w-0 truncate text-[22px] leading-7 font-medium tracking-[-0.02em]">{title}</h1>
                 </div>
               )}
-              <DetailSlotContext.Provider value={detailEl}>{signedIn || bare ? children : checking ? <SessionCheck /> : web ? <SignIn /> : <NeedsTelegram />}</DetailSlotContext.Provider>
+              <DetailSlotContext.Provider value={detailEl}>{signedIn || bare ? (web && !bare && sess.walletOnly ? <WalletHome /> : children) : checking ? <SessionCheck /> : web ? <SignIn /> : <NeedsTelegram />}</DetailSlotContext.Provider>
             </div>
           </main>
           {chrome && <aside ref={setDetailEl} aria-label="Details" data-slot="detail" className="hidden min-[900px]:block min-[900px]:empty:hidden w-[360px] min-[1280px]:w-[400px] shrink-0 overflow-y-auto overscroll-contain border-l border-[var(--bk-line)]" />}
         </div>
+        {web && signedIn && sess.authMethod === 'wallet' && <WalletSessionGuard />}
         {web && signedIn && <ApprovalHost />}
       </div>
     </TerminalThemeScope>

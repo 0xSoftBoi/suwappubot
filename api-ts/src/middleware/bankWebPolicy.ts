@@ -25,7 +25,7 @@ export const WEB_SAFE: ReadonlySet<string> = new Set([
 export const WEB_APPROVABLE_ROUTES = ['POST /transfers', 'POST /remittance/send', 'POST /fx/execute', 'POST /payments/invoices/pay'] as const
 /** Publish an invoice (draft -> open) is web-allowed for the invoice's own payee only (checked in requireWebApproval + the service's ownedAsPayee): it moves no money and creates a request that pays into the owner's own account. */
 export const INVOICE_PUBLISH_RE = /^\/payments\/invoices\/([^/]+)\/publish$/
-const APPROVALS_RE = /^\/approvals\/(?:login\/)?[^/]+\/(?:approve|decline|cancel)$/
+const APPROVALS_RE = /^\/approvals\/(?:login\/)?[^/]+\/(?:approve|approve-wallet|decline|cancel)$/
 
 /** Patterns are mount-relative; `:x` matches exactly one segment, a trailing `/*` matches the prefix and anything below. */
 export const MINIAPP_ONLY: readonly string[] = [
@@ -51,7 +51,7 @@ export const WEB_OK_GET: readonly string[] = [
 	'/assets', '/ops/alerts', '/accounts', '/accounts/:id', '/accounts/:id/statement', '/accounts/:id/reconcile', '/accounts/:id/features',
 	'/transfers', '/transfers/:id',
 	'/recipients/resolve', '/recipients/recent',
-	'/approvals/:id',
+	'/approvals/:id', '/approvals/:id/typed-data',
 	'/agents/mandates', '/agents/resources', '/agents/directory',
 	'/cards', '/cards/:id', '/cards/:id/transactions', '/cards/:id/authorizations',
 	'/privacy/announcements',

@@ -42,6 +42,9 @@ export const bankWebApprovals = pgTable(
 		consumedAt: timestamp('consumed_at'),
 		requesterIp: varchar('requester_ip', { length: 64 }),
 		requesterUa: varchar('requester_ua', { length: 400 }),
+		/** 'telegram' | 'wallet': the kind of web session that CREATED this approval; a wallet-created one is bound to requesterWallet (lower-case). */
+		requesterAuthMethod: varchar('requester_auth_method', { length: 12 }),
+		requesterWallet: varchar('requester_wallet', { length: 42 }),
 		createdAt: timestamp('created_at').defaultNow().notNull(),
 	},
 	(t) => ({

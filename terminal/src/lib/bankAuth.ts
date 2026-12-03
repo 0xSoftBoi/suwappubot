@@ -43,8 +43,18 @@ export interface BankSessionInfo {
   user: { displayName: string; handle?: string }
   approvalsRequired: boolean
   sessionExpiresAt?: string
+  /** How this browser signed in. Absent on older servers = 'telegram'. */
+  authMethod?: 'telegram' | 'wallet'
+  /** Wallet sessions: the signing wallet, fixed for the session's lifetime. */
+  walletAddress?: string
+  walletChainId?: number
+  /** Which way a money action is approved: Mini App (telegram) or an EIP-712 signature (wallet). */
+  approvalMethod?: 'telegram' | 'wallet'
+  /** Wallet sessions: true once a Suwappu (custodial) account exists. Absent/false = wallet only. */
+  hasAccount?: boolean
+  telegramName?: string
 }
-interface SessionState { status: 'unknown' | 'authed' | 'signedout'; session: BankSessionInfo | null; expiredNote: boolean; /** Session store outage (503 SESSION_UNAVAILABLE): NOT signed out; keep everything and retry. */ unavailable?: boolean }
+interface SessionState { status: 'unknown' | 'authed' | 'signedout'; session: BankSessionInfo | null; expiredNote: boolean; /** Plain-language reason the session ended (e.g. the wallet changed), shown on the sign-in screen. */ endedNote?: string; /** Session store outage (503 SESSION_UNAVAILABLE): NOT signed out; keep everything and retry. */ unavailable?: boolean }
 
 let state: SessionState = { status: 'unknown', session: null, expiredNote: false }
 const subs = new Set<() => void>()
@@ -70,6 +80,18 @@ export function markSignedOut(opts: { note: boolean }): void {
   const was = state.status
   set({ status: 'signedout', session: null, expiredNote: opts.note && was === 'authed' })
   onSignedOut.forEach((f) => { try { f() } catch { /* never block */ } })
+}
+
+/** The connected wallet no longer matches the session wallet: end the session locally (the caller also calls logout). Nothing from the old session stays. */
+export function markWalletChanged(): void {
+  if (bankMode() !== 'web' || DEV_BYPASS) return
+  set({ status: 'signedout', session: null, expiredNote: false, endedNote: 'Wallet changed — sign in again' })
+  onSignedOut.forEach((f) => { try { f() } catch { /* never block */ } })
+}
+
+/** Approval method of the live session ('telegram' unless the server says wallet). Mini App is always telegram. */
+export function currentApprovalMethod(): 'telegram' | 'wallet' {
+  return bankMode() === 'web' && state.session?.approvalMethod === 'wallet' ? 'wallet' : 'telegram'
 }
 
 export function markSignedIn(session: BankSessionInfo): void { set({ status: 'authed', session, expiredNote: false, unavailable: false }) }

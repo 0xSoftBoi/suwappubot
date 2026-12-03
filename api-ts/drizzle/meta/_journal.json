@@ -372,6 +372,13 @@
       "when": 1792419200000,
       "tag": "0055_bank_web_approvals_r2",
       "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "7",
+      "when": 1792505600000,
+      "tag": "0056_bank_wallet_login",
+      "breakpoints": true
     }
   ]
 }

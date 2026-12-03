@@ -3,6 +3,7 @@ import { approvalStore, useActiveApproval, useApprovalClaimed, type ActiveApprov
 import { TELEGRAM_BOT_URL } from '../../lib/botLink'
 import { formatMinor } from '../../lib/bankApi'
 import { Button, ReviewRow, Sheet, chainName } from './ui'
+import { WalletApprovalActions, WalletApprovalBody } from './wallet/WalletApproval'
 
 /** Seconds left until an ISO time (0 when past). Re-renders each second. */
 export function useCountdown(iso: string | undefined): number {
@@ -66,6 +67,7 @@ export function ApprovalBody({ ap }: { ap: ActiveApproval }) {
       <div className="mt-1"><SummaryHero s={ap.summary} /></div>
       <SummaryParties s={ap.summary} />
       <SummaryLines s={ap.summary} />
+      {ap.method === 'wallet' ? <WalletApprovalBody ap={ap} left={left} /> : (<>
       <div className="mt-3 flex items-center gap-2.5 rounded-[var(--bk-r-control)] bg-[var(--bk-pending-wash)] px-3 py-2.5 text-[var(--bk-pending)]" role="status" aria-live="polite">
         <span aria-hidden className="w-4 h-4 shrink-0 rounded-full border-2 border-current border-r-transparent animate-spin" />
         <p className="text-[14px] leading-5 font-medium">{text}</p>
@@ -77,6 +79,7 @@ export function ApprovalBody({ ap }: { ap: ActiveApproval }) {
 }
 
 export function ApprovalActions({ ap }: { ap: ActiveApproval }) {
+  if (ap.method === 'wallet') return <WalletApprovalActions ap={ap} />
   const busy = ap.phase !== 'waiting'
   return (
     <div className="flex flex-col gap-1">
@@ -91,5 +94,5 @@ export function ApprovalHost() {
   const ap = useActiveApproval()
   const claimed = useApprovalClaimed()
   if (!ap || claimed) return null
-  return <Sheet title="Approve in Telegram" dismissible={false} stickyFooter onClose={() => {}} footer={<ApprovalActions ap={ap} />}><ApprovalBody ap={ap} /></Sheet>
+  return <Sheet title={ap.method === 'wallet' ? 'Approve in your wallet' : 'Approve in Telegram'} dismissible={false} stickyFooter onClose={() => {}} footer={<ApprovalActions ap={ap} />}><ApprovalBody ap={ap} /></Sheet>
 }

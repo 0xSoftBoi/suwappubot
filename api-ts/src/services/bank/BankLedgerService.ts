@@ -266,8 +266,11 @@ export const BankLedgerServiceLive = Layer.succeed(BankLedgerService, {
 					.where(and(eq(wallets.userId, uid), eq(wallets.isActive, true), eq(wallets.chainType, family)))
 				const w = rows.find((r) => r.walletProvider === 'turnkey' && r.turnkeySubOrgId && r.isDefault) ??
 					rows.find((r) => r.walletProvider === 'turnkey' && r.turnkeySubOrgId)
-				if (!w)
+				if (!w) {
+					const [u] = await db.select({ tg: users.telegramId }).from(users).where(eq(users.id, uid)).limit(1)
+					if (u && u.tg == null) throw bankErr('CUSTODY_WALLET_REQUIRED', 'Open a Suwappu account first: this sign-in has no custody wallet yet')
 					throw bankErr('WALLET_UNAVAILABLE', `User has no active custodial ${family} wallet`)
+				}
 				return { walletId: w.id, walletUserId: w.userId, address: w.address }
 			}
 			if (owner.ownerType === 'agent') {
