@@ -57,7 +57,12 @@ export function RecipientPicker({ recent = [], saved = [], onPick, onClaimLink }
     <div className="flex flex-col">
       <div className="px-4 relative">
         <Icon name="search" size={18} className="absolute left-7 top-1/2 -translate-y-1/2 text-[var(--bk-ink-3)]" />
-        <input aria-label="Recipient" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Name, @username, phone or address" className={`${inputClass} pl-10`} autoComplete="off" autoCapitalize="off" spellCheck={false} />
+        <input aria-label="Recipient" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => {
+          // Enter picks what the field shows: a detected handle/address/phone, else the first matching recent or saved person.
+          if (e.key !== 'Enter' || !q.trim()) return
+          const first = [...recent, ...saved].find(f)
+          if (kind !== 'name') { e.preventDefault(); onPick(q.trim(), kind) } else if (first) { e.preventDefault(); onPick(first.handle ?? first.address ?? first.name, first.handle ? 'username' : 'address', first) }
+        }} placeholder="Name, @username, phone or address" className={`${inputClass} pl-10`} autoComplete="off" autoCapitalize="off" spellCheck={false} />
       </div>
       {q.trim() && kind !== 'name' && (
         <ListRow onClick={() => onPick(q.trim(), kind)} leading={<Avatar icon={kind === 'address' ? 'link' : 'send'} />} title={kind === 'address' ? shortAddress(q.trim()) : q.trim()} meta={`Send to this ${hint.toLowerCase()}`} chevron />

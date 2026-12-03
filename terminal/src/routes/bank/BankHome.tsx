@@ -7,6 +7,8 @@ import { useSummary } from '../../hooks/bank/useBankData'
 import { BankShell } from '../../components/bank/BankShell'
 import { ErrorBox } from '../../components/bank/BankUI'
 import { FeedList } from '../../components/bank/activity'
+import { TelegramOnlySheet } from '../../components/bank/TelegramOnly'
+import { isWeb } from '../../lib/bankWebCapabilities'
 import { HeldSection, HowCalculatedSheet, NeedsYou, StaleBanner, UpdatedLine, excludedLine, syncOf, usd } from '../../components/bank/overview'
 import { moneyText } from '../../components/bank/format'
 import {
@@ -46,6 +48,7 @@ function OpenAccount({ onClose }: { onClose: () => void }) {
   })
   const go = () => { if (pick && !m.isPending) m.mutate() }
   const native = useMainButton({ text: 'Open account', onClick: go, enabled: !!pick, loading: m.isPending })
+  if (isWeb()) return <TelegramOnlySheet name="Opening an account" why="Opening an account" onClose={onClose} />
   return (
     <Sheet title="Open an account" onClose={onClose} dismissible={!m.isPending} footer={!native ? <Button block disabled={!pick} loading={m.isPending} onClick={go}>Open account</Button> : undefined}>
       <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] pb-3">Pick the currency and network this account holds. You can open more later.</p>
@@ -72,7 +75,7 @@ function AccountRow({ a, s, hidden, onOpen }: { a: SummaryAccount; s: BankSummar
   const sync = syncOf(s, a.id)
   const warn = sync.state === 'drift' || sync.state === 'settling'
   return (
-    <button type="button" onClick={onOpen} className="bk-focus group w-full text-left flex items-center gap-3 min-h-[60px] px-4 active:bg-[var(--bk-accent-wash)] transition-colors">
+    <button type="button" onClick={onOpen} className="bk-focus group w-full text-left flex items-center gap-3 min-h-[60px] px-4 active:bg-[var(--bk-accent-wash)] hover:bg-[var(--bk-raised)] transition-colors">
       <Avatar text={a.displayName || a.name} />
       <span className="flex-1 min-w-0 flex items-center gap-3 self-stretch py-2.5 border-b border-[var(--bk-line)] group-last:border-b-0">
         <span className="flex-1 min-w-0">
@@ -128,7 +131,9 @@ export function BankHome() {
   const shown = showAll ? list : list.slice(0, 4)
   return (
     <BankShell home>
-      <div className="pb-24 max-w-xl mx-auto w-full">
+      <div className="pb-24 max-w-xl min-[900px]:max-w-none mx-auto w-full">
+        <div className="@min-[820px]:grid @min-[820px]:grid-cols-2 @min-[820px]:gap-x-12 @min-[820px]:items-start">
+        <div className="min-w-0">
         <div className="flex items-center justify-between px-4 pt-5 pb-4">
           <h1 className="bk-display text-[22px] leading-7 min-w-0 truncate">{greeting()}</h1>
           <button type="button" aria-label="Settings" onClick={() => nav('/bank/settings')} className="bk-press bk-focus -mr-1 grid place-items-center w-11 h-11"><Avatar text={initial} icon={initial ? undefined : 'user'} /></button>
@@ -157,6 +162,9 @@ export function BankHome() {
           ]} />
         </div>
 
+        </div>
+        <div className="min-w-0 @min-[820px]:pt-6">
+        <span hidden />
         <NeedsYou mode="critical" />
 
         {has && (
@@ -169,6 +177,8 @@ export function BankHome() {
         {s && <HeldSection s={s} hidden={hidden} />}
 
         <NeedsYou mode="rest" />
+        </div>
+        </div>
 
         {!none && <Section title="Recent activity" action={<Button variant="text" onClick={() => nav('/bank/activity')}>All activity</Button>}>
           <FeedList preview={3} accountNames={names} />

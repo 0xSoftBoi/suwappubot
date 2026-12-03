@@ -7,12 +7,20 @@ import { bankErr } from '../../services/bank/errors'
 import { opsAlertsEffect } from '../../services/bank/opsAlerts'
 import { formatZodErrors } from '../validators'
 import type { BankRouteApp, BankRouteDeps } from './index'
+import { isSystemKind } from '../../services/bank/systemDebit'
 import { OpenAccountSchema, TransferSchema } from './schemas'
 
-export const presentAccount = <T extends { balanceMinor: string; asset: string; chain: string }>(a: T) => {
+/** System sub-accounts (remittance claim holds, escrow, earn positions) are named `remit:`/`escrow:`/`earn:`; they are not places a user converts or sends to. */
+const SYSTEM_LABEL = /^(remit|escrow|earn):/i
+export const presentAccount = <T extends { balanceMinor: string; asset: string; chain: string; kind?: string; status?: string; label?: string | null }>(a: T) => {
 	const asset = findAsset(a.asset, a.chain)
-	return { ...a, balance: asset ? fromMinor(BigInt(a.balanceMinor), asset.decimals) : null, decimals: asset?.decimals ?? null }
+	const selectable = (a.status === undefined || a.status === 'active') && !(a.kind != null && isSystemKind(a.kind)) && !SYSTEM_LABEL.test(a.label ?? '')
+	return { ...a, selectable, balance: asset ? fromMinor(BigInt(a.balanceMinor), asset.decimals) : null, decimals: asset?.decimals ?? null }
 }
+
+/** MONEY-PATH: server-side twin of `selectable` for DESTINATIONS on user-facing money routes (fx/transfers): never rely on the client to hide these. */
+export const isUserSelectableAccount = (a: { kind: string; status?: string | null; label?: string | null }): boolean =>
+	(a.status == null || a.status === 'active') && !isSystemKind(a.kind) && !SYSTEM_LABEL.test(a.label ?? '')
 
 export async function readJson(c: { req: { json: () => Promise<unknown> } }): Promise<unknown | undefined> {
 	try {
@@ -119,6 +127,10 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 			Effect.gen(function* () {
 				const ledger = yield* BankLedgerService
 				const transfers = yield* BankTransferService
+				if (b.toAccountId) {
+					const dest = yield* ledger.getAccountById(b.toAccountId)
+					if (!isUserSelectableAccount(dest)) return yield* Effect.fail(bankErr('VALIDATION', 'That account cannot receive transfers'))
+				}
 				let amountMinor = b.amountMinor
 				if (!amountMinor) {
 					const from = yield* ledger.getAccount(owner, b.fromAccountId)

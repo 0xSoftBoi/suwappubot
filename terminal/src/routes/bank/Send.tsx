@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { bankMode } from '../../lib/bankAuth'
+import { isWeb, CLAIM_LINKS_HINT } from '../../lib/bankWebCapabilities'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { QRCodeSVG } from '../../lib/QRCodeSVG'
@@ -99,7 +101,8 @@ function ClaimLinkMissing({ id }: { id: string }) {
     <div className="flex flex-col gap-3" role="status">
       <p className="text-[14px] leading-5">The link was created, but we can't show it again. Cancel it to get your money back, then create a new link.</p>
       {cancel.isError && <p role="alert" className="text-[13px] leading-[18px] text-[var(--bk-fail)]">{humanError(cancel.error)}</p>}
-      <Button variant="secondary" loading={cancel.isPending} onClick={() => cancel.mutate()}>Cancel this link</Button>
+      <Button variant="secondary" loading={cancel.isPending} onClick={() => cancel.mutate()} disabled={isWeb()}>Cancel this link</Button>
+      {isWeb() && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-2">Do this in Telegram. Cancelling a link is not available in a browser.</p>}
     </div>
   )
 }
@@ -281,9 +284,11 @@ export function Send() {
     if (step === 'who') {
       return (
         <div>
-          <RecipientSearch value={query} onChange={setQuery} onPick={pick} onClaim={(h) => startClaim(h)}>
+          <RecipientSearch autoFocus={bankMode() === 'web' && typeof window !== 'undefined' && window.matchMedia('(min-width: 900px)').matches} value={query} onChange={setQuery} onPick={pick} onClaim={bankMode() === 'web' ? undefined : (h) => startClaim(h)}>
             <div className="mt-4 border-t border-[var(--bk-line)]">
-              <ListRow onClick={() => startClaim()} leading={<Avatar icon="link" />} title="Send as a claim link" meta="Share it in any chat. Bind it to a username for safety." chevron />
+              {bankMode() === 'web'
+                ? <p className="px-4 py-3 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{CLAIM_LINKS_HINT}</p>
+                : <ListRow onClick={() => startClaim()} leading={<Avatar icon="link" />} title="Send as a claim link" meta="Share it in any chat. Bind it to a username for safety." chevron />}
             </div>
           </RecipientSearch>
         </div>
@@ -352,7 +357,7 @@ export function Send() {
 
   return (
     <BankShell title="Send" onBack={goBack}>
-      <div className="pt-3 pb-28 max-w-xl mx-auto w-full">{body}</div>
+      <div className="pt-3 pb-28 max-w-xl min-[900px]:max-w-none mx-auto w-full">{body}</div>
       {picking && <AccountPickerSheet title="Send from" accounts={list} value={from} onPick={(id) => { setFromSel(id); quote.reset() }} onClose={() => setPicking(false)} />}
       {/* MONEY-PATH: a quote that says the wallet cannot pay the network fee BLOCKS the review: no Send button exists in this state. */}
       {review && acct && target && quoteCurrent && tq?.gas && gasView(tq.gas) === 'blocked' && (
@@ -577,7 +582,7 @@ export function Claim({ token }: { token?: string }) {
 
   return (
     <BankShell title="Claim money">
-      <div className="pb-28 max-w-xl mx-auto w-full">{content}</div>
+      <div className="pb-28 max-w-xl min-[900px]:max-w-none mx-auto w-full">{content}</div>
       {review && (
         <MoneyAction
           intent={['claim', hash(token ?? ''), choice, choice === 'cashout' ? ext : toId]}

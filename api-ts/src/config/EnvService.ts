@@ -17,8 +17,8 @@ export const EnvSchema = Schema.Struct({
 
 	// Telegram
 	TELEGRAM_BOT_TOKEN: Schema.optional(Schema.String),
-	// Telegram bot @username (no @). Stripe card checkouts started in the bot
-	// return to the bot through a t.me deep link.
+	// Telegram bot @username (no @). Used for bank approval / web-login deep links and for
+	// Stripe card checkouts started in the bot, which return through a t.me deep link.
 	TELEGRAM_BOT_USERNAME: Schema.optionalWith(Schema.String, { default: () => 'suwappubot' }),
 	// Where web (non-Telegram) Stripe checkouts return. Must be a page that exists:
 	// the old default (first ALLOWED_ORIGINS entry, app.suwappu.bot) has no deployment.
@@ -41,6 +41,9 @@ export const EnvSchema = Schema.Struct({
 		default: () => 'https://api.turnkey.com',
 	}),
 
+	// Parent domain of the session cookie (must equal Python's SESSION_COOKIE_DOMAIN); used only to clear it on bank logout.
+	SESSION_COOKIE_DOMAIN: Schema.optional(Schema.String),
+
 	// JWT
 	JWT_SECRET: Schema.optional(Schema.String),
 
@@ -53,6 +56,10 @@ export const EnvSchema = Schema.Struct({
 		default: () =>
 			'https://app.suwappu.bot,https://terminal.suwappu.bot,https://www.suwappu.bot,https://suwappu.bot,https://devfront.suwappu.bot,http://localhost:3000,http://localhost:5173',
 	}),
+
+	// Bank web (browser) surface: ONLY these hosts may use /bank/web-login/* and the bank web cookie. Comma list, lower-case, no port.
+	// Includes the terminal's railway.app host: the Cloudflare Worker re-issues requests there, so terminal nginx forwards THAT Host to api-ts.
+	BANK_WEB_HOSTS: Schema.optionalWith(Schema.String, { default: () => 'terminal.suwappu.bot,terminal-production-7906.up.railway.app' }),
 
 	// Showcase site base URL — used for web checkout success/cancel redirects
 	SHOWCASE_BASE_URL: Schema.optionalWith(Schema.String, {

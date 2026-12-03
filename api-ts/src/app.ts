@@ -20,6 +20,7 @@ import { adminGrowthRoutes } from './routes/adminGrowth'
 import { webEventRoutes } from './routes/webEvents'
 import { agentSessionRoutes } from './routes/agentSession'
 import { bankAgentRoutes, bankWebappRoutes } from './routes/bank'
+import { bankWebLoginRoutes } from './routes/bankWebLogin'
 import { bankX402PublicRoutes } from './routes/bank/agents'
 import { bankCardWebhookRoutes } from './routes/bank/cardWebhooks'
 import { bankPublicRoutes } from './routes/bank/payments'
@@ -250,6 +251,11 @@ export function createApp(config: AppConfig) {
 	// `/bank/app/*` is not under a python prefix and reaches api-ts today.
 	app.use('/bank/app/*', bodyLimit({ maxSize: 2 * 1024 * 1024 }))
 	app.route('/bank/app', bankWebappRoutes)
+	// Browser sign-in approved in Telegram (public; the approval is the credential). IP limited, tiny bodies.
+	app.use('/bank/web-login/*', bodyLimit({ maxSize: 4 * 1024 }))
+	// Real limits live in routes/bankWebLogin.ts (start / poll / complete are separate buckets; start has a global ceiling). This is only a coarse flood backstop.
+	app.use('/bank/web-login/*', ipRateLimit(600))
+	app.route('/bank/web-login', bankWebLoginRoutes)
 	// Bank provider webhooks (raw-body signature verified, no user auth).
 	app.use('/bank/webhooks/*', ipRateLimit(600)) // signature-authenticated ramp provider callbacks
 	app.route('/bank/webhooks', bankWebhookRoutes)
@@ -289,6 +295,9 @@ export function createApp(config: AppConfig) {
 	// while browser auth and a small set of read-only Terminal feeds still live in
 	// Python. Bridge only that explicit allowlist; money-changing Python routes stay
 	// unreachable from api-ts until they receive their own reviewed implementation.
+	// Login endpoints mint sessions (and the widget one provisions wallets): rate limit per client IP at the gateway.
+	app.use('/auth/telegram', ipRateLimit(30))
+	app.use('/auth/telegram/widget', ipRateLimit(10))
 	app.route('/', createPythonProxyRoutes({ baseUrl: config.internalApiUrl }))
 
 	// Staking routes - SUWP token staking dashboard

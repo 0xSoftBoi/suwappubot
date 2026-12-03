@@ -12,13 +12,17 @@ import { HTTPException } from 'hono/http-exception'
 import { mapErrorToResponse } from '../errors'
 import { logger } from '../lib/logger'
 import type { Agent } from '../db'
-import { agentFlexAuth, rateLimit, telegramAuth } from '../middleware'
+import { agentFlexAuth, bankAuth, rateLimit } from '../middleware'
+import { deleteCookie } from 'hono/cookie'
+import { BANK_WEB_COOKIE, BANK_WEB_COOKIE_PATH } from '../lib/bankWebToken'
+import { revokeOne } from '../services/bank/webSessions'
 import { runEffectEither } from '../runtime'
 import { UserService } from '../services'
 import { BankError } from '../services/bank/errors'
 import { classifyFailure } from '../services/bank/failureText'
 import type { BankOwner } from '../services/bank/db'
 import { type BankRouteApp, type BankRouteDeps, registerAll } from './bank/index'
+import { inboxApprovals, registerApprovals } from './bank/approvals'
 import { setRetryAfter } from './bank/retry'
 
 const run: BankRouteDeps['run'] = async (c, effect) => {
@@ -88,6 +92,12 @@ const webappDeps: BankRouteDeps = {
 	audience: 'webapp',
 	run,
 	resolveOwner: async (c: Context): Promise<BankOwner> => {
+		// Web session (bank-only cookie): bankAuth already resolved users.id from the verified, live session.
+		const ba = c.get('bankAuth')
+		if (ba?.source === 'web') {
+			if (!ba.userId) throw new HTTPException(401, { message: 'Invalid session' })
+			return { ownerType: 'user', ownerId: String(ba.userId) }
+		}
 		const tg = c.get('telegramUser')
 		if (!tg) throw new HTTPException(401, { message: 'Missing Telegram authentication' })
 		const user = await runEffectEither(
@@ -112,8 +122,38 @@ const agentDeps: BankRouteDeps = {
 }
 
 export const bankWebappRoutes: BankRouteApp = new Hono()
-bankWebappRoutes.use('*', telegramAuth())
+bankWebappRoutes.use('*', bankAuth())
 bankWebappRoutes.use('*', failureScrubber)
+
+// Session info for the web UI (both auth sources). Unauthenticated callers never reach it: bankAuth answers 401 {loginRequired:true}.
+bankWebappRoutes.get('/session', async (c) => {
+	const ba = c.get('bankAuth')
+	if (ba.source === 'web') {
+		return c.json({
+			source: 'web',
+			sessionId: ba.sessionId,
+			user: { displayName: ba.displayName ?? 'Suwappu user', ...(ba.handle ? { handle: ba.handle } : {}) },
+			approvalsRequired: true,
+			sessionExpiresAt: ba.sessionExpiresAt ? new Date(ba.sessionExpiresAt).toISOString() : undefined,
+		})
+	}
+	const tg = c.get('telegramUser')
+	return c.json({
+		source: 'miniapp',
+		user: { displayName: [tg?.first_name, tg?.last_name].filter(Boolean).join(' ') || (tg?.username ? `@${tg.username}` : 'Suwappu user'), ...(tg?.username ? { handle: tg.username } : {}) },
+		approvalsRequired: false,
+	})
+})
+
+// Safe for both sources (listed in WEB_SAFE). A web session is revoked server-side (the copied cookie dies too) and the bank cookie cleared.
+bankWebappRoutes.post('/session/logout', async (c) => {
+	const ba = c.get('bankAuth')
+	if (ba?.source === 'web' && ba.sessionId && ba.userId) await revokeOne(String(ba.userId), ba.sessionId)
+	deleteCookie(c, BANK_WEB_COOKIE, { path: BANK_WEB_COOKIE_PATH, httpOnly: true, secure: true, sameSite: 'Strict' })
+	return c.json({ success: true })
+})
+bankWebappRoutes.use('/inbox', inboxApprovals(webappDeps))
+registerApprovals(bankWebappRoutes, webappDeps)
 registerAll(bankWebappRoutes, webappDeps)
 
 export const bankAgentRoutes: BankRouteApp = new Hono()

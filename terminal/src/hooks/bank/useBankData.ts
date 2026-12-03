@@ -1,6 +1,6 @@
 import { useInfiniteQuery, keepPreviousData } from '@tanstack/react-query'
 import { useBankQuery as useQuery } from './useBankQuery'
-import { hasBankCredential } from '../../lib/bankAuth'
+import { useHasBankCredential } from '../../lib/bankAuth'
 import { bank, type FeedPage } from '../../lib/bankApi'
 
 /** Server-computed overview. 30s fresh; refetches on focus/reconnect (useBankQuery) and after any money action (invalidate ['bank']). */
@@ -15,6 +15,7 @@ export interface FeedFilter { accountId?: string; types?: string[] }
 
 /** Unified activity feed on the server's opaque cursor. Previous pages stay on screen while refetching or changing filters. */
 export function useFeed(filter: FeedFilter = {}, limit = 30, enabled = true) {
+  const cred = useHasBankCredential()
   const types = filter.types?.length ? [...filter.types].sort().join(',') : undefined
   return useInfiniteQuery<FeedPage, Error, { pages: FeedPage[] }, readonly unknown[], string | undefined>({
     queryKey: ['bank', 'feed', filter.accountId ?? 'all', types ?? 'all', limit],
@@ -26,7 +27,7 @@ export function useFeed(filter: FeedFilter = {}, limit = 30, enabled = true) {
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
     placeholderData: keepPreviousData,
-    enabled: enabled && hasBankCredential(),
+    enabled: enabled && cred,
   })
 }
 

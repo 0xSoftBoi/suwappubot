@@ -1621,3 +1621,56 @@ export interface BankRecentRecipient {
 export type BankFeedResponse = BankEnvelope<BankFeed>;
 export type BankRecipientResolveResponse = BankEnvelope<{ recipient: BankRecipientResolution }>;
 export type BankRecentRecipientsResponse = BankEnvelope<{ recipients: BankRecentRecipient[] }>;
+
+// ---------------------------------------------------------------------------
+// Bank web approvals (browser session actions approved in Telegram) — /webapp/bank, /bank/app, /bank/web-login
+// ---------------------------------------------------------------------------
+export type BankWebApprovalStatus = "pending" | "approved" | "declined" | "consumed" | "expired" | "cancelled";
+export interface BankApprovalSummary {
+  title: string;
+  lines: { label: string; value: string }[];
+  amount?: { minor: string; asset: string; decimals: number };
+  risk: "money" | "config";
+  to?: { kind: "user" | "address" | "own_account" | "account" | "invoice"; display: string; telegram: string; chain?: string };
+  fromAccount?: string;
+  binding?: string;
+  requestedFrom: { ua: string; ipMasked: string; at: string };
+}
+/** HTTP 202 for a gated web request sent without `X-Bank-Approval`. */
+export interface BankApprovalRequired {
+  approvalRequired: true;
+  /** true when an identical pending request already existed (no new prompt was sent). */
+  reused?: boolean;
+  approvalId: string;
+  expiresAt: string;
+  summary: BankApprovalSummary;
+  telegramDeepLink: string;
+  notified: boolean;
+}
+export type BankApprovalErrorCode =
+  | "APPROVAL_NOT_APPROVED" | "APPROVAL_EXPIRED" | "APPROVAL_MISMATCH" | "APPROVAL_USED"
+  | "APPROVAL_NOT_FOUND" | "APPROVAL_MINIAPP_ONLY" | "APPROVAL_NOT_PENDING" | "IDEMPOTENCY_KEY_REQUIRED"
+  | "MINIAPP_ONLY" | "REQUEST_TOO_LONG" | "INITDATA_STALE" | "INITDATA_REPLAY";
+export interface BankApprovalView {
+  id: string;
+  kind: "action" | "login";
+  status: BankWebApprovalStatus;
+  expiresAt: string;
+  decidedAt?: string;
+  summary: BankApprovalSummary;
+  /** Login approvals only: wrong-code attempts left (the code is never returned; the approver types it). */
+  attemptsLeft?: number;
+}
+export type BankApprovalGetResponse = { success: true } & BankApprovalView;
+export type BankApprovalListResponse = { success: true; approvals: BankApprovalView[] };
+export type BankApprovalDecisionResponse = { success: true; approval: BankApprovalView };
+export type BankLoginWarningKey = "LOGIN_WARN_TYPE_CODE" | "LOGIN_WARN_ONLY_IF_STARTED" | "LOGIN_WARN_READ_ACCESS" | "LOGIN_WARN_MONEY_NEEDS_APPROVAL" | "LOGIN_WARN_NEVER_SHARE";
+export type BankLoginApprovalViewResponse = BankApprovalGetResponse & { attemptsLeft: number; warnings: { key: BankLoginWarningKey; text: string }[]; warning: string };
+/** POST /approvals/login/:id/approve body. Errors: 400 LOGIN_CODE_INVALID {attemptsLeft}, 403 LOGIN_CODE_LOCKED, 429 RATE_LIMITED, 403 INITDATA_STALE, 409 INITDATA_REPLAY. */
+export interface BankLoginApproveBody { code: string }
+export interface BankWebSessionView { id: string; createdAt: string; lastSeenAt: string; expiresAt: string; ua: string | null; ipMasked: string | null }
+export type BankWebSessionsResponse = { success: true; sessions: BankWebSessionView[] };
+export interface BankWebLoginStart { loginId: string; /** 'XXXX-XXXX' */ code: string; deepLink: string; expiresAt: string }
+export interface BankWebLoginPoll { status: BankWebApprovalStatus; expiresAt: string; locked?: true }
+export interface BankWebLoginComplete { success: true; sessionExpiresAt: string }
+export type BankWebLoginErrorCode = "LOGIN_BINDING_MISSING" | "LOGIN_NOT_APPROVED" | "LOGIN_EXPIRED" | "LOGIN_USED" | "LOGIN_CODE_INVALID" | "LOGIN_CODE_LOCKED" | "LOGIN_NOT_FOUND" | "RATE_LIMITED";
