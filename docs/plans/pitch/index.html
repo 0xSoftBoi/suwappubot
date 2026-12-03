@@ -1,0 +1,259 @@
+<title>The Bank With No Website</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@300;500;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE occasion-leaning work: an investor/partner pitch, confident, dark, precise
+   IDEA the bank is a conversation: the hero is a chat thread where money moves
+   PICTURE a large phone chat where an AI CFO pays 400 contractors in one approval
+   COLOUR plum-black ground, white ink, rose accent, dusk support
+   TYPE Inter Tight 300 very large + Inter
+   LAYOUT laptop: title left, phone right, full height; phone: title, phone, then bands */
+:root{color-scheme:dark;--bg:#1a0f1f;--bg2:#24152b;--line:#3b2a44;--ink:#fff;--mute:#c7b8d2;--rose:#ff8fa3;--dusk:#8f7aa8;--ok:#7fe0b4}
+*{box-sizing:border-box;min-width:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip;margin:0}
+h1,h2,h3{font-family:"Inter Tight",Inter,sans-serif;letter-spacing:-.02em;line-height:1.05;margin:0}
+h1{font-weight:300;font-size:clamp(44px,7vw,92px)}
+h2{font-weight:300;font-size:clamp(32px,4.2vw,52px);max-width:22ch}
+h3{font-weight:500;font-size:21px}
+p{margin:0}
+.band{padding-block:clamp(40px,6vw,96px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+.alt{background:var(--bg2)}
+.mute{color:var(--mute)}
+.rose{color:var(--rose)}
+.lead{font-size:clamp(18px,1.6vw,21px);color:var(--mute);max-width:38ch;margin-top:24px}
+.hero{margin-top:calc(-1*env(safe-area-inset-top,0px));padding-top:calc(env(safe-area-inset-top,0px) + 3rem)}
+.hero .wrap{display:grid;gap:48px;align-items:center}
+@media(min-width:900px){.hero .wrap{grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr);min-height:min(100svh,900px)}}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(9em,1fr));gap:24px;margin-top:40px;border-top:1px solid var(--line);padding-top:24px}
+.stats b{display:block;font:300 clamp(30px,3vw,40px)/1 "Inter Tight";white-space:nowrap}
+.stats span{font-size:14px;color:var(--mute)}
+.phone{justify-self:center;width:min(100%,400px);background:#0e0812;border:1px solid var(--line);border-radius:44px;padding:14px;box-shadow:0 0 0 6px #2a1b31}
+.screen{background:#150c19;border-radius:32px;overflow:hidden}
+.bar{display:flex;justify-content:space-between;font-size:13px;padding:12px 22px 6px;color:var(--mute)}
+.chathead{display:flex;gap:10px;align-items:center;padding:8px 16px 12px;border-bottom:1px solid var(--line)}
+.av{width:36px;height:36px;border-radius:50%;background:linear-gradient(135deg,var(--rose),var(--dusk));display:grid;place-items:center;font-weight:700;color:#1a0f1f}
+.chathead small{display:block;color:var(--ok);font-size:13px}
+.thread{padding:16px;display:flex;flex-direction:column;gap:10px;min-height:470px}
+.msg{max-width:85%;padding:10px 14px;border-radius:18px;font-size:15px;line-height:1.4}
+.me{align-self:flex-end;background:var(--rose);color:#1a0f1f;border-bottom-right-radius:6px}
+.bot{align-self:flex-start;background:#2a1b31;border-bottom-left-radius:6px}
+.card{background:#1f1325;border:1px solid var(--line);border-radius:14px;padding:12px;margin-top:8px;font-size:14px}
+.card .row{display:flex;justify-content:space-between;gap:8px;padding:3px 0}
+.card .row b{white-space:nowrap}
+.btns{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+.btns button{font:600 14px Inter;border-radius:10px;padding:10px;border:1px solid var(--line);background:none;color:var(--ink);cursor:pointer;min-height:44px}
+.btns button.go{background:var(--ok);color:#10261c;border:0}
+.btns button:disabled{opacity:.45;cursor:default}
+.done{color:var(--ok);font-weight:600}
+.typing{opacity:0;transition:opacity .4s}
+.typing.on{opacity:1}
+.grid2{display:grid;gap:48px;margin-top:40px}
+@media(min-width:820px){.grid2{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+.quotes{display:grid;gap:14px}
+.quotes blockquote{margin:0;padding:16px 18px;border-left:2px solid var(--rose);background:#ffffff08;font-size:16px}
+.quotes cite{display:block;font-style:normal;font-size:13px;color:var(--mute);margin-top:6px}
+.leak .item{margin-bottom:26px}
+.leak .lbl{display:flex;justify-content:space-between;gap:12px;font-size:15px;margin-bottom:8px}
+.leak .lbl b{white-space:nowrap;font-size:18px}
+.track{height:34px;background:#ffffff0d;border-radius:6px;overflow:hidden;display:flex}
+.track i{display:block;height:100%}
+.note{font-size:13px;color:var(--mute);margin-top:6px}
+.stack{display:flex;flex-direction:column-reverse;gap:10px;margin-top:40px}
+.layer{display:grid;gap:8px 32px;padding:22px 24px;border-radius:14px;background:color-mix(in srgb,var(--dusk) calc(var(--k)*9%),var(--bg2));border:1px solid var(--line)}
+@media(min-width:820px){.layer{grid-template-columns:70px minmax(0,1.3fr) minmax(0,1fr) minmax(0,1fr)}}
+.layer .n{font:300 40px/1 "Inter Tight";color:var(--rose)}
+.layer p{font-size:15px;color:var(--mute)}
+.layer .k{font-size:13px;color:var(--ink);font-weight:600;display:block;margin-bottom:2px}
+.fig{position:relative;min-height:420px}
+.fig>svg{position:absolute;inset:0;width:100%;height:100%}
+.calc{background:var(--bg);border:1px solid var(--line);border-radius:16px;padding:24px}
+.calc label{display:flex;justify-content:space-between;font-size:15px;margin:18px 0 8px}
+.calc label b{white-space:nowrap}
+input[type=range]{width:100%;accent-color:var(--rose);height:44px}
+.big{font:300 clamp(48px,6vw,76px)/1 "Inter Tight";color:var(--rose);margin-top:24px;white-space:nowrap}
+.scroll{overflow-x:auto;margin-top:24px}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:12px 10px;border-bottom:1px solid var(--line)}
+th{color:var(--mute);font-weight:500;font-size:14px}
+td.us{color:var(--ok);font-weight:600}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:16px;margin-top:40px}
+.cards div{padding:24px;border:1px solid var(--line);border-radius:14px;background:#ffffff05}
+.cards p{color:var(--mute);font-size:15px;margin-top:10px}
+.steps{display:grid;gap:16px;margin-top:40px;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr))}
+.steps div{border-top:2px solid var(--rose);padding-top:16px}
+.steps b{font:300 28px/1 "Inter Tight";display:block;margin-bottom:10px}
+.steps p{color:var(--mute);font-size:15px;margin-top:6px}
+.close{text-align:left}
+.close h2{max-width:24ch;font-size:clamp(34px,5vw,64px)}
+footer{font-size:13px;color:var(--mute);border-top:1px solid var(--line);padding-top:20px;margin-top:56px}
+@media(max-width:600px){table{font-size:13px}th,td{padding:8px 5px}.thread{min-height:0}}
+@media(prefers-reduced-motion:reduce){.typing{transition:none}}
+</style>
+
+<section class="band hero"><div class="wrap">
+  <div>
+    <h1>The bank with no&nbsp;website.</h1>
+    <p class="lead">Every business on earth gets a dollar account in five minutes, an AI that runs its money, and payments that move as fast as a message. Free.</p>
+    <div class="stats">
+      <div><b>5 min</b><span>to open, from a phone, in 150+ countries</span></div>
+      <div><b>$0</b><span>monthly fees, wire fees and minimums</span></div>
+      <div><b>~3%</b><span>paid to you on idle dollars</span></div>
+    </div>
+  </div>
+  <div class="phone" aria-label="Example chat with the Suwappu AI CFO">
+    <div class="screen">
+      <div class="bar"><span>9:41</span><span>Suwappu</span></div>
+      <div class="chathead"><div class="av">S</div><div><b>Suwappu CFO</b><small>online</small></div></div>
+      <div class="thread" id="thread">
+        <div class="msg me">Pay this month's contractors</div>
+        <div class="msg bot">Ready. 412 people in 9 countries, each in the currency they chose.
+          <div class="card">
+            <div class="row"><span>USD wallets</span><b>$61,200</b></div>
+            <div class="row"><span>Pix · Brazil</span><b>R$148,900</b></div>
+            <div class="row"><span>GCash · Philippines</span><b>₱1.9M</b></div>
+            <div class="row"><span>Bank · Nigeria</span><b>₦38.4M</b></div>
+            <div class="row mute"><span>Fee</span><b>$412</b></div>
+            <div class="btns"><button id="no">Not now</button><button class="go" id="go">Approve</button></div>
+          </div>
+        </div>
+        <div class="msg bot typing" id="reply"><span class="done">✓ All 412 paid in 38 seconds.</span><br>Receipts sent. Books updated. You still have 2.1 months of payroll in reserve.</div>
+      </div>
+    </div>
+  </div>
+</div></section>
+
+<section class="band alt"><div class="wrap">
+  <h2>Business banking still runs on 1970s rails.</h2>
+  <div class="grid2">
+    <div class="quotes">
+      <blockquote>“Sending money between my own business accounts at the same bank takes two business days.”<cite>r/smallbusiness · Feb 2026</cite></blockquote>
+      <blockquote>“We've paid them by sending wires one by one from our bank's portal. It's very very very time consuming.”<cite>r/smallbusiness · Nov 2026 · LLC with 400+ contractors</cite></blockquote>
+      <blockquote>“There's no way to give her her own login with limits on what she can send.”<cite>r/smallbusinessowner · Nov 2026</cite></blockquote>
+      <blockquote>“A website that looks like it hasn't been redesigned since Obama was president.”<cite>r/smallbusiness · Feb 2026</cite></blockquote>
+    </div>
+    <div class="leak">
+      <h3 style="margin-bottom:24px">A $500 payment to a freelancer in Ghana</h3>
+      <div class="item"><div class="lbl"><span>Through banks today</span><b>~$400 arrives</b></div>
+        <div class="track"><i style="width:80%;background:var(--dusk)"></i><i style="width:20%;background:var(--rose)"></i></div>
+        <p class="note">~$100 lost to wire fees and FX spread (r/ghana, Jun 2026)</p></div>
+      <div class="item"><div class="lbl"><span>On Suwappu</span><b>~$495 arrives</b></div>
+        <div class="track"><i style="width:99%;background:var(--ok)"></i><i style="width:1%;background:var(--rose)"></i></div>
+        <p class="note">Target ~1% all-in, delivered in seconds</p></div>
+      <div class="scroll"><table>
+        <thead><tr><th>What it costs</th><th>Typical bank</th><th>Suwappu</th></tr></thead>
+        <tbody>
+          <tr><td>Monthly fee</td><td>$15–$90</td><td class="us">$0</td></tr>
+          <tr><td>Wire</td><td>$35 + 2% FX</td><td class="us">~1%</td></tr>
+          <tr><td>Own-account transfer</td><td>2 business days</td><td class="us">Instant, 24/7</td></tr>
+          <tr><td>Interest on balance</td><td>0%</td><td class="us">~3%</td></tr>
+        </tbody></table></div>
+      <p class="note">Bank figures quoted by business owners on Reddit, Dec 2025 – Nov 2026. Suwappu figures are targets.</p>
+    </div>
+  </div>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <h2>Five layers. Each is a company. Together, a flywheel.</h2>
+  <div class="stack" id="stack"></div>
+</div></section>
+
+<section class="band alt"><div class="wrap grid2" style="margin-top:0;align-items:center">
+  <div>
+    <h2>Every payment recruits the next customer.</h2>
+    <p class="lead">Bulk payouts are the wedge. One business brings 10 to 400 payees through claim links. Their balances earn yield, which pays for zero fees, which brings more businesses. Payments stay in the network and the data underwrites credit.</p>
+    <p class="lead" style="margin-top:16px">North-star metric: <span class="rose">payees onboarded per paying business.</span></p>
+  </div>
+  <div class="fig" id="wheel"><svg aria-label="Flywheel diagram"></svg></div>
+</div></section>
+
+<section class="band"><div class="wrap grid2" style="margin-top:0">
+  <div>
+    <h2>Zero fees, paid for by float.</h2>
+    <p class="lead">Idle dollars sit in tokenized T-bills at about 4%. We give the business about 3% and keep about 1%. The incumbent bank can't match it without giving up its fee revenue.</p>
+  </div>
+  <div class="calc">
+    <label for="bal">Customer balances <b id="balv"></b></label>
+    <input type="range" id="bal" min="0.1" max="20" step="0.1" value="1">
+    <label for="keep">Spread we keep <b id="keepv"></b></label>
+    <input type="range" id="keep" min="0.25" max="2" step="0.25" value="1">
+    <div class="big" id="rev"></div>
+    <p class="note">yearly revenue from float alone, before payout, card, SaaS and credit revenue. Illustrative.</p>
+  </div>
+</div></section>
+
+<section class="band alt"><div class="wrap">
+  <h2>Moonshots worth chasing.</h2>
+  <div class="cards">
+    <div><h3>“We pay you”</h3><p>Zero fees plus yield. The opposite of every business bank's model.</p></div>
+    <div><h3>Get paid before you finish</h3><p>Invoices to reliable clients advanced at 98% instantly, underwritten on live cash flow.</p></div>
+    <div><h3>Smart escrow for trade</h3><p>Importers lock dollars that release when tracking shows delivered. Weeks of letter-of-credit paperwork become one contract.</p></div>
+    <div><h3>Diaspora capital</h3><p>Turn remittances into investment: fund a cousin's shop with milestone releases and visible repayment.</p></div>
+    <div><h3>Digital savings groups</h3><p>Susu, chama and tanda circles as shared treasuries with yield and credit.</p></div>
+    <div><h3>Accounts for AI agents</h3><p>Agents get budgets and policies and pay per call over x402. The bank for the machine economy.</p></div>
+  </div>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <h2>What has to be true.</h2>
+  <div class="cards">
+    <div><h3>Licensing</h3><p>Partner with licensed issuers first; get money transmitter or e-money licences as volume grows. The GENIUS Act takes effect 18 Jan 2027. Counsel memo is step zero.</p></div>
+    <div><h3>Local cash-out</h3><p>Two or more partners per country. Pix, SPEI and GCash are well served. Nepal bans crypto; Sri Lanka is a grey zone.</p></div>
+    <div><h3>Compliance and trust</h3><p>Proper KYB, sanctions screening and monitoring from day one. Dollar-first UI, named regulated partners and proof of reserves.</p></div>
+    <div><h3>Yield and credit</h3><p>Stablecoin issuers can't pay interest, so yield needs its own compliant product. Credit starts with invoices to verified clients.</p></div>
+  </div>
+</div></section>
+
+<section class="band alt"><div class="wrap">
+  <h2>The first 90 days still aim at the moon.</h2>
+  <div class="steps">
+    <div><b>Days 0–14</b><h3>Permission</h3><p>Counsel memo on licensing and yield. Cash-out partners for US, Mexico, Brazil, Philippines, Nigeria.</p></div>
+    <div><b>Days 15–60</b><h3>The wedge</h3><p>Bulk payouts, claim links and an AI bill reader, run from Telegram.</p></div>
+    <div><b>Days 60–90</b><h3>The account</h3><p>Dollar account with auto-split rules, plus a first invoice advance for 10 design partners.</p></div>
+  </div>
+  <p class="note" style="margin-top:24px">Already built: payroll and bulk payouts, invoices with payment pages, remittance claim links, escrow, team roles and approvals, cards, x402 and the agent API. Not yet verified live.</p>
+</div></section>
+
+<section class="band close"><div class="wrap">
+  <h2>Money should move as fast as a&nbsp;message.</h2>
+  <p class="lead">Suwappu: the financial operating system for every business on the internet.</p>
+  <footer>Vision draft, December 2026. Pain points and quotes from public Reddit posts, Dec 2025 – Nov 2026. Revenue and fee figures are targets and estimates, not results. The chat at the top is an illustration.</footer>
+</div></section>
+
+<script>
+{
+const layers=[
+ {n:1,t:"Dollars for every business",d:"USD, EUR and local currencies in one account. Opens in 5 minutes, no residency needed.",m:"Float on balances",b:"Stablecoin treasury, transfers, KMS wallets"},
+ {n:2,t:"The AI CFO",d:"Collects, pays, forecasts, sets money aside by rule and closes the books. Lives in Telegram, WhatsApp and voice.",m:"$29–$299 a month",b:"Agent API, alerts, approvals, scheduled orders"},
+ {n:3,t:"The network",d:"Business to business, free and instant worldwide. Paying a non-user sends a claim link.",m:"Free moves keep the float",b:"Bulk payouts, payroll, remittance claim links"},
+ {n:4,t:"Credit from cash flow",d:"Invoice advances, working capital, early supplier pay, escrow for trade, portable income history.",m:"Credit spread",b:"Escrow, earned-wage access"},
+ {n:5,t:"The protocol",d:"Embedded in marketplaces and SaaS by SDK. Accounts and budgets for AI agents.",m:"Usage fees",b:"SDK, x402, A2A"}
+];
+document.getElementById('stack').innerHTML=layers.map(l=>`<div class="layer" style="--k:${l.n}"><div class="n">${l.n}</div><div><h3>${l.t}</h3><p style="margin-top:6px">${l.d}</p></div><p><span class="k">Makes money from</span>${l.m}</p><p><span class="k">Already in the code</span>${l.b}</p></div>`).join('');
+
+const nodes=["Bulk payouts","Payees claim","Dollar accounts","Yield pays for $0 fees","In-network payments","Credit from data"];
+const s=document.querySelector('#wheel svg');
+const draw=()=>{const W=s.clientWidth,H=s.clientHeight,cx=W/2,cy=H/2,r=Math.min(W,H)/2-70,small=W<480;
+ let o=`<defs><marker id="ar" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="#ff8fa3"/></marker></defs>`;
+ o+=`<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="#3b2a44" stroke-width="18"/>`;
+ nodes.forEach((n,i)=>{const a0=-Math.PI/2+i*2*Math.PI/6+.32,a1=a0+2*Math.PI/6-.64;
+  o+=`<path d="M${cx+r*Math.cos(a0)},${cy+r*Math.sin(a0)} A${r},${r} 0 0 1 ${cx+r*Math.cos(a1)},${cy+r*Math.sin(a1)}" fill="none" stroke="#ff8fa3" stroke-width="2" marker-end="url(#ar)"/>`});
+ nodes.forEach((n,i)=>{const a=-Math.PI/2+i*2*Math.PI/6,x=cx+r*Math.cos(a),y=cy+r*Math.sin(a);
+  const anchor=Math.abs(Math.cos(a))<.2?'middle':(Math.cos(a)>0?'start':'end'),dx=anchor==='middle'?0:(Math.cos(a)>0?16:-16),dy=anchor==='middle'?(Math.sin(a)<0?-18:30):5;
+  const words=small&&n.length>14?n.replace(/^(\S+ \S+) /,'$1|').split('|'):[n];
+  o+=`<circle cx="${x}" cy="${y}" r="9" fill="${i===0?'#ff8fa3':'#8f7aa8'}"/><text x="${x+dx}" y="${y+dy}" text-anchor="${anchor}" fill="#fff" font-size="14" font-family="Inter" style="paint-order:stroke;stroke:#24152b;stroke-width:4px">${words.map((w,j)=>`<tspan x="${x+dx}" dy="${j?17:0}">${w}</tspan>`).join('')}</text>`});
+ o+=`<text x="${cx}" y="${cy-4}" text-anchor="middle" fill="#c7b8d2" font-size="14" font-family="Inter">AI CFO</text><text x="${cx}" y="${cy+16}" text-anchor="middle" fill="#c7b8d2" font-size="13" font-family="Inter">keeps them here</text>`;
+ s.innerHTML=o};
+const wheelRO=new ResizeObserver(draw);wheelRO.observe(s);
+
+const bal=document.getElementById('bal'),keep=document.getElementById('keep');
+const fmt=v=>v>=1?'$'+(+v.toFixed(1))+'B':'$'+Math.round(v*1000)+'M';
+const calc=()=>{const b=+bal.value,k=+keep.value;document.getElementById('balv').textContent=fmt(b);document.getElementById('keepv').textContent=k+'%';const r=b*1000*k/100;document.getElementById('rev').textContent='$'+(r>=1000?(r/1000).toFixed(2)+'B':Math.round(r)+'M')+' / yr'};
+bal.oninput=calc;keep.oninput=calc;calc();
+
+const go=document.getElementById('go'),no=document.getElementById('no'),reply=document.getElementById('reply');
+go.onclick=()=>{go.disabled=no.disabled=true;go.textContent='Approved';setTimeout(()=>reply.classList.add('on'),500)};
+no.onclick=()=>{reply.classList.remove('on');go.disabled=false;go.textContent='Approve'};
+}
+</script>
