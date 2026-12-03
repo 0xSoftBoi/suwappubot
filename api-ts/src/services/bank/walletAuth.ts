@@ -40,6 +40,16 @@ function clientFor(chainId: number) {
 	return createPublicClient({ transport: http(rpcUrlFor(key), { timeout: 8_000, retryCount: 0 }) })
 }
 
+/**
+ * viem's verifyHash maps a failed eth_call (RPC refused / timeout / 5xx) to `false`. A `false` is only believable if the chain RPC is
+ * demonstrably up and on the expected chain, so every `false` is confirmed with a cheap eth_chainId; otherwise -> 503 (never 401, never valid).
+ */
+async function confirmRpcUp(client: ReturnType<typeof clientFor>, chainId: number): Promise<void> {
+	let id: number
+	try { id = await client.getChainId() } catch (e) { return isUnavailable(e) }
+	if (id !== chainId) isUnavailable(new Error('rpc chain mismatch'))
+}
+
 const isUnavailable = (e: unknown): never => {
 	logger.warn({ err: e instanceof Error ? e.name : 'unknown' }, '[bank] wallet signature verification unavailable')
 	throw new WalletVerifyUnavailable('verification unavailable')
@@ -49,8 +59,11 @@ const isUnavailable = (e: unknown): never => {
 export async function verifyWalletMessage(a: { chainId: number; address: string; message: string; signature: Hex }): Promise<boolean> {
 	const client = clientFor(a.chainId)
 	try {
-		return await client.verifyMessage({ address: a.address as Hex, message: a.message, signature: a.signature, mode: 'eoa' })
+		const ok = await client.verifyMessage({ address: a.address as Hex, message: a.message, signature: a.signature, mode: 'eoa' })
+		if (!ok) await confirmRpcUp(client, a.chainId)
+		return ok
 	} catch (e) {
+		if (e instanceof WalletVerifyUnavailable) throw e
 		return isUnavailable(e)
 	}
 }
@@ -59,7 +72,7 @@ export async function verifyWalletMessage(a: { chainId: number; address: string;
 export async function verifyWalletTypedData(a: { chainId: number; address: string; typed: ApprovalTypedData; signature: Hex }): Promise<boolean> {
 	const client = clientFor(a.chainId)
 	try {
-		return await client.verifyTypedData({
+		const ok = await client.verifyTypedData({
 			address: a.address as Hex,
 			domain: a.typed.domain,
 			types: a.typed.types,
@@ -68,7 +81,10 @@ export async function verifyWalletTypedData(a: { chainId: number; address: strin
 			signature: a.signature,
 			mode: 'eoa',
 		} as never)
+		if (!ok) await confirmRpcUp(client, a.chainId)
+		return ok
 	} catch (e) {
+		if (e instanceof WalletVerifyUnavailable) throw e
 		return isUnavailable(e)
 	}
 }
