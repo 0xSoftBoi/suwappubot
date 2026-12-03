@@ -1,0 +1,88 @@
+# Suwappu Bank with just a wallet: WP-W3 status (two custody modes, no Telegram assumed)
+
+Design: `docs/plans/neobank-wallet-version.md` sections 3 and 4. api-ts only. MONEY-PATH + SECURITY (custody). Prior work: `neobank-wallet-api-status.md`.
+Mount: all routes below live under `/bank/app/...` (same cookie session as the rest). Code: `src/routes/bank/wallet.ts`, `src/services/bank/walletBank.ts`, schema `src/db/schema/bankWalletTxs.ts`.
+
+## Rules (all /wallet/* routes)
+- Wallet sessions only (`authMethod === 'wallet'`). Telegram web session -> 403 `WALLET_SESSION_REQUIRED`; Mini App -> 403 `WALLET_SESSION_REQUIRED`.
+- The address is ALWAYS the session wallet (`bankAuth.walletAddress`); no request field names an owner address. Rate limit per owner (`ownerRateLimit`).
+- The server never signs, broadcasts or custodies for these routes. Nothing moves except by the wallet's own signature.
+
+## Types (exact)
+```ts
+type ApiError = { success?: false; error: string; error_code: string; message: string }
+type Hex = `0x${string}`
+
+// GET /bank/app/wallet/balances   (cached <= 15 s per wallet; rate limited)
+type WalletBalancesRes = {
+  walletAddress: string            // EIP-55, the session wallet
+  asOf: string                     // ISO
+  chains: Array<{
+    chain: string; chainId: number
+    status: 'ok' | 'unavailable'
+    reason?: string                // only when unavailable (safe text, no URLs)
+    blockNumber: string | null     // decimal string; null when unavailable
+    native: { nativeAsset: string; balanceWei: string; lowForSend: boolean } | null
+    assets: Array<{
+      asset: string; tokenAddress: string; decimals: number
+      balanceMinor: string         // base units, decimal string
+      reporting: { valueMinor: string; rate: string; rateSource: string; rateAsOf: string; assumedPeg: boolean } | null
+    }>                             // empty when unavailable: NEVER a zero presented as fact
+  }>
+  total: { currency: 'USD'; decimals: 2; totalMinor: string; excluded: Array<{ chain: string; asset: string; reason: string }>; assumedPegAssets: string[]; incomplete: boolean } // incomplete=true if any chain unavailable
+  scope: 'session_wallet'
+}
+
+// NOTE as built: responses also carry `success: true`. invoice = { slug, payTo } only. balanceSufficient is a hard boolean: if the chain cannot be read the route answers 503 CHAIN_UNAVAILABLE and builds nothing.
+// gas heuristic lowForSend: native < 0.003 (ethereum) / 0.00005 (others).
+// POST /bank/app/wallet/tx/transfer   (strict)
+type TransferReq = { chainId: number; asset: string; to: string; amountMinor: string }   // amountMinor: /^[1-9]\d{0,37}$/
+type UnsignedTxRes = {
+  success: true
+  tx: { chainId: number; from: string; to: string /* token contract */; data: Hex; value: '0' }
+  summary: { recipient: string /* full EIP-55 */; recipientLabel: 'suwappu_user_wallet' | 'suwappu_deposit_address' | null
+             amount: string /* "1.5 USDC" */; amountMinor: string; asset: string; network: string; tokenAddress: string }
+  checks: { balanceSufficient: boolean; gasSufficient: boolean | null /* null = could not estimate */
+            recipientIsContract: boolean | null; recipientIsTokenContract: false; firstTimeRecipient: boolean | null }
+  invoice?: { slug: string; invoiceId: string; payTo: string }         // invoice-pay only
+  account?: { id: string; label: string | null }                       // deposit only
+}
+// POST /bank/app/wallet/tx/invoice-pay  { slug: string }                      -> UnsignedTxRes (exact tagged amount)
+// POST /bank/app/wallet/tx/deposit      { accountId: string; amountMinor: string } -> UnsignedTxRes (asset/chain/address from the ACCOUNT)
+
+// POST /bank/app/wallet/tx/record   { chainId: number; txHash: Hex }
+type RecordRes = { success: true; tx: WalletTx; verified: boolean /* false = receipt not yet available, stored pending, will be verified */ }
+// GET /bank/app/wallet/activity?cursor=<opaque>&limit=<1..50, default 20>
+type WalletTx = {
+  id: string; chainId: number; chain: string; txHash: string; asset: string; to: string; amountMinor: string; decimals: number
+  status: 'pending' | 'confirmed' | 'failed'; blockNumber: string | null; createdAt: string; explorerUrl: string; direction: 'out'
+}
+type WalletActivityRes = { items: WalletTx[]; nextCursor: string | null; scope: 'sent_from_this_app'; incoming: 'not_included' }
+
+// GET /bank/app/wallet/me
+type WalletMeRes = { walletAddress: string; chainId: number; label: 'your connected wallet'; suggestedRecipient: { kind: 'address'; address: string; label: 'your connected wallet' } }
+```
+Error codes: 400 `VALIDATION_ERROR`, `ASSET_UNSUPPORTED`, `INVALID_ADDRESS`, `RECIPIENT_REFUSED` (zero address / token contract / the asset's own contract), `AMOUNT_INVALID`; 403 `WALLET_SESSION_REQUIRED`; 404 `NOT_FOUND`; 409 `TX_NOT_FROM_WALLET`, `TX_NOT_A_TRANSFER`; 429 `RATE_LIMITED`; 503 `CHAIN_UNAVAILABLE`.
+
+## Policy classification (`src/middleware/bankWebPolicy.ts`)
+| Route | Class | Reason |
+| --- | --- | --- |
+| GET /wallet/balances, /wallet/activity, /wallet/me | WEB_OK_GET | read-only, scoped to the session wallet; handler 403s non-wallet sessions |
+| POST /wallet/tx/transfer, /wallet/tx/invoice-pay, /wallet/tx/deposit | WEB_SAFE | build an unsigned tx; move nothing, sign nothing |
+| POST /wallet/tx/record | WEB_SAFE | stores a user-supplied hash after on-chain verification it is FROM the session wallet |
+
+## Also built (C8/C9)
+- `/recipients/resolve` with an EVM address adds `linkedSuwappuUser?: { displayName: 'Suwappu user 0x1234…abcd' }` when the address is any Suwappu user's wallet (display only).
+- Feed counterparty names and recent recipients: a wallet-only user (telegram_id NULL) shows a shortened address, never `web_<addr>`; the internal username is dropped. Handle resolve no longer matches users with a NULL telegram_id (so `@web_xxxx` cannot be probed).
+- Audited null-safe already: approvalNotify/notifyWebSignIn (return false), BankOrgService invite bound check, BankRemittanceService telegramId claim (me.telegramId != null), Overview claim inbox (`!u.telegram_id` -> []).
+
+## Verified live (2026-12-03, local stack, plain Hardhat chainId 8453, NO fork: not retried; a test ERC-20 was `hardhat_setCode`d at the real Base USDC address inside the SCRIPT `scratchpad/live/wl.ts`, `wl2.ts`; no product-code override)
+PASS: balances == direct balanceOf to the base unit; request `?address=` ignored (session wallet used); value floor math (123.456789 USDC x 0.99914 = 12335 cents, my first expectation 12345 was the script's error); native + block; dead RPC (ethereum, polygon pointed at a closed port) -> `unavailable`/`rpc_error`, no zero, base ok, `total.incomplete`; transfer calldata decodes to transfer(to, amount) at the registry token; signed + sent by the test wallet moved exactly 700000 / 1500000; record pending (automine off) -> mined -> activity `confirmed` with block + explorer URL; record rejects another sender (409 TX_NOT_FROM_WALLET) and a native non-transfer (409 TX_NOT_A_TRANSFER); other wallet's session sees none of the txs; refusals zero address / token contract / unsupported asset / unsupported chain / bad checksum / extra field (400); Mini App on `/wallet/*` 403 WALLET_SESSION_REQUIRED; no session 401; invoice-pay amount == amount+tag (40000991) to the pay-to; deposit to an account the wallet does not own 404; `/wallet/me`; C9 linked address; check.ts summary+feed ALL PASS; w.ts A B C E first run 42 PASS (second back-to-back run hit 429 rate limits; one `C 1271 owner EIP-191 ... refused` line printed FAIL on the rerun and was NOT triaged; `A POST /accounts wallet-only` still 403 MINIAPP_ONLY because B5 is not built).
+NOT VERIFIED: Telegram WEB session on /wallet/* (the same guard 403s any non-wallet web session; Mini App covered); invoice credited by the matcher (not run); real-fork token state; deposit success path (needs an account with an address, i.e. B5).
+
+## Matcher note (A4)
+The invoice scanner matches the ORIGINAL amount + tag total to the pay-to address (see `getPublicInvoice` comment: partial payments disable wallet checkout). The unsigned tx carries that exact amount; if the user edits the amount in their wallet it will NOT match and is not auto-credited (funds sit at the pay-to address; support/reconcile path). The UI must tell the user not to edit the amount.
+
+## Done / remaining
+- Done: A1 balances, A2 transfer + record, A3 activity (outgoing only: no indexer is integrated server-side, so incoming is `not_included`), A4 invoice-pay, B6 deposit builder (code; owner-checked, asset/chain/address from the account row; live success path not run), B7 `/wallet/me`, C8 display names + null-safety, C9 resolve, policy table, migration 0057 + Python DDL, SDK types (including W1/W2 types), job `wallet-tx-refresh` (30 s).
+- NOT DONE: B5 opening a Suwappu account from a wallet session (`POST /accounts` still MINIAPP_ONLY for web; needs a WEB_APPROVABLE entry + strict schema + summary AND custody-wallet provisioning for a wallet-only user: the provisioning path was not located in api-ts, it is likely Python/Turnkey, so it must be implemented against that interface; `CUSTODY_UNAVAILABLE` 503 code is registered but unused); wallet-address-bound claim links (needs ClaimFor.wallet in BankRemittanceService.claimEligibility + creation schema + a wallet-session claim route; claim of username-bound links from a web session is already refused `CLAIM_TELEGRAM_REQUIRED`); `sync-deposit` equivalent for wallet sessions (deposit latency = existing background deposit sync).

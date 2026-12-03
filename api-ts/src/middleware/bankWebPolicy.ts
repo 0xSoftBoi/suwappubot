@@ -16,6 +16,11 @@ export const WEB_SAFE: ReadonlySet<string> = new Set([
 	'POST /ramps/qr/generate',
 	'POST /network/resolve',
 	'POST /payments/invoices',
+	// WP-W3 non-custodial wallet routes: build UNSIGNED txs / record a user-supplied hash; the handlers 403 anything but a wallet session. Nothing moves server-side.
+	'POST /wallet/tx/transfer',
+	'POST /wallet/tx/invoice-pay',
+	'POST /wallet/tx/deposit',
+	'POST /wallet/tx/record',
 ])
 
 /**
@@ -47,6 +52,7 @@ export const MINIAPP_ONLY: readonly string[] = [
 /** Reviewed GET routes a browser may read. Keep sorted by area. */
 export const WEB_OK_GET: readonly string[] = [
 	'/session',
+	'/wallet/balances', '/wallet/activity', '/wallet/me', // WP-W3: read-only, scoped to the session wallet (handler 403s non-wallet sessions)
 	'/summary', '/inbox', '/feed', '/integrity',
 	'/assets', '/ops/alerts', '/accounts', '/accounts/:id', '/accounts/:id/statement', '/accounts/:id/reconcile', '/accounts/:id/features',
 	'/transfers', '/transfers/:id',

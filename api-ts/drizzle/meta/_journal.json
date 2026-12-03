@@ -379,6 +379,13 @@
       "when": 1792505600000,
       "tag": "0056_bank_wallet_login",
       "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "7",
+      "when": 1792592000000,
+      "tag": "0057_bank_wallet_txs",
+      "breakpoints": true
     }
   ]
 }

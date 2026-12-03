@@ -33,6 +33,12 @@ export type BankErrorCode =
 	| 'LOCK_BUSY'
 	| 'RATE_LIMITED'
 	| 'SOURCE_UNAVAILABLE'
+	| 'WALLET_SESSION_REQUIRED'
+	| 'RECIPIENT_REFUSED'
+	| 'CHAIN_UNAVAILABLE'
+	| 'CUSTODY_UNAVAILABLE'
+	| 'TX_NOT_FROM_WALLET'
+	| 'TX_NOT_A_TRANSFER'
 
 const STATUS: Record<BankErrorCode, number> = {
 	VALIDATION: 400,
@@ -65,6 +71,12 @@ const STATUS: Record<BankErrorCode, number> = {
 	ISSUER_NOT_CONFIGURED: 503,
 	INSUFFICIENT_AVAILABLE: 422,
 	SOURCE_UNAVAILABLE: 503, // retryable: a read source failed; the same request can be retried (never skipped silently)
+	WALLET_SESSION_REQUIRED: 403, // /wallet/* is for wallet sign-ins only
+	RECIPIENT_REFUSED: 400, // zero address / token contract as a transfer recipient
+	CHAIN_UNAVAILABLE: 503,
+	CUSTODY_UNAVAILABLE: 503, // custody provider (Turnkey) not reachable / not configured
+	TX_NOT_FROM_WALLET: 409,
+	TX_NOT_A_TRANSFER: 409,
 	RATE_LIMITED: 429, // per-owner read-endpoint limiter; retry after the window
 	LOCK_BUSY: 503, // retryable (Retry-After set by routes/bank.ts): a per-wallet lock could not be acquired in time; retry with the SAME idempotency key
 }

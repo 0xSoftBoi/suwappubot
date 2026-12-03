@@ -8,9 +8,9 @@
  * use the wallet's own provider. Reads come from the bank API.
  */
 import { getDefaultConfig } from '@rainbow-me/rainbowkit'
-import { bitgetWallet, imTokenWallet, injectedWallet, metaMaskWallet, okxWallet, walletConnectWallet, coinbaseWallet as rkCoinbaseWallet } from '@rainbow-me/rainbowkit/wallets'
+import { anchorageDigitalWallet, bitgetWallet, imTokenWallet, injectedWallet, metaMaskWallet, okxWallet, walletConnectWallet, coinbaseWallet as rkCoinbaseWallet } from '@rainbow-me/rainbowkit/wallets'
 import { createConnector, createStorage, custom } from 'wagmi'
-import { coinbaseWallet as coinbaseConnector } from 'wagmi/connectors'
+import { coinbaseWallet as coinbaseConnector, injected } from 'wagmi/connectors'
 import { arbitrum, base, mainnet, optimism, polygon } from 'wagmi/chains'
 import { ledgerConnectKitWallet } from './ledgerConnectKit'
 
@@ -46,6 +46,26 @@ const walletConnectLabelled: WalletFactory = ((p: AppParams) => ({
   shortName: 'WalletConnect',
 })) as unknown as WalletFactory
 
+/**
+ * Ambire has no RainbowKit entry. A small NAMED row: when the Ambire extension announces itself over EIP-6963 (rdns below), RainbowKit swaps in
+ * that discovered provider and lists it once; when it does not, the row shows "install the extension" (WalletConnect works too when configured).
+ * No fake connector: the fallback connector only targets a real window.ethereum that identifies as Ambire.
+ */
+const ambireWallet = (() => ({
+  id: 'ambire',
+  name: 'Ambire',
+  rdns: 'com.ambire.wallet',
+  iconUrl: 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2228%22 height=%2228%22%3E%3Crect width=%2228%22 height=%2228%22 rx=%226%22 fill=%22%236000ff%22/%3E%3Cpath d=%22M14 6l7 16h-3.2l-1.3-3.2h-5L10.2 22H7zm0 6.2l-1.6 4h3.2z%22 fill=%22%23fff%22/%3E%3C/svg%3E',
+  iconBackground: '#6000ff',
+  installed: typeof window !== 'undefined' && !!(window as unknown as { ethereum?: { isAmbire?: boolean } }).ethereum?.isAmbire ? true : undefined,
+  downloadUrls: { browserExtension: 'https://www.ambire.com/' },
+  extension: { instructions: { learnMoreUrl: 'https://www.ambire.com/', steps: [{ description: 'Install the Ambire extension, then reload this page. You can also use WalletConnect.', step: 'install', title: 'Install the Ambire extension' }] } },
+  createConnector: (details: unknown) => {
+    const c = injected({ target: () => ({ id: 'ambire', name: 'Ambire', provider: (w: unknown) => { const e = (w as { ethereum?: { isAmbire?: boolean } }).ethereum; return e?.isAmbire ? (e as never) : undefined } }) })
+    return createConnector((config) => ({ ...c(config), ...(details as object) }))
+  },
+})) as unknown as WalletFactory
+
 // eth_call -> '0x' (empty result) so RainbowKit's built-in ENS lookup resolves to "no name" instead of erroring in a render loop. Anything else is refused.
 const rejectRead = custom({ request: async ({ method }: { method: string }) => { if (method === 'eth_call') return '0x'; throw new Error('Reads go through the Suwappu Bank API, not the browser.') } })
 
@@ -57,10 +77,11 @@ const wallets = [
     maybe(bitgetWallet),
     maybe(imTokenWallet),
     () => ledgerConnectKitWallet({ projectId }),
+    ...(WALLETCONNECT_CONFIGURED ? [anchorageDigitalWallet] : []), // WalletConnect only: hidden (named in the honest help note) until a real project id exists
     ...(WALLETCONNECT_CONFIGURED ? [walletConnectLabelled] : []),
   ] },
-  // Other EIP-6963 wallets (Ambire extension, Rabby, ...) are discovered by wagmi and listed once under "Installed".
-  { groupName: 'More', wallets: [injectedWallet] },
+  // Other EIP-6963 wallets (Rabby, ...) are discovered by wagmi and listed once under "Installed".
+  { groupName: 'More', wallets: [ambireWallet, injectedWallet] },
 ]
 
 export const bankWagmiConfig = getDefaultConfig({

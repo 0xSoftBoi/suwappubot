@@ -103,6 +103,8 @@ export interface RecipientResolution {
 	firstTime: boolean
 	accounts: Array<{ id: string; asset: string; chain: string }>
 	recipientRef?: string
+	/** EVM address that is a Suwappu user's linked wallet (display only). */
+	linkedSuwappuUser?: { displayName: string }
 }
 export interface RecentRecipient {
 	kind: 'user' | 'address'
@@ -525,7 +527,7 @@ const enrich = async (db: DbClient, pre: Pre[], _accts: Map<string, Acct>): Prom
 	const userIds = uniq(pre.map((p) => (p.ownerKey?.startsWith('user:') && /^\d+$/.test(p.ownerKey.slice(5)) ? p.ownerKey.slice(5) : null)))
 	const orgIds = uniq(pre.map((p) => (p.ownerKey?.startsWith('org:') ? p.ownerKey.slice(4) : null)))
 	const [users, orgs] = await Promise.all([
-		userIds.length ? safe(() => rows(db, sql`select id::text as id, username, first_name from users where id in (${sql.join(userIds.map((u) => sql`${Number(u)}`), sql`, `)})`), []) : [],
+		userIds.length ? safe(() => rows(db, sql`select id::text as id, case when telegram_id is null then null else username end as username, first_name, (telegram_id is null) as wallet_only, (select w.address from wallets w where w.user_id = users.id order by w.is_default desc, w.id limit 1) as addr from users where id in (${sql.join(userIds.map((u) => sql`${Number(u)}`), sql`, `)})`), []) : [],
 		orgIds.length ? safe(() => rows(db, sql`select id, name from bank_orgs where id in (${inList(orgIds)})`), []) : [],
 	])
 	const userM = by(users), orgM = by(orgs)
@@ -544,7 +546,7 @@ const enrich = async (db: DbClient, pre: Pre[], _accts: Map<string, Acct>): Prom
 			const [kind, id] = p.ownerKey.split(':') as [string, string]
 			if (kind === 'user') {
 				const u = userM.get(id)
-				if (u) it.counterparty = { kind: 'user', name: (u.first_name as string | null) || (u.username ? `@${u.username as string}` : 'Suwappu user'), ...(u.username ? { handle: u.username as string } : {}) }
+				if (u) it.counterparty = { kind: 'user', name: nameOfUser(u), ...(u.username ? { handle: u.username as string } : {}) }
 			} else if (kind === 'org') {
 				const o = orgM.get(id)
 				if (o) it.counterparty = { kind: 'org', name: o.name as string }
@@ -636,6 +638,10 @@ export const verifyRecipientRef = (secret: string, caller: BankOwner, ref: strin
 	}
 }
 
+/** Display name for a counterparty user row. A wallet-only user (no Telegram id) shows a shortened address, NEVER the internal web_<addr> username. */
+const nameOfUser = (u: Row): string =>
+	u.wallet_only === true ? (typeof u.addr === 'string' && u.addr ? `${u.addr.slice(0, 6)}...${u.addr.slice(-4)}` : 'Suwappu user') : (u.first_name as string | null) || (u.username ? `@${u.username as string}` : 'Suwappu user')
+
 /** ONLY @username / Suwappu handle and on-chain addresses. Numeric Telegram ids and anything else are rejected (VALIDATION, 400). */
 const resolveRecipient = async (db: DbClient, owner: BankOwner, qRaw: string, secret: string | null): Promise<RecipientResolution> => {
 	ownerRateLimit('resolve', owner, RESOLVE_PER_MIN)
@@ -643,12 +649,14 @@ const resolveRecipient = async (db: DbClient, owner: BankOwner, qRaw: string, se
 	if (!q || q.length > 128) throw bankErr('VALIDATION', 'q is required (<=128 chars)')
 	if (EVM_RE.test(q) || (!q.startsWith('@') && SOL_RE.test(q) && !HANDLE_RE.test(q))) {
 		const seen = await rows(db, sql`select 1 as x from bank_transfers where owner_type = ${owner.ownerType} and owner_id = ${owner.ownerId} and lower(to_external->>'address') = ${q.toLowerCase()} and status <> 'failed' limit 1`)
-		return { found: true, kind: 'address', displayName: short(q), address: q, firstTime: seen.length === 0, accounts: [] }
+		// Display only: does this EVM address belong to a Suwappu user's linked wallet? Reveals nothing else (no id, handle or accounts).
+		const linked = EVM_RE.test(q) ? await rows(db, sql`select 1 as x from wallets where lower(address) = ${q.toLowerCase()} limit 1`) : []
+		return { found: true, kind: 'address', displayName: short(q), address: q, firstTime: seen.length === 0, accounts: [], ...(linked.length ? { linkedSuwappuUser: { displayName: `Suwappu user ${short(q)}` } } : {}) }
 	}
 	const handle = q.replace(/^@/, '')
 	if (!HANDLE_RE.test(handle)) throw bankErr('VALIDATION', 'q must be an @username / Suwappu handle or an on-chain address')
 	const notFound: RecipientResolution = { found: false, kind: 'unknown', displayName: `@${handle}`, firstTime: true, accounts: [] }
-	const found = await rows(db, sql`select id, username from users where lower(username) = ${handle.toLowerCase()} limit 2`)
+	const found = await rows(db, sql`select id, username from users where lower(username) = ${handle.toLowerCase()} and telegram_id is not null limit 2`)
 	const u = found.length === 1 ? found[0]! : null
 	if (!u) return notFound
 	const uid = String(u.id)
@@ -678,13 +686,13 @@ const recentRecipients = async (db: DbClient, owner: BankOwner, limit: number, s
 			group by 1 order by max(t.created_at) desc limit ${lim}`),
 	])
 	const uids = users.map((u) => String(u.uid)).filter((s) => /^\d+$/.test(s))
-	const prof = uids.length ? await rows(db, sql`select id::text as id, username, first_name from users where id in (${sql.join(uids.map((u) => sql`${Number(u)}`), sql`, `)})`) : []
+	const prof = uids.length ? await rows(db, sql`select id::text as id, case when telegram_id is null then null else username end as username, first_name, (telegram_id is null) as wallet_only, (select w.address from wallets w where w.user_id = users.id order by w.is_default desc, w.id limit 1) as addr from users where id in (${sql.join(uids.map((u) => sql`${Number(u)}`), sql`, `)})`) : []
 	const pm = new Map<string, Row>(prof.map((p) => [p.id as string, p]))
 	const list: RecentRecipient[] = []
 	for (const u of users) {
 		const p = pm.get(String(u.uid))
 		if (!p) continue
-		list.push({ kind: 'user', userId: String(u.uid), ...(secret ? { recipientRef: signRecipientRef(secret, owner, String(u.uid)) } : {}), name: (p.first_name as string | null) || (p.username ? `@${p.username as string}` : 'Suwappu user'), ...(p.username ? { handle: p.username as string } : {}), lastSentAt: iso(u.ts as string), count: Number(u.c) })
+		list.push({ kind: 'user', userId: String(u.uid), ...(secret ? { recipientRef: signRecipientRef(secret, owner, String(u.uid)) } : {}), name: nameOfUser(p), ...(p.username ? { handle: p.username as string } : {}), lastSentAt: iso(u.ts as string), count: Number(u.c) })
 	}
 	for (const a of addrs) list.push({ kind: 'address', name: short(a.raw as string), address: a.raw as string, lastSentAt: iso(a.ts as string), count: Number(a.c) })
 	return list.sort((a, b) => (a.lastSentAt < b.lastSentAt ? 1 : -1)).slice(0, lim)

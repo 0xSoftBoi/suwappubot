@@ -1674,3 +1674,45 @@ export interface BankWebLoginStart { loginId: string; /** 'XXXX-XXXX' */ code: s
 export interface BankWebLoginPoll { status: BankWebApprovalStatus; expiresAt: string; locked?: true }
 export interface BankWebLoginComplete { success: true; sessionExpiresAt: string }
 export type BankWebLoginErrorCode = "LOGIN_BINDING_MISSING" | "LOGIN_NOT_APPROVED" | "LOGIN_EXPIRED" | "LOGIN_USED" | "LOGIN_CODE_INVALID" | "LOGIN_CODE_LOCKED" | "LOGIN_NOT_FOUND" | "RATE_LIMITED";
+
+// --- Bank wallet sign-in + wallet approvals + non-custodial wallet (WP-W1..W3) ---
+export interface BankWalletChallengeRequest { address: string; chainId: number }
+export interface BankWalletChallenge { message: string; nonce: string; address: string; chainId: number; domain: string; uri: string; expiresAt: string }
+export interface BankWalletVerifyRequest { message: string; signature: `0x${string}` }
+export interface BankWalletVerifyResponse { success: true; sessionExpiresAt: string; authMethod: "wallet"; walletAddress: string; walletChainId: number }
+export interface BankApprovalTypedData {
+  domain: { name: "Suwappu Bank"; version: "1"; chainId: number };
+  types: { Approval: { name: string; type: string }[] };
+  primaryType: "Approval";
+  message: {
+    approvalId: string; action: string; recipient: string; amount: string; amountMinor: string; asset: string; network: string;
+    payingAccount: string; requestHash: `0x${string}`; expiresAt: number; wallet: `0x${string}`;
+  };
+}
+export interface BankApprovalTypedDataResponse { success: true; approvalId: string; expiresAt: string; typedData: BankApprovalTypedData }
+export interface BankApproveWalletRequest { signature: `0x${string}` }
+export interface BankApproveWalletResponse { success: true; approval: { id: string; kind: "action"; status: "approved"; expiresAt: string; decidedAt?: string; summary: unknown } }
+export interface BankWalletRate { valueMinor: string; rate: string; rateSource: string; rateAsOf: string; assumedPeg: boolean }
+export interface BankWalletChainBalances {
+  chain: string; chainId: number; status: "ok" | "unavailable"; reason?: string; blockNumber: string | null;
+  native: { nativeAsset: string; balanceWei: string; lowForSend: boolean } | null;
+  assets: { asset: string; tokenAddress: string; decimals: number; balanceMinor: string; reporting: BankWalletRate | null }[];
+}
+export interface BankWalletBalances {
+  walletAddress: string; asOf: string; chains: BankWalletChainBalances[]; scope: "session_wallet";
+  total: { currency: "USD"; decimals: 2; totalMinor: string; excluded: { chain: string; asset: string; reason: string }[]; assumedPegAssets: string[]; incomplete: boolean };
+}
+export interface BankWalletTransferRequest { chainId: number; asset: string; to: string; amountMinor: string }
+export interface BankWalletUnsignedTx {
+  success: true;
+  tx: { chainId: number; from: string; to: string; data: `0x${string}`; value: "0" };
+  summary: { recipient: string; recipientLabel: "suwappu_user_wallet" | "suwappu_deposit_address" | null; amount: string; amountMinor: string; asset: string; network: string; tokenAddress: string };
+  checks: { balanceSufficient: boolean; gasSufficient: boolean | null; recipientIsContract: boolean | null; recipientIsTokenContract: false; firstTimeRecipient: boolean | null };
+  invoice?: { slug: string; payTo: string };
+  account?: { id: string; label: string | null };
+}
+export interface BankWalletTx {
+  id: string; chainId: number; chain: string; txHash: string; asset: string; to: string; amountMinor: string; decimals: number;
+  status: "pending" | "confirmed" | "failed"; blockNumber: string | null; createdAt: string; explorerUrl: string; direction: "out";
+}
+export interface BankWalletActivity { items: BankWalletTx[]; nextCursor: string | null; scope: "sent_from_this_app"; incoming: "not_included" }
