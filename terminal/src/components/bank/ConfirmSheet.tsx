@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { useEffect } from 'react'
 import { BankApiError } from '../../lib/bankApi'
-import { bankMode } from '../../lib/bankAuth'
+import { bankMode, currentApprovalMethod } from '../../lib/bankAuth'
 import { approvalStore, useActiveApproval } from '../../lib/bankApproval'
 import { ApprovalActions, ApprovalBody } from './ApprovalPanel'
 import { humanError } from './humanError'
@@ -49,9 +49,9 @@ export function ConfirmSheet({ title, rows, confirmLabel, pending, error, result
   }
   return (
     <UiConfirmSheet title={title} lead={lead} amount={amount} recipient={recipient} warning={warning} confirmLabel={error ? 'Try again' : web && !webSafe ? 'Request approval' : confirmLabel}
-      error={error ? <><p className="font-medium">{humanError(error)}</p>{error instanceof BankApiError && error.correlationId && <p className="mt-0.5 text-[11px] leading-4 opacity-80">Reference {error.correlationId}</p>}</> : undefined} approval={showApproval && ap ? { body: <ApprovalBody ap={ap} />, footer: <ApprovalActions ap={ap} /> } : undefined} onConfirm={onConfirm} onEdit={onClose} submitting={pending} destructive={destructive} editLabel={editLabel}>
+      error={error ? <><p className="font-medium">{humanError(error)}</p>{error instanceof BankApiError && error.correlationId && <p className="mt-0.5 text-[11px] leading-4 opacity-80">Reference {error.correlationId}</p>}</> : undefined} approval={showApproval && ap ? { title: ap.method === 'wallet' ? 'Approve in your wallet' : undefined, body: <ApprovalBody ap={ap} />, footer: <ApprovalActions ap={ap} /> } : undefined} onConfirm={onConfirm} onEdit={onClose} submitting={pending} destructive={destructive} editLabel={editLabel}>
       {rows.map((r) => <ReviewRow key={r.label} label={r.label} value={r.mono ? <span className="bk-mono text-[13px] break-all">{r.value}</span> : r.value} />)}
-      {web && !webSafe && !showApproval && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-2">Next, you approve this in Telegram. Nothing is sent until you do.</p>}
+      {web && !webSafe && !showApproval && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-2">Next, you approve this {currentApprovalMethod() === 'wallet' ? 'in your wallet' : 'in Telegram'}. Nothing is sent until you do.</p>}
       {note && <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-2">{note}</p>}
     </UiConfirmSheet>
   )

@@ -78,7 +78,7 @@ export function ReviewRow({ label, value, strong = false }: { label: string; val
 export function ConfirmSheet({ title, lead, amount, recipient, children, warning, confirmLabel, onConfirm, onEdit, submitting = false, destructive = false, editLabel = 'Edit', error, approval }: {
   error?: ReactNode
   /** Web only: replaces the review with the "Approve in Telegram" state inside this same dialog. */
-  approval?: { body: ReactNode; footer: ReactNode }
+  approval?: { body: ReactNode; footer: ReactNode; title?: string }
   title: string; lead?: string; amount?: ReactNode; recipient?: ReactNode; children?: ReactNode; warning?: ReactNode
   confirmLabel: string; onConfirm: () => void; onEdit: () => void; submitting?: boolean; destructive?: boolean; editLabel?: string
 }) {
