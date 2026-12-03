@@ -26,7 +26,8 @@ const withoutQr = (f: WalletFactory): WalletFactory => ((p: Parameters<WalletFac
 const maybe = (f: WalletFactory): WalletFactory => (WALLETCONNECT_CONFIGURED ? f : withoutQr(f))
 
 /** Coinbase Wallet with Smart Wallet only (passkey popup at keys.coinbase.com). Built locally: RainbowKit's coinbaseWallet reads a shared mutable `preference`. */
-const coinbaseSmartWallet: WalletFactory = ((p: Parameters<WalletFactory>[0]) => {
+type AppParams = Parameters<WalletFactory>[0] & { appName: string; appIcon?: string }
+const coinbaseSmartWallet: WalletFactory = ((p: AppParams) => {
   const base = rkCoinbaseWallet({ appName: p.appName, appIcon: p.appIcon })
   return {
     ...base,
@@ -39,13 +40,14 @@ const coinbaseSmartWallet: WalletFactory = ((p: Parameters<WalletFactory>[0]) =>
   }
 }) as unknown as WalletFactory
 
-const walletConnectLabelled: WalletFactory = ((p: Parameters<WalletFactory>[0]) => ({
+const walletConnectLabelled: WalletFactory = ((p: AppParams) => ({
   ...walletConnectWallet(p),
   name: 'WalletConnect',
   shortName: 'WalletConnect',
 })) as unknown as WalletFactory
 
-const rejectRead = custom({ request: async () => { throw new Error('Reads go through the Suwappu Bank API, not the browser.') } })
+// eth_call -> '0x' (empty result) so RainbowKit's built-in ENS lookup resolves to "no name" instead of erroring in a render loop. Anything else is refused.
+const rejectRead = custom({ request: async ({ method }: { method: string }) => { if (method === 'eth_call') return '0x'; throw new Error('Reads go through the Suwappu Bank API, not the browser.') } })
 
 const wallets = [
   { groupName: 'Wallets', wallets: [

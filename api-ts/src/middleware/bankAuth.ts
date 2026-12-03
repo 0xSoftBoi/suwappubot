@@ -72,9 +72,13 @@ async function resolveWebSession(token: string): Promise<WebResolve> {
 			const claims = yield* Effect.try({ try: () => verifyBankWebToken(token, secret), catch: () => new Error('Invalid bank web token') })
 			const users = yield* UserService
 			const user = yield* users.getUserById(claims.userId)
-			if (Option.isNone(user) || user.value.telegramId == null) return yield* Effect.fail(new Error('Unknown user'))
+			if (Option.isNone(user)) return yield* Effect.fail(new Error('Unknown user'))
 			const u = user.value
-			const displayName = [u.firstName, u.lastName].filter(Boolean).join(' ').trim() || (u.username ? `@${u.username}` : 'Suwappu user')
+			// Telegram-approved sessions need a Telegram id; wallet sessions (wallet-only users) do not.
+			if (u.telegramId == null && claims.authMethod !== 'wallet') return yield* Effect.fail(new Error('Unknown user'))
+			const wa = claims.walletAddress
+			const named = [u.firstName, u.lastName].filter(Boolean).join(' ').trim()
+			const displayName = named || (wa && u.telegramId == null ? `${wa.slice(0, 6)}...${wa.slice(-4)}` : u.username ? `@${u.username}` : 'Suwappu user')
 			return { ...claims, displayName, handle: u.telegramId == null ? undefined : (u.username ?? undefined) }
 		}),
 	)

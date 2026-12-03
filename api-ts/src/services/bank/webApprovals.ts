@@ -119,6 +119,8 @@ export async function createOrReuseApproval(db: DbClient, a: {
 				expiresAt: new Date(now.getTime() + APPROVAL_TTL_MS),
 				requesterIp: a.ip?.slice(0, 64) ?? null,
 				requesterUa: a.ua?.slice(0, 400) ?? null,
+				requesterAuthMethod: a.requester?.authMethod ?? null,
+				requesterWallet: a.requester?.wallet?.toLowerCase() ?? null,
 			})
 			.returning()
 		return { row: row!, reused: false }

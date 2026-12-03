@@ -74,6 +74,7 @@ export function ApprovalBody({ ap }: { ap: ActiveApproval }) {
         {ap.phase === 'waiting' && <p className="ml-auto text-[13px] leading-[18px] tabular-nums shrink-0">{left > 0 ? `Expires in ${mmss(left)}` : 'Expired'}</p>}
       </div>
       <p className="mt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Open Telegram, check this matches, and approve. Nothing is sent until you do.</p>
+      </>)}
     </div>
   )
 }

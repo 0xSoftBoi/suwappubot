@@ -49,6 +49,7 @@ function ClaimGate() {
 
 export function BankRoutes() {
   return (
+    <BankWalletProvider>
     <Suspense fallback={<div className="bk min-h-[100dvh] p-4 space-y-3" role="status" aria-label="Loading"><Skeleton className="h-6 w-1/3" /><Skeleton className="h-28 w-full !rounded-[20px]" /><Skeleton className="h-4 w-1/2" /></div>}>
       <Routes>
         <Route index element={<BankHome />} />

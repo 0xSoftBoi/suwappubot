@@ -61,10 +61,12 @@ export function WalletSignIn({ onBack }: { onBack: () => void }) {
     } catch (e) {
       if (!alive.current) return
       const x = e instanceof BankApiError ? e : null
-      if (x && (x.status === 429 || x.code === 'RATE_LIMITED')) setPhase('limited')
-      else if (x && x.status === 503) setPhase('unavailable') // slow/unavailable smart-wallet verification: same signature can be retried
-      else if (x && (x.status === 410 || /EXPIRED|NONCE|CHALLENGE/i.test(x.code))) { pending.current = null; setPhase('expired') }
-      else if (x && x.status >= 400 && x.status < 500) { pending.current = null; setPhase('invalid') }
+      pending.current = null // the server burns the nonce on any verify attempt: every retry needs a NEW challenge
+      if (x && (x.status === 429 || x.code === 'RATE_LIMITED' || x.code === 'LOGIN_BUSY')) setPhase('limited')
+      else if (x && (x.status === 503 || x.code === 'WALLET_VERIFY_UNAVAILABLE')) setPhase('unavailable')
+      else if (x && x.code === 'WALLET_SIGNATURE_INVALID') setPhase('invalid')
+      else if (x && x.code === 'WALLET_LOGIN_INVALID') setPhase('expired') // unknown / replayed / expired message
+      else if (x && x.status >= 400 && x.status < 500) setPhase('invalid')
       else { setNote(humanError(e)); setPhase('error') }
     }
   }, [finish])
@@ -88,7 +90,7 @@ export function WalletSignIn({ onBack }: { onBack: () => void }) {
       if (!alive.current) return
       if (isRejection(e)) { setPhase('rejected'); return }
       const x = e instanceof BankApiError ? e : null
-      if (x && (x.status === 429 || x.code === 'RATE_LIMITED')) setPhase('limited')
+      if (x && (x.status === 429 || x.code === 'RATE_LIMITED' || x.code === 'LOGIN_BUSY')) setPhase('limited')
       else if (x && x.status === 503) setPhase('unavailable')
       else { setNote(humanError(e)); setPhase('error') }
     }
@@ -144,7 +146,7 @@ export function WalletSignIn({ onBack }: { onBack: () => void }) {
           {phase === 'invalid' && <Problem tone="fail" text="That signature didn't check out, so nobody was signed in. Try again with the same wallet." action="Try again" onAction={() => void signIn()} />}
           {phase === 'expired' && <Problem tone="pending" text="That sign-in request expired. Get a new one." action="Get a new request" onAction={() => void signIn()} />}
           {phase === 'limited' && <Problem tone="pending" text="Too many sign-in attempts. Wait a few minutes and try again." action="Try again" onAction={() => void signIn()} />}
-          {phase === 'unavailable' && <Problem tone="pending" text="Checking your wallet's signature is slow or unavailable right now. Nothing was lost." action="Retry" onAction={() => (pending.current ? void verify(pending.current.message, pending.current.signature) : void signIn())} />}
+          {phase === 'unavailable' && <Problem tone="pending" text="Checking your wallet's signature is slow or unavailable right now. Nothing was lost. Try again to get a fresh sign-in request." action="Try again" onAction={() => void signIn()} />}
           {phase === 'error' && <Problem tone="fail" text={note || "Couldn't reach Suwappu Bank. Check your connection and try again."} action="Try again" onAction={() => void signIn()} />}
           {note && phase !== 'error' && <p role="alert" className="mt-2 text-[13px] text-[var(--bk-fail)]">{note}</p>}
 
