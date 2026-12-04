@@ -13,6 +13,7 @@ import { WalletHelp, WalletSignIn } from './wallet/WalletSignIn'
 import { WalletChip, useDisconnectBankWallet } from './wallet/WalletSession'
 import { mmss, useCountdown } from './ApprovalPanel'
 import { Button, QRTile } from './ui'
+import { openSignedInBrowsers } from './SignInVisibility'
 
 type Phase = 'idle' | 'starting' | 'waiting' | 'approved' | 'declined' | 'expired' | 'limited' | 'error'
 
@@ -229,6 +230,7 @@ export function SessionBar({ variant }: { variant: 'top' | 'card' }) {
         <span className="hidden min-[1180px]:inline text-[12px] leading-4 text-[var(--bk-ink-3)]">Money moves need your approval {approveWhere}</span>
         <span className="flex flex-col items-end leading-4"><span className="text-[13px] leading-[18px]">{who}</span>{until && <span className="text-[12px] leading-4 text-[var(--bk-ink-2)]">Signed in on this browser until {until}</span>}</span>
         {failNote}
+        <Button variant="text" className="!min-h-9 !px-2 !text-[13px]" onClick={() => openSignedInBrowsers()}>Signed-in browsers</Button>
         <Button variant="secondary" className="!h-9 !px-3 !text-[13px]" disabled={busy} onClick={() => void logout()}>Log out</Button>
       </>
     )
@@ -239,7 +241,10 @@ export function SessionBar({ variant }: { variant: 'top' | 'card' }) {
       {until && <p className="mt-0.5 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Signed in on this browser until {until}</p>}
       <p className="mt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Money moves need your approval {approveWhere}.</p>
       {failNote && <div className="mt-2">{failNote}</div>}
-      <Button variant="secondary" className="mt-3 !h-10" disabled={busy} onClick={() => void logout()}>Log out</Button>
+      <div className="mt-3 flex items-center gap-2">
+        <Button variant="secondary" className="!h-10" disabled={busy} onClick={() => void logout()}>Log out</Button>
+        <Button variant="text" onClick={() => openSignedInBrowsers()}>Signed-in browsers</Button>
+      </div>
     </section>
   )
 }

@@ -50,6 +50,10 @@ export interface BankSessionInfo {
   walletChainId?: number
   /** Which way a money action is approved: Mini App (telegram) or an EIP-712 signature (wallet). */
   approvalMethod?: 'telegram' | 'wallet'
+  /** Other live browser sessions for this user (web sessions only). */
+  otherActiveSessions?: number
+  /** The previous sign-in (most recent other session), if any. `ip` is masked by the server. */
+  lastSignIn?: { at: string; ip?: string; userAgent?: string; authMethod: 'telegram' | 'wallet' } | null
 }
 interface SessionState { status: 'unknown' | 'authed' | 'signedout'; session: BankSessionInfo | null; expiredNote: boolean; /** Plain-language reason the session ended (e.g. the wallet changed), shown on the sign-in screen. */ endedNote?: string; /** Session store outage (503 SESSION_UNAVAILABLE): NOT signed out; keep everything and retry. */ unavailable?: boolean }
 

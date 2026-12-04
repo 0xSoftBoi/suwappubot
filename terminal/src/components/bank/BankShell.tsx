@@ -8,6 +8,7 @@ import { TELEGRAM_BOT_URL } from '../../lib/botLink'
 import { useBankSession } from '../../hooks/bank/useBankSession'
 import { ApprovalHost } from './ApprovalPanel'
 import { SessionBar, SessionCheck, SignIn } from './WebAuth'
+import { SignInNotice, SignedInBrowsersHost } from './SignInVisibility'
 import { WalletSessionGuard } from './wallet/WalletSession'
 import { useWalletMode } from './wallet/useWalletMode'
 import { PersimmonMark } from '../brand/PersimmonLogo'
@@ -63,6 +64,7 @@ export function BankShell({ title, onBack, children, bare = false, home = false 
         {web && (signedIn || checking) && unavailable && <p role="status" className="shrink-0 px-4 py-1.5 text-center text-[13px] leading-[18px] bg-[var(--bk-pending-wash)] text-[var(--bk-pending)]">Can't reach Suwappu Bank right now. Retrying…</p>}
         {chrome && <TopBar />}
         {chrome && web && <p className="shrink-0 px-4 py-1.5 text-center text-[12px] leading-4 text-[var(--bk-ink-2)] bg-[var(--bk-raised)] min-[900px]:hidden">Money moves need your approval {sess.authMethod === 'wallet' && sess.approvalMethod === 'wallet' ? 'in your wallet' : 'in Telegram'}</p>}
+        {chrome && web && <SignInNotice />}
         {!bare && !home && signedIn && (
           <header style={{ paddingTop: SAFE_TOP }} className="sticky top-0 z-20 shrink-0 bg-[var(--bk-canvas)] min-[900px]:hidden">
             <div className="flex items-center min-h-[48px] px-2">
@@ -90,6 +92,7 @@ export function BankShell({ title, onBack, children, bare = false, home = false 
         </div>
         {web && signedIn && sess.authMethod === 'wallet' && <WalletSessionGuard />}
         {web && signedIn && <ApprovalHost />}
+        {web && signedIn && <SignedInBrowsersHost />}
       </div>
     </TerminalThemeScope>
   )

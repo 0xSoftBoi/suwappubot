@@ -1026,7 +1026,12 @@ export const bankWalletApprovals = {
 export const bankSession = {
   get: () => get<BankSessionInfo>('/session'),
   logout: () => post<{ success?: boolean }>('/session/logout', {}),
+  /** Web sessions only: browsers currently signed in to this bank (active ones). */
+  sessions: () => get<{ sessions?: SignedInBrowser[] }>('/session/sessions').then((r) => r.sessions ?? []),
+  revoke: (sessionId: string) => post<{ success?: boolean; revoked?: boolean }>('/session/revoke', { sessionId }),
+  revokeOthers: () => post<{ success?: boolean; revoked?: number }>('/session/revoke-others', {}),
 }
+export interface SignedInBrowser { id: string; createdAt: string; lastSeenAt: string; expiresAt: string; ua: string | null; ipMasked: string | null; authMethod: 'telegram' | 'wallet'; current: boolean }
 
 /** Mini App only (init-data auth). A web session is refused by the server (APPROVAL_MINIAPP_ONLY). */
 export const bankApprovals = {
