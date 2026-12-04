@@ -5,6 +5,7 @@ import { BANK_CONNECTOR } from '../../../lib/bankWagmi'
 import { Button, ListRow, QRTile, Sheet } from '../ui'
 import { useBankConnect } from './walletHooks'
 import { isRejection } from './walletUtil'
+import { safeIcon, staticMark } from './walletIcons'
 
 type Kind = 'inj' | 'coinbase' | 'ledger' | 'wc'
 type Def = { key: string; name: string; sub?: string; kind: Kind; ids: string[]; rdns?: string[]; tint: string; mono: string; wcFallback?: boolean; wcNote?: string }
@@ -37,10 +38,13 @@ function describeError(e: unknown, name: string): string {
   return `Couldn't connect to ${name}. Try again.`
 }
 
-function Tile({ icon, tint, mono }: { icon?: string; tint: string; mono: string }) {
+/** 32px rounded tile. The wallet's own announced icon (validated data URI) wins; else our inline mark; else a neutral monogram. */
+function Tile({ icon, tint, mono, mark }: { icon?: string; tint: string; mono: string; mark?: string }) {
+  const safe = safeIcon(icon)
+  const inline = safe ? null : mark ? staticMark(mark) : null
   return (
-    <span aria-hidden className="shrink-0 w-10 h-10 rounded-[12px] border border-[var(--bk-line)] grid place-items-center overflow-hidden" style={icon ? { background: 'var(--bk-sunk)' } : { background: tint }}>
-      {icon ? <img src={icon} alt="" width={28} height={28} className="w-7 h-7 rounded-[8px]" /> : <span className="text-[16px] font-semibold text-white">{mono}</span>}
+    <span aria-hidden className="shrink-0 w-8 h-8 rounded-[10px] border border-[var(--bk-line)] grid place-items-center overflow-hidden" style={safe ? { background: 'var(--bk-sunk)' } : inline ? undefined : { background: tint }}>
+      {safe ? <img src={safe} alt="" width={32} height={32} className="w-8 h-8 object-contain" referrerPolicy="no-referrer" /> : inline ? <span className="block w-full h-full">{inline}</span> : <span className="text-[14px] font-semibold text-white">{mono}</span>}
     </span>
   )
 }
@@ -140,7 +144,7 @@ export default function WalletPicker({ onClose, onConnected }: { onClose: () => 
               return (
                 <li key={r.def.key} className={r.enabled || here ? '' : 'opacity-60'} aria-disabled={!r.enabled}>
                   <ListRow
-                    leading={<Tile icon={r.icon} tint={r.def.tint} mono={r.def.mono} />}
+                    leading={<Tile icon={r.icon} tint={r.def.tint} mono={r.def.mono} mark={r.def.key} />}
                     title={r.def.name}
                     meta={here ? (r.def.kind === 'coinbase' ? 'Complete sign-in in the Coinbase window' : 'Check your wallet…') : r.note ?? r.def.sub}
                     trailing={here ? <span className="flex items-center gap-2"><span role="status" aria-label="Connecting" className="w-4 h-4 rounded-full border-2 border-[var(--bk-pending)] border-r-transparent animate-spin" /><button type="button" onClick={(ev) => { ev.stopPropagation(); cancel() }} className="bk-focus text-[13px] font-semibold text-[var(--bk-accent)]">Cancel</button></span> : <span className={`text-[13px] leading-[18px] ${r.status === 'Installed' ? 'text-[var(--bk-in)]' : 'text-[var(--bk-ink-2)]'}`}>{r.status}</span>}
