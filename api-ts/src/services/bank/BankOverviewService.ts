@@ -610,8 +610,8 @@ const claimsIncoming: Src = (ctx) =>
 			sql`select id, amount_minor::text as amount, send_asset as asset, send_chain as chain, memo, claim_expires_at as exp, created_at from bank_remittances
 				where status = 'awaiting_claim' and claim_expires_at > now() and not (sender_type = ${ctx.owner.ownerType} and sender_id = ${ctx.owner.ownerId})
 				and ((${lw}::text is not null and metadata->'claimFor'->>'wallet' = ${lw}::text)
-					or (${u.telegram_id}::text is not null and metadata->'claimFor'->>'telegramId' = ${u.telegram_id}::text)
-					or (${u.telegram_id}::text is not null and metadata->'claimFor'->>'telegramId' is null and ${ctx.liveUsername}::text is not null and metadata->'claimFor'->>'username' = ${ctx.liveUsername}::text))
+					or (${lw}::text is null and ${u.telegram_id}::text is not null and metadata->'claimFor'->>'telegramId' = ${u.telegram_id}::text)
+					or (${lw}::text is null and ${u.telegram_id}::text is not null and metadata->'claimFor'->>'telegramId' is null and ${ctx.liveUsername}::text is not null and metadata->'claimFor'->>'username' = ${ctx.liveUsername}::text))
 				order by claim_expires_at asc limit ${PER_SOURCE}`,
 		)
 		const now = Date.now()

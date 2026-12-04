@@ -67,7 +67,7 @@ const ambireWallet = (() => ({
 })) as unknown as WalletFactory
 
 // eth_call -> '0x' (empty result) so RainbowKit's built-in ENS lookup resolves to "no name" instead of erroring in a render loop. Anything else is refused.
-const rejectRead = custom({ request: async ({ method }: { method: string }) => { console.warn('RPCDBG', method); if (method === 'eth_call') return '0x'; throw new Error('Reads go through the Suwappu Bank API, not the browser.') } })
+const rejectRead = custom({ request: async ({ method }: { method: string }) => {  if (method === 'eth_call') return '0x'; throw new Error('Reads go through the Suwappu Bank API, not the browser.') } })
 
 const wallets = [
   { groupName: 'Wallets', wallets: [
@@ -84,13 +84,32 @@ const wallets = [
   { groupName: 'More', wallets: [ambireWallet, injectedWallet] },
 ]
 
+/**
+ * A page load never inherits a wallet connection. Restoring wagmi's persisted connection (and its stale connector uid) while EIP-6963
+ * providers are still announcing sends RainbowKit's modals into an infinite render loop ("Maximum update depth exceeded"), which
+ * took the whole app down on reload. The bank session lives in an HttpOnly cookie, so nothing depends on the wallet staying
+ * connected across loads: the user reconnects with one click (the last-used wallet is still remembered by RainbowKit).
+ */
+function connectionlessStorage(inner: Storage): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> {
+  return {
+    getItem: (k) => {
+      if (k.endsWith('recentConnectorId')) return null
+      const v = inner.getItem(k)
+      if (!v || !k.endsWith('.store')) return v
+      try { const j = JSON.parse(v); if (j?.state) { j.state.connections = { __type: 'Map', value: [] }; j.state.current = null } return JSON.stringify(j) } catch { return null }
+    },
+    setItem: (k, v) => inner.setItem(k, v),
+    removeItem: (k) => inner.removeItem(k),
+  }
+}
+
 export const bankWagmiConfig = getDefaultConfig({
   appName: 'Suwappu Bank',
   projectId,
   chains: BANK_CHAINS,
   transports: { [mainnet.id]: rejectRead, [base.id]: rejectRead, [polygon.id]: rejectRead, [arbitrum.id]: rejectRead, [optimism.id]: rejectRead },
   wallets,
-  storage: createStorage({ storage: typeof window !== 'undefined' ? window.localStorage : undefined, key: 'suwappu-bank' }),
+  storage: createStorage({ storage: typeof window !== 'undefined' ? connectionlessStorage(window.localStorage) : undefined, key: 'suwappu-bank' }),
   multiInjectedProviderDiscovery: true,
   ssr: false,
 })

@@ -1218,6 +1218,8 @@ export type BankRemitRecipient =
   | { kind: "user"; telegramId?: number; username?: string }
   | { kind: "address"; address: string }
   | { kind: "claim"; label?: string }
+  /** Claim link bound to an EVM wallet; web creation only from a wallet session; claimable only by a session signed in with that wallet. */
+  | { kind: "wallet"; address: string }
   | { kind: "payout"; rail: BankRail; externalAccountId: string };
 export type BankRemitSendArgs = BankAmountInput & {
   idempotencyKey: string;
@@ -1292,10 +1294,10 @@ export interface BankBoundRecipient {
 export interface BankClaimPreviewEligibility {
   eligible?: boolean;
   /** Present when eligible is false. */
-  reason?: "not_bound_to_you" | "username_required" | "username_mismatch" | "telegram_required";
+  reason?: "not_bound_to_you" | "username_required" | "username_mismatch" | "telegram_required" | "wallet_required" | "wallet_mismatch";
 }
-/** Claim error codes (error_code): CLAIM_USERNAME_REQUIRED, CLAIM_USERNAME_MISMATCH, CLAIM_TELEGRAM_REQUIRED (all 403), FORBIDDEN (id-bound mismatch). */
-export type BankClaimErrorCode = "CLAIM_USERNAME_REQUIRED" | "CLAIM_USERNAME_MISMATCH" | "CLAIM_TELEGRAM_REQUIRED" | "FORBIDDEN";
+/** Claim error codes (error_code): CLAIM_USERNAME_REQUIRED, CLAIM_USERNAME_MISMATCH, CLAIM_TELEGRAM_REQUIRED, CLAIM_WALLET_REQUIRED, CLAIM_WALLET_MISMATCH (all 403), FORBIDDEN (id-bound mismatch). */
+export type BankClaimErrorCode = "CLAIM_USERNAME_REQUIRED" | "CLAIM_USERNAME_MISMATCH" | "CLAIM_TELEGRAM_REQUIRED" | "CLAIM_WALLET_REQUIRED" | "CLAIM_WALLET_MISMATCH" | "FORBIDDEN";
 /** POST /remittance/send with recipient.kind 'claim' -> response += */
 export interface BankClaimSendExtras { boundRecipient: BankBoundRecipient }
 /** Public invoice view += */

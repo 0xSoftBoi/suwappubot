@@ -2,7 +2,7 @@ import type { Context } from 'hono'
 import { eq } from 'drizzle-orm'
 import { bankAccounts, bankInvoices } from '../db/schema'
 import { formatZodErrors } from '../routes/validators'
-import { INVOICE_PUBLISH_RE } from './bankWebPolicy'
+import { CLAIM_RE, INVOICE_PUBLISH_RE, SYNC_DEPOSIT_RE } from './bankWebPolicy'
 import { resolveRequestIp } from './ipRateLimit'
 import { deepLinkFor, notifyApproval } from '../services/bank/approvalNotify'
 import { buildSummaryFor } from '../services/bank/webApprovalSummary'
@@ -100,6 +100,12 @@ export async function requireWebApproval(c: Context): Promise<Response | null> {
 		return null
 	}
 	if (WEB_SAFE.has(`${method} ${relC}`)) return null
+	if (method === 'POST' && SYNC_DEPOSIT_RE.test(relC)) return null // owner-checked + rate-limited in the handler; moves nothing out
+	if (method === 'POST' && CLAIM_RE.test(relC)) {
+		// Credits the caller's OWN account. Only a wallet session can redeem (and only a link bound to its wallet: BankRemittanceService.claimEligibility); Telegram web stays Mini App only.
+		if (c.get('bankAuth')?.authMethod === 'wallet') return null
+		return c.json({ success: false, error: 'MINIAPP_ONLY', error_code: 'MINIAPP_ONLY', message: 'Open this in Telegram' }, 403)
+	}
 	const pub = method === 'POST' ? INVOICE_PUBLISH_RE.exec(relC) : null
 	if (pub) {
 		// Publish own DRAFT invoice only (moves no money; pays into the owner's own account). Ownership is also enforced by the service (ownedAsPayee).

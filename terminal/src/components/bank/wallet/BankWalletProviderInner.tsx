@@ -5,7 +5,7 @@ import { bankWagmiConfig } from '../../../lib/bankWagmi'
 
 export default function BankWalletProviderInner({ children }: { children: ReactNode }) {
   return (
-    <WagmiProvider config={bankWagmiConfig}>
+    <WagmiProvider config={bankWagmiConfig} reconnectOnMount={false}>
       <RainbowKitProvider modalSize="compact" theme={darkTheme({ accentColor: '#e58d2b', accentColorForeground: '#1a1206', borderRadius: 'medium' })}>{children}</RainbowKitProvider>
     </WagmiProvider>
   )

@@ -3,7 +3,8 @@ import { Effect } from 'effect'
 import { findAsset, fromMinor, listAssets, toMinor } from '../../services/bank/assets'
 import { BankLedgerService } from '../../services/bank/BankLedgerService'
 import { BankTransferService } from '../../services/bank/BankTransferService'
-import { bankErr } from '../../services/bank/errors'
+import { type BankError, bankErr } from '../../services/bank/errors'
+import { ownerRateLimit } from '../../services/bank/ownerRateLimit'
 import { ensureUserCustodyWallet } from '../../services/bank/walletBank'
 import { opsAlertsEffect } from '../../services/bank/opsAlerts'
 import { formatZodErrors } from '../validators'
@@ -116,6 +117,7 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 		return run(
 			c,
 			Effect.gen(function* () {
+				yield* Effect.try({ try: () => ownerRateLimit('sync-deposit', owner, 20), catch: (e) => e as BankError })
 				const t = yield* BankTransferService
 				return yield* t.syncDeposit(owner, c.req.param('id'))
 			}),

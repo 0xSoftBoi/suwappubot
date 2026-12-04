@@ -176,6 +176,8 @@ type Eligibility = { ok: true } | { ok: false; reason: 'not_bound_to_you' | 'use
  */
 const claimEligibility = (claimFor: ClaimFor | undefined, claimer: BankOwner | undefined, live: ClaimViewer): Fx<Eligibility> =>
 	Effect.gen(function* () {
+		// A web session (Telegram or wallet) may only redeem a WALLET-bound link addressed to its own wallet; unbound / telegram-bound links stay Telegram-only.
+		if ((live.via === 'web' || live.via === 'wallet') && !claimFor?.wallet) return { ok: false, reason: 'telegram_required', code: 'CLAIM_TELEGRAM_REQUIRED', message: 'This link can only be claimed from Telegram' } as const
 		if (!claimFor) return { ok: true } as const
 		// MONEY-PATH: wallet-bound link. The bank session itself is the proof (it was established by a signature FROM that wallet); Telegram / Mini App / agent / sender never match.
 		if (claimFor.wallet) {
@@ -354,7 +356,7 @@ const impl: BankRemittanceServiceInterface = {
 			if (found.senderType === claimer.ownerType && found.senderId === claimer.ownerId) return yield* Effect.fail(bankErr('VALIDATION', 'Sender cannot claim their own remittance (use cancel)'))
 			// MONEY-PATH: recipient-bound link: only the named Telegram identity may redeem (checked before the single-use CAS so a wrong claimer cannot burn it).
 			const claimFor = (found.metadata as { claimFor?: ClaimFor } | null)?.claimFor
-			if (claimFor) {
+			{
 				const el = yield* claimEligibility(claimFor, claimer, i.live)
 				if (!el.ok) return yield* Effect.fail(bankErr(el.code, el.message))
 			}

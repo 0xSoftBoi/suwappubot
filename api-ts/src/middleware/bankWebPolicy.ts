@@ -29,6 +29,10 @@ export const WEB_SAFE: ReadonlySet<string> = new Set([
  */
 export const WEB_APPROVABLE_ROUTES = ['POST /transfers', 'POST /remittance/send', 'POST /fx/execute', 'POST /payments/invoices/pay', 'POST /accounts'] as const
 /** Publish an invoice (draft -> open) is web-allowed for the invoice's own payee only (checked in requireWebApproval + the service's ownedAsPayee): it moves no money and creates a request that pays into the owner's own account. */
+/** Own-account deposit detection: credits only on-chain deposits already received; owner-scoped + rate-limited in the handler; idempotent (no double credit). Safe for Telegram web AND wallet sessions. */
+export const SYNC_DEPOSIT_RE = /^\/accounts\/([^/]+)\/sync-deposit$/
+/** Claim redemption by a WALLET session (bankWebApproval refuses every other web session; the service re-checks the bound wallet). */
+export const CLAIM_RE = /^\/remittance\/claim\/[^/]+$/
 export const INVOICE_PUBLISH_RE = /^\/payments\/invoices\/([^/]+)\/publish$/
 const APPROVALS_RE = /^\/approvals\/(?:login\/)?[^/]+\/(?:approve|approve-wallet|decline|cancel)$/
 
@@ -39,7 +43,6 @@ export const MINIAPP_ONLY: readonly string[] = [
 	'/cards/reveal-config', // card reveal client config
 	'/cards/:id/reveal-key', // card reveal ephemeral key
 	'/platform/*', // developer / partner API: config, customers, events, connector exports, reserve reports (key / webhook-secret surface)
-	'/remittance/claim/:token', // claim token in the path (capability); claim eligibility needs verified Telegram identity anyway
 	'/agents/pay/:slug', // x402 paywall proxy (all methods)
 	'/ramps/kyc/:provider', // KYC document / PII refresh
 	'/ramps/kyc', // KYC document submission
@@ -52,7 +55,7 @@ export const MINIAPP_ONLY: readonly string[] = [
 /** Reviewed GET routes a browser may read. Keep sorted by area. */
 export const WEB_OK_GET: readonly string[] = [
 	'/session',
-	'/wallet/balances', '/wallet/activity', '/wallet/me', // WP-W3: read-only, scoped to the session wallet (handler 403s non-wallet sessions)
+	'/wallet/balances', '/remittance/claim/:token', '/wallet/activity', '/wallet/me', // WP-W3: read-only, scoped to the session wallet (handler 403s non-wallet sessions)
 	'/summary', '/inbox', '/feed', '/integrity',
 	'/assets', '/ops/alerts', '/accounts', '/accounts/:id', '/accounts/:id/statement', '/accounts/:id/reconcile', '/accounts/:id/features',
 	'/transfers', '/transfers/:id',
@@ -100,7 +103,7 @@ export function classifyForWeb(method: string, rel: string): WebClass {
 	if (isMiniappOnly(m, p)) return 'miniapp_only'
 	if (m === 'GET' || m === 'HEAD') return WEB_OK_RE.some((r) => r.test(p)) ? 'web_ok' : 'miniapp_only' // unclassified GET: deny
 	const key = `${m} ${p}`
-	if (WEB_SAFE.has(key) || (WEB_APPROVABLE_ROUTES as readonly string[]).includes(key) || (m === 'POST' && (APPROVALS_RE.test(p) || INVOICE_PUBLISH_RE.test(p)))) return 'approval'
+	if (WEB_SAFE.has(key) || (WEB_APPROVABLE_ROUTES as readonly string[]).includes(key) || (m === 'POST' && (APPROVALS_RE.test(p) || INVOICE_PUBLISH_RE.test(p) || SYNC_DEPOSIT_RE.test(p) || CLAIM_RE.test(p)))) return 'approval'
 	return 'miniapp_only' // default-deny: any other mutation is Telegram-only
 }
 
