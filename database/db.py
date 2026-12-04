@@ -2562,30 +2562,56 @@ def _add_wallet_ownership_proof_columns(db_engine, inspector, is_sqlite: bool) -
     adds = [("ownership_proof", "VARCHAR(24)"), ("proof_chain_id", "INTEGER"), ("proved_at", ts)]
     # ALTER(s) + backfill in ONE transaction (Postgres DDL is transactional) so a concurrent booter /
     # sign-in cannot slip a row in between; the table lock held by ALTER serialises replicas.
-    with db_engine.begin() as conn:
-        if not is_sqlite:
-            # Serialise replicas booting together; second one re-checks columns under the lock.
-            conn.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext('migrate:wallets_ownership_proof'))")
-            )
-            fresh = (
+    try:
+        with db_engine.begin() as conn:
+            if not is_sqlite:
+                # Serialise replicas booting together; second one re-checks columns under the lock.
                 conn.execute(
                     text(
-                        "SELECT 1 FROM information_schema.columns WHERE table_name = 'wallets' "
-                        "AND column_name = 'ownership_proof' AND table_schema = current_schema()"
+                        "SELECT pg_advisory_xact_lock(hashtext('migrate:wallets_ownership_proof'))"
                     )
-                ).first()
-                is None
-            )
-        for name, typ in adds:
-            if is_sqlite and name in cols:
-                continue
-            ddl = f"ALTER TABLE wallets ADD COLUMN {name} {typ}"
-            if not is_sqlite:
-                ddl = f"ALTER TABLE wallets ADD COLUMN IF NOT EXISTS {name} {typ}"
-            conn.execute(text(ddl))
-        if fresh and not is_sqlite:
-            conn.execute(text("""
+                )
+                # Read-only catalog check: ADD COLUMN IF NOT EXISTS still takes ACCESS EXCLUSIVE
+                # on wallets before checking, so only ALTER when something is really missing.
+                existing = {
+                    r[0]
+                    for r in conn.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_name = 'wallets' AND table_schema = current_schema()"
+                        )
+                    )
+                }
+                adds = [(n, t) for n, t in adds if n not in existing]
+                fresh = "ownership_proof" not in existing
+                if not adds:
+                    return
+                # Fail fast instead of queueing behind a live transaction on wallets. A timeout
+                # rolls back the whole transaction (ALTERs + backfill); next boot retries.
+                conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+            for name, typ in adds:
+                if is_sqlite and name in cols:
+                    continue
+                ddl = f"ALTER TABLE wallets ADD COLUMN {name} {typ}"
+                if not is_sqlite:
+                    ddl = f"ALTER TABLE wallets ADD COLUMN IF NOT EXISTS {name} {typ}"
+                conn.execute(text(ddl))
+            if fresh and not is_sqlite:
+                _backfill_wallet_signin_legacy(conn)
+    except Exception as e:
+        if is_sqlite:
+            raise
+        # Never crash boot on DDL contention; transaction rolled back, retried next boot.
+        logger.error(
+            "WALLET_PROOF_COLUMNS_FAILED: could not add wallets ownership-proof columns "
+            "(will retry next boot): %s",
+            e,
+        )
+
+
+def _backfill_wallet_signin_legacy(conn) -> None:
+    """One-time backfill; caller runs it in the same transaction that added the column."""
+    conn.execute(text("""
                 UPDATE wallets w SET ownership_proof = 'signin_legacy', proved_at = w.created_at
                 FROM users u
                 WHERE u.id = w.user_id AND u.telegram_id IS NULL
@@ -2596,7 +2622,7 @@ def _add_wallet_ownership_proof_columns(db_engine, inspector, is_sqlite: bool) -
                   AND ((w.chain_type = 'evm' AND u.username = 'web_' || left(lower(w.address), 8))
                     OR (w.chain_type = 'solana' AND u.username = 'sol_' || left(w.address, 8)))
                   AND (SELECT count(*) FROM wallets x WHERE x.user_id = w.user_id) = 1
-                """))
+            """))
 
 
 def _add_internal_wallet_lifecycle_columns(db_engine, inspector, is_sqlite: bool) -> None:

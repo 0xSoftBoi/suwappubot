@@ -11,3 +11,7 @@
 
 Verification: ast parse OK, black OK; `import api.main` needs env settings (not available, not verified);
 backfill run twice in rolled-back txn on local PG 5433: see final reply.
+
+## Boot lock fix
+
+`_add_wallet_ownership_proof_columns` (database/db.py) no longer runs `ALTER TABLE wallets ADD COLUMN IF NOT EXISTS` on every Postgres boot (that statement takes ACCESS EXCLUSIVE on `wallets` even when the column exists). Under the advisory lock it now reads `information_schema.columns` and ALTERs only missing columns; when all three exist it returns with no ALTER and no UPDATE. Before any ALTER: `SET LOCAL lock_timeout = '3s'`. A timeout rolls back the whole transaction (ALTERs and backfill), logs `WALLET_PROOF_COLUMNS_FAILED`, and retries next boot. Backfill runs only in the boot that added `ownership_proof`. SQLite path unchanged. Verified on local PG 5433 (rolled-back txn): all three columns present, so no ALTER is issued.
