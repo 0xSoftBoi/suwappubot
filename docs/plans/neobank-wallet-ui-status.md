@@ -69,4 +69,7 @@ Harness: `scratchpad/design/wallet-ui/u.mjs` (Playwright, injected EIP-1193/6963
 | U1 sign-in choices + modal order | PASS (desktop+mobile) | two sections; order Test Wallet(once, EIP-6963) > MetaMask > Coinbase > OKX > Bitget > imToken > Ledger > More: Ambire, Browser Wallet; WC note shown |
 | U2 connect + sign in, wallet-only home | PASS | challenge 200 / verify 200, "Your wallet" home |
 | U10 Mini App unchanged | PASS | wallet chunk not loaded, no approval, transfer +1 |
-| U7/U8/U9, U3-U6, U11 | not yet run to completion | |
+| U6 log out -> sign-in screen | PASS (re-run this session, no reload) | sign-in screen, GET /bank/app/summary 401 |
+| CRASH: reload while wallet connected, no bank session | FAIL, NOT YET FIXED | "Maximum update depth exceeded" (React #185) whole app falls to the error boundary. Dev build component stack: loop is inside RainbowKit's own `AccountModal` / `ConnectModal` (rendered by `RainbowKitProvider` in `components/bank/wallet/BankWalletProviderInner.tsx`), NOT in WalletSession/WalletSignIn/useBankSession. Trigger: the persisted connected account present at load; exactly 2 `eth_call` ENS reads hit the rejecting transport in `lib/bankWagmi.ts` (`rejectRead`), then a pure render loop with no further requests. Same with `reconnectOnMount` on or off, so it is not the reconnect setting. Normal connect (U2) does not loop. |
+| U7 wallet approval, U9 Telegram web sign-in | cause NOT YET DIAGNOSED (err-U7.png / err-U9.png not yet inspected) | app-vs-harness verdict pending |
+| U3-U5, U8, U11, U12 | NOT RUN | |

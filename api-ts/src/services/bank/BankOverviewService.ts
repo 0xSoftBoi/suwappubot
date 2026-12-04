@@ -157,7 +157,7 @@ export interface BankInbox {
 export interface BankOverviewServiceInterface {
 	readonly summary: (owner: BankOwner) => Fx<BankSummary>
 	/** `liveUsername`: `user.username` from THIS request's verified Telegram init data (null = none; undefined = no init data, e.g. agent). Gates username-bound claim links. */
-	readonly inbox: (owner: BankOwner, liveUsername?: string | null) => Fx<BankInbox>
+	readonly inbox: (owner: BankOwner, liveUsername?: string | null, liveWallet?: string | null) => Fx<BankInbox>
 }
 export class BankOverviewService extends Context.Tag('BankOverviewService')<BankOverviewService, BankOverviewServiceInterface>() {}
 
@@ -494,6 +494,8 @@ interface Ctx {
 	via: 'user' | 'agent'
 	/** normalised live init-data username, or null */
 	liveUsername: string | null
+	/** SESSION wallet of a wallet sign-in (lowercase), else null. Gates wallet-bound claim links. */
+	liveWallet?: string | null
 	memberships: Array<{ orgId: string; role: OrgRole; orgName: string }>
 }
 const FINANCE_ROLES = new Set<string>(['owner', 'admin', 'approver', 'accountant'])
@@ -599,15 +601,17 @@ const claimsIncoming: Src = (ctx) =>
 	bankDb(async (db) => {
 		if (ctx.owner.ownerType !== 'user' || !/^\d+$/.test(ctx.owner.ownerId)) return []
 		const [u] = await rowsOf<{ telegram_id: string | null }>(db, sql`select telegram_id::text as telegram_id from users where id = ${Number(ctx.owner.ownerId)}`)
-		if (!u || !u.telegram_id) return []
+		const lw = ctx.liveWallet ?? null
+		if (!u || (!u.telegram_id && !lw)) return []
 		// Only links bound to THIS immutable telegram id (metadata.claimFor.telegramId; for @username links it is captured at creation).
 		// A link bound only to a username is listed only when the caller's LIVE init-data username matches (never the cached column). Open bearer links are never listed.
 		const rows = await rowsOf<{ id: string; amount: string; asset: string; chain: string; memo: string | null; exp: Date | null; created_at: Date }>(
 			db,
 			sql`select id, amount_minor::text as amount, send_asset as asset, send_chain as chain, memo, claim_expires_at as exp, created_at from bank_remittances
 				where status = 'awaiting_claim' and claim_expires_at > now() and not (sender_type = ${ctx.owner.ownerType} and sender_id = ${ctx.owner.ownerId})
-				and (metadata->'claimFor'->>'telegramId' = ${u.telegram_id}::text
-					or (metadata->'claimFor'->>'telegramId' is null and ${ctx.liveUsername}::text is not null and metadata->'claimFor'->>'username' = ${ctx.liveUsername}::text))
+				and ((${lw}::text is not null and metadata->'claimFor'->>'wallet' = ${lw}::text)
+					or (${u.telegram_id}::text is not null and metadata->'claimFor'->>'telegramId' = ${u.telegram_id}::text)
+					or (${u.telegram_id}::text is not null and metadata->'claimFor'->>'telegramId' is null and ${ctx.liveUsername}::text is not null and metadata->'claimFor'->>'username' = ${ctx.liveUsername}::text))
 				order by claim_expires_at asc limit ${PER_SOURCE}`,
 		)
 		const now = Date.now()
@@ -733,9 +737,9 @@ const SOURCES: Array<[InboxType, Src]> = [
 	['ops_alert', opsAlertItems],
 ]
 
-const buildCtx = (owner: BankOwner, liveUsername: string | null): Effect.Effect<Ctx, never, Deps> =>
+const buildCtx = (owner: BankOwner, liveUsername: string | null, liveWallet: string | null = null): Effect.Effect<Ctx, never, Deps> =>
 	Effect.gen(function* () {
-		const base: Ctx = { owner, scopes: [owner], actorUserId: null, via: 'user', liveUsername, memberships: [] }
+		const base: Ctx = { owner, scopes: [owner], actorUserId: null, via: 'user', liveUsername, liveWallet, memberships: [] }
 		const actor = yield* Effect.either(resolveActor(owner))
 		if (actor._tag === 'Left') return base // e.g. unbound agent or partner owner: personal items only
 		const rows = yield* Effect.either(
@@ -744,13 +748,13 @@ const buildCtx = (owner: BankOwner, liveUsername: string | null): Effect.Effect<
 		const memberships = rows._tag === 'Right' ? rows.right.filter((r) => FINANCE_ROLES.has(r.role)).map((r) => ({ orgId: r.org_id, role: r.role, orgName: r.name })) : []
 		// Org-owned items (invoices, payroll, credit) are listed for human members only; an agent sees its own + approvals it may decide.
 		const orgScopes: BankOwner[] = actor.right.via === 'user' ? memberships.map((m) => ({ ownerType: 'org' as const, ownerId: m.orgId })) : []
-		return { owner, scopes: [owner, ...orgScopes], actorUserId: actor.right.userId, via: actor.right.via, liveUsername, memberships }
+		return { owner, scopes: [owner, ...orgScopes], actorUserId: actor.right.userId, via: actor.right.via, liveUsername, liveWallet, memberships }
 	})
 
-const inbox = (owner: BankOwner, liveUsernameRaw?: string | null): Fx<BankInbox> =>
+const inbox = (owner: BankOwner, liveUsernameRaw?: string | null, liveWalletRaw?: string | null): Fx<BankInbox> =>
 	Effect.gen(function* () {
 		yield* Effect.try({ try: () => ownerRateLimit('inbox', owner, 60), catch: (e) => e as BankError })
-		const ctx = yield* buildCtx(owner, (liveUsernameRaw ?? '').replace(/^@/, '').trim().toLowerCase() || null)
+		const ctx = yield* buildCtx(owner, (liveUsernameRaw ?? '').replace(/^@/, '').trim().toLowerCase() || null, liveWalletRaw ? liveWalletRaw.toLowerCase() : null)
 		const results = yield* Effect.forEach(SOURCES, ([type, src]) => Effect.either(src(ctx)).pipe(Effect.map((r) => ({ type, r }))), { concurrency: 5 })
 		const failedSources: InboxType[] = []
 		const items: InboxItem[] = []
