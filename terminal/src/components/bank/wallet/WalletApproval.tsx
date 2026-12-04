@@ -55,8 +55,7 @@ export function WalletApprovalActions({ ap }: { ap: ActiveApproval }) {
     } catch (e) {
       if (isRejection(e)) { approvalStore.patch({ walletPhase: 'rejected', walletNote: 'Nothing was approved. You can try again or cancel this request.' }); return }
       const x = e instanceof BankApiError ? e : null
-      const note = x && (x.code === 'APPROVAL_WRONG_WALLET_SESSION' || x.code === 'APPROVAL_NOT_CREATED_HERE') ? 'Approve this where you requested it.'
-        : x && x.code === 'APPROVAL_WRONG_WALLET' ? 'Wrong account connected. Switch to the wallet you signed in with.'
+      const note = x && (x.code === 'APPROVAL_WRONG_WALLET' || x.code === 'APPROVAL_WALLET_ONLY') ? 'This wallet cannot decide this request. Approve it where you made it, or with the wallet that made it.'
         : x && x.status === 409 ? 'This request expired or was already decided. Cancel it and start again.'
         : x && x.status === 429 ? 'Too many attempts. Wait a moment and try again.'
         : x && x.status === 503 ? "Checking your wallet's signature is slow or unavailable. Try again in a moment."

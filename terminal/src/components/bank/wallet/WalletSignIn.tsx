@@ -9,6 +9,10 @@ import { humanError } from '../humanError'
 import { SIWE_REFUSED, checkSiwe } from './siwe'
 import { forgetWallet, isRejection, isSupportedChain, networkName } from './walletUtil'
 
+/** Network to switch to, from the server's provenChainId (WALLET_CHAIN_MISMATCH), else a generic phrase. */
+const networkOf = (x: BankApiError) => { const id = (x as { provenChainId?: number }).provenChainId; return typeof id === 'number' ? networkName(id) : 'the network you first signed in on' }
+const PROOF_MISMATCH = 'This wallet is registered differently on Suwappu Bank, so it cannot sign in this way. Use the wallet you first signed in with, or contact support.'
+
 const WalletPicker = lazy(() => import('./WalletPicker'))
 
 type Phase = 'idle' | 'switching' | 'challenge' | 'signing' | 'verifying' | 'rejected' | 'invalid' | 'unavailable' | 'limited' | 'expired' | 'error'
@@ -68,7 +72,8 @@ export function WalletSignIn({ onBack, autoOpen = false }: { onBack: () => void;
       else if (x && (x.status === 503 || x.code === 'WALLET_VERIFY_UNAVAILABLE')) setPhase('unavailable')
       else if (x && x.code === 'WALLET_SIGNATURE_INVALID') setPhase('invalid')
       else if (x && x.code === 'WALLET_CHAIN_MISMATCH') { setNote(`This wallet's account is on another network. Switch your wallet to ${networkOf(x)} and try again.`); setPhase('error') }
-      else if (x && /BINDING|ORIGIN|BROWSER/i.test(x.code ?? '')) { setNote('Start sign-in again from this page.'); setPhase('error') }
+      else if (x && x.code === 'WALLET_PROOF_MISMATCH') { setNote(PROOF_MISMATCH); setPhase('error') }
+      else if (x && (x.code === 'WALLET_LOGIN_BINDING' || x.code === 'WALLET_LOGIN_ORIGIN')) { setNote('This sign-in was not started from this page and browser. Start again here.'); setPhase('error') }
       else if (x && x.code === 'WALLET_LOGIN_INVALID') setPhase('expired') // unknown / replayed / expired message
       else if (x && x.status >= 400 && x.status < 500) setPhase('invalid')
       else { setNote(humanError(e)); setPhase('error') }
@@ -99,6 +104,7 @@ export function WalletSignIn({ onBack, autoOpen = false }: { onBack: () => void;
       if (x && (x.status === 429 || x.code === 'RATE_LIMITED' || x.code === 'LOGIN_BUSY')) setPhase('limited')
       else if (x && x.status === 503) setPhase('unavailable')
       else if (x && x.code === 'WALLET_CHAIN_MISMATCH') { setNote(`This wallet's account is on another network. Switch your wallet to ${networkOf(x)} and try again.`); setPhase('error') }
+      else if (x && x.code === 'WALLET_PROOF_MISMATCH') { setNote(PROOF_MISMATCH); setPhase('error') }
       else { setNote(humanError(e)); setPhase('error') }
     }
   }, [address, chainId, switchChainAsync, signMessageAsync, verify])
@@ -168,8 +174,6 @@ export function WalletSignIn({ onBack, autoOpen = false }: { onBack: () => void;
     </div>
   )
 }
-
-function networkOf(x: BankApiError): string { const m = (x.message.match(/\b(Ethereum|Base|Polygon|Arbitrum|Optimism)\b/i) ?? [])[1]; return m ?? 'the network your account uses' }
 
 function Problem({ tone, text, action, onAction }: { tone: 'fail' | 'pending'; text: string; action: string; onAction: () => void }) {
   return (

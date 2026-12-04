@@ -1,5 +1,6 @@
 import type { ApprovalSummary } from '../../../lib/bankApproval'
 import type { WalletTypedData } from '../../../lib/bankApi'
+import { keccak256, toHex } from 'viem'
 import { sameAddr } from './walletUtil'
 
 /**
@@ -27,8 +28,10 @@ export const APPROVAL_MISMATCH = "This approval doesn't match what's shown. Noth
 const FIELDS = APPROVAL_TYPES.Approval.map((f) => f.name)
 const SALT = /^0x[0-9a-fA-F]{64}$/
 
-/** Deployment salt derivation is NOT yet published by the API (REQUEST in neobank-wallet-ui-security-status.md): until then a present salt is only shape-checked. */
-export function expectedSalt(): string | null { return null }
+/** Deployment salt, same derivation as api-ts walletAuth.ts domainSaltFor: keccak256(toHex('suwappu-bank:' + public host, lower-case)). The host is the page's own. */
+export function expectedSalt(host: string = typeof window !== 'undefined' ? window.location.host : ''): string | null {
+  return host ? keccak256(toHex(`suwappu-bank:${host.trim().toLowerCase()}`)) : null
+}
 
 /** "1.00 USDC" exactly as the server renders it (>=2 decimals, trailing zeros beyond trimmed). */
 function humanAmount(minor: string, decimals: number, asset: string): string {
@@ -47,7 +50,7 @@ export function shownFields(sm: ApprovalSummary): Record<string, string> {
 }
 const onlyKeys = (o: object, allowed: string[]) => Object.keys(o).every((k) => allowed.includes(k))
 
-export type ApprovalCtx = { approvalId: string; summary: ApprovalSummary; sessionWallet: string | null; connected: string | undefined; walletChainId: number | null; nowMs?: number }
+export type ApprovalCtx = { approvalId: string; summary: ApprovalSummary; sessionWallet: string | null; connected: string | undefined; walletChainId: number | null; host?: string; nowMs?: number }
 /** Returns the signable object (client types + validated values) or throws Error(reason). */
 export function buildApprovalSignable(td: WalletTypedData, ctx: ApprovalCtx) {
   const bad = (why: string): never => { throw new Error(`${APPROVAL_MISMATCH} (${why})`) }
@@ -59,13 +62,10 @@ export function buildApprovalSignable(td: WalletTypedData, ctx: ApprovalCtx) {
   if (d.name !== 'Suwappu Bank' || d.version !== '1') bad('domain')
   const chainId = Number(d.chainId)
   if (!Number.isSafeInteger(chainId) || ctx.walletChainId == null || chainId !== ctx.walletChainId) bad('chain')
-  let salt: string | undefined
-  if (d.salt !== undefined) {
-    if (typeof d.salt !== 'string' || !SALT.test(d.salt)) bad('salt')
-    const want = expectedSalt()
-    if (want && want.toLowerCase() !== (d.salt as string).toLowerCase()) bad('salt')
-    salt = d.salt as string
-  }
+  // REQUIRED: a missing or different salt means the payload was made for another deployment (or tampered). Nothing is signed.
+  const want = expectedSalt(ctx.host)
+  if (!want || typeof d.salt !== 'string' || !SALT.test(d.salt) || d.salt.toLowerCase() !== want.toLowerCase()) bad('salt')
+  const salt = want
   const m = td.message as Record<string, unknown>
   if (!onlyKeys(m, FIELDS) || FIELDS.some((k) => !(k in m))) bad('message keys')
   if (!ctx.sessionWallet || !ctx.connected || typeof m.wallet !== 'string' || !sameAddr(m.wallet, ctx.sessionWallet) || !sameAddr(m.wallet, ctx.connected)) bad('wallet')
@@ -76,5 +76,5 @@ export function buildApprovalSignable(td: WalletTypedData, ctx: ApprovalCtx) {
   const shown = shownFields(ctx.summary)
   for (const [k, v] of Object.entries(shown)) if (m[k] !== v) bad(k)
   const message = { ...Object.fromEntries(['approvalId', 'action', 'recipient', 'amount', 'amountMinor', 'asset', 'network', 'payingAccount'].map((k) => [k, m[k] as string])), requestHash: m.requestHash as `0x${string}`, expiresAt: BigInt(exp), wallet: m.wallet as `0x${string}` }
-  return { domain: { name: 'Suwappu Bank', version: '1', chainId, ...(salt ? { salt: salt as `0x${string}` } : {}) }, types: APPROVAL_TYPES, primaryType: 'Approval' as const, message }
+  return { domain: { name: 'Suwappu Bank', version: '1', chainId, salt: salt as `0x${string}` }, types: APPROVAL_TYPES, primaryType: 'Approval' as const, message }
 }

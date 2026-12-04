@@ -979,15 +979,21 @@ export interface WebLoginStart { loginId: string; code: string; deepLink: string
 export interface WebLoginPoll { status: 'pending' | 'approved' | 'declined' | 'expired' | 'consumed'; expiresAt: string; locked?: true }
 
 /** Public web-login endpoints (outside /bank/app, no session yet). Cookie `suwappu_wl` binds the browser, so credentials are included. */
-async function loginReq<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${API_BASE}/bank/web-login${path}`, {
+async function loginReq<T>(method: 'GET' | 'POST', path: string, body?: unknown, sameOriginOnly = false): Promise<T> {
+  // Wallet sign-in is bound to the browser by a host-only SameSite=Strict cookie + Origin check: it MUST be same-origin, whatever VITE_API_URL says.
+  const res = await fetch(`${sameOriginOnly ? '' : API_BASE}/bank/web-login${path}`, {
     method, credentials: 'include', cache: 'no-store',
     headers: { 'X-Suwappu-Web': '1', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(15000),
   })
   const parsed = await parse(res)
-  if (!res.ok) throw toError(res, parsed)
+  if (!res.ok) {
+    const err = toError(res, parsed)
+    const pc = (parsed as { provenChainId?: unknown } | null)?.provenChainId
+    if (typeof pc === 'number') Object.assign(err, { provenChainId: pc })
+    throw err
+  }
   return parsed as T
 }
 
@@ -1009,8 +1015,8 @@ export interface WalletTypedData {
 }
 export const bankWalletLogin = {
   /** The message is returned verbatim and must be signed EXACTLY as is. */
-  challenge: (address: string, chainId: number) => loginReq<WalletChallenge>('POST', '/wallet/challenge', { address, chainId }),
-  verify: (message: string, signature: string) => loginReq<{ success?: boolean; sessionExpiresAt?: string }>('POST', '/wallet/verify', { message, signature }),
+  challenge: (address: string, chainId: number) => loginReq<WalletChallenge>('POST', '/wallet/challenge', { address, chainId }, true),
+  verify: (message: string, signature: string) => loginReq<{ success?: boolean; sessionExpiresAt?: string }>('POST', '/wallet/verify', { message, signature }, true),
 }
 export const bankWalletApprovals = {
   typedData: (id: string) => get<{ typedData?: WalletTypedData } & Partial<WalletTypedData>>(`/approvals/${encodeURIComponent(id)}/typed-data`).then((r) => (r.typedData ?? r) as WalletTypedData),
