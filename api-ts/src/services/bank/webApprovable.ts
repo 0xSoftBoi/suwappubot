@@ -151,9 +151,9 @@ function gasNote(g: GasPreflight): string {
 async function labelAddress(db: DbClient, o: Owner, sess: SessionCtx | undefined, address: string): Promise<string> {
 	const a = address.toLowerCase()
 	const short = isAddress(address) ? getAddress(address) : address
-	if (sess?.wallet && sess.wallet.toLowerCase() === a) return `your connected wallet ${short}`
-	const rows = await db.select({ userId: wallets.userId, provider: wallets.walletProvider }).from(wallets).where(sql`lower(${wallets.address}) = ${a}`).limit(5)
-	if (rows.some((r) => o.ownerType === 'user' && String(r.userId) === o.ownerId && r.provider === 'external')) return `your connected wallet ${short}`
+	if (sess?.wallet && sess.wallet.toLowerCase() === a && (sess.proof !== 'contract' || sess.chainId != null)) return `your connected wallet ${short}`
+	const rows = await db.select({ userId: wallets.userId, provider: wallets.walletProvider, proof: wallets.ownershipProof }).from(wallets).where(sql`lower(${wallets.address}) = ${a}`).limit(5)
+	if (rows.some((r) => o.ownerType === 'user' && String(r.userId) === o.ownerId && r.provider === 'external' && r.proof != null)) return `your connected wallet ${short}`
 	if (rows.some((r) => o.ownerType === 'user' && String(r.userId) === o.ownerId)) return `your Suwappu wallet ${short}`
 	if (rows.length) return `Suwappu user ${short}`
 	return address

@@ -10,7 +10,7 @@ import { getDb, loginCodeHash, safeEqualHex, getOwned, decide, listPending, toVi
 import { ownerRateLimit } from '../../services/bank/ownerRateLimit'
 import { listActive, revokeAll, revokeOne, toSessionView } from '../../services/bank/webSessions'
 import { type BankWebApproval } from '../../db/schema'
-import { WalletVerifyUnavailable, buildApprovalTypedData, isSignatureHex, verifyWalletTypedData } from '../../services/bank/walletAuth'
+import { WalletVerifyUnavailable, buildApprovalTypedData, chainOkForProof, currentDomainSalt, isSignatureHex, verifyWalletTypedData } from '../../services/bank/walletAuth'
 
 /** Fresh-proof window for deciding an approval with Telegram init data. */
 const INITDATA_MAX_AGE_SECONDS = 60
@@ -24,18 +24,17 @@ const isUnique = (e: unknown): boolean => {
 }
 const err2 = (c: Context, status: 401 | 403 | 404 | 409 | 429 | 503, code: string, message: string) => c.json({ success: false, error: code, error_code: code, message }, status)
 
-/** The wallet session (fixed wallet + chain), or null for Mini App / Telegram-approved web sessions. */
-const walletSession = (c: Context): { address: string; chainId: number } | null => {
+/** The wallet session (fixed wallet + chain + proof kind), or null for Mini App / Telegram-approved web sessions. */
+const walletSession = (c: Context): { address: string; chainId: number; proof: 'eoa' | 'contract' } | null => {
 	const ba = c.get('bankAuth')
-	return ba?.source === 'web' && ba.authMethod === 'wallet' && ba.walletAddress && ba.walletChainId ? { address: ba.walletAddress, chainId: ba.walletChainId } : null
+	return ba?.source === 'web' && ba.authMethod === 'wallet' && ba.walletAddress && ba.walletChainId ? { address: ba.walletAddress, chainId: ba.walletChainId, proof: ba.walletProof ?? 'contract' } : null
 }
 /**
- * WP-W2 rule. A wallet-created approval is bound to the creating wallet: only a wallet session with that same address may sign or decline it.
- * An approval created by a Telegram-approved web session may be signed by a wallet session of the SAME owner (that wallet is linked to the user:
- * the session resolved to this user through the wallets table). Owner scoping itself is done by getOwned.
+ * Security-round rule. A wallet session may decide ONLY an approval created by a wallet session with the SAME wallet address (and, for contract proofs,
+ * the same chain). Telegram-created approvals are never decidable by a wallet session. (The Mini App decides any approval of its owner: separate path.)
  */
-const walletMayDecide = (row: BankWebApproval, w: { address: string }): boolean =>
-	row.requesterAuthMethod === 'wallet' ? (row.requesterWallet ?? '') === w.address.toLowerCase() : true
+const walletMayDecide = (row: BankWebApproval, w: { address: string; chainId: number; proof: 'eoa' | 'contract' }): boolean =>
+	row.requesterAuthMethod === 'wallet' && (row.requesterWallet ?? '') === w.address.toLowerCase() && chainOkForProof(w.proof, w.chainId, row.requesterWalletChainId)
 
 export function registerApprovals(app: BankRouteApp, deps: BankRouteDeps): void {
 	const owner = async (c: Context): Promise<Owner> => deps.resolveOwner(c)
@@ -50,7 +49,7 @@ export function registerApprovals(app: BankRouteApp, deps: BankRouteDeps): void 
 		if (!r || r.kind !== 'action') return err(c, 404, 'APPROVAL_NOT_FOUND', 'Approval not found')
 		if (!walletMayDecide(r, w)) return err2(c, 403, 'APPROVAL_WRONG_WALLET', 'This approval was requested by a different wallet')
 		if (toView(r).status !== 'pending') return err(c, 409, 'APPROVAL_NOT_PENDING', `Approval is ${toView(r).status}`)
-		return c.json({ success: true, approvalId: r.id, expiresAt: r.expiresAt.toISOString(), typedData: buildApprovalTypedData(r, w.chainId, w.address) })
+		return c.json({ success: true, approvalId: r.id, expiresAt: r.expiresAt.toISOString(), typedData: buildApprovalTypedData(r, w.chainId, w.address, await currentDomainSalt()) })
 	})
 
 	// WP-W2: decide with the wallet. The typed data is rebuilt HERE from the stored row; the client sends only the signature.
@@ -71,7 +70,7 @@ export function registerApprovals(app: BankRouteApp, deps: BankRouteDeps): void 
 		if (toView(r).status !== 'pending') return err(c, 409, 'APPROVAL_NOT_PENDING', `Approval is ${toView(r).status}`)
 		let ok = false
 		try {
-			ok = await verifyWalletTypedData({ chainId: w.chainId, address: w.address, typed: buildApprovalTypedData(r, w.chainId, w.address), signature })
+			ok = await verifyWalletTypedData({ chainId: w.chainId, address: w.address, typed: buildApprovalTypedData(r, w.chainId, w.address, await currentDomainSalt()), signature })
 		} catch (e) {
 			if (e instanceof WalletVerifyUnavailable) return err2(c, 503, 'WALLET_VERIFY_UNAVAILABLE', 'Could not verify the signature right now; try again shortly')
 			throw e

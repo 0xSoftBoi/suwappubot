@@ -1,5 +1,32 @@
 # Suwappu Bank with just a wallet: API status (WP-W1 sign-in, WP-W2 approve with the wallet)
 
+## CHANGED (security round, 2026-12-04): UI MUST FOLLOW. Details/verification: `neobank-wallet-security-fixes-status.md`
+```ts
+// 1. SIGN-IN IS BOUND TO THE BROWSER.  POST /bank/web-login/wallet/challenge sets an HttpOnly; Secure; SameSite=Strict; host-only; Path=/bank/web-login
+//    cookie `suwappu_bank_wl` (5 min). POST /bank/web-login/wallet/verify REQUIRES that cookie and an `Origin` header in ALLOWED_ORIGINS (the same list the
+//    CSRF check uses; browsers send Origin on fetch POST automatically). Both calls MUST use fetch(..., { credentials: 'include' }) against the same host.
+//    Refusals (verify): 403 { error_code: 'WALLET_LOGIN_ORIGIN' }  (missing / foreign Origin)
+//                       403 { error_code: 'WALLET_LOGIN_BINDING' } (cookie missing / not the one set by this challenge, e.g. a relayed challenge) -> start again from challenge.
+// 2. PROOF KIND + CHAIN.  verify success body gains walletProof; GET /bank/app/session (wallet session) gains walletProof too:
+type WalletLoginOk = { success: true; sessionExpiresAt: string; authMethod: 'wallet'; walletAddress: string; walletChainId: number; walletProof: 'eoa' | 'contract' }
+//    'eoa' = plain ecrecover (chain-independent). 'contract' = ERC-1271/6492, valid on walletChainId ONLY.
+//    New verify errors (HTTP 409): { error_code: 'WALLET_CHAIN_MISMATCH'; provenChainId: number | null; message }  -> contract wallet whose account was created on another network;
+//      tell the user to switch their wallet to provenChainId and sign in again (do NOT retry on this chain).
+//    { error_code: 'WALLET_PROOF_MISMATCH'; message } -> address exists as an account created with a different kind of signature; show message.
+//    Sign-in no longer ever lands in an account that merely "watches" the address (Telegram /import) or holds it as custody: such a user gets a NEW wallet-only account.
+// 3. EIP-712 DOMAIN SALT.  GET /bank/app/approvals/:id/typed-data -> typedData.domain is now { name:'Suwappu Bank', version:'1', chainId:number, salt: `0x${string}` }.
+//    salt = keccak256(toHex(`suwappu-bank:${PUBLIC_HOST}`))  where PUBLIC_HOST = BANK_WEB_PUBLIC_HOST lower-case (== the SIWE `domain` returned by /challenge, may include :port).
+//    Client pin:  import { keccak256, toHex } from 'viem';  const expectedSalt = keccak256(toHex(`suwappu-bank:${siweDomain.toLowerCase()}`))
+//    and assert typedData.domain deep-equals { name:'Suwappu Bank', version:'1', chainId: session.walletChainId, salt: expectedSalt } (no verifyingContract). Types are unchanged.
+// 4. WHO MAY DECIDE.  A wallet session may approve-wallet / decline ONLY an approval that was created by a wallet session with the SAME wallet address
+//    (and, for 'contract' proofs, the same chainId). Telegram-created approvals -> 403 APPROVAL_WRONG_WALLET. (Mini App decisions are unchanged.)
+// 5. WALLET-BOUND CLAIM LINKS take the recipient wallet's network:
+type Recipient = /* ... */ | { kind: 'wallet'; address: string; chainId?: number }   // chainId default 8453 (Base); must be a bank EVM chain else 400 VALIDATION
+//    Addresses that are Suwappu custody / deposit / hot wallets are refused at creation (400 VALIDATION). EOA ('eoa') sessions may claim on any chain;
+//    'contract' sessions only when session chain == link chainId (else 403 CLAIM_WALLET_MISMATCH). claim preview/inbox apply the same rule.
+// 6. Sessions issued before this round carry no proof kind and are rejected (401) -> the user signs in again once.
+```
+
 ## CHANGED (wallet leftovers, 2026-12-04): wallet-bound claim links, labels, web claim/preview
 ```ts
 // POST /bank/app/remittance/send (and webapp) recipient gains:
