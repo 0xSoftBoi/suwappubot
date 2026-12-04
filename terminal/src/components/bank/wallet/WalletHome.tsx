@@ -9,6 +9,12 @@ import { Card, Notice } from './WalletKit'
 import { ageText, useNow, useWalletBalances, useWalletMode } from './walletTx'
 import { networkName, shortAddr } from './walletUtil'
 
+/** Native balance: no fiat-style padding, up to 6 decimals, trimmed; dust shown as "<0.000001". */
+function nativeAmt(wei: string): string {
+  const f = formatMinor(wei, 18, { minFrac: 0, maxFrac: 6 })
+  return f === '0' && /^[1-9]/.test(wei) ? '<0.000001' : f
+}
+
 function CopyButton({ value }: { value: string }) {
   const [done, setDone] = useState(false)
   return <button type="button" className="bk-focus min-h-[44px] px-2 text-[14px] font-semibold text-[var(--bk-accent)]" onClick={() => { void navigator.clipboard?.writeText(value).then(() => { setDone(true); setTimeout(() => setDone(false), 1500) }) }}>{done ? 'Copied' : 'Copy'}</button>
@@ -40,7 +46,7 @@ function ChainBlock({ c }: { c: WalletChainBalances }) {
         </div>
       ))}
       {rows.length === 0 && <p className="mt-1 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">No supported tokens here.</p>}
-      {c.native && <p className="mt-2 text-[12px] leading-4 text-[var(--bk-ink-2)]">{c.native.nativeAsset} for fees: <span className="bk-num">{formatMinor(c.native.balanceWei, 18, { maxFrac: 6 })}</span>{c.native.lowForSend && <span className="font-semibold text-[var(--bk-pending)]"> · Needs {c.native.nativeAsset} to send</span>}</p>}
+      {c.native && <p className="mt-2 text-[12px] leading-4 text-[var(--bk-ink-2)]">For fees: <span className="bk-num">{nativeAmt(c.native.balanceWei)} {c.native.nativeAsset}</span>{c.native.lowForSend && <span className="font-semibold text-[var(--bk-pending)]"> · Needs {c.native.nativeAsset} to send</span>}</p>}
     </div>
   )
 }

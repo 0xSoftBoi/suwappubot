@@ -27,12 +27,19 @@ STATE (updated after the first scenario batch): all items written; `cd terminal 
 | ID | Result | Evidence |
 |---|---|---|
 | N1 | PASS | UI base-unit balance == direct balanceOf (123456789); block + age line shown; Ethereum shows "Can't read Ethereum right now", no zero |
-| N2 | PARTIAL | wallet received exactly server `{to,data,value}` (viem adds `from`, nothing else); recipient +1,500,000; Confirmed shown; Activity row present but without a status pill (FAIL on that check, fixing) |
+| N2 | PASS (re-run) | exact server {to,data,value} to wallet; recipient +1,500,000; Confirmed + Activity row with status pill (data-status) and explorer link. The pill was already in WalletActivity.tsx; the earlier miss came from a stale build |
 | N3 | PASS | one `/wallet/tx/transfer` response had its data recipient swapped; UI refused, wallet never called, no Confirm button |
 | N4 | PASS | insufficient balance and zero address blocked; handle input gets the "address only" note |
 | N5 | PASS | rejection -> "You declined... Nothing was sent", retry offered |
 | N6 | PASS | address + QR + "Only send" warning on all 5 networks |
-| N7 N8 N9 N10 N11 | NOT RUN yet | |
+| N1 (re-run) | PASS | after E2 fix: 'For fees: 100 ETH' at 390 (looked at screenshot, layout OK) |
+| N7 | PASS | new invoice q7xmHWK4Qv9J3491 (2500356 tagged): decode-and-assert ok, wallet got server tx, pay-to +2500356 on chain, page shows Confirmed + explorer link; local matcher marked invoice paid within ~2 min with exactly 1 bank_invoice_payments row (2500356) = credited once. The paste page ('Pay an invoice') NOT RUN |
+| N8 | PASS | typed data states 'held by Suwappu', no funds move; end state designed 'Can't open accounts right now' |
+| N9 | PARTIAL | wallet-only: Earn/Cards/Payroll/Get paid 'Needs a Suwappu account' + opt-in, no toast; wallet->user A: two sections, deposit decoded to A's address, 2 USDC; sync-deposit POST 200, final text Confirmed. Account credit amount and custodial send 'your connected wallet' label NOT VERIFIED (not run) |
+| N10 | PARTIAL | Mini App PASS (wallet UI absent, wallet chunk not requested, /bank/send renders). Telegram web session NOT RUN |
+| N11 | PARTIAL | no PAGEERR / Maximum update depth in the runs above; not audited per scenario beyond that |
+| E1 | PARTIAL | 390 home viewed OK; Send/Review/Result/Activity at 390 not viewed |
+| E2 | FIXED | WalletHome.tsx nativeAmt(): '100 ETH', up to 6 decimals trimmed, dust '<0.000001' |
 
 ## Decisions
 - Routes: /bank/wallet, /send, /receive, /pay, /activity, /open, /deposit (lazy chunk, wallet sessions only; Mini App never mounts them).
