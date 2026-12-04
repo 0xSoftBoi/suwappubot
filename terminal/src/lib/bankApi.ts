@@ -776,7 +776,7 @@ export const bank = {
   account: (id: string) => get<Ok<{ account: BankAccount }>>(`/accounts/${id}`),
   statement: (id: string, q: { limit?: number; cursor?: string }) => get<Ok<StatementPage>>(`/accounts/${id}/statement`, q),
   reconcile: (id: string) => get<Ok<ReconcileReport>>(`/accounts/${id}/reconcile`),
-  syncDeposit: (id: string) => post<Ok<Json>>(`/accounts/${id}/sync-deposit`),
+  syncDeposit: (id: string, txHash?: string) => post<Ok<Json>>(`/accounts/${id}/sync-deposit`, txHash ? { txHash } : undefined),
   transfer: (b: { fromAccountId: string; toAccountId?: string; toExternal?: { address: string }; amountMinor: string; memo?: string }, key: string) =>
     post<Ok<{ transfer: BankTransfer }>>('/transfers', b, key),
   getTransfer: (id: string) => get<Ok<{ transfer: BankTransfer }>>(`/transfers/${id}`),

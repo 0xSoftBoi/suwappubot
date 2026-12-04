@@ -169,37 +169,52 @@ export function TxFlow({ build, expect, note, extraRows, onCancel, syncAccountId
   )
 }
 
-type SyncState = 'idle' | 'confirming' | 'crediting' | 'credited' | 'slow' | 'reverted'
+type SyncState = 'idle' | 'confirming' | 'crediting' | 'credited' | 'slow' | 'reverted' | 'wrongTo'
 const SYNC_WAITS = [0, 2000, 4000, 8000, 15000, 30000, 30000, 30000] // ~2 minutes in total
+type SyncTx = { status?: string; toMatchesAccount?: boolean; amountMinor?: string }
+const isMinor = (v: unknown): v is string => typeof v === 'string' && /^\d+$/.test(v)
 
 /**
- * MONEY-PATH. After the deposit transaction has a receipt on chain, ask the server to pick it up (POST /accounts/:id/sync-deposit),
- * with backoff, until the SERVER reports a credit. Calls are strictly sequential (never overlapping). The endpoint is idempotent
- * server-side (it credits only on-chain balance minus ledger balance, under a row lock, and is a no-op returning "0" otherwise).
- * The credited amount shown is the server's creditedMinor, never client arithmetic.
+ * MONEY-PATH. After the deposit transaction is sent, ask the server to pick it up (POST /accounts/:id/sync-deposit {txHash}),
+ * with backoff. Calls are strictly sequential. Success only when the server reports THIS tx as confirmed, to our account, and a
+ * second sync call made after that confirmation has returned (so the credit for this deposit has been taken). A credit seen while
+ * the tx is still pending / not_found came from something else and never stops the loop. The amount shown is the server's
+ * tx.amountMinor; the only client arithmetic is summing the server's creditedMinor strings as BigInt for a comparison.
  */
 function useDepositSync(accountId: string | undefined, hash: string | null, chainId: number, asset: string) {
   const qc = useQueryClient()
   const [state, setState] = useState<SyncState>('idle')
-  const [creditedMinor, setCredited] = useState<string | null>(null)
+  const [depositMinor, setDeposit] = useState<string | null>(null)
+  const [broader, setBroader] = useState(false)
   // The bank's wagmi config has REJECTING read transports (reads never go through the browser), so a browser-side receipt wait can never
-  // resolve. The server is the source of truth: start asking as soon as there is a hash; sync-deposit credits only once the chain shows it.
+  // resolve. The server is the source of truth: start asking as soon as there is a hash.
   useEffect(() => {
     if (!accountId || !hash) { setState('idle'); return }
     let live = true
-    setState('confirming')
+    setState('confirming'); setDeposit(null); setBroader(false)
+    const refresh = () => { void qc.invalidateQueries({ queryKey: ['bank'] }); void qc.invalidateQueries({ queryKey: ['wallet'] }) }
     void (async () => {
+      let total = 0n; let confirmedSeen = false
       for (const wait of SYNC_WAITS) {
-        await sleep(wait); if (!live) return
+        await sleep(confirmedSeen ? Math.min(wait, 1500) : wait); if (!live) return
         try {
-          const r = (await bank.syncDeposit(accountId)) as { creditedMinor?: string }
-          if (typeof r.creditedMinor === 'string' && /^\d+$/.test(r.creditedMinor) && BigInt(r.creditedMinor) > 0n) {
-            if (!live) return
-            setCredited(r.creditedMinor); setState('credited')
-            void qc.invalidateQueries({ queryKey: ['bank'] }); void qc.invalidateQueries({ queryKey: ['wallet'] })
-            return
+          const r = (await bank.syncDeposit(accountId, hash)) as { creditedMinor?: string; tx?: SyncTx }
+          if (!live) return
+          if (isMinor(r.creditedMinor)) total += BigInt(r.creditedMinor)
+          const t = r.tx
+          if (t?.status === 'reverted') { setState('reverted'); refresh(); return }
+          if (t?.status === 'confirmed') {
+            if (t.toMatchesAccount !== true) { setState('wrongTo'); refresh(); return }
+            if (confirmedSeen) {
+              const amt = isMinor(t.amountMinor) ? t.amountMinor : null
+              setDeposit(amt ?? (total > 0n ? total.toString() : null))
+              setBroader(amt != null && total !== BigInt(amt))
+              setState('credited'); refresh(); return
+            }
+            confirmedSeen = true; setState('crediting'); continue
           }
-          if (live) setState('crediting')
+          confirmedSeen = false
+          if (live) setState('confirming')
         } catch { /* retry on the next tick */ }
       }
       if (live) { setState('slow'); void qc.invalidateQueries({ queryKey: ['bank'] }) }
@@ -207,20 +222,29 @@ function useDepositSync(accountId: string | undefined, hash: string | null, chai
     return () => { live = false }
   }, [accountId, hash]) // eslint-disable-line react-hooks/exhaustive-deps
   const reg = registryToken(chainId, asset)
-  const amount = creditedMinor && reg ? `${formatMinor(creditedMinor, reg.decimals)} ${asset}` : null
-  return { state, amount }
+  const amount = depositMinor && reg ? `${formatMinor(depositMinor, reg.decimals)} ${asset}` : null
+  return { state, amount, broader }
 }
 
-function DepositSyncNotice({ sync, explorerUrl, hash }: { sync: { state: SyncState; amount: string | null }; explorerUrl?: string | null; hash: string | null }) {
+function DepositSyncNotice({ sync, explorerUrl, hash }: { sync: { state: SyncState; amount: string | null; broader?: boolean }; explorerUrl?: string | null; hash: string | null }) {
   const { state, amount } = sync
   if (state === 'idle') return null
-  if (state === 'reverted') return <Notice tone="bad">The transaction failed on the network, so nothing was deposited.</Notice>
-  if (state === 'credited') return <Notice tone="info">{amount ? `${amount} credited to your Suwappu account.` : 'Credited to your Suwappu account.'}</Notice>
+  const link = <>
+    {explorerUrl && <> <a className="bk-focus font-semibold underline" href={explorerUrl} target="_blank" rel="noreferrer noopener">View transaction</a></>}
+    {!explorerUrl && hash && <span className="block bk-mono text-[12px] break-all mt-1">{hash}</span>}
+  </>
+  if (state === 'reverted') return <Notice tone="bad">This transfer failed on the network. Nothing left your wallet except the network fee.{link}</Notice>
+  if (state === 'wrongTo') return <Notice tone="warn">This transfer did not go to your Suwappu account's deposit address, so nothing was credited.{link}</Notice>
+  if (state === 'credited') return (
+    <Notice tone="info">
+      {amount ? `${amount} deposited to your Suwappu account.` : 'Deposited to your Suwappu account.'}
+      {sync.broader && <span className="block text-[12px] leading-4 mt-1 opacity-80">Your balance was updated with all deposits since the last update.</span>}
+    </Notice>
+  )
   if (state === 'slow') return (
     <Notice tone="warn">
-      Still settling. It will appear in Activity once your Suwappu account is credited; nothing more is needed from you.
-      {explorerUrl && <> <a className="bk-focus font-semibold underline" href={explorerUrl} target="_blank" rel="noreferrer noopener">View transaction</a></>}
-      {!explorerUrl && hash && <span className="block bk-mono text-[12px] break-all mt-1">{hash}</span>}
+      We haven't seen this transfer confirm yet. If your wallet shows it as sent, it will be credited when it confirms — check Activity. If your wallet shows it failed or was dropped, nothing was deposited.
+      {link}
     </Notice>
   )
   return <Notice tone="info">{state === 'confirming' ? 'Confirming on chain…' : 'Crediting your account…'}</Notice>

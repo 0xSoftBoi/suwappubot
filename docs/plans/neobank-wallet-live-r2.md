@@ -16,3 +16,17 @@ Harness: Playwright via https://terminal.suwappu.bot -> Vite dev server (live so
 - Page deposit 3.00 USDC: syncs 02:53:19 200 creditedMinor "0"; 02:53:22 200 creditedMinor "3000000" creditedBasis onchain_balance_delta (xfer_84c8...). States: confirming -> credited. Done screen: "3.00 USDC credited to your Suwappu account".
 - GET /bank/app/summary acct_1f89... balanceMinor 126,220,000 -> 129,220,000 (+3,000,000); total 31639 -> 31939 (USD cents, +3.00).
 - Extra sync afterwards: 200 creditedMinor "0"; balance unchanged. No double credit. Screens: r2/d2-confirming.png, d2-credited.png.
+
+## R3 deposit UI
+
+Scope: MONEY-PATH, display and polling only (`terminal/src/components/bank/wallet/WalletKit.tsx` `useDepositSync`/`DepositSyncNotice`, `terminal/src/lib/bankApi.ts` `bank.syncDeposit`, `terminal/src/components/bank/humanError.ts`). Transfer, `assertTransfer`, intent and idempotency code untouched.
+- Every sync-deposit call sends `{ txHash }`. Response `tx.status` drives the state.
+- Stop rules: `reverted` -> stop at once, failed state ("This transfer failed on the network. Nothing left your wallet except the network fee." + hash/explorer link). `confirmed` + `toMatchesAccount:false` -> stop, "did not go to your Suwappu account's deposit address, so nothing was credited." `confirmed` + `toMatchesAccount:true` -> success only after a SECOND consecutive confirmed response, i.e. a sync call made after confirmation was observed has returned. `creditedMinor > 0` alone never stops the loop while status is `pending`/`not_found`.
+- Same schedule as before (8 calls, waits 0/2/4/8/15/30/30/30 s, ~2 min). On timeout: calm "We haven't seen this transfer confirm yet..." state; "nothing more is needed from you" removed.
+- Success amount: server `tx.amountMinor` ("X USDC deposited", registry decimals, `formatMinor`). Sum of this run's `creditedMinor` strings (BigInt) compared with `amountMinor`; if different, line "Your balance was updated with all deposits since the last update."
+- Account opening: `ACCOUNT_OPENING_IN_PROGRESS` mapped in `humanError`; 503 `CUSTODY_UNAVAILABLE` already shows retry state in WalletAccount; `RATE_LIMITED` already mapped by `humanError`.
+
+R3 live results (harness r2/r3.mjs, ONLY=DEP; Vite dev server serves live source; alignment recomputed from SQL: on-chain = ledger sum + in-flight outgoing + incoming):
+- (a) 2.00 USDC real deposit: PASS. ledger 288,250,000 + outgoing 8,000,000 -> on-chain 296,250,000. Syncs: 200 credited "0" (no tx); 200 creditedMinor "2000000" onchain_balance_delta; 200 credited "0" tx {confirmed,toMatchesAccount:true,amountMinor:"2000000"} -> stop. Screen "2.00 USDC deposited to your Suwappu account." (r2/r3-real-credited.png). Balance 130,220,000 -> 132,220,000; extra sync "0". Done after the follow-up call, no second credit.
+- (b) Random hash never sent: PASS. 8 syncs, all tx {not_found,toMatchesAccount:false}, creditedMinor "0"; after 120s calm not-seen copy with hash, no success (r2/r3-fake-slow.png). Balance unchanged.
+- NOT verified live: reverted receipt, confirmed-but-wrong-recipient, the broader-credit secondary line, 409 ACCOUNT_OPENING_IN_PROGRESS, 429.
