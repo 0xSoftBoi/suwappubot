@@ -2560,19 +2560,36 @@ def _add_wallet_ownership_proof_columns(db_engine, inspector, is_sqlite: bool) -
     ts = "TIMESTAMP" if is_sqlite else "TIMESTAMPTZ"
     fresh = "ownership_proof" not in cols
     adds = [("ownership_proof", "VARCHAR(24)"), ("proof_chain_id", "INTEGER"), ("proved_at", ts)]
-    for name, typ in adds:
-        if name not in cols:
+    # ALTER(s) + backfill in ONE transaction (Postgres DDL is transactional) so a concurrent booter /
+    # sign-in cannot slip a row in between; the table lock held by ALTER serialises replicas.
+    with db_engine.begin() as conn:
+        if not is_sqlite:
+            # Serialise replicas booting together; second one re-checks columns under the lock.
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext('migrate:wallets_ownership_proof'))")
+            )
+            fresh = (
+                conn.execute(
+                    text(
+                        "SELECT 1 FROM information_schema.columns WHERE table_name = 'wallets' "
+                        "AND column_name = 'ownership_proof' AND table_schema = current_schema()"
+                    )
+                ).first()
+                is None
+            )
+        for name, typ in adds:
+            if is_sqlite and name in cols:
+                continue
             ddl = f"ALTER TABLE wallets ADD COLUMN {name} {typ}"
             if not is_sqlite:
                 ddl = f"ALTER TABLE wallets ADD COLUMN IF NOT EXISTS {name} {typ}"
-            with db_engine.begin() as conn:
-                conn.execute(text(ddl))
-    if fresh and not is_sqlite:
-        with db_engine.begin() as conn:
+            conn.execute(text(ddl))
+        if fresh and not is_sqlite:
             conn.execute(text("""
                 UPDATE wallets w SET ownership_proof = 'signin_legacy', proved_at = w.created_at
                 FROM users u
                 WHERE u.id = w.user_id AND u.telegram_id IS NULL
+                  AND w.ownership_proof IS NULL
                   AND w.wallet_provider IN ('external', 'ledger')
                   AND w.encrypted_private_key IS NULL
                   AND w.turnkey_sub_org_id IS NULL AND w.turnkey_wallet_id IS NULL

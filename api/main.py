@@ -43,7 +43,7 @@ try:
     from api.webapp import router as webapp_router
 except ImportError:
     webapp_router = None
-from sqlalchemy import func  # noqa: E402
+from sqlalchemy import func, text  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 from pydantic import BaseModel, ConfigDict  # noqa: E402
 import secrets  # noqa: E402
@@ -1506,6 +1506,16 @@ def _resolve_proven_wallet_user(
         if proof_kind == "contract"
         else ("siwe_eoa", "signin_legacy", "siwe_solana")
     )
+    # Serialise resolve-or-create per address (two simultaneous first sign-ins must not mint two users).
+    # Transaction-level advisory lock on THIS session, taken before the lookup and held until the single
+    # commit below (user + wallet are committed together, so the second request sees the first one's row).
+    # Key = api-ts walletAuth.ts: hashtext('bank-wallet-user:' || addressLower); EVM lowercased, Solana as-is.
+    lock_addr = address.lower() if chain_type == "evm" else address
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+            {"k": f"bank-wallet-user:{lock_addr}"},
+        )
     q = db.query(Wallet).filter(
         Wallet.chain_type == chain_type,
         Wallet.ownership_proof.in_(kinds),
@@ -1549,8 +1559,7 @@ def _resolve_proven_wallet_user(
         raise HTTPException(status_code=409, detail="WALLET_PROOF_MISMATCH")
     user = User(telegram_id=None, username=f"{username_prefix}{address[:8]}", created_at=now)
     db.add(user)
-    db.commit()
-    db.refresh(user)
+    db.flush()  # assigns user.id; NOT committed yet so the advisory lock spans the wallet insert
     # NON-CUSTODIAL: no private key stored; the connected wallet signs client-side.
     wallet = Wallet(
         user_id=user.id,
