@@ -466,6 +466,7 @@ def _ensure_schema(db_engine) -> None:
     if "wallets" in tables:
         _add_encryption_columns(db_engine, inspector, "wallets", is_sqlite)
         _add_turnkey_columns(db_engine, inspector, "wallets", is_sqlite, include_sub_org=True)
+        _add_wallet_ownership_proof_columns(db_engine, inspector, is_sqlite)
 
     # --- hot_wallets: envelope encryption columns ---
     if "hot_wallets" in tables:
@@ -2545,6 +2546,44 @@ def _add_turnkey_columns(
                 ddl = f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_type} DEFAULT {default}"
             with db_engine.begin() as conn:
                 conn.execute(text(ddl))
+
+
+def _add_wallet_ownership_proof_columns(db_engine, inspector, is_sqlite: bool) -> None:
+    """wallets.ownership_proof / proof_chain_id / proved_at (mirrors api-ts drizzle 0058). Additive + idempotent.
+
+    The one-time backfill runs ONLY when the proof column is first created. It marks as
+    'signin_legacy' (proven, kind/chain unknown) just the rows the web sign-in itself created:
+    keyless external/ledger wallet, user.telegram_id NULL, username == web_<addr[:8]> (sol_<addr[:8]>
+    for Solana) and it is that user's ONLY wallet. Everything else stays unproven.
+    """
+    cols = {c["name"] for c in inspector.get_columns("wallets")}
+    ts = "TIMESTAMP" if is_sqlite else "TIMESTAMPTZ"
+    fresh = "ownership_proof" not in cols
+    adds = [("ownership_proof", "VARCHAR(24)"), ("proof_chain_id", "INTEGER"), ("proved_at", ts)]
+    for name, typ in adds:
+        if name not in cols:
+            ddl = f"ALTER TABLE wallets ADD COLUMN {name} {typ}"
+            if not is_sqlite:
+                ddl = f"ALTER TABLE wallets ADD COLUMN IF NOT EXISTS {name} {typ}"
+            with db_engine.begin() as conn:
+                conn.execute(text(ddl))
+    if fresh and not is_sqlite:
+        with db_engine.begin() as conn:
+            conn.execute(
+                text(
+                    """
+                UPDATE wallets w SET ownership_proof = 'signin_legacy', proved_at = w.created_at
+                FROM users u
+                WHERE u.id = w.user_id AND u.telegram_id IS NULL
+                  AND w.wallet_provider IN ('external', 'ledger')
+                  AND w.encrypted_private_key IS NULL
+                  AND w.turnkey_sub_org_id IS NULL AND w.turnkey_wallet_id IS NULL
+                  AND ((w.chain_type = 'evm' AND u.username = 'web_' || left(lower(w.address), 8))
+                    OR (w.chain_type = 'solana' AND u.username = 'sol_' || left(w.address, 8)))
+                  AND (SELECT count(*) FROM wallets x WHERE x.user_id = w.user_id) = 1
+                """
+                )
+            )
 
 
 def _add_internal_wallet_lifecycle_columns(db_engine, inspector, is_sqlite: bool) -> None:

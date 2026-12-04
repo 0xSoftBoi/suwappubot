@@ -191,12 +191,12 @@ export async function requireWebApproval(c: Context): Promise<Response | null> {
 	const ip = resolveRequestIp(c)
 	const ua = c.req.header('User-Agent') ?? null
 	const ba0 = c.get('bankAuth')
-	const built = await buildSummaryFor(db, entry, owner, parsed, { ip, ua }, { authMethod: ba0?.authMethod === 'wallet' ? 'wallet' : 'telegram', wallet: ba0?.walletAddress ?? null })
+	const built = await buildSummaryFor(db, entry, owner, parsed, { ip, ua }, { authMethod: ba0?.authMethod === 'wallet' ? 'wallet' : 'telegram', wallet: ba0?.walletAddress ?? null, chainId: ba0?.walletChainId ?? null, proof: ba0?.walletProof ?? null })
 	if (isRefusal(built)) return c.json({ success: false, error: built.refuse.code, error_code: built.refuse.code, message: built.refuse.message }, built.refuse.status)
 	let created
 	try {
 		const ba = c.get('bankAuth')
-		const requester = ba?.authMethod === 'wallet' && ba.walletAddress ? { authMethod: 'wallet' as const, wallet: ba.walletAddress } : { authMethod: 'telegram' as const, wallet: null }
+		const requester = ba?.authMethod === 'wallet' && ba.walletAddress ? { authMethod: 'wallet' as const, wallet: ba.walletAddress, chainId: ba.walletChainId ?? null } : { authMethod: 'telegram' as const, wallet: null }
 		created = await createOrReuseApproval(db, { owner, method, route, path, bodyHash, idempotencyKey, summary: built, ip, ua, requester })
 	} catch (e) {
 		if (e instanceof ApprovalLimitError) return fail(c, 429, e.code, e.message)

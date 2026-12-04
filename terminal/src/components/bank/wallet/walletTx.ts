@@ -6,6 +6,7 @@ import { bankMode } from '../../../lib/bankAuth'
 import { useBankSession } from '../../../hooks/bank/useBankSession'
 import { humanError } from '../humanError'
 import { sameAddr } from './walletUtil'
+import { TOKEN_REGISTRY, registryToken } from './tokenRegistry'
 
 export const MISMATCH = "This transaction doesn't match what you reviewed. Nothing was sent."
 
@@ -20,24 +21,35 @@ export function minorToPlain(minor: string, decimals: number): string {
  * Defence in depth against a tampered/buggy response: the unsigned tx is decoded HERE and must be exactly
  * ERC-20 transfer(recipient, amount) on the token contract, for what the user reviewed. Returns null when it matches, else a reason.
  */
-export function assertTransfer(res: WalletUnsignedTx, expect: { recipient: string; amountMinor: string; chainId?: number; tokenAddress?: string | null }, wallet: string | null): string | null {
+export function assertTransfer(res: WalletUnsignedTx, expect: { recipient: string; amountMinor: string; chainId: number; asset: string }, wallet: string | null, connected?: string | null): string | null {
   try {
     const { tx, summary } = res
+    const reg = registryToken(expect.chainId, expect.asset) // pinned client-side: chain and token NEVER come from the response
+    if (!reg) return 'registry'
+    if (tx.chainId !== expect.chainId || !(tx.chainId in TOKEN_REGISTRY)) return 'chain'
     if (!isAddress(tx.to, { strict: false }) || !/^0x[0-9a-fA-F]*$/.test(tx.data)) return 'bad_shape'
+    if (!sameAddr(tx.to, reg.address)) return 'token'
     if (tx.value !== '0') return 'value'
-    if (expect.chainId != null && tx.chainId !== expect.chainId) return 'chain'
-    if (!sameAddr(tx.to, summary.tokenAddress)) return 'token'
-    if (expect.tokenAddress && !sameAddr(tx.to, expect.tokenAddress)) return 'token_known'
-    if (wallet && !sameAddr(tx.from, wallet)) return 'from'
-    if (tx.data.length !== 10 + 128) return 'length'
+    if (tx.from != null && (!sameAddr(tx.from, wallet) || (connected != null && !sameAddr(tx.from, connected)))) return 'from'
+    if (tx.data.length !== 10 + 128) return 'length' // transfer(address,uint256): selector + 2 words, no trailing bytes
     const d = decodeFunctionData({ abi: erc20Abi, data: tx.data })
     if (d.functionName !== 'transfer') return 'fn'
     const [to, amount] = d.args as readonly [string, bigint]
     if (!sameAddr(to, expect.recipient)) return 'recipient'
-    if (amount !== BigInt(expect.amountMinor)) return 'amount'
+    if (!/^\d+$/.test(expect.amountMinor) || amount !== BigInt(expect.amountMinor)) return 'amount'
+    if (summary.tokenAddress && !sameAddr(summary.tokenAddress, reg.address)) return 'summary'
     if (!sameAddr(summary.recipient, expect.recipient) || summary.amountMinor !== expect.amountMinor) return 'summary'
     return null
   } catch { return 'decode' }
+}
+
+/** Balances must agree with the static registry for every known asset: a different token address or decimals means a tampered response. */
+export function balancesIssue(b: WalletBalancesRes | undefined): string | null {
+  for (const c of b?.chains ?? []) for (const a of c.assets) {
+    const reg = registryToken(c.chainId, a.asset)
+    if (!reg || !sameAddr(a.tokenAddress, reg.address) || a.decimals !== reg.decimals) return "Your balances didn't match the token list this app trusts, so sending is switched off. Nothing was sent. Try again later."
+  }
+  return null
 }
 
 export function walletTxError(e: unknown, network?: string): string {
@@ -60,7 +72,6 @@ export function useWalletBalances() {
   const s = useBankSession()
   return useQuery({ queryKey: ['wallet', 'balances'], queryFn: () => bankWalletTx.balances(), enabled: bankMode() === 'web' && s.status === 'authed' && s.authMethod === 'wallet', refetchInterval: 30_000, staleTime: 10_000, retry: 1 })
 }
-export const tokenFor = (b: WalletBalancesRes | undefined, chainId: number, asset: string) => b?.chains.find((c) => c.chainId === chainId)?.assets.find((a) => a.asset === asset)?.tokenAddress ?? null
 
 export { useWalletMode } from './useWalletMode'
 

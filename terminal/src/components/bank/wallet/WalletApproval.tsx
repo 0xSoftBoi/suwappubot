@@ -5,7 +5,8 @@ import { useBankSession } from '../../../hooks/bank/useBankSession'
 import { Button } from '../ui'
 import { useReconnectBankWallet } from './WalletSession'
 import { humanError } from '../humanError'
-import { isRejection, isSupportedChain, networkName, prepareTypedData, sameAddr, shortAddr } from './walletUtil'
+import { isRejection, isSupportedChain, networkName, sameAddr, shortAddr } from './walletUtil'
+import { buildApprovalSignable } from './approvalTypedData'
 
 /** Status under the server summary while a money action waits for the session wallet's signature. */
 export function WalletApprovalBody({ ap, left }: { ap: ActiveApproval; left: number }) {
@@ -26,7 +27,7 @@ export function WalletApprovalBody({ ap, left }: { ap: ActiveApproval; left: num
   )
 }
 
-/** Primary "Approve in your wallet" (one deliberate click = one signature request) + Cancel. Typed data is signed EXACTLY as the server returns it. */
+/** Primary "Approve in your wallet" (one deliberate click = one signature request) + Cancel. Typed data is rebuilt from client constants after checking it against the summary shown. */
 export function WalletApprovalActions({ ap }: { ap: ActiveApproval }) {
   const s = useBankSession()
   const { address, chainId, status } = useAccount()
@@ -42,18 +43,20 @@ export function WalletApprovalActions({ ap }: { ap: ActiveApproval }) {
     approvalStore.patch({ walletPhase: 'signing', walletNote: undefined })
     try {
       const td = await bankWalletApprovals.typedData(ap.id)
-      const p = prepareTypedData(td)
-      const want = Number(p.domain.chainId)
+      // Everything is checked against client constants and the summary on screen; the server's `types` are never signed.
+      const signable = buildApprovalSignable(td, { approvalId: ap.id, summary: ap.summary, sessionWallet: s.walletAddress, connected: address, walletChainId: s.walletChainId })
+      const want = signable.domain.chainId
       if (!isSupportedChain(want)) throw new Error(`This approval is for a network the bank sign-in doesn't support (${want}).`)
       if (chainId !== want) await switchChainAsync({ chainId: want }) // the wallet must be on the domain's chain first
-      const signature = await signTypedDataAsync({ domain: p.domain, types: p.types, primaryType: p.primaryType, message: p.message } as Parameters<typeof signTypedDataAsync>[0])
+      const signature = await signTypedDataAsync(signable as Parameters<typeof signTypedDataAsync>[0])
       approvalStore.patch({ walletPhase: 'submitting' })
       await bankWalletApprovals.approve(ap.id, signature)
       // The transport's poll sees "approved" within a couple of seconds and re-sends the original request with X-Bank-Approval.
     } catch (e) {
       if (isRejection(e)) { approvalStore.patch({ walletPhase: 'rejected', walletNote: 'Nothing was approved. You can try again or cancel this request.' }); return }
       const x = e instanceof BankApiError ? e : null
-      const note = x && x.code === 'APPROVAL_WRONG_WALLET' ? 'Wrong account connected. Switch to the wallet you signed in with.'
+      const note = x && (x.code === 'APPROVAL_WRONG_WALLET_SESSION' || x.code === 'APPROVAL_NOT_CREATED_HERE') ? 'Approve this where you requested it.'
+        : x && x.code === 'APPROVAL_WRONG_WALLET' ? 'Wrong account connected. Switch to the wallet you signed in with.'
         : x && x.status === 409 ? 'This request expired or was already decided. Cancel it and start again.'
         : x && x.status === 429 ? 'Too many attempts. Wait a moment and try again.'
         : x && x.status === 503 ? "Checking your wallet's signature is slow or unavailable. Try again in a moment."

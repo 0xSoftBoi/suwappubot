@@ -21,4 +21,8 @@ def statements(is_sqlite: bool) -> list[str]:
         "ALTER TABLE bank_web_sessions ADD COLUMN IF NOT EXISTS wallet_chain_id INTEGER",
         "ALTER TABLE bank_web_approvals ADD COLUMN IF NOT EXISTS requester_auth_method VARCHAR(12)",
         "ALTER TABLE bank_web_approvals ADD COLUMN IF NOT EXISTS requester_wallet VARCHAR(42)",
+        # Security round (drizzle 0058): browser-binding hash on the nonce, creating session's chain on the approval.
+        # (wallets.ownership_proof / proof_chain_id / proved_at are added + backfilled once in database/db.py:_ensure_schema.)
+        "ALTER TABLE bank_wallet_login_nonces ADD COLUMN IF NOT EXISTS binding_hash VARCHAR(64)",
+        "ALTER TABLE bank_web_approvals ADD COLUMN IF NOT EXISTS requester_wallet_chain_id INTEGER",
     ]

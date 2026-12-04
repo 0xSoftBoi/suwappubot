@@ -5,7 +5,7 @@ import { bankWalletTx, formatMinor, parseToMinor } from '../../../lib/bankApi'
 import { applyKey } from '../ui/AmountInput'
 import { Button, Skeleton } from '../ui'
 import { Notice, TxFlow, WalletPage } from './WalletKit'
-import { minorToPlain, useWalletBalances } from './walletTx'
+import { balancesIssue, minorToPlain, useWalletBalances } from './walletTx'
 import { networkName } from './walletUtil'
 
 const field = 'w-full min-h-[48px] rounded-[var(--bk-r-control)] border border-[var(--bk-line-strong)] bg-[var(--bk-raised)] px-3 text-[16px] bk-focus'
@@ -15,7 +15,8 @@ export function WalletSend() {
   const bal = useWalletBalances()
   const [to, setTo] = useState(''); const [pick, setPick] = useState(''); const [amt, setAmt] = useState('')
   const [go, setGo] = useState(false)
-  const opts = useMemo(() => (bal.data?.chains ?? []).filter((c) => c.status === 'ok').flatMap((c) => c.assets.filter((a) => BigInt(a.balanceMinor) > 0n).map((a) => ({ key: `${c.chainId}:${a.asset}`, chainId: c.chainId, ...a }))), [bal.data])
+  const issue = balancesIssue(bal.data)
+  const opts = useMemo(() => (issue ? [] : bal.data?.chains ?? []).filter((c) => c.status === 'ok').flatMap((c) => c.assets.filter((a) => BigInt(a.balanceMinor) > 0n).map((a) => ({ key: `${c.chainId}:${a.asset}`, chainId: c.chainId, ...a }))), [bal.data, issue])
   const sel = opts.find((o) => o.key === (pick || opts[0]?.key))
   const recipient = to.trim()
   const addrOk = isAddress(recipient, { strict: true })
@@ -30,7 +31,7 @@ export function WalletSend() {
     return (
       <WalletPage title="Review and send" back="/bank/wallet/send">
         <TxFlow
-          expect={{ recipient, amountMinor: minor }}
+          expect={{ recipient, amountMinor: minor, chainId: sel.chainId, asset: sel.asset }}
           build={() => bankWalletTx.transfer({ chainId: sel.chainId, asset: sel.asset, to: recipient, amountMinor: minor })}
           onCancel={() => { setGo(false); void bal.refetch() }}
         />
@@ -41,7 +42,8 @@ export function WalletSend() {
     <WalletPage title="Send from your wallet">
       <p className="text-[14px] leading-5 text-[var(--bk-ink-2)]">This sends from your own wallet. You sign it there; Suwappu never holds or moves these funds.</p>
       {bal.isLoading && <div className="mt-4 space-y-3"><Skeleton className="h-12 w-full" /><Skeleton className="h-12 w-full" /></div>}
-      {bal.data && opts.length === 0 && <Notice tone="warn">Your wallet holds no supported tokens we can read right now, so there's nothing to send.</Notice>}
+      {issue && <Notice tone="bad">{issue}</Notice>}
+      {bal.data && !issue && opts.length === 0 && <Notice tone="warn">Your wallet holds no supported tokens we can read right now, so there's nothing to send.</Notice>}
       {bal.data && opts.length > 0 && sel && (
         <form className="mt-4 space-y-4" onSubmit={(e) => { e.preventDefault(); if (ready) setGo(true) }}>
           <label className="block"><span className="text-[13px] font-semibold text-[var(--bk-ink-2)]">To (wallet address)</span>

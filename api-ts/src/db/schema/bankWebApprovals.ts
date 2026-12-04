@@ -45,6 +45,8 @@ export const bankWebApprovals = pgTable(
 		/** 'telegram' | 'wallet': the kind of web session that CREATED this approval; a wallet-created one is bound to requesterWallet (lower-case). */
 		requesterAuthMethod: varchar('requester_auth_method', { length: 12 }),
 		requesterWallet: varchar('requester_wallet', { length: 42 }),
+		/** Session chain of the creating wallet session (drizzle 0058); contract-proof sessions may only decide on the same chain. */
+		requesterWalletChainId: integer('requester_wallet_chain_id'),
 		createdAt: timestamp('created_at').defaultNow().notNull(),
 	},
 	(t) => ({

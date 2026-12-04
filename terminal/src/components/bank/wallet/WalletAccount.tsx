@@ -6,7 +6,8 @@ import { applyKey } from '../ui/AmountInput'
 import { Button, Skeleton } from '../ui'
 import { humanError } from '../humanError'
 import { Card, Notice, TxFlow, WalletPage } from './WalletKit'
-import { minorToPlain, useWalletBalances, useWalletMode } from './walletTx'
+import { CHAIN_NAME_TO_ID } from './tokenRegistry'
+import { balancesIssue, minorToPlain, useWalletBalances, useWalletMode } from './walletTx'
 
 export function WalletOpenAccount() {
   const nav = useNavigate(); const qc = useQueryClient(); const { hasAccount } = useWalletMode()
@@ -47,13 +48,13 @@ export function WalletDeposit() {
   const [pick, setPick] = useState(''); const [amt, setAmt] = useState(''); const [go, setGo] = useState(false)
   const a = accts.data?.find((x) => x.id === pick) ?? accts.data?.[0]
   const ch = a ? bal.data?.chains.find((c) => c.chain.toLowerCase() === a.chain.toLowerCase() && c.status === 'ok') : undefined
-  const tok = ch?.assets.find((t) => t.asset === a?.asset)
+  const tok = balancesIssue(bal.data) ? undefined : ch?.assets.find((t) => t.asset === a?.asset)
   const minor = tok ? parseToMinor(amt, tok.decimals) : null
   const over = !!(tok && minor && BigInt(minor) > BigInt(tok.balanceMinor))
   if (!hasAccount) return <WalletPage title="Deposit to Suwappu"><Notice tone="info">Deposit needs a Suwappu account.</Notice><div className="mt-4"><Button block onClick={() => nav('/bank/wallet/open')}>Open a Suwappu account</Button></div></WalletPage>
   if (go && a && minor && a.address) return (
     <WalletPage title="Review deposit" back="/bank/wallet/deposit">
-      <TxFlow expect={{ recipient: a.address, amountMinor: minor }} syncAccountId={a.id} build={() => bankWalletTx.deposit({ accountId: a.id, amountMinor: minor })} onCancel={() => setGo(false)}
+      <TxFlow expect={{ recipient: a.address, amountMinor: minor, chainId: CHAIN_NAME_TO_ID[a.chain.toLowerCase()] ?? -1, asset: a.asset }} syncAccountId={a.id} build={() => bankWalletTx.deposit({ accountId: a.id, amountMinor: minor })} onCancel={() => setGo(false)}
         note={<Notice tone="warn">This moves money from your wallet into a Suwappu account, where it is held by Suwappu. You can withdraw it back to your wallet from the account.</Notice>} />
     </WalletPage>
   )

@@ -7,7 +7,8 @@ import { useBankSession } from '../../../hooks/bank/useBankSession'
 import { BankShell } from '../BankShell'
 import { Button, StatusPill } from '../ui'
 import { useReconnectBankWallet } from './WalletSession'
-import { MISMATCH, assertTransfer, sleep, tokenFor, useWalletBalances, walletTxError } from './walletTx'
+import { registryToken } from './tokenRegistry'
+import { MISMATCH, assertTransfer, sleep, useWalletBalances, walletTxError } from './walletTx'
 import { isRejection, networkName, sameAddr, shortAddr } from './walletUtil'
 
 /** Page frame for every wallet screen: the bank shell + a column. Back always returns to "Your wallet". */
@@ -35,7 +36,7 @@ export const Notice = ({ tone, children }: { tone: 'warn' | 'bad' | 'info'; chil
 const LABEL: Record<string, string> = { suwappu_user_wallet: "This is another Suwappu user's wallet", suwappu_deposit_address: 'This is a Suwappu account deposit address' }
 
 type Phase = 'building' | 'review' | 'refused' | 'build_failed' | 'awaiting' | 'rejected' | 'submitted'
-export interface TxExpect { recipient: string; amountMinor: string }
+export interface TxExpect { recipient: string; amountMinor: string; chainId: number; asset: string }
 
 /**
  * Review -> "Confirm in your wallet" -> record -> status, for ONE unsigned transfer built by the server.
@@ -59,7 +60,7 @@ export function TxFlow({ build, expect, note, extraRows, onCancel, syncAccountId
   const [rec, setRec] = useState<WalletTx | null>(null)
   const [recFailed, setRecFailed] = useState(false)
   const started = useRef(false)
-  const check = (r: WalletUnsignedTx) => assertTransfer(r, { ...expect, tokenAddress: tokenFor(balRef.current, r.tx.chainId, r.summary.asset) }, s.walletAddress)
+  const check = (r: WalletUnsignedTx) => assertTransfer(r, expect, s.walletAddress, address)
 
   // The pay page sits outside the shell's session guard: quietly re-attach the same (already authorised) wallet.
   const triedReconnect = useRef(false)
@@ -88,8 +89,11 @@ export function TxFlow({ build, expect, note, extraRows, onCancel, syncAccountId
     setErr(null); setPhase('awaiting')
     const t = res.tx
     try {
-      if (chainId !== t.chainId) await switchChainAsync({ chainId: t.chainId })
-      const h = await sendTransactionAsync({ to: t.to as `0x${string}`, data: t.data, value: BigInt(t.value), chainId: t.chainId })
+      const reg = registryToken(expect.chainId, expect.asset)
+      if (!reg) { setPhase('refused'); return }
+      if (chainId !== expect.chainId) await switchChainAsync({ chainId: expect.chainId })
+      // Built from the client-pinned chain + registry token; calldata is the checked transfer(address,uint256); value is always 0.
+      const h = await sendTransactionAsync({ to: reg.address, data: t.data, value: 0n, chainId: expect.chainId })
       setHash(h); setPhase('submitted')
       for (let i = 0; i < 5; i++) {
         try { const r = await bankWalletTx.record({ chainId: t.chainId, txHash: h }); setRec(r.tx); return } catch { if (i < 4) await sleep(2500); else setRecFailed(true) }

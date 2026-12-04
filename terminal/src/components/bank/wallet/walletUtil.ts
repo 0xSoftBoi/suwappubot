@@ -1,5 +1,4 @@
 import { BANK_CHAIN_IDS, BANK_CHAIN_NAMES } from '../../../lib/bankWalletConfig'
-import type { WalletTypedData } from '../../../lib/bankApi'
 
 export const shortAddr = (a: string | null | undefined) => (a ? `${a.slice(0, 6)}…${a.slice(-4)}` : '')
 export const sameAddr = (a?: string | null, b?: string | null) => !!a && !!b && a.toLowerCase() === b.toLowerCase()
@@ -16,26 +15,6 @@ export function isRejection(e: unknown): boolean {
     x = o.cause
   }
   return false
-}
-
-const INT = /^u?int\d*$/
-/**
- * JSON has no bigint: uintN/intN values arrive as strings or numbers and viem needs bigint to hash them. This ONLY changes the
- * JS type of integer fields (value-preserving); domain, types, primaryType and every value are otherwise exactly what the server sent.
- */
-function coerceValue(types: WalletTypedData['types'], type: string, v: unknown): unknown {
-  if (type.endsWith(']')) { const inner = type.slice(0, type.lastIndexOf('[')); return Array.isArray(v) ? v.map((x) => coerceValue(types, inner, x)) : v }
-  if (types[type] && v && typeof v === 'object') {
-    const o = v as Record<string, unknown>
-    return Object.fromEntries(Object.entries(o).map(([k, val]) => { const f = types[type].find((t) => t.name === k); return [k, f ? coerceValue(types, f.type, val) : val] }))
-  }
-  if (INT.test(type) && (typeof v === 'string' || typeof v === 'number')) return BigInt(v)
-  return v
-}
-export function prepareTypedData(td: WalletTypedData) {
-  const domain = { ...td.domain } as Record<string, unknown>
-  if (domain.chainId != null) domain.chainId = Number(domain.chainId)
-  return { domain, types: td.types, primaryType: td.primaryType, message: coerceValue(td.types, td.primaryType, td.message) as Record<string, unknown> }
 }
 
 /** Last-used bank wallet (id + name only, no address, no secrets). Lets the sign-in screen offer "Continue with ..." and the session reconnect silently. */

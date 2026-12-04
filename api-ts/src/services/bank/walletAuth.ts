@@ -3,12 +3,15 @@
  *  - signature checks use viem's public-client verifiers (ERC-6492 universal validator: EOA ecrecover, deployed ERC-1271, undeployed ERC-6492)
  *    on the RPC of the chain in the signed message / session. Any non-"invalid" failure (RPC down, timeout) throws WalletVerifyUnavailable
  *    and callers answer 503: an unverifiable signature is NEVER treated as valid.
- *  - user resolution mirrors the Python terminal sign-in (api/main.py /auth/turnkey/verify): wallets.address ILIKE addr -> that user, else a
- *    wallet-only user (telegram_id NULL, username web_<addr[:8]>) + an `external` evm wallet row.
+ *  - user resolution is PROOF-GATED (same rule as the Python terminal sign-in, api/main.py /auth/turnkey/verify): only a wallets row with a signature
+ *    ownership proof + external provider links to a user; otherwise a NEW wallet-only user + proven row. See resolveOrCreateWalletUser.
  */
-import { asc, eq, ilike, sql } from 'drizzle-orm'
-import { type Hex, createPublicClient, getAddress, http, isAddress } from 'viem'
+import { and, asc, eq, inArray, isNotNull, sql } from 'drizzle-orm'
+import { type Hex, createPublicClient, getAddress, http, isAddress, keccak256, recoverMessageAddress, toHex } from 'viem'
+import { Either } from 'effect'
 import { CHAIN_ID_TO_KEY } from '../../config/chains'
+import { EnvService } from '../../config/EnvService'
+import { runEffectEither } from '../../runtime'
 import { type DbClient } from '../../db'
 import { type BankWebApproval, users, wallets } from '../../db/schema'
 import { logger } from '../../lib/logger'
@@ -55,13 +58,22 @@ const isUnavailable = (e: unknown): never => {
 	throw new WalletVerifyUnavailable('verification unavailable')
 }
 
-/** personal_sign / EIP-191 over `message` (SIWE). mode 'eoa' tries ecrecover first (no RPC), then ERC-1271 / ERC-6492 on-chain. */
-export async function verifyWalletMessage(a: { chainId: number; address: string; message: string; signature: Hex }): Promise<boolean> {
+export type WalletProofKind = 'eoa' | 'contract'
+
+/**
+ * personal_sign / EIP-191 over `message` (SIWE). EOA FIRST by pure ecrecover (no RPC, chain-independent) -> kind 'eoa'. Only if that does not
+ * match, try ERC-1271 / ERC-6492 on the message's chain -> kind 'contract' (valid on THAT chain only). null = invalid.
+ */
+export async function verifyWalletMessage(a: { chainId: number; address: string; message: string; signature: Hex }): Promise<{ kind: WalletProofKind } | null> {
+	try {
+		const rec = await recoverMessageAddress({ message: a.message, signature: a.signature })
+		if (rec.toLowerCase() === a.address.toLowerCase()) return { kind: 'eoa' }
+	} catch { /* not a 65-byte ECDSA signature (contract wallet / 6492 wrapper): fall through to the on-chain check */ }
 	const client = clientFor(a.chainId)
 	try {
-		const ok = await client.verifyMessage({ address: a.address as Hex, message: a.message, signature: a.signature, mode: 'eoa' })
+		const ok = await client.verifyMessage({ address: a.address as Hex, message: a.message, signature: a.signature })
 		if (!ok) await confirmRpcUp(client, a.chainId)
-		return ok
+		return ok ? { kind: 'contract' } : null
 	} catch (e) {
 		if (e instanceof WalletVerifyUnavailable) throw e
 		return isUnavailable(e)
@@ -79,7 +91,6 @@ export async function verifyWalletTypedData(a: { chainId: number; address: strin
 			primaryType: 'Approval',
 			message: { ...a.typed.message, expiresAt: BigInt(a.typed.message.expiresAt) },
 			signature: a.signature,
-			mode: 'eoa',
 		} as never)
 		if (!ok) await confirmRpcUp(client, a.chainId)
 		return ok
@@ -89,18 +100,47 @@ export async function verifyWalletTypedData(a: { chainId: number; address: strin
 	}
 }
 
-// ---------------------------------------------------------------- user resolution (mirror of Python)
+// ---------------------------------------------------------------- user resolution (proof-gated)
+/** wallet_provider values that are keyless / client-signing. Everything else (watch, turnkey, local, imported key) can NEVER authenticate. */
+export const EXTERNAL_WALLET_PROVIDERS = ['external', 'ledger'] as const
+
+export type WalletResolve =
+	| { ok: true; userId: number; created: boolean }
+	| { ok: false; code: 'WALLET_CHAIN_MISMATCH'; provenChainId: number | null }
+	| { ok: false; code: 'WALLET_PROOF_MISMATCH' }
+
 /**
- * wallets.address ILIKE addr -> that wallet's user (lowest wallet id; Python takes .first()). None -> create the wallet-only user + `external` wallet.
+ * Link to an existing user ONLY through an evm row for this address whose ownership was PROVEN by a signature (ownership_proof not null) and whose
+ * provider is external/ledger. Unproven rows (watch/turnkey/local/imported) are invisible here: if no proven row exists a NEW wallet-only user + proven
+ * row is created (the other rows stay with their users and confer nothing). Compatibility:
+ *  - EOA proof  -> row siwe_eoa | signin_legacy (legacy is upgraded to siwe_eoa).
+ *  - contract proof on chain N -> row siwe_contract with proof_chain_id N, else WALLET_CHAIN_MISMATCH (row is contract on another chain) or
+ *    WALLET_PROOF_MISMATCH (row is EOA/legacy: the account was not created with a contract proof).
  * Serialised per address (advisory lock) so two first sign-ins cannot create two users.
  */
-export async function resolveOrCreateWalletUser(db: DbClient, addressLower: string): Promise<{ userId: number; created: boolean }> {
+export async function resolveOrCreateWalletUser(db: DbClient, addressLower: string, proof: { kind: WalletProofKind; chainId: number }): Promise<WalletResolve> {
 	return db.transaction(async (tx) => {
 		await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`bank-wallet-user:${addressLower}`}))`)
-		const [w] = await tx.select({ userId: wallets.userId }).from(wallets).where(ilike(wallets.address, addressLower)).orderBy(asc(wallets.id)).limit(1)
+		const [w] = await tx
+			.select({ id: wallets.id, userId: wallets.userId, proof: wallets.ownershipProof, chain: wallets.proofChainId })
+			.from(wallets)
+			.where(and(sql`lower(${wallets.address}) = ${addressLower}`, eq(wallets.chainType, 'evm'), isNotNull(wallets.ownershipProof), inArray(wallets.walletProvider, [...EXTERNAL_WALLET_PROVIDERS])))
+			.orderBy(asc(wallets.id))
+			.limit(1)
+		const now = new Date()
 		if (w) {
 			const [u] = await tx.select({ id: users.id }).from(users).where(eq(users.id, w.userId)).limit(1)
-			if (u) return { userId: u.id, created: false }
+			if (u) {
+				if (proof.kind === 'eoa') {
+					if (w.proof !== 'siwe_eoa' && w.proof !== 'signin_legacy') return { ok: false, code: 'WALLET_PROOF_MISMATCH' } as const
+					await tx.update(wallets).set({ ownershipProof: 'siwe_eoa', proofChainId: null, provedAt: now }).where(eq(wallets.id, w.id))
+				} else {
+					if (w.proof !== 'siwe_contract') return { ok: false, code: 'WALLET_PROOF_MISMATCH' } as const
+					if (w.chain !== proof.chainId) return { ok: false, code: 'WALLET_CHAIN_MISMATCH', provenChainId: w.chain ?? null } as const
+					await tx.update(wallets).set({ provedAt: now }).where(eq(wallets.id, w.id))
+				}
+				return { ok: true, userId: u.id, created: false } as const
+			}
 		}
 		const [u] = await tx.insert(users).values({ telegramId: null, username: `web_${addressLower.slice(0, 8)}` }).returning({ id: users.id })
 		await tx.insert(wallets).values({
@@ -111,10 +151,26 @@ export async function resolveOrCreateWalletUser(db: DbClient, addressLower: stri
 			isDefault: true,
 			walletProvider: 'external',
 			name: 'Connected Wallet',
+			ownershipProof: proof.kind === 'eoa' ? 'siwe_eoa' : 'siwe_contract',
+			proofChainId: proof.kind === 'eoa' ? null : proof.chainId,
+			provedAt: now,
 		})
-		return { userId: u!.id, created: true }
+		return { ok: true, userId: u!.id, created: true } as const
 	})
 }
+
+/** Deployment-specific EIP-712 salt: keccak256 of the public bank host (dev and prod hosts differ -> signatures are not interchangeable). */
+export const domainSaltFor = (publicHost: string): Hex => keccak256(toHex(`suwappu-bank:${publicHost.trim().toLowerCase()}`))
+
+/** The salt for THIS deployment, from BANK_WEB_PUBLIC_HOST (EnvService). */
+export async function currentDomainSalt(): Promise<Hex> {
+	const env = await runEffectEither(EnvService)
+	return domainSaltFor(Either.isRight(env) ? env.right.BANK_WEB_PUBLIC_HOST : 'terminal.suwappu.bot')
+}
+
+/** Wallet-bound claim / approval rule: a contract-proof session only counts on the chain the thing is bound to; EOA proofs count on any chain. */
+export const chainOkForProof = (proof: WalletProofKind | undefined, sessionChainId: number | undefined, boundChainId: number | null | undefined): boolean =>
+	proof !== 'contract' || (boundChainId != null && sessionChainId === boundChainId)
 
 export const userHasTelegram = async (db: DbClient, userId: number): Promise<boolean> => {
 	const [u] = await db.select({ tg: users.telegramId }).from(users).where(eq(users.id, userId)).limit(1)
@@ -139,7 +195,7 @@ export const APPROVAL_TYPES = {
 } as const
 
 export interface ApprovalTypedData {
-	domain: { name: 'Suwappu Bank'; version: '1'; chainId: number }
+	domain: { name: 'Suwappu Bank'; version: '1'; chainId: number; salt: Hex }
 	types: typeof APPROVAL_TYPES
 	primaryType: 'Approval'
 	message: {
@@ -166,11 +222,11 @@ const humanAmount = (minor: string, decimals: number, asset: string): string => 
 }
 
 /** Every display field comes from the summary the SERVER stored on the approval; nothing from the client. */
-export function buildApprovalTypedData(row: BankWebApproval, chainId: number, walletAddress: string): ApprovalTypedData {
+export function buildApprovalTypedData(row: BankWebApproval, chainId: number, walletAddress: string, salt: Hex): ApprovalTypedData {
 	const s = row.summary as unknown as ApprovalSummary
 	const amt = s.amount
 	return {
-		domain: { name: 'Suwappu Bank', version: '1', chainId },
+		domain: { name: 'Suwappu Bank', version: '1', chainId, salt },
 		types: APPROVAL_TYPES,
 		primaryType: 'Approval',
 		message: {

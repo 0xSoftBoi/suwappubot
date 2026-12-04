@@ -38,6 +38,8 @@ export const bankWalletLoginNonces = pgTable(
 		expiresAt: timestamp('expires_at').notNull(),
 		consumedAt: timestamp('consumed_at'),
 		ipMasked: varchar('ip_masked', { length: 64 }),
+		/** sha256 of the browser-binding secret set as an HttpOnly cookie at /challenge (drizzle 0058). */
+		bindingHash: varchar('binding_hash', { length: 64 }),
 		createdAt: timestamp('created_at').defaultNow().notNull(),
 	},
 	(t) => ({ addrIdx: index('ix_bank_wallet_login_nonces_address').on(t.address, t.consumedAt, t.expiresAt) }),

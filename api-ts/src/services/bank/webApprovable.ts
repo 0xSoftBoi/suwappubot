@@ -16,7 +16,7 @@ import { gasPreflightForTransfer, type GasPreflight } from './gasPreflight'
 import { isSystemKind } from './systemDebit'
 
 /** Who is asking (from the verified session): wallet sessions may create wallet-bound claim links. */
-export interface SessionCtx { authMethod: 'telegram' | 'wallet'; wallet?: string | null }
+export interface SessionCtx { authMethod: 'telegram' | 'wallet'; wallet?: string | null; chainId?: number | null; proof?: 'eoa' | 'contract' | null }
 export interface Owner { ownerType: string; ownerId: string }
 export interface Refusal { refuse: { status: 400 | 403 | 404 | 409; code: string; message: string } }
 export type Built = Omit<ApprovalSummary, 'requestedFrom'>
@@ -71,7 +71,7 @@ const SendStrict = z
 			z.strictObject({ kind: z.literal('user'), telegramId: z.number().int().positive().optional(), username: z.string().min(1).max(64).optional() }),
 			z.strictObject({ kind: z.literal('address'), address: z.string().min(20).max(128) }),
 			z.strictObject({ kind: z.literal('claim'), label: z.string().max(80).optional(), telegramId: z.number().int().positive().optional(), username: z.string().min(1).max(64).optional() }),
-			z.strictObject({ kind: z.literal('wallet'), address: z.string().min(42).max(42) }),
+			z.strictObject({ kind: z.literal('wallet'), address: z.string().min(42).max(42), chainId: z.number().int().positive().optional() }),
 			z.strictObject({ kind: z.literal('payout'), rail: z.string().min(1).max(32), externalAccountId: id }),
 		]),
 	})

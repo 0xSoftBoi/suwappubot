@@ -386,6 +386,13 @@
       "when": 1792592000000,
       "tag": "0057_bank_wallet_txs",
       "breakpoints": true
+    },
+    {
+      "idx": 55,
+      "version": "7",
+      "when": 1792678400000,
+      "tag": "0058_wallet_ownership_proof",
+      "breakpoints": true
     }
   ]
 }

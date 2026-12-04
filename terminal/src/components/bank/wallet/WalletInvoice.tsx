@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom'
 import { bankWalletTx, fetchPublicInvoice, formatMinor, type PublicInvoice } from '../../../lib/bankApi'
 import { Button, ErrorState } from '../ui'
 import { Card, Notice, Row, TxFlow, WalletPage } from './WalletKit'
+import { CHAIN_NAME_TO_ID } from './tokenRegistry'
 
 /** "Pay with your wallet" for a signed-in wallet session. Amount and pay-to come from the PUBLIC invoice and must match the decoded tx. */
 export function WalletInvoicePay({ inv }: { inv: PublicInvoice }) {
@@ -23,7 +24,7 @@ export function WalletInvoicePay({ inv }: { inv: PublicInvoice }) {
     <div>
       {paid && <Notice tone="info">This invoice is paid. Thank you.</Notice>}
       <TxFlow
-        expect={{ recipient: req.payTo, amountMinor: req.payAmountMinor }}
+        expect={{ recipient: req.payTo, amountMinor: req.payAmountMinor, chainId: CHAIN_NAME_TO_ID[String(req.chain).toLowerCase()] ?? -1, asset: inv.symbol }}
         build={() => bankWalletTx.invoicePay(inv.slug)}
         doneLead="Payment sent — waiting for confirmation"
         extraRows={<Row k="Invoice" v={inv.slug} mono />}

@@ -41,6 +41,8 @@ export interface BankAuthContext {
 	/** Wallet session: lower-case 0x address. */
 	walletAddress?: string
 	walletChainId?: number
+	/** Wallet session: 'contract' proofs only count on walletChainId. */
+	walletProof?: 'eoa' | 'contract'
 }
 
 declare module 'hono' {
@@ -86,7 +88,7 @@ async function resolveWebSession(token: string): Promise<WebResolve> {
 		logger.debug({ reason: r.left instanceof Error ? r.left.message : 'unknown' }, '[bankAuth] web session rejected')
 		return invalid
 	}
-	const { userId, iat, exp, jti, displayName, handle, authMethod, walletAddress, walletChainId } = r.right
+	const { userId, iat, exp, jti, displayName, handle, authMethod, walletAddress, walletChainId, walletProof } = r.right
 	const now = Math.floor(Date.now() / 1000)
 	if (iat > now + IAT_SKEW_SECONDS || now - iat > BANK_WEB_SESSION_SECONDS) {
 		return { ok: false, status: 401, error: 'SESSION_EXPIRED', message: 'Session expired. Sign in again.' }
@@ -101,7 +103,7 @@ async function resolveWebSession(token: string): Promise<WebResolve> {
 	if (!live) return { ok: false, status: 401, error: 'SESSION_REVOKED', message: 'This session ended. Log in with Telegram again.' }
 	return {
 		ok: true,
-		auth: { source: 'web', userId, sessionId: jti, iat, exp, sessionExpiresAt: Math.min(exp, iat + BANK_WEB_SESSION_SECONDS) * 1000, displayName, authMethod, ...(handle ? { handle } : {}), ...(authMethod === 'wallet' ? { walletAddress, walletChainId } : {}) },
+		auth: { source: 'web', userId, sessionId: jti, iat, exp, sessionExpiresAt: Math.min(exp, iat + BANK_WEB_SESSION_SECONDS) * 1000, displayName, authMethod, ...(handle ? { handle } : {}), ...(authMethod === 'wallet' ? { walletAddress, walletChainId, walletProof } : {}) },
 	}
 }
 

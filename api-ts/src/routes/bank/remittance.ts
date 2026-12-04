@@ -31,7 +31,7 @@ const SendSchema = z
 			z.object({ kind: z.literal('user'), telegramId: z.number().int().positive().optional(), username: z.string().min(1).max(64).optional() }),
 			z.object({ kind: z.literal('address'), address: z.string().min(20).max(128) }),
 			z.object({ kind: z.literal('claim'), label: z.string().max(80).optional(), telegramId: z.number().int().positive().optional(), username: z.string().min(1).max(64).optional() }),
-			z.object({ kind: z.literal('wallet'), address: z.string().min(42).max(42) }),
+			z.object({ kind: z.literal('wallet'), address: z.string().min(42).max(42), chainId: z.number().int().positive().optional() }),
 			z.object({ kind: z.literal('payout'), rail: z.enum(RAILS), externalAccountId: z.string().min(1).max(64) }),
 		]),
 	})
@@ -83,7 +83,12 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 	})
 
 	// Verified identity of THIS request: Telegram-signed init data (webapp; username may be absent) or an API key (agent: no init data).
-	const liveOf = (c: Parameters<typeof run>[0]): ClaimViewer => (deps.audience === 'webapp' ? (c.get('bankAuth' as never) as { source?: string } | undefined)?.source === 'web' ? (c.get('bankAuth' as never) as { authMethod?: string; walletAddress?: string } | undefined)?.authMethod === 'wallet' ? { via: 'wallet', wallet: (c.get('bankAuth' as never) as { walletAddress?: string }).walletAddress ?? null } : { via: 'web' } : { via: 'telegram', username: (c.get('telegramUser' as never) as { username?: string } | undefined)?.username ?? null } : { via: 'agent' })
+	const liveOf = (c: Parameters<typeof run>[0]): ClaimViewer => {
+		if (deps.audience !== 'webapp') return { via: 'agent' }
+		const ba = c.get('bankAuth' as never) as { source?: string; authMethod?: string; walletAddress?: string; walletChainId?: number; walletProof?: 'eoa' | 'contract' } | undefined
+		if (ba?.source !== 'web') return { via: 'telegram', username: (c.get('telegramUser' as never) as { username?: string } | undefined)?.username ?? null }
+		return ba.authMethod === 'wallet' ? { via: 'wallet', wallet: ba.walletAddress ?? null, chainId: ba.walletChainId ?? null, proof: ba.walletProof ?? 'contract' } : { via: 'web' }
+	}
 
 	// Preview of a claim link (token is the capability). Signed-in viewers also get `eligible` (+ `reason`); the bound username is never returned.
 	app.get('/remittance/claim/:token', async (c) => {
