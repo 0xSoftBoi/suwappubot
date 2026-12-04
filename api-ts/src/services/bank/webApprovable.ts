@@ -14,6 +14,7 @@ import { findAsset, fromMinor, toMinor } from './assets'
 import { type ApprovalSummary, shortAddress } from './approvalSummary'
 import { gasPreflightForTransfer, type GasPreflight } from './gasPreflight'
 import { isSystemKind } from './systemDebit'
+import { isBankEvmChain } from './walletAuth'
 
 /** Who is asking (from the verified session): wallet sessions may create wallet-bound claim links. */
 export interface SessionCtx { authMethod: 'telegram' | 'wallet'; wallet?: string | null; chainId?: number | null; proof?: 'eoa' | 'contract' | null }
@@ -241,11 +242,12 @@ const send: Approvable = {
 		if (rec.kind === 'wallet') {
 			if (from.acct.chain === 'solana' || !isAddress(rec.address, { strict: true })) return refuse(400, 'INVALID_ADDRESS', 'Not a valid EVM wallet address (bad checksum or length)')
 			const ca = getAddress(rec.address)
+			if (rec.chainId != null && !isBankEvmChain(rec.chainId)) return refuse(400, 'VALIDATION', 'Unsupported network for a wallet-bound claim link')
 			if (sess?.wallet && sess.wallet.toLowerCase() === ca.toLowerCase()) return refuse(400, 'VALIDATION', 'A claim link cannot be addressed to your own wallet')
 			const own = await labelAddress(db, o, sess, ca)
 			if (own.startsWith('your ')) return refuse(400, 'VALIDATION', 'A claim link cannot be addressed to your own wallet')
 			const who = own.startsWith('Suwappu user') ? `Claim link for wallet ${ca} (a Suwappu user's wallet)` : `Claim link for wallet ${ca}`
-			lines.push({ label: 'Claim link for wallet', value: ca }, { label: 'Who can claim', value: 'Only a Suwappu Bank session signed in with that wallet. Anyone else with the link is refused' }, { label: 'If unclaimed', value: 'Refunded to you when the link expires' }, { label: 'Network fee', value: 'None (held inside Suwappu until claimed)' }, ...memoL)
+			lines.push({ label: 'Claim link for wallet', value: ca }, { label: 'Wallet network (chain id)', value: String(rec.chainId ?? 8453) }, { label: 'Who can claim', value: 'Only a Suwappu Bank session signed in with that wallet. Anyone else with the link is refused' }, { label: 'If unclaimed', value: 'Refunded to you when the link expires' }, { label: 'Network fee', value: 'None (held inside Suwappu until claimed)' }, ...memoL)
 			return { ...base, title: 'Create a claim link for a wallet', lines, to: { kind: 'address', display: who, telegram: `claim link for wallet ${shortAddress(ca)}`, chain: from.acct.chain } }
 		}
 		if (!addrOk(from.acct.chain, rec.address)) return refuse(400, 'INVALID_ADDRESS', `Not a valid ${from.acct.chain} address`)

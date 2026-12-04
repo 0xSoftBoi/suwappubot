@@ -1478,6 +1478,87 @@ async def auth_challenge(body: AuthChallengeRequest, request: Request):
     )
 
 
+_EXTERNAL_SIGNIN_PROVIDERS = ("external", "ledger")
+
+
+def _resolve_proven_wallet_user(
+    db: Session,
+    address: str,
+    chain_type: str,
+    proof_kind: str,
+    proof_chain_id: Optional[int],
+    provider_tag: str,
+    username_prefix: str,
+):
+    """Sign-in identity rule (SAME as api-ts walletAuth.resolveOrCreateWalletUser).
+
+    Link to an existing user ONLY through a wallets row for this address whose ownership was
+    PROVEN by a signature (ownership_proof NOT NULL) and whose provider is external/ledger.
+    watch (/import), turnkey, local, imported-key and any unproven row NEVER authenticate: with no
+    proven row a NEW wallet-only user + proven row is created (the other rows stay where they are).
+    Returns (user, wallet) or raises HTTPException(409, WALLET_CHAIN_MISMATCH) for a contract proof on another chain.
+    """
+    # Which proven rows match depends on the proof kind (same as api-ts): a contract proof only matches
+    # siwe_contract rows (other chain -> refuse); EOA/ed25519 proofs match siwe_eoa / signin_legacy / siwe_solana.
+    kinds = (
+        ("siwe_contract",)
+        if proof_kind == "contract"
+        else ("siwe_eoa", "signin_legacy", "siwe_solana")
+    )
+    q = db.query(Wallet).filter(
+        Wallet.chain_type == chain_type,
+        Wallet.ownership_proof.in_(kinds),
+        Wallet.wallet_provider.in_(_EXTERNAL_SIGNIN_PROVIDERS),
+    )
+    q = (
+        q.filter(func.lower(Wallet.address) == address.lower())
+        if chain_type == "evm"
+        else q.filter(Wallet.address == address)
+    )
+    wallet = q.order_by(Wallet.id.asc()).first()
+    now = datetime.utcnow()
+    if wallet:
+        user = db.query(User).filter(User.id == wallet.user_id).first()
+        if user:
+            if proof_kind == "contract":
+                if wallet.proof_chain_id != proof_chain_id:
+                    raise HTTPException(status_code=409, detail="WALLET_CHAIN_MISMATCH")
+            else:  # eoa / ed25519: chain independent
+                if wallet.ownership_proof == "signin_legacy":
+                    wallet.ownership_proof = "siwe_solana" if chain_type == "solana" else "siwe_eoa"
+            wallet.proved_at = now
+            # Upgrade the label if a returning keyless wallet now connects via Ledger.
+            if provider_tag == "ledger" and wallet.wallet_provider in ("external", None):
+                wallet.wallet_provider = "ledger"
+            db.commit()
+            return user, wallet
+    user = User(telegram_id=None, username=f"{username_prefix}{address[:8]}", created_at=now)
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    # NON-CUSTODIAL: no private key stored; the connected wallet signs client-side.
+    wallet = Wallet(
+        user_id=user.id,
+        address=address,
+        chain_type=chain_type,
+        is_active=True,
+        is_default=True,
+        wallet_provider=provider_tag,
+        name="Ledger" if provider_tag == "ledger" else "Connected Wallet",
+        ownership_proof=(
+            "siwe_contract"
+            if proof_kind == "contract"
+            else ("siwe_solana" if chain_type == "solana" else "siwe_eoa")
+        ),
+        proof_chain_id=proof_chain_id if proof_kind == "contract" else None,
+        proved_at=now,
+        created_at=now,
+    )
+    db.add(wallet)
+    db.commit()
+    return user, wallet
+
+
 @app.post("/auth/turnkey/verify", response_model=AuthVerifyResponse, tags=["Auth"])
 async def auth_verify(
     request: AuthVerifyRequest, response: Response, db: Session = Depends(get_db)
@@ -1486,14 +1567,14 @@ async def auth_verify(
     Verify the signed challenge and create a session.
     Returns a JWT token for subsequent authenticated requests.
     """
-    from bot.services.turnkey_client import verify_wallet_auth_signature
+    from bot.services.turnkey_client import verify_wallet_auth_signature_with_proof
 
     address = request.address.strip().lower()
 
     # Verify the signature. Handles both EOAs (65-byte ECDSA) and smart accounts
     # (EIP-1271 / ERC-6492 — Coinbase Smart Wallet, Safe, passkey/4337 wallets),
     # whose signatures are not recoverable and must be checked on-chain.
-    is_valid = await verify_wallet_auth_signature(
+    is_valid, proof_kind, proof_chain_id = await verify_wallet_auth_signature_with_proof(
         address=address, signature=request.signature, nonce=request.nonce
     )
 
@@ -1507,41 +1588,11 @@ async def auth_verify(
 
     provider_tag = normalize_wallet_provider(request.provider)
 
-    # Find or create user by wallet address
-    wallet = db.query(Wallet).filter(Wallet.address.ilike(address)).first()
-
-    if wallet:
-        user = db.query(User).filter(User.id == wallet.user_id).first()
-        # Upgrade the label if a returning keyless wallet now connects via Ledger
-        # (e.g. first connected with MetaMask, later re-pairs the hardware device).
-        # Never touch a custodial wallet ("turnkey"/"local") — those hold/sign keys.
-        if provider_tag == "ledger" and wallet.wallet_provider in ("external", None):
-            wallet.wallet_provider = "ledger"
-            db.commit()
-    else:
-        # Create new user and wallet for first-time login
-        user = User(telegram_id=None, username=f"web_{address[:8]}", created_at=datetime.utcnow())
-        db.add(user)
-        db.commit()
-        db.refresh(user)
-
-        # Create wallet linked to user. This is a NON-CUSTODIAL connection: the
-        # user proved ownership by signing the SIWE challenge with their external
-        # wallet (MetaMask / WalletConnect / etc.), so we store NO private key and
-        # mark the provider "external" — the server can never sign for it; the
-        # connected wallet signs swaps client-side via /webapp/swap/build.
-        wallet = Wallet(
-            user_id=user.id,
-            address=address,
-            chain_type="evm",
-            is_active=True,
-            is_default=True,
-            wallet_provider=provider_tag,
-            name="Ledger" if provider_tag == "ledger" else "Connected Wallet",
-            created_at=datetime.utcnow(),
-        )
-        db.add(wallet)
-        db.commit()
+    # Find or create the user. SECURITY: only a signature-PROVEN external row links to an existing user
+    # (never watch/turnkey/local/imported rows); see _resolve_proven_wallet_user.
+    user, wallet = _resolve_proven_wallet_user(
+        db, address, "evm", proof_kind or "eoa", proof_chain_id, provider_tag, "web_"
+    )
 
     # Create JWT token
     token = create_jwt_token(address, user.id, src="siwe")
@@ -1622,27 +1673,10 @@ async def auth_solana_verify(
         raise HTTPException(status_code=401, detail="Invalid signature or expired challenge")
 
     # Find or create the user by this exact (case-sensitive) Solana address.
-    wallet = db.query(Wallet).filter(Wallet.address == address).first()
-    if wallet:
-        user = db.query(User).filter(User.id == wallet.user_id).first()
-    else:
-        user = User(telegram_id=None, username=f"sol_{address[:8]}", created_at=datetime.utcnow())
-        db.add(user)
-        db.commit()
-        db.refresh(user)
-
-        wallet = Wallet(
-            user_id=user.id,
-            address=address,
-            chain_type="solana",
-            is_active=True,
-            is_default=True,
-            wallet_provider="external",
-            name="Connected Wallet",
-            created_at=datetime.utcnow(),
-        )
-        db.add(wallet)
-        db.commit()
+    # SECURITY: only a signature-proven external row links to an existing user.
+    user, wallet = _resolve_proven_wallet_user(
+        db, address, "solana", "ed25519", None, "external", "sol_"
+    )
 
     token = create_jwt_token(address, user.id, src="siwe")
     expires_at = datetime.utcnow() + timedelta(hours=JWT_EXPIRY_HOURS)

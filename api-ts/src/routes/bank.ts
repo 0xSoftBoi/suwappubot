@@ -138,7 +138,7 @@ bankWebappRoutes.get('/session', async (c) => {
 			sessionExpiresAt: ba.sessionExpiresAt ? new Date(ba.sessionExpiresAt).toISOString() : undefined,
 			authMethod: ba.authMethod ?? 'telegram',
 			approvalMethod: ba.authMethod === 'wallet' ? 'wallet' : 'telegram',
-			...(ba.authMethod === 'wallet' ? { walletAddress: ba.walletAddress ? getAddress(ba.walletAddress) : undefined, walletChainId: ba.walletChainId } : {}),
+			...(ba.authMethod === 'wallet' ? { walletAddress: ba.walletAddress ? getAddress(ba.walletAddress) : undefined, walletChainId: ba.walletChainId, walletProof: ba.walletProof } : {}),
 		})
 	}
 	const tg = c.get('telegramUser')

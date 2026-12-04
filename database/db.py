@@ -2569,9 +2569,7 @@ def _add_wallet_ownership_proof_columns(db_engine, inspector, is_sqlite: bool) -
                 conn.execute(text(ddl))
     if fresh and not is_sqlite:
         with db_engine.begin() as conn:
-            conn.execute(
-                text(
-                    """
+            conn.execute(text("""
                 UPDATE wallets w SET ownership_proof = 'signin_legacy', proved_at = w.created_at
                 FROM users u
                 WHERE u.id = w.user_id AND u.telegram_id IS NULL
@@ -2581,9 +2579,7 @@ def _add_wallet_ownership_proof_columns(db_engine, inspector, is_sqlite: bool) -
                   AND ((w.chain_type = 'evm' AND u.username = 'web_' || left(lower(w.address), 8))
                     OR (w.chain_type = 'solana' AND u.username = 'sol_' || left(w.address, 8)))
                   AND (SELECT count(*) FROM wallets x WHERE x.user_id = w.user_id) = 1
-                """
-                )
-            )
+                """))
 
 
 def _add_internal_wallet_lifecycle_columns(db_engine, inspector, is_sqlite: bool) -> None:

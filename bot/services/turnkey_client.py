@@ -10,7 +10,7 @@ import json
 import re
 import time
 import logging
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 from dataclasses import dataclass
 import aiohttp
 
@@ -1095,6 +1095,13 @@ async def _eth_call(rpc_url: str, to: str, data: str) -> Optional[str]:
 async def _verify_smart_wallet_signature(
     address: str, message: str, signature: str, chain_id: Optional[int] = None
 ) -> bool:
+    """Boolean wrapper over _probe_smart_wallet_signature (kept for existing callers)."""
+    return (await _probe_smart_wallet_signature(address, message, signature, chain_id)) is not None
+
+
+async def _probe_smart_wallet_signature(
+    address: str, message: str, signature: str, chain_id: Optional[int] = None
+) -> Optional[str]:
     """Verify an EIP-1271 (smart contract account) signature over a SIWE message.
 
     Coinbase Smart Wallet, Safe, Argent and every passkey/4337 account return a
@@ -1107,7 +1114,7 @@ async def _verify_smart_wallet_signature(
         from eth_utils import to_checksum_address
     except ImportError:
         logger.error("eth_account/eth_utils required for EIP-1271 verification")
-        return False
+        return None
 
     try:
         message_hash = _hash_eip191_message(encode_defunct(text=message))
@@ -1116,7 +1123,7 @@ async def _verify_smart_wallet_signature(
         checksum_address = to_checksum_address(address)
     except Exception as exc:
         logger.warning(f"EIP-1271 verification failed: malformed input ({exc})")
-        return False
+        return None
 
     # Try the payload as sent, plus the unwrapped ERC-6492 inner signature.
     candidates = [sig_bytes]
@@ -1126,22 +1133,22 @@ async def _verify_smart_wallet_signature(
 
     from bot.services.rpc_manager import rpc_manager
 
-    async def probe(chain_name: str) -> bool:
+    async def probe(chain_name: str) -> Optional[str]:
         try:
             rpc_url = rpc_manager.get_rpc_url(chain_name)
         except Exception as exc:
             logger.warning(f"No RPC available for {chain_name}: {exc}")
-            return False
+            return None
         if not rpc_url:
-            return False
+            return None
 
         for candidate in candidates:
             data = _encode_is_valid_signature_call(message_hash, candidate)
             result = await _eth_call(rpc_url, checksum_address, data)
             if result and result[2:10].lower() == _EIP1271_MAGIC_VALUE:
                 logger.info(f"EIP-1271 verification succeeded for {address} on {chain_name}")
-                return True
-        return False
+                return chain_name
+        return None
 
     # Probe the candidate chains in parallel: a sign-in must not wait out a
     # serial timeout per chain. At most one chain can accept the signature
@@ -1149,11 +1156,11 @@ async def _verify_smart_wallet_signature(
     chains = _chain_names_for_id(chain_id)
     results = await asyncio.gather(*(probe(chain) for chain in chains), return_exceptions=True)
     for result in results:
-        if result is True:
-            return True
+        if isinstance(result, str):
+            return result  # the chain the account accepted the signature on
 
     logger.warning(f"EIP-1271 verification failed for {address}")
-    return False
+    return None
 
 
 def generate_auth_challenge(
@@ -1276,6 +1283,40 @@ async def verify_wallet_auth_signature(address: str, signature: str, nonce: str)
         _auth_challenges.pop(nonce, None)
         logger.info(f"Smart-account auth verification successful for {address}")
     return is_valid
+
+
+async def verify_wallet_auth_signature_with_proof(
+    address: str, signature: str, nonce: str
+) -> Tuple[bool, Optional[str], Optional[int]]:
+    """Like verify_wallet_auth_signature but also says HOW the wallet proved itself.
+
+    Returns (ok, kind, chain_id): ("eoa", None) for a plain ECDSA recovery (chain-independent) —
+    tried FIRST, no RPC — or ("contract", chain_id) when the account contract accepted the
+    signature (ERC-1271/6492) on that one chain. A contract proof is valid on that chain ONLY.
+    """
+    challenge_data = _lookup_evm_challenge(address, nonce)
+    if challenge_data is None:
+        return (False, None, None)
+    if verify_auth_signature(address, signature, nonce):
+        return (True, "eoa", None)
+    if nonce not in _auth_challenges:
+        return (False, None, None)
+    chain_name = await _probe_smart_wallet_signature(
+        address=address,
+        message=challenge_data["challenge"],
+        signature=signature,
+        chain_id=challenge_data.get("chain_id"),
+    )
+    if chain_name is None:
+        return (False, None, None)
+    from bot.config.chains import get_chain_by_name
+
+    chain = get_chain_by_name(chain_name)
+    cid = chain.chain_id if chain is not None and isinstance(chain.chain_id, int) else None
+    if cid is None:
+        return (False, None, None)  # cannot bind the proof to a chain: never treat as proven
+    _auth_challenges.pop(nonce, None)
+    return (True, "contract", cid)
 
 
 def verify_auth_signature(address: str, signature: str, nonce: str) -> bool:

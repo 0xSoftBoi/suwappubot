@@ -12,7 +12,6 @@ type WalletLoginOk = { success: true; sessionExpiresAt: string; authMethod: 'wal
 //    'eoa' = plain ecrecover (chain-independent). 'contract' = ERC-1271/6492, valid on walletChainId ONLY.
 //    New verify errors (HTTP 409): { error_code: 'WALLET_CHAIN_MISMATCH'; provenChainId: number | null; message }  -> contract wallet whose account was created on another network;
 //      tell the user to switch their wallet to provenChainId and sign in again (do NOT retry on this chain).
-//    { error_code: 'WALLET_PROOF_MISMATCH'; message } -> address exists as an account created with a different kind of signature; show message.
 //    Sign-in no longer ever lands in an account that merely "watches" the address (Telegram /import) or holds it as custody: such a user gets a NEW wallet-only account.
 // 3. EIP-712 DOMAIN SALT.  GET /bank/app/approvals/:id/typed-data -> typedData.domain is now { name:'Suwappu Bank', version:'1', chainId:number, salt: `0x${string}` }.
 //    salt = keccak256(toHex(`suwappu-bank:${PUBLIC_HOST}`))  where PUBLIC_HOST = BANK_WEB_PUBLIC_HOST lower-case (== the SIWE `domain` returned by /challenge, may include :port).

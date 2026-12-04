@@ -107,24 +107,24 @@ export const EXTERNAL_WALLET_PROVIDERS = ['external', 'ledger'] as const
 export type WalletResolve =
 	| { ok: true; userId: number; created: boolean }
 	| { ok: false; code: 'WALLET_CHAIN_MISMATCH'; provenChainId: number | null }
-	| { ok: false; code: 'WALLET_PROOF_MISMATCH' }
 
 /**
  * Link to an existing user ONLY through an evm row for this address whose ownership was PROVEN by a signature (ownership_proof not null) and whose
- * provider is external/ledger. Unproven rows (watch/turnkey/local/imported) are invisible here: if no proven row exists a NEW wallet-only user + proven
- * row is created (the other rows stay with their users and confer nothing). Compatibility:
- *  - EOA proof  -> row siwe_eoa | signin_legacy (legacy is upgraded to siwe_eoa).
- *  - contract proof on chain N -> row siwe_contract with proof_chain_id N, else WALLET_CHAIN_MISMATCH (row is contract on another chain) or
- *    WALLET_PROOF_MISMATCH (row is EOA/legacy: the account was not created with a contract proof).
+ * provider is external/ledger. Unproven rows (watch/turnkey/local/imported) are invisible here: if no matching proven row exists a NEW wallet-only user +
+ * proven row is created (the other rows stay with their users and confer nothing). Which proven rows match depends on the proof kind:
+ *  - EOA proof  -> rows siwe_eoa | signin_legacy (legacy is upgraded to siwe_eoa). Chain independent.
+ *  - contract proof on chain N -> rows siwe_contract only: same chain -> that user; a DIFFERENT chain -> WALLET_CHAIN_MISMATCH (refused, identity never crosses
+ *    chains). A signin_legacy row (kind/chain unknown) never matches a contract proof: the contract wallet gets a fresh account (documented orphan).
  * Serialised per address (advisory lock) so two first sign-ins cannot create two users.
  */
 export async function resolveOrCreateWalletUser(db: DbClient, addressLower: string, proof: { kind: WalletProofKind; chainId: number }): Promise<WalletResolve> {
 	return db.transaction(async (tx) => {
 		await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`bank-wallet-user:${addressLower}`}))`)
+		const kinds = proof.kind === 'eoa' ? ['siwe_eoa', 'signin_legacy'] : ['siwe_contract']
 		const [w] = await tx
 			.select({ id: wallets.id, userId: wallets.userId, proof: wallets.ownershipProof, chain: wallets.proofChainId })
 			.from(wallets)
-			.where(and(sql`lower(${wallets.address}) = ${addressLower}`, eq(wallets.chainType, 'evm'), isNotNull(wallets.ownershipProof), inArray(wallets.walletProvider, [...EXTERNAL_WALLET_PROVIDERS])))
+			.where(and(sql`lower(${wallets.address}) = ${addressLower}`, eq(wallets.chainType, 'evm'), inArray(wallets.ownershipProof, kinds as never), inArray(wallets.walletProvider, [...EXTERNAL_WALLET_PROVIDERS])))
 			.orderBy(asc(wallets.id))
 			.limit(1)
 		const now = new Date()
@@ -132,10 +132,8 @@ export async function resolveOrCreateWalletUser(db: DbClient, addressLower: stri
 			const [u] = await tx.select({ id: users.id }).from(users).where(eq(users.id, w.userId)).limit(1)
 			if (u) {
 				if (proof.kind === 'eoa') {
-					if (w.proof !== 'siwe_eoa' && w.proof !== 'signin_legacy') return { ok: false, code: 'WALLET_PROOF_MISMATCH' } as const
 					await tx.update(wallets).set({ ownershipProof: 'siwe_eoa', proofChainId: null, provedAt: now }).where(eq(wallets.id, w.id))
 				} else {
-					if (w.proof !== 'siwe_contract') return { ok: false, code: 'WALLET_PROOF_MISMATCH' } as const
 					if (w.chain !== proof.chainId) return { ok: false, code: 'WALLET_CHAIN_MISMATCH', provenChainId: w.chain ?? null } as const
 					await tx.update(wallets).set({ provedAt: now }).where(eq(wallets.id, w.id))
 				}

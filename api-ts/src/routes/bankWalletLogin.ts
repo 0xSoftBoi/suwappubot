@@ -11,7 +11,8 @@ import { randomBytes } from 'node:crypto'
 import { and, eq, gt, isNull, lt, sql } from 'drizzle-orm'
 import { Either } from 'effect'
 import { Hono, type Context } from 'hono'
-import { setCookie } from 'hono/cookie'
+import { getCookie, setCookie } from 'hono/cookie'
+import { isCorsOriginAllowed } from '../middleware/cors'
 import { createSiweMessage, parseSiweMessage } from 'viem/siwe'
 import { EnvService } from '../config/EnvService'
 import { bankWalletLoginNonces } from '../db/schema'
@@ -37,7 +38,9 @@ const STATEMENT = 'Sign in to Suwappu Bank. This does not move funds or approve 
 const limited = (scope: string, key: string, max: number): boolean => {
 	try { ownerRateLimit(scope, { ownerType: 'wl', ownerId: key }, max); return false } catch { return true }
 }
-const err = (c: Context, status: 400 | 401 | 404 | 429 | 500 | 503, code: string, message: string) => {
+const BINDING_COOKIE = 'suwappu_bank_wl'
+const BINDING_COOKIE_PATH = '/bank/web-login'
+const err = (c: Context, status: 400 | 401 | 403 | 404 | 409 | 429 | 500 | 503, code: string, message: string) => {
 	c.header('Cache-Control', 'no-store')
 	return c.json({ success: false, error: code, error_code: code, message }, status)
 }
@@ -94,7 +97,11 @@ bankWalletLoginRoutes.post('/challenge', async (c) => {
 		issuedAt: new Date(Math.floor(now.getTime() / 1000) * 1000),
 		expirationTime: new Date(Math.floor(expiresAt.getTime() / 1000) * 1000),
 	})
-	await db.insert(bankWalletLoginNonces).values({ nonce, address: addr.lower, chainId, messageHash: sha256(message), expiresAt, ipMasked: maskIp(ip).slice(0, 64) })
+	// Browser binding: random secret in an HttpOnly, Secure, SameSite=Strict, host-only (no Domain) cookie; only its hash is stored. A relayed challenge
+	// (phishing site calling /challenge server-side) never lands the cookie in the victim's browser, so /verify refuses.
+	const binding = randomBytes(32).toString('hex')
+	await db.insert(bankWalletLoginNonces).values({ nonce, address: addr.lower, chainId, messageHash: sha256(message), bindingHash: sha256(`wl-bind:v1:${binding}`), expiresAt, ipMasked: maskIp(ip).slice(0, 64) })
+	setCookie(c, BINDING_COOKIE, binding, { httpOnly: true, secure: true, sameSite: 'Strict', path: BINDING_COOKIE_PATH, maxAge: Math.floor(NONCE_TTL_MS / 1000) })
 	c.header('Cache-Control', 'no-store')
 	return c.json({ message, nonce, address: addr.checksum, chainId, domain: host, uri, expiresAt: expiresAt.toISOString() })
 })
@@ -105,6 +112,12 @@ bankWalletLoginRoutes.post('/verify', async (c) => {
 	const ip = webLoginIp(c)
 	if (limited('wl-wv-ip', ip, 30)) return err(c, 429, 'RATE_LIMITED', 'Too many sign-in attempts from this network; try again in a minute')
 	if (limited('wl-wv-all', 'global', 240)) return err(c, 429, 'LOGIN_BUSY', 'Sign-in is busy right now; try again in a minute')
+	// Origin allow-list (same list as the bank CSRF check): a browser always sends Origin on a cross-site POST; a foreign page is refused.
+	{
+		const envO = await runEffectEither(EnvService)
+		const origin = c.req.header('Origin')
+		if (!origin || !Either.isRight(envO) || !isCorsOriginAllowed(origin, envO.right.ALLOWED_ORIGINS, process.env.NODE_ENV === 'production')) return err(c, 403, 'WALLET_LOGIN_ORIGIN', 'Sign-in must be started from the Suwappu Bank site')
+	}
 	const body = (await c.req.json().catch(() => null)) as { message?: unknown; signature?: unknown } | null
 	const message = body?.message
 	const signature = body?.signature
@@ -134,6 +147,9 @@ bankWalletLoginRoutes.post('/verify', async (c) => {
 	) {
 		return err(c, 400, 'WALLET_LOGIN_INVALID', INVALID)
 	}
+	// Browser binding: the cookie set at /challenge must hash to the stored value (checked BEFORE consuming, so a relay cannot burn the user's nonce).
+	const bind = getCookie(c, BINDING_COOKIE)
+	if (!bind || !row.bindingHash || !safeEqualHex(row.bindingHash, sha256(`wl-bind:v1:${bind}`))) return err(c, 403, 'WALLET_LOGIN_BINDING', 'This sign-in was not started in this browser; start again')
 	// ONE atomic conditional UPDATE: unconsumed + unexpired + same message -> consumed. Exactly one row or refuse (replay, race, expiry).
 	const consumed = await db
 		.update(bankWalletLoginNonces)
@@ -142,23 +158,27 @@ bankWalletLoginRoutes.post('/verify', async (c) => {
 		.returning({ nonce: bankWalletLoginNonces.nonce })
 	if (consumed.length !== 1) return err(c, 400, 'WALLET_LOGIN_INVALID', INVALID)
 
-	let ok = false
+	let proof: { kind: 'eoa' | 'contract' } | null = null
 	try {
-		ok = await verifyWalletMessage({ chainId: row.chainId, address: addr.checksum, message, signature })
+		proof = await verifyWalletMessage({ chainId: row.chainId, address: addr.checksum, message, signature })
 	} catch (e) {
 		if (e instanceof WalletVerifyUnavailable) return err(c, 503, 'WALLET_VERIFY_UNAVAILABLE', 'Could not verify the signature right now; start the sign-in again shortly')
 		throw e
 	}
-	if (!ok) return err(c, 401, 'WALLET_SIGNATURE_INVALID', 'Signature does not match this wallet')
+	if (!proof) return err(c, 401, 'WALLET_SIGNATURE_INVALID', 'Signature does not match this wallet')
 
-	const { userId } = await resolveOrCreateWalletUser(db, addr.lower)
+	const resolved = await resolveOrCreateWalletUser(db, addr.lower, { kind: proof.kind, chainId: row.chainId })
+	if (!resolved.ok) {
+		return c.json({ success: false, error: resolved.code, error_code: resolved.code, provenChainId: resolved.provenChainId, message: resolved.provenChainId ? `This smart-contract wallet account was created on network ${resolved.provenChainId}. Switch your wallet to that network and sign in again.` : 'This smart-contract wallet account belongs to a different network. Switch networks and sign in again.' }, 409)
+	}
+	const userId = resolved.userId
 	const ua = c.req.header('User-Agent') ?? null
-	const sess = await createSession({ ownerId: String(userId), ua: ua ? parseUa(ua) : null, ipMasked: maskIp(ip), loginApprovalId: `wallet:${nonce.slice(0, 16)}`, now, wallet: { address: addr.lower, chainId: row.chainId } })
+	const sess = await createSession({ ownerId: String(userId), ua: ua ? parseUa(ua) : null, ipMasked: maskIp(ip), loginApprovalId: `wallet:${nonce.slice(0, 16)}`, now, wallet: { address: addr.lower, chainId: row.chainId, proof: proof.kind } })
 	const iat = Math.floor(now.getTime() / 1000)
-	const { token, exp } = signBankWebToken(envR.right.JWT_SECRET, { userId, jti: sess.id, iat, wallet: { address: addr.lower, chainId: row.chainId } })
+	const { token, exp } = signBankWebToken(envR.right.JWT_SECRET, { userId, jti: sess.id, iat, wallet: { address: addr.lower, chainId: row.chainId, proof: proof.kind } })
 	setCookie(c, BANK_WEB_COOKIE, token, { httpOnly: true, secure: true, sameSite: 'Strict', path: BANK_WEB_COOKIE_PATH, maxAge: BANK_WEB_SESSION_SECONDS })
 	c.header('Cache-Control', 'no-store')
 	// Best effort, only reaches users that have a Telegram id (notifyWebSignIn is a no-op otherwise).
 	void notifyWebSignIn(userId, ua ? parseUa(ua) : 'Unknown browser', maskIp(ip)).catch(() => undefined)
-	return c.json({ success: true, sessionExpiresAt: new Date(exp * 1000).toISOString(), authMethod: 'wallet', walletAddress: addr.checksum, walletChainId: row.chainId })
+	return c.json({ success: true, sessionExpiresAt: new Date(exp * 1000).toISOString(), authMethod: 'wallet', walletAddress: addr.checksum, walletChainId: row.chainId, walletProof: proof.kind })
 })
