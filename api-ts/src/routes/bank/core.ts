@@ -4,6 +4,7 @@ import { findAsset, fromMinor, listAssets, toMinor } from '../../services/bank/a
 import { BankLedgerService } from '../../services/bank/BankLedgerService'
 import { BankTransferService } from '../../services/bank/BankTransferService'
 import { bankErr } from '../../services/bank/errors'
+import { ensureUserCustodyWallet } from '../../services/bank/walletBank'
 import { opsAlertsEffect } from '../../services/bank/opsAlerts'
 import { formatZodErrors } from '../validators'
 import type { BankRouteApp, BankRouteDeps } from './index'
@@ -48,6 +49,12 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 				const asset = findAsset(b.asset, b.chain)
 				if (!asset) return yield* Effect.fail(bankErr('ASSET_UNSUPPORTED', `Unsupported asset ${b.asset} on ${b.chain}`))
 				const ledger = yield* BankLedgerService
+				// WP-W3: a wallet sign-in (approved by wallet signature upstream) opts into custody: provision the user's OWN Suwappu custody wallet first.
+				const ba = c.get('bankAuth')
+				if (ba?.source === 'web' && ba.authMethod === 'wallet') {
+					if (asset.family !== 'evm') return yield* Effect.fail(bankErr('ASSET_UNSUPPORTED', 'Wallet sign-ins can open EVM accounts only'))
+					yield* ensureUserCustodyWallet(Number(owner.ownerId))
+				}
 				const wallet = yield* ledger.resolveCustodyWallet(owner, asset.family)
 				const acct = yield* ledger.openAccount({ owner, kind: b.kind, asset: asset.symbol, chain: asset.chain, label: b.label, segmentProfile: b.segmentProfile, wallet })
 				return { account: presentAccount(acct) }

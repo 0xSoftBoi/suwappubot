@@ -1,4 +1,8 @@
-import { bankMode, useBankSessionState } from '../../lib/bankAuth'
+import { bankMode, useBankSessionState, type BankSessionInfo } from '../../lib/bankAuth'
+
+/** The API sends no explicit flag: a wallet-only user's displayName is the short address (0x1234...abcd) and has no handle; an account holder shows a real name. */
+const SHORT_ADDR = /^0x[0-9a-f]{4}(\.\.\.|…)[0-9a-f]{4}$/i
+const isWalletOnly = (se?: BankSessionInfo | null) => se?.source === 'web' && se?.authMethod === 'wallet' && !se.user?.handle && (!se.user?.displayName || SHORT_ADDR.test(se.user.displayName))
 
 export interface BankSessionView {
   source: 'miniapp' | 'web' | null
@@ -35,7 +39,7 @@ export function useBankSession(): BankSessionView {
     walletAddress: se?.walletAddress ?? null,
     walletChainId: se?.walletChainId ?? null,
     approvalMethod: se?.approvalMethod ?? 'telegram',
-    walletOnly: se?.source === 'web' && se?.authMethod === 'wallet' && se?.hasAccount !== true,
-    telegramName: se?.telegramName ?? null,
+    walletOnly: isWalletOnly(se),
+    telegramName: se?.source === 'web' && se?.authMethod === 'wallet' && !isWalletOnly(se) ? se.user.displayName : null,
   }
 }

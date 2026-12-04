@@ -27,7 +27,7 @@ export const WEB_SAFE: ReadonlySet<string> = new Set([
  * Round 2: the ONLY mutating routes a web session may request approval for. Each has a strict schema + reviewed summary builder in
  * services/bank/webApprovable.ts. Any other non-GET not in WEB_SAFE (and not the approvals cancel/decide handlers) -> MINIAPP_ONLY.
  */
-export const WEB_APPROVABLE_ROUTES = ['POST /transfers', 'POST /remittance/send', 'POST /fx/execute', 'POST /payments/invoices/pay'] as const
+export const WEB_APPROVABLE_ROUTES = ['POST /transfers', 'POST /remittance/send', 'POST /fx/execute', 'POST /payments/invoices/pay', 'POST /accounts'] as const
 /** Publish an invoice (draft -> open) is web-allowed for the invoice's own payee only (checked in requireWebApproval + the service's ownedAsPayee): it moves no money and creates a request that pays into the owner's own account. */
 export const INVOICE_PUBLISH_RE = /^\/payments\/invoices\/([^/]+)\/publish$/
 const APPROVALS_RE = /^\/approvals\/(?:login\/)?[^/]+\/(?:approve|approve-wallet|decline|cancel)$/

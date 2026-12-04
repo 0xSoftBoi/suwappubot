@@ -326,7 +326,37 @@ const invoicePay: Approvable = {
 	},
 }
 
+// ---- POST /accounts (wallet custody opt-in). MONEY-PATH: creates a Suwappu-controlled custody wallet for the user; moves nothing.
+const OpenAccountStrict = z.strictObject({
+	kind: z.enum(['checking', 'savings']).default('checking'),
+	asset: z.string().min(2).max(16),
+	chain: z.string().min(2).max(32),
+	label: z.string().max(80).refine((v) => !/^\s*(remit|escrow|earn):/i.test(v) && !BAD_TEXT.test(v), { message: 'label has reserved prefix or control characters' }).optional(),
+})
+const openAccount: Approvable = {
+	schema: OpenAccountStrict,
+	async build(db, o, b: z.infer<typeof OpenAccountStrict>) {
+		const a = findAsset(b.asset, b.chain)
+		if (!a || a.family !== 'evm') return refuse(400, 'ASSET_UNSUPPORTED', `Unsupported asset ${b.asset} on ${b.chain}`)
+		const ext = await db.execute(sql`select address from wallets where user_id = ${Number(o.ownerId)} and chain_type = 'evm' and coalesce(wallet_provider, 'local') <> 'turnkey' and is_active order by is_default desc, id limit 1`) as unknown as Array<{ address: string }>
+		const mine = ext[0]?.address ? shortAddress(ext[0].address) : null
+		const where = `${a.symbol} on ${a.chain}`
+		const display = `Open a Suwappu account - ${where} - held by Suwappu${mine ? `, withdrawable to your wallet ${ext[0]!.address}` : ''}`
+		const lines = [
+			{ label: 'Action', value: 'Open a Suwappu account (custodial)' },
+			{ label: 'Held by', value: 'Suwappu. Suwappu controls the signing key of this account; your own wallet keeps its keys.' },
+			{ label: 'Asset and network', value: where },
+			{ label: 'Account type', value: b.kind },
+			...(b.label ? [{ label: 'Label', value: b.label }] : []),
+			{ label: 'Withdraw to', value: mine ? `your wallet ${ext[0]!.address}` : 'no connected wallet on file' },
+			{ label: 'Moves money', value: 'No. You deposit separately.' },
+		]
+		return { title: 'Open a Suwappu account (held by Suwappu)', lines, risk: 'config', to: { kind: 'account', display, telegram: `Suwappu account ${where}`, chain: a.chain }, fromAccount: 'none (no funds move)' }
+	},
+}
+
 export const WEB_APPROVABLE: Record<string, Approvable> = {
+	'POST /accounts': openAccount,
 	'POST /transfers': transfers,
 	'POST /remittance/send': send,
 	'POST /fx/execute': fx,

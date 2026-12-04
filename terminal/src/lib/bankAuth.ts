@@ -50,9 +50,6 @@ export interface BankSessionInfo {
   walletChainId?: number
   /** Which way a money action is approved: Mini App (telegram) or an EIP-712 signature (wallet). */
   approvalMethod?: 'telegram' | 'wallet'
-  /** Wallet sessions: true once a Suwappu (custodial) account exists. Absent/false = wallet only. */
-  hasAccount?: boolean
-  telegramName?: string
 }
 interface SessionState { status: 'unknown' | 'authed' | 'signedout'; session: BankSessionInfo | null; expiredNote: boolean; /** Plain-language reason the session ended (e.g. the wallet changed), shown on the sign-in screen. */ endedNote?: string; /** Session store outage (503 SESSION_UNAVAILABLE): NOT signed out; keep everything and retry. */ unavailable?: boolean }
 
