@@ -93,7 +93,8 @@ export interface BankTransferServiceInterface {
 	/** Poller entrypoint: advances pending/submitted transfers. Returns counts. */
 	readonly confirmPending: (opts?: { limit?: number }) => Fx<{ checked: number; confirmed: number; failed: number }>
 	/** Credit on-chain funds that arrived outside the bank into `accountId` (only when nothing is in flight). */
-	readonly syncDeposit: (owner: BankOwner, accountId: string) => Fx<{ creditedMinor: string; transfer: BankTransfer | null }>
+	/** creditedMinor is the whole unaccounted on-chain balance delta (all deposits seen since the last sync), NOT one deposit; creditedBasis says so. */
+	readonly syncDeposit: (owner: BankOwner, accountId: string) => Fx<{ creditedMinor: string; creditedBasis?: 'onchain_balance_delta'; transfer: BankTransfer | null }>
 	/** Low-level: build + lock + sign + broadcast one EVM call from a bank account's wallet. */
 	readonly sendEvm: (input: SendEvmInput) => Fx<SendResult>
 	/** Used by BankFxService to finish an fx transfer's on-chain leg. */
@@ -977,7 +978,7 @@ export const BankTransferServiceLive = Layer.succeed(BankTransferService, {
 							{ accountId: acct.id, direction: 'credit', amountMinor: delta },
 						],
 					})
-					return { creditedMinor: delta.toString(), transfer: t }
+					return { creditedMinor: delta.toString(), creditedBasis: 'onchain_balance_delta' as const, transfer: t }
 				}),
 			)
 		}),

@@ -103,8 +103,14 @@ export async function requireWebApproval(c: Context): Promise<Response | null> {
 	if (method === 'POST' && SYNC_DEPOSIT_RE.test(relC)) return null // owner-checked + rate-limited in the handler; moves nothing out
 	if (method === 'POST' && CLAIM_RE.test(relC)) {
 		// Credits the caller's OWN account. Only a wallet session can redeem (and only a link bound to its wallet: BankRemittanceService.claimEligibility); Telegram web stays Mini App only.
-		if (c.get('bankAuth')?.authMethod === 'wallet') return null
-		return c.json({ success: false, error: 'MINIAPP_ONLY', error_code: 'MINIAPP_ONLY', message: 'Open this in Telegram' }, 403)
+		const miniOnly = () => c.json({ success: false, error: 'MINIAPP_ONLY', error_code: 'MINIAPP_ONLY', message: 'Open this in Telegram' }, 403)
+		if (c.get('bankAuth')?.authMethod !== 'wallet') return miniOnly()
+		// Allowlist: a web session may only redeem with choice 'keep' (absent = the route's default, keep). Anything else (cashout, unknown, non-JSON) is denied.
+		let cb: { choice?: unknown } | null = null
+		try { const t = await c.req.text(); cb = t.trim() ? JSON.parse(t) : {} } catch { return miniOnly() }
+		if (cb === null || typeof cb !== 'object' || Array.isArray(cb)) return miniOnly()
+		if (cb.choice !== undefined && cb.choice !== 'keep') return miniOnly()
+		return null
 	}
 	const pub = method === 'POST' ? INVOICE_PUBLISH_RE.exec(relC) : null
 	if (pub) {

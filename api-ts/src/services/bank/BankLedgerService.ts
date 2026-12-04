@@ -263,7 +263,9 @@ export const BankLedgerServiceLive = Layer.succeed(BankLedgerService, {
 				const rows = await db
 					.select()
 					.from(wallets)
+					
 					.where(and(eq(wallets.userId, uid), eq(wallets.isActive, true), eq(wallets.chainType, family)))
+					.orderBy(wallets.id) // deterministic: lowest wallet id wins among equals
 				const w = rows.find((r) => r.walletProvider === 'turnkey' && r.turnkeySubOrgId && r.isDefault) ??
 					rows.find((r) => r.walletProvider === 'turnkey' && r.turnkeySubOrgId)
 				if (!w) {

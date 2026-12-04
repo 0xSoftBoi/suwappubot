@@ -381,6 +381,8 @@ const impl: BankRemittanceServiceInterface = {
 				const el = yield* claimEligibility(claimFor, claimer, i.live)
 				if (!el.ok) return yield* Effect.fail(bankErr(el.code, el.message))
 			}
+			// MONEY-PATH defence in depth (allowlist): web viewers (wallet or Telegram web) may only keep; the route/middleware also refuse with MINIAPP_ONLY.
+			if ((i.live.via === 'wallet' || i.live.via === 'web') && i.choice !== 'keep') return yield* Effect.fail(bankErr('FORBIDDEN', 'Cash-out is only available in the Telegram Mini App'))
 			if (i.choice === 'cashout' && !i.externalAccountId) return yield* Effect.fail(bankErr('VALIDATION', 'cashout requires externalAccountId'))
 			// Single-use: only one caller wins this swap. Expired links never match.
 			const won = yield* cas(and(eq(bankRemittances.claimTokenHash, th), eq(bankRemittances.status, 'awaiting_claim'), sql`${bankRemittances.claimExpiresAt} > now()`), 'pending')

@@ -18,6 +18,7 @@ import { BANK_ASSETS, type BankAsset, findAsset, fromMinor } from './assets'
 import { resolveRate } from './BankBooksService'
 import { parseRate } from './bankOrgPure'
 import { jsonRpc, rpcUrlFor } from './chainRpc'
+import { requireDb } from '../../db'
 import { type BankOwner, bankDb } from './db'
 import { type BankError, bankErr } from './errors'
 import { registerBankJob } from './jobs'
@@ -297,29 +298,35 @@ registerBankJob('wallet-tx-refresh', 30, async () => {
 })
 
 // ------------------------------------------------------------------ custody opt-in (B5)
-const provisioning = new Map<number, Promise<unknown>>()
 /**
  * MONEY-PATH + SECURITY. Gives a wallet-only user a SUWAPPU custody wallet (Turnkey sub-org, same TurnkeyService path as org/agent custody).
  * The user's external wallet is NEVER used as custody: the new wallets row is provider 'turnkey', non-default, with its own sub-org ids.
  * Fails typed: CUSTODY_UNAVAILABLE (503) when Turnkey credentials are absent or Turnkey errors. Idempotent per user (re-read before and after).
- * Known limit: the in-flight guard is per process; two replicas racing could create an orphan, never-funded sub-org (the lowest wallet id wins).
+ * Concurrency: serialised per user by pg_advisory_xact_lock (cross-replica); the lowest wallet id wins in resolveCustodyWallet.
  */
 export const ensureUserCustodyWallet = (uid: number) =>
 	Effect.gen(function* () {
 		const find = bankDb(async (db) => (await db.select({ id: wallets.id }).from(wallets).where(and(eq(wallets.userId, uid), eq(wallets.chainType, 'evm'), eq(wallets.walletProvider, 'turnkey'), eq(wallets.isActive, true), sql`${wallets.turnkeySubOrgId} is not null`)).orderBy(wallets.id).limit(1))[0])
 		if (yield* find) return { created: false as const }
+		const db0 = yield* requireDb.pipe(Effect.mapError((e) => bankErr('DB', e.message)))
 		const env = yield* EnvService
 		const missing = [!env.TURNKEY_API_PUBLIC_KEY && 'TURNKEY_API_PUBLIC_KEY', !env.TURNKEY_API_PRIVATE_KEY && 'TURNKEY_API_PRIVATE_KEY', !env.TURNKEY_ORGANIZATION_ID && 'TURNKEY_ORGANIZATION_ID'].filter(Boolean) as string[]
 		if (missing.length) return yield* Effect.fail((logger.warn({ missing }, '[wallet-custody] Turnkey not configured'), bankErr('CUSTODY_UNAVAILABLE', 'Suwappu account custody is not available right now')))
-		const inflight = provisioning.get(uid)
-		if (inflight) { yield* Effect.promise(() => inflight.catch(() => undefined)); if (yield* find) return { created: false as const } }
 		const turnkey = yield* TurnkeyService
-		const work = Effect.runPromise(turnkey.createOrgWallet(`walletuser-${uid}`, 'evm'))
-		provisioning.set(uid, work)
-		const tk = yield* Effect.tryPromise({ try: () => work, catch: (e) => { logger.error({ err: String(e), uid }, '[wallet-custody] turnkey create failed'); return bankErr('CUSTODY_UNAVAILABLE', 'Suwappu account custody is not available right now') } }).pipe(Effect.ensuring(Effect.sync(() => { provisioning.delete(uid) })))
-		yield* bankDb(async (db) => {
-			if ((await db.select({ id: wallets.id }).from(wallets).where(and(eq(wallets.userId, uid), eq(wallets.walletProvider, 'turnkey'), eq(wallets.chainType, 'evm'))).limit(1)).length) return
-			await db.insert(wallets).values({ userId: uid, name: 'Suwappu account', address: tk.address, walletProvider: 'turnkey', turnkeySubOrgId: tk.subOrgId, turnkeyWalletId: tk.walletId, turnkeyAccountId: tk.accountId, chainType: 'evm', isActive: true, isDefault: false })
+		// MONEY-PATH: per-user transaction-level advisory lock serialises check -> Turnkey create -> insert across processes/replicas. The provider call
+		// runs INSIDE the transaction on purpose (simplest correct option: the lock is released by commit/rollback, so no unlock can be leaked and a
+		// concurrent opener blocks, then its in-lock re-check sees the committed row and never calls Turnkey). Cost: one pooled connection held for the
+		// Turnkey latency of this rare, per-user operation. Residual: a crash between Turnkey create and commit leaves an unreferenced sub-org (never funded).
+		const created = yield* Effect.tryPromise({
+			try: () => db0.transaction(async (tx) => {
+				await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${'bank-custody-open:' + String(uid)}))`)
+				if ((await tx.select({ id: wallets.id }).from(wallets).where(and(eq(wallets.userId, uid), eq(wallets.walletProvider, 'turnkey'), eq(wallets.chainType, 'evm'))).limit(1)).length) return false
+				const tk = await Effect.runPromise(turnkey.createOrgWallet(`walletuser-${uid}`, 'evm'))
+				await tx.insert(wallets).values({ userId: uid, name: 'Suwappu account', address: tk.address, walletProvider: 'turnkey', turnkeySubOrgId: tk.subOrgId, turnkeyWalletId: tk.walletId, turnkeyAccountId: tk.accountId, chainType: 'evm', isActive: true, isDefault: false })
+				return true
+			}),
+			catch: (e) => { logger.error({ err: String(e), uid }, '[wallet-custody] turnkey create failed'); return bankErr('CUSTODY_UNAVAILABLE', 'Suwappu account custody is not available right now') },
 		})
+		if (!created) return { created: false as const }
 		return { created: true as const }
 	})

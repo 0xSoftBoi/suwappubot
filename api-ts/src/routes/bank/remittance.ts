@@ -101,6 +101,9 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 		const parsed = ClaimSchema.safeParse((await readJson(c)) ?? {})
 		if (!parsed.success) return bad(c, formatZodErrors(parsed.error))
 		const b = parsed.data
+		// SECURITY (allowlist): a web session (wallet or Telegram web) may only redeem into the claimer's own account ('keep'); any other choice is Mini App only.
+		{ const ba = c.get('bankAuth' as never) as { source?: string } | undefined
+			if (ba?.source === 'web' && b.choice !== 'keep') return c.json({ success: false, error: 'MINIAPP_ONLY', error_code: 'MINIAPP_ONLY', message: 'Open this in Telegram' }, 403) }
 		return run(c, Effect.gen(function* () { return yield* (yield* BankRemittanceService).claim(owner, { token: c.req.param('token'), accountId: b.accountId, choice: b.choice, externalAccountId: b.externalAccountId, live: liveOf(c) }) }))
 	})
 
