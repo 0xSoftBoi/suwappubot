@@ -1,11 +1,9 @@
 # Sign-in visibility + deposit verification — status
 
-Started. Plan:
-- A: bankApi.ts calls (sessions list, revoke, revoke-others, session fields), SignInNotice near session bar, SignedInBrowsers panel.
-- B: live deposit run on local stack, screenshots in scratchpad design/wallet-ui/r2/.
-
-## Done so far
-(nothing yet — update below as work lands)
-
-## Not verified
-- everything, at this point
+## Part A (code written, build pending)
+- terminal/src/lib/bankApi.ts: bankSession.sessions/revoke/revokeOthers + SignedInBrowser type
+- terminal/src/lib/bankAuth.ts: BankSessionInfo gets otherActiveSessions, lastSignIn
+- terminal/src/components/bank/SignInVisibility.tsx (new): SignInNotice, SignedInBrowsersHost (panel in a Sheet), browserLabel, ago
+- BankShell.tsx mounts notice + host; WebAuth.tsx SessionBar gets "Signed-in browsers" entry (top + card)
+## Part B: not yet run
+## Not verified: everything live
