@@ -2,17 +2,17 @@
 
 Design: `neobank-wallet-version.md` section 5. API contract: `neobank-wallet-api-status.md` (not read yet at time of this update; client is isolated in the "WP-W4" block of `terminal/src/lib/bankApi.ts` — `bankWalletLogin`, `bankWalletApprovals`, `WalletChallenge`, `WalletTypedData`).
 
-STATE: code written for items 1-7, NOT yet built or run. Nothing below is verified until the Verification section says so.
+STATE: built (`bun run build` green, tsc clean for bank files) and aligned to the verified API contract. Browser verification in progress; only scenarios marked PASS in the Verification section are verified.
 
 ## Items
 | # | Item | State |
 |---|---|---|
-| 1 | Bank wallet list/config | written (`src/lib/bankWagmi.ts`, `bankWalletConfig.ts`); unbuilt |
-| 2 | WalletConnect placeholder detection | written (id must be 32 hex chars, else option hidden + honest note); unbuilt |
-| 3 | Sign-in screen (two equal choices, wallet flow + states) | written (`WebAuth.tsx`, `wallet/WalletSignIn.tsx`); unbuilt |
+| 1 | Bank wallet list/config | written (`src/lib/bankWagmi.ts`, `bankWalletConfig.ts`); built |
+| 2 | WalletConnect placeholder detection | written (id must be 32 hex chars, else option hidden + honest note); built |
+| 3 | Sign-in screen (two equal choices, wallet flow + states) | written (`WebAuth.tsx`, `wallet/WalletSignIn.tsx`); built |
 | 6 | CSP | analysed, no change needed so far (see below) |
-| 4 | Session <-> wallet consistency, session bar, logout | written (`wallet/WalletSession.tsx`, `bankAuth.ts`, `useBankSession.ts`); unbuilt |
-| 5 | Approve with wallet | written (`wallet/WalletApproval.tsx`, `ApprovalPanel.tsx`, `ConfirmSheet.tsx`); unbuilt |
+| 4 | Session <-> wallet consistency, session bar, logout | written (`wallet/WalletSession.tsx`, `bankAuth.ts`, `useBankSession.ts`); built |
+| 5 | Approve with wallet | written (`wallet/WalletApproval.tsx`, `ApprovalPanel.tsx`, `ConfirmSheet.tsx`); built |
 | 7 | "Your wallet" home | written (`wallet/WalletHome.tsx`, shown by BankShell for wallet sessions without `hasAccount: true`); `bankWebCapabilities.ts` not yet touched |
 
 ## Decisions
@@ -32,8 +32,8 @@ STATE: code written for items 1-7, NOT yet built or run. Nothing below is verifi
 | imToken | RainbowKit `imTokenWallet`: mobile app via WalletConnect |
 | Ledger | existing `ledgerConnectKitWallet` (Connect Kit loader from cdn.jsdelivr.net: extension, else Ledger Live over WalletConnect) |
 | WalletConnect | RainbowKit `walletConnectWallet`, shown only when a real project id exists |
-| Anchorage Digital | no branded connector (RainbowKit has an `anchorageDigitalWallet`, deliberately not used); connects via WalletConnect; helper line on the sign-in screen |
-| Ambire | RainbowKit has no named Ambire wallet. Reachable via EIP-6963 (extension) and via WalletConnect (mobile) |
+| Anchorage Digital | RainbowKit `anchorageDigitalWallet`, its own named entry after Ledger. WalletConnect only: hidden when no real project id, and the sign-in help line names Anchorage and says WalletConnect isn't configured |
+| Ambire | RainbowKit has no Ambire entry. Small named "Ambire" row (rdns `com.ambire.wallet`): uses the EIP-6963 provider when the extension announces itself, else shows an install note (extension or WalletConnect). No fake connector |
 | Other injected | EIP-6963 discovery (wagmi 2.19.5 `multiInjectedProviderDiscovery` defaults true) + `injectedWallet` under "More"; duplicate check pending in Playwright |
 
 ## CSP additions (terminal/nginx.conf)
@@ -52,4 +52,21 @@ None so far. Reasons, from SDK source:
 - Same-origin RPC proxy or server-side reads if the browser ever needs chain reads (none now).
 
 ## Remaining
-Read API status and align; build; tsc check; Playwright with injected test wallet; screenshots; `bankWebCapabilities.ts` note; finish CSP check of Ledger loader.
+Finish scenarios; `bankWebCapabilities.ts` note; Ledger loader CSP check.
+
+## Alignment to the API contract (task 1)
+- Typed-data fetch unwraps `{typedData}`; uint256 fields (`expiresAt`) are converted to BigInt only; domain/types/primaryType/message otherwise exactly as returned. Challenge message signed byte for byte.
+- Error codes mapped: WALLET_LOGIN_INVALID (expired), WALLET_SIGNATURE_INVALID, RATE_LIMITED/LOGIN_BUSY, 503 WALLET_VERIFY_UNAVAILABLE, APPROVAL_WRONG_WALLET, 409 not pending.
+- MISMATCH FIXED: the client expected `hasAccount`/`telegramName` on `/bank/app/session`; the API sends neither. Wallet-only is now derived from the contract (displayName is the short address `0x1234...abcd`, no handle); `src/hooks/bank/useBankSession.ts`, `src/lib/bankAuth.ts`.
+
+## WalletConnect id (task 3)
+`VITE_WC_PROJECT_ID` is a Docker build ARG -> ENV (Dockerfile) fed by buildspec.yml; baked at build. Detection (`bankWalletConfig.ts`): 32 hex chars else not configured (empty, `demo`, `missing-see-docs`). Locally unset: modal fully usable for extension wallets and Coinbase; WalletConnect/Anchorage hidden.
+
+## Verification
+Harness: `scratchpad/design/wallet-ui/u.mjs` (Playwright, injected EIP-1193/6963 Test Wallet, viem signing in Node), real local API :8123, dev server :5411.
+| Scenario | Result | Evidence |
+|---|---|---|
+| U1 sign-in choices + modal order | PASS (desktop+mobile) | two sections; order Test Wallet(once, EIP-6963) > MetaMask > Coinbase > OKX > Bitget > imToken > Ledger > More: Ambire, Browser Wallet; WC note shown |
+| U2 connect + sign in, wallet-only home | PASS | challenge 200 / verify 200, "Your wallet" home |
+| U10 Mini App unchanged | PASS | wallet chunk not loaded, no approval, transfer +1 |
+| U7/U8/U9, U3-U6, U11 | not yet run to completion | |
