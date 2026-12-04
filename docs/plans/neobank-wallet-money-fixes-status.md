@@ -20,3 +20,8 @@ BankTransferService.syncDeposit success result now carries `creditedBasis: 'onch
 - `bunx tsc --noEmit -p tsconfig.json | grep` on touched files: empty.
 - api-ts restarted via restart.sh, waited 65s, `bun w.ts A B C C2 E E2`: 55 pass, 4 FAIL of 59. Fails: C2 RPC unreachable (401 WALLET_SIGNATURE_INVALID), E[1271] approve-wallet (429), E replay (429), E execute once (403 APPROVAL_NOT_APPROVED, cascade of the 429). Same set as before; not caused by this change (none touch claim/custody/deposit) but not proven to be run artefacts either.
 - Live claim gate (403 cashout / keep works): NOT VERIFIED LIVE. No existing script does a web-session claim; it needs a wallet login plus a wallet-bound claim link.
+
+## R3 (in progress)
+1. walletBank custody open: pg_try_advisory_xact_lock -> 409 ACCOUNT_OPENING_IN_PROGRESS; 15s timeout on createOrgWallet (retryable, rolls back); per-owner rate limit 5/min on account opening; warn log `bank.custody.orphan_suborg` if rollback after Turnkey success.
+2. sync-deposit optional `txHash` -> info-only `tx` block (never credits from hash).
+3. Claim gate body read check.
