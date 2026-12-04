@@ -1,5 +1,18 @@
 # Suwappu Bank with just a wallet: WP-W3 status (two custody modes, no Telegram assumed)
 
+## CHANGED (wallet leftovers, 2026-12-04): wallet-bound claim links, labels, web claim/preview
+```ts
+// POST /bank/app/remittance/send (and webapp) recipient gains:
+type Recipient = ... | { kind: 'wallet'; address: string }   // EVM; checksum or lowercase, bad mixed-case checksum -> 400 VALIDATION; never the sender's own wallet (400 VALIDATION)
+// Web: wallet SESSION only -> 202 { approvalRequired, approvalId, summary } (typed data: action "Create a claim link for a wallet", recipient "Claim link for wallet 0x... [(a Suwappu user's wallet)]", amount). Telegram web session or unbound `claim`/username on web -> 403 MINIAPP_ONLY (unchanged). Mini App/agent: 200 with claimToken/claimPath like other claim links; boundRecipient.basis = 'wallet_address'.
+// GET  /bank/app/remittance/claim/:token  now allowed on web (was MINIAPP_ONLY). Returns { claim: { eligible, reason?: 'wallet_required' | 'wallet_mismatch' | 'telegram_required' | ..., status, amountMinor, ... } }
+// POST /bank/app/remittance/claim/:token  { choice: 'keep'; accountId?: string } -> wallet sessions ONLY and ONLY for a link bound to the session wallet. Telegram web -> 403 MINIAPP_ONLY.
+//   Errors (403): CLAIM_WALLET_REQUIRED (Mini App / agent / non-wallet), CLAIM_WALLET_MISMATCH (another wallet), CLAIM_TELEGRAM_REQUIRED (wallet/web session on an unbound or telegram-bound link). Claimer must have an account (accountId) or one is opened.
+// GET /bank/app/inbox for a wallet session lists wallet-bound links for that wallet (type 'claim_incoming'); telegram/username-bound links are not listed to wallet sessions.
+// Approval summaries / typed-data `recipient` for sends to an address: "your connected wallet 0x...", "your Suwappu wallet 0x...", "Suwappu user 0x...", else the bare address.
+// POST /bank/app/accounts/:id/sync-deposit now allowed for wallet AND Telegram web sessions (owner-scoped, rate limit 20/min per owner, idempotent): -> { success: true, creditedMinor: string, transfer: BankTransfer | null }
+```
+
 Design: `docs/plans/neobank-wallet-version.md` sections 3 and 4. api-ts only. MONEY-PATH + SECURITY (custody). Prior work: `neobank-wallet-api-status.md`.
 Mount: all routes below live under `/bank/app/...` (same cookie session as the rest). Code: `src/routes/bank/wallet.ts`, `src/services/bank/walletBank.ts`, schema `src/db/schema/bankWalletTxs.ts`.
 
