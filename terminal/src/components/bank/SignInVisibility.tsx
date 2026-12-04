@@ -16,7 +16,9 @@ const usePanel = () => useSyncExternalStore((f) => { subs.add(f); return () => {
 /** Short human label from a user agent: "Chrome on Mac". No library; unknown strings become "Unknown browser". */
 export function browserLabel(ua: string | null | undefined): string {
   if (!ua) return 'Unknown browser'
-  const b = /Edg(?:e|A|iOS)?\//.test(ua) ? 'Edge' : /OPR\/|Opera/.test(ua) ? 'Opera' : /Firefox\/|FxiOS/.test(ua) ? 'Firefox' : /Chrome\/|CriOS/.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : null
+  // The server already stores a reduced label ("Safari on macOS"); a raw UA always has a slash or parenthesis. Pass labels through.
+  if (ua.length <= 40 && !/[/();]/.test(ua)) return ua
+  const b =/Edg(?:e|A|iOS)?\//.test(ua) ? 'Edge' : /OPR\/|Opera/.test(ua) ? 'Opera' : /Firefox\/|FxiOS/.test(ua) ? 'Firefox' : /Chrome\/|CriOS/.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : null
   const o = /iPhone|iPad|iPod/.test(ua) ? 'iPhone' : /Android/.test(ua) ? 'Android' : /Windows/.test(ua) ? 'Windows' : /Mac OS X|Macintosh/.test(ua) ? 'Mac' : /CrOS/.test(ua) ? 'ChromeOS' : /Linux/.test(ua) ? 'Linux' : null
   if (!b && !o) return 'Unknown browser'
   return b && o ? `${b} on ${o}` : (b ?? `Browser on ${o}`)
@@ -54,7 +56,7 @@ export function SignInNotice() {
   if (ack === key) return null
   const dismiss = () => { writeAck(key); setAck(key) }
   return (
-    <section aria-label="Sign-in notice" className="shrink-0 mx-4 mt-3 min-[900px]:mx-5 rounded-[var(--bk-r-surface)] border border-[var(--bk-line)] bg-[var(--bk-raised)] px-4 py-3">
+    <section aria-label="Sign-in notice" className="shrink-0 mx-4 mt-3 mb-3 min-[900px]:mx-5 rounded-[var(--bk-r-surface)] border border-[var(--bk-line)] bg-[var(--bk-raised)] px-4 py-3">
       <div className="flex items-start gap-3">
         <div className="min-w-0 flex-1 text-[14px] leading-5">
           {others > 0 && <p className="font-medium">Also signed in on {others} other browser{others === 1 ? '' : 's'}</p>}
@@ -117,7 +119,7 @@ function BrowsersSheet({ confirm0, approval }: { confirm0: 'others' | null; appr
   }
   return (
     <Sheet title="Signed-in browsers" onClose={close} stickyFooter
-      footer={others.length > 0 ? <Button variant="destructive-filled" onClick={() => setConfirm('others')}>Sign out everywhere else</Button> : undefined}>
+      footer={others.length > 0 ? <div className="flex flex-col"><Button variant="destructive-filled" onClick={() => setConfirm('others')}>Sign out everywhere else</Button></div> : undefined}>
       <p className="px-4 pb-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Signing in never lets anyone move money. Every payment needs its own signature {approval === 'in Telegram' ? 'approval in Telegram' : 'from your wallet'}.</p>
       {note && <p role="status" className="mx-4 mb-2 rounded-[12px] bg-[var(--bk-sunk)] px-3 py-2 text-[13px] leading-[18px]">{note}</p>}
       {err ? <ErrorState what="signed-in browsers" error={err} onRetry={load} />

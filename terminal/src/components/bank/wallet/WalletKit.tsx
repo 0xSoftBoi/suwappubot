@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useAccount, useSendTransaction, useSwitchChain, useWaitForTransactionReceipt } from 'wagmi'
+import { useAccount, useSendTransaction, useSwitchChain } from 'wagmi'
 import { bank, bankWalletTx, formatMinor, type WalletTx, type WalletUnsignedTx } from '../../../lib/bankApi'
 import { useBankSession } from '../../../hooks/bank/useBankSession'
 import { BankShell } from '../BankShell'
@@ -182,15 +182,12 @@ function useDepositSync(accountId: string | undefined, hash: string | null, chai
   const qc = useQueryClient()
   const [state, setState] = useState<SyncState>('idle')
   const [creditedMinor, setCredited] = useState<string | null>(null)
-  const receipt = useWaitForTransactionReceipt({ hash: (hash ?? undefined) as `0x${string}` | undefined, chainId, query: { enabled: !!accountId && !!hash } })
-  const rStatus = receipt.data?.status
-  const failed = receipt.isError
+  // The bank's wagmi config has REJECTING read transports (reads never go through the browser), so a browser-side receipt wait can never
+  // resolve. The server is the source of truth: start asking as soon as there is a hash; sync-deposit credits only once the chain shows it.
   useEffect(() => {
     if (!accountId || !hash) { setState('idle'); return }
-    if (rStatus === 'reverted') { setState('reverted'); return }
-    if (rStatus !== 'success') { setState(failed ? 'slow' : 'confirming'); return }
     let live = true
-    setState('crediting')
+    setState('confirming')
     void (async () => {
       for (const wait of SYNC_WAITS) {
         await sleep(wait); if (!live) return
@@ -202,12 +199,13 @@ function useDepositSync(accountId: string | undefined, hash: string | null, chai
             void qc.invalidateQueries({ queryKey: ['bank'] }); void qc.invalidateQueries({ queryKey: ['wallet'] })
             return
           }
+          if (live) setState('crediting')
         } catch { /* retry on the next tick */ }
       }
       if (live) { setState('slow'); void qc.invalidateQueries({ queryKey: ['bank'] }) }
     })()
     return () => { live = false }
-  }, [accountId, hash, rStatus, failed]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [accountId, hash]) // eslint-disable-line react-hooks/exhaustive-deps
   const reg = registryToken(chainId, asset)
   const amount = creditedMinor && reg ? `${formatMinor(creditedMinor, reg.decimals)} ${asset}` : null
   return { state, amount }
