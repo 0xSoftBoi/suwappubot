@@ -1,3 +1,4 @@
+import { registryToken } from './tokenRegistry'
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { isAddress } from 'viem'
@@ -16,7 +17,7 @@ export function WalletSend() {
   const [to, setTo] = useState(''); const [pick, setPick] = useState(''); const [amt, setAmt] = useState('')
   const [go, setGo] = useState(false)
   const issue = balancesIssue(bal.data)
-  const opts = useMemo(() => (issue ? [] : bal.data?.chains ?? []).filter((c) => c.status === 'ok').flatMap((c) => c.assets.filter((a) => BigInt(a.balanceMinor) > 0n).map((a) => ({ key: `${c.chainId}:${a.asset}`, chainId: c.chainId, ...a }))), [bal.data, issue])
+  const opts = useMemo(() => (issue ? [] : bal.data?.chains ?? []).filter((c) => c.status === 'ok').flatMap((c) => c.assets.filter((a) => registryToken(c.chainId, a.asset) && BigInt(a.balanceMinor) > 0n).map((a) => ({ key: `${c.chainId}:${a.asset}`, chainId: c.chainId, ...a }))), [bal.data, issue])
   const sel = opts.find((o) => o.key === (pick || opts[0]?.key))
   const recipient = to.trim()
   const addrOk = isAddress(recipient, { strict: true })

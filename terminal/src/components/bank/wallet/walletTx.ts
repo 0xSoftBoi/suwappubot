@@ -47,7 +47,8 @@ export function assertTransfer(res: WalletUnsignedTx, expect: { recipient: strin
 export function balancesIssue(b: WalletBalancesRes | undefined): string | null {
   for (const c of b?.chains ?? []) for (const a of c.assets) {
     const reg = registryToken(c.chainId, a.asset)
-    if (!reg || !sameAddr(a.tokenAddress, reg.address) || a.decimals !== reg.decimals) return "Your balances didn't match the token list this app trusts, so sending is switched off. Nothing was sent. Try again later."
+    if (!reg) continue // assets outside the pinned registry (BRZ, XSGD, ...) are never offered for sending; they must not disable the pinned ones
+    if (!sameAddr(a.tokenAddress, reg.address) || a.decimals !== reg.decimals) return "Your balances didn't match the token list this app trusts, so sending is switched off. Nothing was sent. Try again later."
   }
   return null
 }

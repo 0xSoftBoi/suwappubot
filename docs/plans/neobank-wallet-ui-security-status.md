@@ -19,3 +19,48 @@ MONEY-PATH + SECURITY. Code complete; `cd terminal && bun run build` green; `bun
 
 ## NOT RUN (harness at scratchpad/design/wallet-ui/u.mjs, w5.mjs; evidence dir design/wallet-sec/)
 T1-T9 fault injections; positive controls (wallet sign-in, approved send once, wallet send, invoice pay); Telegram-web session without wallet routes + send via Mini App approval; paste-a-link "Pay an invoice"; 390x844 Send walk. The injected provider logs every call in `window.__tw.log`: each T must assert no personal_sign / eth_signTypedData_v4 / eth_sendTransaction was logged.
+
+## UPDATE batch 1 (alignment to the secured API, 2026-12-04) - TRUTH SO FAR
+Aligned (code):
+- `terminal/src/components/bank/wallet/approvalTypedData.ts`: `expectedSalt()` = keccak256(toHex("suwappu-bank:" + window.location.host.toLowerCase())), identical to api-ts `walletAuth.ts domainSaltFor`. `domain.salt` is now REQUIRED and must equal it (missing/different -> refuse, nothing signed). Domain keys still only name/version/chainId/salt; no verifyingContract.
+- Real error codes: `WALLET_LOGIN_ORIGIN`, `WALLET_LOGIN_BINDING`, `WALLET_CHAIN_MISMATCH` (network named from `provenChainId`, parsed in `bankApi.ts loginReq`), `WALLET_PROOF_MISMATCH` ("registered differently ... use the wallet you first signed in with, or contact support"), `APPROVAL_WRONG_WALLET` / `APPROVAL_WALLET_ONLY`. Guessed names removed. Fixed a duplicate `networkOf` in `WalletSignIn.tsx`.
+- `bankApi.ts loginReq(..., sameOriginOnly)`: wallet challenge/verify ignore `VITE_API_URL` (always same-origin, `credentials: 'include'`) so the host-only binding cookie works.
+- `cd terminal && bun run build` green; filtered tsc empty (checked after these edits).
+Local harness (how page host == API BANK_WEB_PUBLIC_HOST): api-ts :8123 runs with the default `BANK_WEB_PUBLIC_HOST=terminal.suwappu.bot` (unchanged, no env loosened). Vite dev server runs over HTTPS (self-signed cert, port 443, config `scratchpad/design/wallet-ui/vite.https.mjs`) with proxy to :8123 and Host header terminal.suwappu.bot. Playwright maps the host with `--host-resolver-rules=MAP terminal.suwappu.bot 127.0.0.1` and a proxy bypass (the sandbox env proxy otherwise swallowed it; ignoreHTTPSErrors). So `window.location.host === 'terminal.suwappu.bot'`, origin https (SIWE uri https://host/bank matches), Origin is in ALLOWED_ORIGINS. Fault-injection routes re-fetch from https://127.0.0.1 with the browser's cookies. Local-only prep: hardhat_setBalance ETH for A's custody address (gas), fresh invoice via w5setup.ts, wallet row for A inserted as PROVEN (`ownership_proof='siwe_eoa', proved_at=now()`). Approval limits: `reset()` SQL (login_approval_id=NULL; delete approvals + nonces) before each scenario; nothing loosened.
+Scenarios so far (script `scratchpad/design/wallet-ui/sec.mjs`, evidence `scratchpad/design/wallet-sec/`):
+- P1 wallet sign-in end to end: PASS (challenge 200 sets suwappu_bank_wl; verify 200 sets session; same-origin; authMethod wallet, walletProof eoa, 1 personal_sign).
+- T1, T4b: first runs reported FAIL. Cause found = HARNESS bug, not product: the page navigates after sign-in so the injected provider log (window.__tw.log) resets and my "personal_sign delta" went to -1. Evidence in those runs: refusal text shown, no typed-data signature requested, transfers unchanged. Being re-run with a Node-side signed list (survives navigation). Not yet counted as PASS.
+- Everything else: NOT RUN yet.
+
+## UPDATE batch 2: RUNTIME RESULTS (real API :8123, Hardhat 8453, browser at https://terminal.suwappu.bot via host mapping; evidence `scratchpad/design/wallet-sec/`, scripts `scratchpad/design/wallet-ui/sec.mjs` + `u.mjs`)
+FAIL->FIXED: `walletTx.ts balancesIssue` rejected the WHOLE balances response when the API listed an asset outside the pinned registry (BRZ/XSGD/MXNB/JPYC exist in api-ts assets.ts), so every Send/Deposit was switched off ("balances didn't match the token list"). Now unknown assets are skipped (known assets with a different address/decimals still trip it); `WalletSend.tsx` only offers registry assets. Harness bugs (not product): provider log resets on navigation (use Node-side `signed`), route.fetch must go to 127.0.0.1 with browser cookies, invoice-pay endpoint is `/wallet/tx/invoice-pay`.
+| Scenario | Result | Wallet got a sign/send request? |
+|---|---|---|
+| P1 wallet sign-in (cookie suwappu_bank_wl set by challenge, verify 200 same-origin, walletProof eoa) | PASS | 1 personal_sign (expected) |
+| P2 approval of custodial send, A's proven wallet row, salt pin passes | PASS | 1 typed-data; bank_transfers +1, still +1 after 4s |
+| P3 wallet send (recipient +1.25 USDC exact) | PASS | 1 sendTransaction |
+| P4 invoice pay (pay-to +2500907 = tagged) | PASS | 1 sendTransaction |
+| P5 deposit to A's address (+2.00 exact) | PASS | 1 sendTransaction |
+| T1 Permit primaryType | PASS | none |
+| T2 verifyingContract | PASS | none |
+| T3 recipient != summary | PASS | none |
+| T4 message.wallet other | PASS | none |
+| T4b salt missing | PASS | none |
+| T4c salt wrong | PASS | none |
+| T4d domain.name changed | PASS | none |
+| T5 SIWE domain evil.example | PASS | none (no personal_sign; session 401) |
+| T5b SIWE other address | PASS | none |
+| T6 tx.to other contract | PASS | none |
+| T7 chainId 1 | PASS | none |
+| T8 trailing calldata bytes | PASS | none |
+| T8b approve selector | PASS | none |
+| T9 invoice larger amount | PASS | none |
+| T9b invoice other pay-to | PASS | none |
+| T10 deposit to other address | PASS | none |
+| L1 Telegram web session: no wallet routes/UI, send via Mini App approval once (u.mjs U9/U10) | PASS | n/a |
+| L1b wallet session cannot decide a Mini App approval (server refusal shown) | NOT RUN (server rule per API doc; no UI path run) |
+| L2 paste-a-link "Pay an invoice" (/bank/wallet/pay finds invoice, shows 2.50 USDC) | PASS |
+| L3 390x844 walk Home>Send>Review>Confirm>Result>Activity (screenshots L3-1..5 viewed: no overflow; result card repeats "Confirmed" twice, cosmetic) | PASS |
+| L4 withdrawal to session wallet: approval recipient "your connected wallet 0x..." | PASS |
+| L5 deposit credited after sync-deposit | NOT VERIFIED: no ledger/transfer change in 120s; the UI never called sync-deposit in this run and the local stack has no deposit indexer for the injected token |
+No pageerror in any scenario. T-run approvals cleared by `reset()` SQL between scenarios only. Build green, tsc filter empty (after the fix).
