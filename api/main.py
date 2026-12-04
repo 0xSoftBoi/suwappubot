@@ -1496,7 +1496,8 @@ def _resolve_proven_wallet_user(
     PROVEN by a signature (ownership_proof NOT NULL) and whose provider is external/ledger.
     watch (/import), turnkey, local, imported-key and any unproven row NEVER authenticate: with no
     proven row a NEW wallet-only user + proven row is created (the other rows stay where they are).
-    Returns (user, wallet) or raises HTTPException(409, WALLET_CHAIN_MISMATCH) for a contract proof on another chain.
+    Returns (user, wallet) or raises HTTPException(409): WALLET_CHAIN_MISMATCH (contract proof on another chain) or
+    WALLET_PROOF_MISMATCH (a proven row of the other kind exists for this address).
     """
     # Which proven rows match depends on the proof kind (same as api-ts): a contract proof only matches
     # siwe_contract rows (other chain -> refuse); EOA/ed25519 proofs match siwe_eoa / signin_legacy / siwe_solana.
@@ -1532,6 +1533,20 @@ def _resolve_proven_wallet_user(
                 wallet.wallet_provider = "ledger"
             db.commit()
             return user, wallet
+    # A proven external row of the OTHER kind exists for this address (EOA vs contract / legacy vs
+    # contract): refuse, never mint a second account (same as api-ts WALLET_PROOF_MISMATCH).
+    oq = db.query(Wallet.id).filter(
+        Wallet.chain_type == chain_type,
+        Wallet.ownership_proof.in_(("siwe_eoa", "siwe_contract", "signin_legacy", "siwe_solana")),
+        Wallet.wallet_provider.in_(_EXTERNAL_SIGNIN_PROVIDERS),
+    )
+    oq = (
+        oq.filter(func.lower(Wallet.address) == address.lower())
+        if chain_type == "evm"
+        else oq.filter(Wallet.address == address)
+    )
+    if oq.first() is not None:
+        raise HTTPException(status_code=409, detail="WALLET_PROOF_MISMATCH")
     user = User(telegram_id=None, username=f"{username_prefix}{address[:8]}", created_at=now)
     db.add(user)
     db.commit()
