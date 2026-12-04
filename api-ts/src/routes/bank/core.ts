@@ -47,6 +47,7 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 		return run(
 			c,
 			Effect.gen(function* () {
+				yield* Effect.try({ try: () => ownerRateLimit('account-open', owner, 5), catch: (e) => e as BankError })
 				const asset = findAsset(b.asset, b.chain)
 				if (!asset) return yield* Effect.fail(bankErr('ASSET_UNSUPPORTED', `Unsupported asset ${b.asset} on ${b.chain}`))
 				const ledger = yield* BankLedgerService
@@ -119,7 +120,10 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 			Effect.gen(function* () {
 				yield* Effect.try({ try: () => ownerRateLimit('sync-deposit', owner, 20), catch: (e) => e as BankError })
 				const t = yield* BankTransferService
-				return yield* t.syncDeposit(owner, c.req.param('id'))
+				const body = (yield* Effect.promise(() => readJson(c))) as { txHash?: unknown } | undefined
+				const txHash = body && typeof body === 'object' ? body.txHash : undefined
+				if (txHash !== undefined && (typeof txHash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(txHash))) return yield* Effect.fail(bankErr('VALIDATION', 'txHash must be a 0x-prefixed 32-byte hex string'))
+				return yield* t.syncDeposit(owner, c.req.param('id'), txHash as string | undefined)
 			}),
 		)
 	})

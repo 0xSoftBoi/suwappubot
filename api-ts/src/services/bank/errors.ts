@@ -39,6 +39,7 @@ export type BankErrorCode =
 	| 'RECIPIENT_REFUSED'
 	| 'CHAIN_UNAVAILABLE'
 	| 'CUSTODY_UNAVAILABLE'
+	| 'ACCOUNT_OPENING_IN_PROGRESS'
 	| 'TX_NOT_FROM_WALLET'
 	| 'TX_NOT_A_TRANSFER'
 
@@ -78,6 +79,7 @@ const STATUS: Record<BankErrorCode, number> = {
 	WALLET_SESSION_REQUIRED: 403, // /wallet/* is for wallet sign-ins only
 	RECIPIENT_REFUSED: 400, // zero address / token contract as a transfer recipient
 	CHAIN_UNAVAILABLE: 503,
+	ACCOUNT_OPENING_IN_PROGRESS: 409, // another account-opening request for this user holds the custody lock
 	CUSTODY_UNAVAILABLE: 503, // custody provider (Turnkey) not reachable / not configured
 	TX_NOT_FROM_WALLET: 409,
 	TX_NOT_A_TRANSFER: 409,

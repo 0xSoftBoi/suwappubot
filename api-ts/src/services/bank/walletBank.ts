@@ -20,7 +20,7 @@ import { parseRate } from './bankOrgPure'
 import { jsonRpc, rpcUrlFor } from './chainRpc'
 import { requireDb } from '../../db'
 import { type BankOwner, bankDb } from './db'
-import { type BankError, bankErr } from './errors'
+import { BankError, bankErr } from './errors'
 import { registerBankJob } from './jobs'
 
 const RPC_TIMEOUT = 8_000
@@ -317,15 +317,34 @@ export const ensureUserCustodyWallet = (uid: number) =>
 		// runs INSIDE the transaction on purpose (simplest correct option: the lock is released by commit/rollback, so no unlock can be leaked and a
 		// concurrent opener blocks, then its in-lock re-check sees the committed row and never calls Turnkey). Cost: one pooled connection held for the
 		// Turnkey latency of this rare, per-user operation. Residual: a crash between Turnkey create and commit leaves an unreferenced sub-org (never funded).
+		// R3: try-lock (waiters never hold a pooled connection), 15s Turnkey timeout, orphan log if the DB rolls back after Turnkey succeeded.
+		const orphan: { subOrgId?: string; walletId?: string } = {}
 		const created = yield* Effect.tryPromise({
 			try: () => db0.transaction(async (tx) => {
-				await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${'bank-custody-open:' + String(uid)}))`)
+				const got = (await tx.execute(sql`select pg_try_advisory_xact_lock(hashtext(${'bank-custody-open:' + String(uid)})) as ok`)) as unknown as Array<{ ok: boolean }>
+				if (!got[0]?.ok) throw bankErr('ACCOUNT_OPENING_IN_PROGRESS', 'Your account is already being opened; try again in a few seconds')
 				if ((await tx.select({ id: wallets.id }).from(wallets).where(and(eq(wallets.userId, uid), eq(wallets.walletProvider, 'turnkey'), eq(wallets.chainType, 'evm'))).limit(1)).length) return false
-				const tk = await Effect.runPromise(turnkey.createOrgWallet(`walletuser-${uid}`, 'evm'))
+				const ac = new AbortController()
+				const timer = setTimeout(() => ac.abort(), 15_000)
+				let tk: { address: string; subOrgId: string; walletId: string; accountId: string }
+				try {
+					tk = await Promise.race([
+						Effect.runPromise(turnkey.createOrgWallet(`walletuser-${uid}`, 'evm')),
+						new Promise<never>((_, rej) => ac.signal.addEventListener('abort', () => rej(new Error('TURNKEY_TIMEOUT')))),
+					])
+				} finally { clearTimeout(timer) }
+				orphan.subOrgId = tk.subOrgId
+				orphan.walletId = tk.walletId
 				await tx.insert(wallets).values({ userId: uid, name: 'Suwappu account', address: tk.address, walletProvider: 'turnkey', turnkeySubOrgId: tk.subOrgId, turnkeyWalletId: tk.walletId, turnkeyAccountId: tk.accountId, chainType: 'evm', isActive: true, isDefault: false })
 				return true
 			}),
-			catch: (e) => { logger.error({ err: String(e), uid }, '[wallet-custody] turnkey create failed'); return bankErr('CUSTODY_UNAVAILABLE', 'Suwappu account custody is not available right now') },
+			catch: (e) => {
+				if (orphan.subOrgId) logger.warn({ uid, subOrgId: orphan.subOrgId, walletId: orphan.walletId }, 'bank.custody.orphan_suborg: turnkey wallet created but DB rolled back; reconcile/clean up')
+				if (e instanceof BankError) return e
+				const timedOut = e instanceof Error && e.message === 'TURNKEY_TIMEOUT'
+				logger.error({ err: String(e), uid, timedOut }, '[wallet-custody] turnkey create failed')
+				return bankErr('CUSTODY_UNAVAILABLE', timedOut ? 'Account setup timed out; please retry' : 'Suwappu account custody is not available right now')
+			},
 		})
 		if (!created) return { created: false as const }
 		return { created: true as const }
