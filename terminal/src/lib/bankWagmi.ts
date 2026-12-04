@@ -67,7 +67,7 @@ const ambireWallet = (() => ({
 })) as unknown as WalletFactory
 
 // eth_call -> '0x' (empty result) so RainbowKit's built-in ENS lookup resolves to "no name" instead of erroring in a render loop. Anything else is refused.
-const rejectRead = custom({ request: async ({ method }: { method: string }) => { if (method === 'eth_call') return '0x'; throw new Error('Reads go through the Suwappu Bank API, not the browser.') } })
+const rejectRead = custom({ request: async ({ method }: { method: string }) => { console.warn('RPCDBG', method); if (method === 'eth_call') return '0x'; throw new Error('Reads go through the Suwappu Bank API, not the browser.') } })
 
 const wallets = [
   { groupName: 'Wallets', wallets: [

@@ -31,6 +31,7 @@ const SendSchema = z
 			z.object({ kind: z.literal('user'), telegramId: z.number().int().positive().optional(), username: z.string().min(1).max(64).optional() }),
 			z.object({ kind: z.literal('address'), address: z.string().min(20).max(128) }),
 			z.object({ kind: z.literal('claim'), label: z.string().max(80).optional(), telegramId: z.number().int().positive().optional(), username: z.string().min(1).max(64).optional() }),
+			z.object({ kind: z.literal('wallet'), address: z.string().min(42).max(42) }),
 			z.object({ kind: z.literal('payout'), rail: z.enum(RAILS), externalAccountId: z.string().min(1).max(64) }),
 		]),
 	})
@@ -67,6 +68,9 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 		const parsed = SendSchema.safeParse(await readJson(c))
 		if (!parsed.success) return bad(c, formatZodErrors(parsed.error))
 		const b = parsed.data
+		// SECURITY: a wallet-bound claim link returns its token to the caller; on the web only a WALLET session may create one (address-bound: the token is useless without that wallet).
+		{ const ba = c.get('bankAuth' as never) as { source?: string; authMethod?: string } | undefined
+			if (b.recipient.kind === 'wallet' && ba?.source === 'web' && ba.authMethod !== 'wallet') return c.json({ success: false, error: 'MINIAPP_ONLY', error_code: 'MINIAPP_ONLY', message: 'Open this in Telegram' }, 403) }
 		const idempotencyKey = b.idempotencyKey ?? c.req.header('Idempotency-Key')?.trim()
 		if (!idempotencyKey) return bad(c, { idempotencyKey: 'required (body field or Idempotency-Key header)' })
 		// Set ONLY by bankWebApproval after consuming a web approval bound to a recipient user id (never from the body).
@@ -79,7 +83,7 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 	})
 
 	// Verified identity of THIS request: Telegram-signed init data (webapp; username may be absent) or an API key (agent: no init data).
-	const liveOf = (c: Parameters<typeof run>[0]): ClaimViewer => (deps.audience === 'webapp' ? (c.get('bankAuth' as never) as { source?: string } | undefined)?.source === 'web' ? { via: 'web' } : { via: 'telegram', username: (c.get('telegramUser' as never) as { username?: string } | undefined)?.username ?? null } : { via: 'agent' })
+	const liveOf = (c: Parameters<typeof run>[0]): ClaimViewer => (deps.audience === 'webapp' ? (c.get('bankAuth' as never) as { source?: string } | undefined)?.source === 'web' ? (c.get('bankAuth' as never) as { authMethod?: string; walletAddress?: string } | undefined)?.authMethod === 'wallet' ? { via: 'wallet', wallet: (c.get('bankAuth' as never) as { walletAddress?: string }).walletAddress ?? null } : { via: 'web' } : { via: 'telegram', username: (c.get('telegramUser' as never) as { username?: string } | undefined)?.username ?? null } : { via: 'agent' })
 
 	// Preview of a claim link (token is the capability). Signed-in viewers also get `eligible` (+ `reason`); the bound username is never returned.
 	app.get('/remittance/claim/:token', async (c) => {

@@ -7,6 +7,8 @@ export type BankErrorCode =
 	| 'CLAIM_USERNAME_REQUIRED'
 	| 'CLAIM_USERNAME_MISMATCH'
 	| 'CLAIM_TELEGRAM_REQUIRED'
+	| 'CLAIM_WALLET_REQUIRED'
+	| 'CLAIM_WALLET_MISMATCH'
 	| 'CONFLICT'
 	| 'APPROVAL_CHANGED'
 	| 'INSUFFICIENT_FUNDS'
@@ -47,6 +49,8 @@ const STATUS: Record<BankErrorCode, number> = {
 	CLAIM_USERNAME_REQUIRED: 403,
 	CLAIM_USERNAME_MISMATCH: 403,
 	CLAIM_TELEGRAM_REQUIRED: 403,
+	CLAIM_WALLET_REQUIRED: 403,
+	CLAIM_WALLET_MISMATCH: 403,
 	CONFLICT: 409,
 	APPROVAL_CHANGED: 409, // web approval was bound to a recipient that no longer resolves the same way; the approval stays consumed, start again
 	INSUFFICIENT_FUNDS: 422,

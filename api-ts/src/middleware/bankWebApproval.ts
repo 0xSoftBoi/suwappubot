@@ -184,7 +184,8 @@ export async function requireWebApproval(c: Context): Promise<Response | null> {
 
 	const ip = resolveRequestIp(c)
 	const ua = c.req.header('User-Agent') ?? null
-	const built = await buildSummaryFor(db, entry, owner, parsed, { ip, ua })
+	const ba0 = c.get('bankAuth')
+	const built = await buildSummaryFor(db, entry, owner, parsed, { ip, ua }, { authMethod: ba0?.authMethod === 'wallet' ? 'wallet' : 'telegram', wallet: ba0?.walletAddress ?? null })
 	if (isRefusal(built)) return c.json({ success: false, error: built.refuse.code, error_code: built.refuse.code, message: built.refuse.message }, built.refuse.status)
 	let created
 	try {
