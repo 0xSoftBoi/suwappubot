@@ -27,6 +27,7 @@ const Business = lz(() => import('./Business'), 'Business')
 const Agents = lz(() => import('./Agents'), 'Agents')
 const Privacy = lz(() => import('./Privacy'), 'Privacy')
 const Developers = lz(() => import('./Developers'), 'Developers')
+const WalletRoutes = lazy(() => import('../../components/bank/wallet/WalletRoutes'))
 const BankSettings = lz(() => import('./BankSettings'), 'BankSettings')
 
 /**
@@ -75,6 +76,7 @@ export function BankRoutes() {
         <Route path="agents" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/agents']}><Agents /></WebGate>} />
         <Route path="privacy" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/privacy']}><Privacy /></WebGate>} />
         <Route path="developers" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/developers']}><Developers /></WebGate>} />
+        {bankMode() === 'web' && <Route path="wallet/*" element={<WalletRoutes />} />}
         <Route path="settings" element={<BankSettings />} />
         <Route path="*" element={<Navigate to="/bank" replace />} />
       </Routes>

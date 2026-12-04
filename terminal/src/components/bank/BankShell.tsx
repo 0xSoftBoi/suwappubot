@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { TerminalThemeScope } from '../../theme/TerminalThemeScope'
 import { useQueryClient } from '@tanstack/react-query'
@@ -9,10 +9,12 @@ import { useBankSession } from '../../hooks/bank/useBankSession'
 import { ApprovalHost } from './ApprovalPanel'
 import { SessionBar, SessionCheck, SignIn } from './WebAuth'
 import { WalletSessionGuard } from './wallet/WalletSession'
-import { WalletHome } from './wallet/WalletHome'
+import { useWalletMode } from './wallet/useWalletMode'
 import { PersimmonMark } from '../brand/PersimmonLogo'
 import { DetailSlotContext, Icon, hasTelegramChrome, useBackButton, useTelegramCanvas } from './ui'
-import { isTelegramOnlyTarget, isWeb } from '../../lib/bankWebCapabilities'
+import { NEEDS_ACCOUNT_AREAS, WALLET_NAV, isTelegramOnlyTarget, isWeb } from '../../lib/bankWebCapabilities'
+
+const WalletGate = lazy(() => import('./wallet/NeedsAccount'))
 import { RAIL_MAIN, RAIL_MORE, type NavItem } from './nav'
 
 /**
@@ -28,6 +30,7 @@ export function BankShell({ title, onBack, children, bare = false, home = false 
   const { pathname } = useLocation()
   const qc = useQueryClient()
   const sess = useBankSession()
+  const wm = useWalletMode()
   const web = bankMode() === 'web' && !DEV_BYPASS
   useSessionWatch(bankSession.get)
   // When a browser session ends, nothing from it may stay in memory.
@@ -80,7 +83,7 @@ export function BankShell({ title, onBack, children, bare = false, home = false 
                   <h1 className="min-w-0 truncate text-[22px] leading-7 font-medium tracking-[-0.02em]">{title}</h1>
                 </div>
               )}
-              <DetailSlotContext.Provider value={detailEl}>{signedIn || bare ? (web && !bare && sess.walletOnly ? <WalletHome /> : children) : checking ? <SessionCheck /> : web ? <SignIn /> : <NeedsTelegram />}</DetailSlotContext.Provider>
+              <DetailSlotContext.Provider value={detailEl}>{signedIn || bare ? (web && !bare && wm.walletOnly && !pathname.startsWith('/bank/wallet') ? <Suspense fallback={null}><WalletGate /></Suspense> : children) : checking ? <SessionCheck /> : web ? <SignIn /> : <NeedsTelegram />}</DetailSlotContext.Provider>
             </div>
           </main>
           {chrome && <aside ref={setDetailEl} aria-label="Details" data-slot="detail" className="hidden min-[900px]:block min-[900px]:empty:hidden w-[360px] min-[1280px]:w-[400px] shrink-0 overflow-y-auto overscroll-contain border-l border-[var(--bk-line)]" />}
@@ -92,7 +95,7 @@ export function BankShell({ title, onBack, children, bare = false, home = false 
   )
 }
 
-const RAIL_PATHS = new Set(['/bank/activity', '/bank/more', '/bank/send', '/bank/receive', '/bank/payments'])
+const RAIL_PATHS = new Set(['/bank/wallet', '/bank/activity', '/bank/more', '/bank/send', '/bank/receive', '/bank/payments'])
 
 /** Desktop top bar. `data-slot="session"` is where the sign-in work mounts the user's name and Log out. */
 function TopBar() {
@@ -136,8 +139,24 @@ function RailLink({ it, pathname, search, small = false }: { it: NavItem; pathna
 /** Desktop navigation rail. Every bank area is reachable from it. */
 function Rail({ pathname }: { pathname: string }) {
   const search = useLocation().search
+  const wm = useWalletMode()
   return (
     <nav aria-label="Bank" className="hidden min-[900px]:flex flex-col w-[216px] shrink-0 overflow-y-auto border-r border-[var(--bk-line)] px-3 py-4">
+      {wm.isWalletSession && (
+        <>
+          <p className="mb-1 px-3 text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]" id="bk-rail-wallet">Your wallet <span className="font-normal">· not held by Suwappu</span></p>
+          <ul aria-labelledby="bk-rail-wallet" className="flex flex-col gap-0.5">{WALLET_NAV.map((w) => <RailLink key={w.to} it={{ icon: w.icon, title: w.title, meta: '', to: w.to }} pathname={pathname} search={search} />)}</ul>
+          <p className="mt-6 mb-1 px-3 text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]" id="bk-rail-acct">Suwappu account {wm.hasAccount ? <span className="font-normal">· held by Suwappu</span> : null}</p>
+        </>
+      )}
+      {wm.walletOnly ? (
+        <>
+          <ul aria-labelledby="bk-rail-acct" className="flex flex-col gap-0.5">
+            {(['/bank/earn', '/bank/cards', '/bank/payroll', '/bank/payments'] as const).map((to) => <li key={to}><Link to={to} className="bk-focus flex min-h-9 items-center justify-between gap-2 rounded-[12px] px-3 py-1 text-[14px] font-medium text-[var(--bk-ink-2)] hover:bg-[var(--bk-raised)]"><span>{NEEDS_ACCOUNT_AREAS[to].name}</span><span className="text-[11px] leading-4 text-[var(--bk-pending)]">Needs an account</span></Link></li>)}
+            <li><Link to="/bank/wallet/open" className="bk-focus mt-1 flex min-h-9 items-center rounded-[12px] px-3 text-[14px] font-semibold text-[var(--bk-accent)]">Open a Suwappu account</Link></li>
+          </ul>
+        </>
+      ) : (<>
       <ul className="flex flex-col gap-0.5">{RAIL_MAIN.map((it) => <RailLink key={it.to} it={it} pathname={pathname} search={search} />)}</ul>
       <p className="mt-6 mb-1 px-3 text-[13px] leading-[18px] font-semibold text-[var(--bk-ink-2)]" id="bk-rail-more">More</p>
       {(() => {
@@ -156,6 +175,7 @@ function Rail({ pathname }: { pathname: string }) {
           </>
         )
       })()}
+      </>)}
     </nav>
   )
 }

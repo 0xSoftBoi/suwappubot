@@ -1037,3 +1037,37 @@ export const bankWebSessions = {
   revoke: (id: string) => post<unknown>(`/web-sessions/${encodeURIComponent(id)}/revoke`, {}),
   revokeAll: () => post<unknown>('/web-sessions/revoke-all', {}),
 }
+
+// ---------------------------------------------------------------- WP-W5: non-custodial "Your wallet" (wallet sessions only)
+export type WalletHex = `0x${string}`
+export interface WalletChainBalances {
+  chain: string; chainId: number; status: 'ok' | 'unavailable'; reason?: string; blockNumber: string | null
+  native: { nativeAsset: string; balanceWei: string; lowForSend: boolean } | null
+  assets: Array<{ asset: string; tokenAddress: string; decimals: number; balanceMinor: string; reporting: { valueMinor: string; rate: string; rateSource: string; rateAsOf: string; assumedPeg: boolean } | null }>
+}
+export interface WalletBalancesRes {
+  walletAddress: string; asOf: string; chains: WalletChainBalances[]
+  total: { currency: 'USD'; decimals: 2; totalMinor: string; excluded: Array<{ chain: string; asset: string; reason: string }>; assumedPegAssets: string[]; incomplete: boolean }
+  scope: 'session_wallet'
+}
+export interface WalletUnsignedTx {
+  success: true
+  tx: { chainId: number; from: string; to: string; data: WalletHex; value: string }
+  summary: { recipient: string; recipientLabel: 'suwappu_user_wallet' | 'suwappu_deposit_address' | null; amount: string; amountMinor: string; asset: string; network: string; tokenAddress: string }
+  checks: { balanceSufficient: boolean; gasSufficient: boolean | null; recipientIsContract: boolean | null; recipientIsTokenContract: false; firstTimeRecipient: boolean | null }
+  invoice?: { slug: string; payTo: string; invoiceId?: string }
+  account?: { id: string; label: string | null }
+}
+export interface WalletTx {
+  id: string; chainId: number; chain: string; txHash: string; asset: string; to: string; amountMinor: string; decimals: number
+  status: 'pending' | 'confirmed' | 'failed'; blockNumber: string | null; createdAt: string; explorerUrl: string; direction: 'out'
+}
+export interface WalletActivityRes { items: WalletTx[]; nextCursor: string | null; scope: 'sent_from_this_app'; incoming: 'not_included' }
+export const bankWalletTx = {
+  balances: () => get<WalletBalancesRes>('/wallet/balances'),
+  transfer: (b: { chainId: number; asset: string; to: string; amountMinor: string }) => post<WalletUnsignedTx>('/wallet/tx/transfer', b),
+  invoicePay: (slug: string) => post<WalletUnsignedTx>('/wallet/tx/invoice-pay', { slug }),
+  deposit: (b: { accountId: string; amountMinor: string }) => post<WalletUnsignedTx>('/wallet/tx/deposit', b),
+  record: (b: { chainId: number; txHash: string }) => post<{ success: true; tx: WalletTx; verified: boolean }>('/wallet/tx/record', b),
+  activity: (cursor?: string | null, limit = 20) => get<WalletActivityRes>('/wallet/activity', { limit: String(limit), ...(cursor ? { cursor } : {}) }),
+}
