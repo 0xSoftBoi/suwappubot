@@ -168,6 +168,9 @@ bankWalletLoginRoutes.post('/verify', async (c) => {
 	if (!proof) return err(c, 401, 'WALLET_SIGNATURE_INVALID', 'Signature does not match this wallet')
 
 	const resolved = await resolveOrCreateWalletUser(db, addr.lower, { kind: proof.kind, chainId: row.chainId })
+	if (!resolved.ok && resolved.code === 'WALLET_PROOF_MISMATCH') {
+		return c.json({ success: false, error: resolved.code, error_code: resolved.code, message: 'This address is registered with a different kind of wallet (smart-contract vs. regular account). Use the wallet you first signed in with.' }, 409)
+	}
 	if (!resolved.ok) {
 		return c.json({ success: false, error: resolved.code, error_code: resolved.code, provenChainId: resolved.provenChainId, message: resolved.provenChainId ? `This smart-contract wallet account was created on network ${resolved.provenChainId}. Switch your wallet to that network and sign in again.` : 'This smart-contract wallet account belongs to a different network. Switch networks and sign in again.' }, 409)
 	}

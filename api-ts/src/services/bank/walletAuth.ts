@@ -107,6 +107,7 @@ export const EXTERNAL_WALLET_PROVIDERS = ['external', 'ledger'] as const
 export type WalletResolve =
 	| { ok: true; userId: number; created: boolean }
 	| { ok: false; code: 'WALLET_CHAIN_MISMATCH'; provenChainId: number | null }
+	| { ok: false; code: 'WALLET_PROOF_MISMATCH'; provenChainId: number | null }
 
 /**
  * Link to an existing user ONLY through an evm row for this address whose ownership was PROVEN by a signature (ownership_proof not null) and whose
@@ -140,7 +141,14 @@ export async function resolveOrCreateWalletUser(db: DbClient, addressLower: stri
 				return { ok: true, userId: u.id, created: false } as const
 			}
 		}
-		const [u] = await tx.insert(users).values({ telegramId: null, username: `web_${addressLower.slice(0, 8)}` }).returning({ id: users.id })
+		// A proven external row of the OTHER kind exists for this address (EOA vs contract / legacy vs contract): refuse, never mint a second account.
+			const [other] = await tx
+				.select({ id: wallets.id })
+				.from(wallets)
+				.where(and(sql`lower(${wallets.address}) = ${addressLower}`, eq(wallets.chainType, 'evm'), inArray(wallets.ownershipProof, ['siwe_eoa', 'siwe_contract', 'signin_legacy'] as never), inArray(wallets.walletProvider, [...EXTERNAL_WALLET_PROVIDERS])))
+				.limit(1)
+			if (other) return { ok: false, code: 'WALLET_PROOF_MISMATCH', provenChainId: null } as const
+			const [u] = await tx.insert(users).values({ telegramId: null, username: `web_${addressLower.slice(0, 8)}` }).returning({ id: users.id })
 		await tx.insert(wallets).values({
 			userId: u!.id,
 			address: addressLower,
