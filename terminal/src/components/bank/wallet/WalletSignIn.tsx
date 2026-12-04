@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useAccount, useDisconnect, useSignMessage, useSwitchChain } from 'wagmi'
-import { useConnectModal } from '@rainbow-me/rainbowkit'
 import { BankApiError, bankSession, bankWalletLogin } from '../../../lib/bankApi'
 import { markSignedIn } from '../../../lib/bankAuth'
 import { BANK_CHAINS, WALLETCONNECT_CONFIGURED } from '../../../lib/bankWalletConfig'
 import { Button } from '../ui'
 import { humanError } from '../humanError'
-import { isRejection, isSupportedChain, networkName } from './walletUtil'
+import { forgetWallet, isRejection, isSupportedChain, networkName } from './walletUtil'
+
+const WalletPicker = lazy(() => import('./WalletPicker'))
 
 type Phase = 'idle' | 'switching' | 'challenge' | 'signing' | 'verifying' | 'rejected' | 'invalid' | 'unavailable' | 'limited' | 'expired' | 'error'
 
@@ -16,8 +17,8 @@ export function WalletHelp() {
   return (
     <p className="mt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">
       {WALLETCONNECT_CONFIGURED
-        ? 'Anchorage Digital, Ledger Live and mobile wallets connect through WalletConnect.'
-        : "WalletConnect isn't configured yet, so Anchorage Digital, Ledger Live and mobile-wallet QR codes can't connect here for now. Browser wallets work."}
+        ? 'Anchorage Digital and mobile wallets connect through WalletConnect. Ledger works with Ledger Live or its extension.'
+        : "WalletConnect isn't set up for this site yet, so Anchorage Digital and phone-wallet QR codes can't connect here for now. Wallets installed in this browser work."}
     </p>
   )
 }
@@ -26,9 +27,9 @@ export function WalletHelp() {
  * Wallet sign-in. SECURITY: nothing is ever signed automatically. Each signature is one deliberate click, over the message the server
  * returned, passed to the wallet byte for byte. The session cookie is HttpOnly; nothing secret lives in JS.
  */
-export function WalletSignIn({ onBack }: { onBack: () => void }) {
+export function WalletSignIn({ onBack, autoOpen = false }: { onBack: () => void; autoOpen?: boolean }) {
   const { address, chainId, connector, status } = useAccount()
-  const { openConnectModal } = useConnectModal()
+  const [pickerOpen, setPickerOpen] = useState(autoOpen && status !== 'connected' && status !== 'connecting')
   const { disconnect } = useDisconnect()
   const { switchChainAsync } = useSwitchChain()
   const { signMessageAsync } = useSignMessage()
@@ -103,7 +104,7 @@ export function WalletSignIn({ onBack }: { onBack: () => void }) {
       {!connected && (
         <div>
           <p className="text-[15px] leading-[22px] text-[var(--bk-ink-2)]">{status === 'connecting' || status === 'reconnecting' ? 'Connecting to your wallet…' : 'Connect the wallet you want to bank with.'}</p>
-          <Button block className="mt-4" loading={status === 'connecting' || status === 'reconnecting'} onClick={() => openConnectModal?.()}>Connect wallet</Button>
+          <Button block className="mt-4" loading={status === 'connecting' || status === 'reconnecting'} onClick={() => setPickerOpen(true)}>Connect wallet</Button>
           <WalletHelp />
         </div>
       )}
@@ -151,11 +152,12 @@ export function WalletSignIn({ onBack }: { onBack: () => void }) {
           {note && phase !== 'error' && <p role="alert" className="mt-2 text-[13px] text-[var(--bk-fail)]">{note}</p>}
 
           <div className="mt-4 flex flex-wrap gap-x-4">
-            <button type="button" disabled={busy} onClick={() => { disconnect(); setPhase('idle') }} className="bk-focus min-h-[44px] text-[14px] font-semibold text-[var(--bk-accent)] disabled:opacity-50">Use a different wallet</button>
+            <button type="button" disabled={busy} onClick={() => { disconnect(); forgetWallet(); setPhase('idle'); setPickerOpen(true) }} className="bk-focus min-h-[44px] text-[14px] font-semibold text-[var(--bk-accent)] disabled:opacity-50">Use a different wallet</button>
           </div>
         </div>
       )}
 
+      {pickerOpen && !connected && <Suspense fallback={null}><WalletPicker onClose={() => setPickerOpen(false)} onConnected={() => setPickerOpen(false)} /></Suspense>}
       <button type="button" disabled={busy} onClick={onBack} className="bk-focus mt-1 min-h-[44px] text-[14px] text-[var(--bk-ink-2)] disabled:opacity-50">Back</button>
     </div>
   )

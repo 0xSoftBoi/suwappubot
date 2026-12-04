@@ -6,8 +6,9 @@ import { TELEGRAM_BOT_URL } from '../../lib/botLink'
 import { useBankSession } from '../../hooks/bank/useBankSession'
 import { PersimmonMark } from '../brand/PersimmonLogo'
 import { humanError } from './humanError'
-import { useConnectModal } from '@rainbow-me/rainbowkit'
 import { useAccount } from 'wagmi'
+import { useBankConnect, useRememberedWallet } from './wallet/walletHooks'
+import { forgetWallet, shortAddr } from './wallet/walletUtil'
 import { WalletHelp, WalletSignIn } from './wallet/WalletSignIn'
 import { WalletChip, useDisconnectBankWallet } from './wallet/WalletSession'
 import { mmss, useCountdown } from './ApprovalPanel'
@@ -37,8 +38,10 @@ export function SignIn() {
   const qc = useQueryClient()
   const [phase, setPhase] = useState<Phase>('idle')
   const [mode, setMode] = useState<'choose' | 'wallet'>('choose')
-  const { openConnectModal } = useConnectModal()
   const { status: walletStatus } = useAccount()
+  const remembered = useRememberedWallet()
+  const connectWallet = useBankConnect()
+  const [autoOpen, setAutoOpen] = useState(false)
   const [login, setLogin] = useState<WebLoginStart | null>(null)
   const [problem, setProblem] = useState('')
   const loginRef = useRef<WebLoginStart | null>(null)
@@ -130,7 +133,7 @@ export function SignIn() {
         {sess.endedNote && phase === 'idle' && <p role="status" className="mt-3 rounded-[var(--bk-r-control)] bg-[var(--bk-raised)] border border-[var(--bk-line-strong)] px-3 py-2.5 text-[14px] leading-5">{sess.endedNote}</p>}
         {sess.expiredNote && phase === 'idle' && <p role="status" className="mt-3 rounded-[var(--bk-r-control)] bg-[var(--bk-raised)] border border-[var(--bk-line-strong)] px-3 py-2.5 text-[14px] leading-5">You've been signed out. Sign in again to pick up where you left off.</p>}
 
-        {phase === 'idle' && mode === 'wallet' && <WalletSignIn onBack={() => setMode('choose')} />}
+        {phase === 'idle' && mode === 'wallet' && <WalletSignIn autoOpen={autoOpen} onBack={() => { setMode('choose'); setAutoOpen(false) }} />}
         {phase === 'idle' && mode === 'choose' && (
           <>
             <p className="mt-3 text-[15px] leading-[22px] text-[var(--bk-ink-2)]">Choose how you want to sign in. No password.</p>
@@ -138,7 +141,12 @@ export function SignIn() {
               <section aria-label="Sign in with a wallet" className="flex flex-col rounded-[var(--bk-r-surface)] border border-[var(--bk-line-strong)] bg-[var(--bk-raised)] p-4">
                 <h2 className="text-[17px] leading-6 font-semibold">Wallet</h2>
                 <p className="mt-1 text-[14px] leading-5 text-[var(--bk-ink-2)]">MetaMask, Coinbase, OKX, Ledger and more. Signing in is free and does not move funds.</p>
-                <Button block className="mt-4" onClick={() => { setMode('wallet'); if (walletStatus !== 'connected') openConnectModal?.() }}>Connect wallet</Button>
+                {remembered && walletStatus !== 'connected' ? (
+                  <>
+                    <Button block className="mt-4" onClick={() => { setAutoOpen(false); setMode('wallet'); void connectWallet(remembered.connector).catch(() => {}) }}>Continue with {remembered.connector.name} <span className="bk-mono ml-1 opacity-80">{shortAddr(remembered.address)}</span></Button>
+                    <button type="button" className="bk-focus mt-1 min-h-[44px] w-full text-[14px] font-semibold text-[var(--bk-accent)]" onClick={() => { forgetWallet(); setAutoOpen(true); setMode('wallet') }}>Use a different wallet</button>
+                  </>
+                ) : <Button block className="mt-4" onClick={() => { setAutoOpen(walletStatus !== 'connected'); setMode('wallet') }}>Connect wallet</Button>}
                 <WalletHelp />
               </section>
               <section aria-label="Sign in with Telegram" className="flex flex-col rounded-[var(--bk-r-surface)] border border-[var(--bk-line-strong)] bg-[var(--bk-raised)] p-4">

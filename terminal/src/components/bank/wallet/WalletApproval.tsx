@@ -3,6 +3,7 @@ import { approvalStore, type ActiveApproval } from '../../../lib/bankApproval'
 import { BankApiError, bankWalletApprovals } from '../../../lib/bankApi'
 import { useBankSession } from '../../../hooks/bank/useBankSession'
 import { Button } from '../ui'
+import { useReconnectBankWallet } from './WalletSession'
 import { humanError } from '../humanError'
 import { isRejection, isSupportedChain, networkName, prepareTypedData, sameAddr, shortAddr } from './walletUtil'
 
@@ -31,6 +32,7 @@ export function WalletApprovalActions({ ap }: { ap: ActiveApproval }) {
   const { address, chainId, status } = useAccount()
   const { switchChainAsync } = useSwitchChain()
   const { signTypedDataAsync } = useSignTypedData()
+  const reconnect = useReconnectBankWallet()
   const wrongAccount = status === 'connected' && !sameAddr(address, s.walletAddress)
   const away = status !== 'connected'
   const working = ap.walletPhase === 'signing' || ap.walletPhase === 'submitting'
@@ -64,6 +66,7 @@ export function WalletApprovalActions({ ap }: { ap: ActiveApproval }) {
     <div className="flex flex-col gap-1">
       {wrongAccount && <p role="alert" className="text-[13px] leading-[18px] text-[var(--bk-fail)]">Wrong account connected ({shortAddr(address)}). Switch back to {shortAddr(s.walletAddress)} in your wallet.</p>}
       {away && <p role="alert" className="text-[13px] leading-[18px] text-[var(--bk-fail)]">Your wallet isn't connected. Reconnect it to approve.</p>}
+      {away && <Button variant="secondary" block onClick={() => void reconnect().catch(() => approvalStore.patch({ walletNote: "Couldn't reconnect. Open your wallet, unlock it and try again." }))}>Reconnect wallet</Button>}
       <Button block loading={working} disabled={busy || wrongAccount || away} onClick={() => void approve()}>{ap.walletPhase === 'rejected' || ap.walletPhase === 'error' ? 'Try again in your wallet' : 'Approve in your wallet'}</Button>
       <Button variant="text" disabled={ap.phase !== 'waiting' || ap.walletPhase === 'submitting'} onClick={() => approvalStore.patch({ cancelRequested: true })} className="self-center">Cancel request</Button>
       <span className="sr-only">{networkName(chainId)}</span>
