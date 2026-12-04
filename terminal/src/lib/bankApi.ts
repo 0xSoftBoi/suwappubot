@@ -75,6 +75,7 @@ const NOT_AVAILABLE_CODES = new Set([
   'POOL_UNFUNDED',
   'RAMP_UNAVAILABLE',
   'ISSUER_NOT_CONFIGURED',
+  'CUSTODY_UNAVAILABLE',
 ])
 
 /**
@@ -197,6 +198,8 @@ interface ReqOpts {
   signal?: AbortSignal
   query?: Query
   body?: unknown
+  /** Default true: the key is also copied into the JSON body. Strict-schema routes want the header only. */
+  keyInBody?: boolean
   idempotencyKey?: string
 }
 
@@ -240,7 +243,7 @@ const pre = (path: string) => (path.startsWith('/enterprise/') ? '' : BASE)
 async function req<T>(method: string, path: string, opts: ReqOpts = {}): Promise<T> {
   const headers: Record<string, string> = {}
   if (opts.idempotencyKey) headers['Idempotency-Key'] = opts.idempotencyKey
-  const body = opts.body === undefined ? undefined : JSON.stringify(opts.idempotencyKey ? { ...(opts.body as object), idempotencyKey: opts.idempotencyKey } : opts.body)
+  const body = opts.body === undefined ? undefined : JSON.stringify(opts.idempotencyKey && opts.keyInBody !== false ? { ...(opts.body as object), idempotencyKey: opts.idempotencyKey } : opts.body)
   const url = `${pre(path)}${path}${qs(opts.query)}`
   // Wallet-busy responses come back 429 or a transient 503. With an idempotency key it is safe (and required) to retry the SAME key; never mint a new one.
   const send = async (extra?: Record<string, string>) => {
@@ -1064,6 +1067,8 @@ export interface WalletTx {
 }
 export interface WalletActivityRes { items: WalletTx[]; nextCursor: string | null; scope: 'sent_from_this_app'; incoming: 'not_included' }
 export const bankWalletTx = {
+  /** Opt-in: the SAME idempotency key is reused by the approval resubmit (web approvals require one). */
+  openAccount: (b: { kind: 'checking'; asset: string; chain: string }) => req<{ success: true; account: BankAccount }>('POST', '/accounts', { body: b, idempotencyKey: newIdempotencyKey(), keyInBody: false }),
   balances: () => get<WalletBalancesRes>('/wallet/balances'),
   transfer: (b: { chainId: number; asset: string; to: string; amountMinor: string }) => post<WalletUnsignedTx>('/wallet/tx/transfer', b),
   invoicePay: (slug: string) => post<WalletUnsignedTx>('/wallet/tx/invoice-pay', { slug }),

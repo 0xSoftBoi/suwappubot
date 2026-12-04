@@ -61,6 +61,10 @@ export function TxFlow({ build, expect, note, extraRows, onCancel, syncAccountId
   const started = useRef(false)
   const check = (r: WalletUnsignedTx) => assertTransfer(r, { ...expect, tokenAddress: tokenFor(balRef.current, r.tx.chainId, r.summary.asset) }, s.walletAddress)
 
+  // The pay page sits outside the shell's session guard: quietly re-attach the same (already authorised) wallet.
+  const triedReconnect = useRef(false)
+  useEffect(() => { if (conn === 'disconnected' && !triedReconnect.current) { triedReconnect.current = true; void reconnect().catch(() => undefined) } }, [conn]) // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => {
     if (started.current) return
     started.current = true
@@ -115,7 +119,7 @@ export function TxFlow({ build, expect, note, extraRows, onCancel, syncAccountId
     return (
       <div className="mt-2" data-testid="tx-submitted" aria-live="polite">
         <Card label="Transaction status">
-          <div className="flex items-center justify-between gap-2"><p className="text-[17px] leading-6 font-semibold">{st === 'confirmed' ? 'Confirmed' : st === 'failed' ? 'Failed on the network' : (doneLead ?? 'Sent to the network, waiting for confirmation')}</p><StatusPill status={st} /></div>
+          <div className="flex items-center justify-between gap-2"><p className="text-[17px] leading-6 font-semibold">{st === 'confirmed' ? 'Confirmed' : st === 'failed' ? 'Failed on the network' : (doneLead ?? 'Sent to the network, waiting for confirmation')}</p><StatusPill status={st} label={st === "confirmed" ? "Confirmed" : st === "failed" ? "Failed" : "Pending"} /></div>
           <p className="mt-1 bk-num text-[20px] leading-7 font-semibold">{sm.amount}</p>
           <Row k="To" v={shortAddr(sm.recipient)} mono /><Row k="Network" v={sm.network} />
           <Row k="Transaction" v={<span className="bk-mono text-[12px]">{hash}</span>} />

@@ -14,7 +14,7 @@ export function WalletOpenAccount() {
   const open = async () => {
     setSt('working'); setMsg('')
     try {
-      await bank.openAccount({ kind: 'checking', asset: 'USDC', chain: 'base' })
+      await bankWalletTx.openAccount({ kind: 'checking', asset: 'USDC', chain: 'base' })
       await qc.invalidateQueries({ queryKey: ['wallet', 'has-account'] }); nav('/bank/wallet', { replace: true })
     } catch (e) {
       if (e instanceof BankApiError && e.code === 'CUSTODY_UNAVAILABLE') setSt('unavailable')
@@ -36,7 +36,7 @@ export function WalletOpenAccount() {
       </Card>
       <Notice tone="info">You'll be asked to approve this in your wallet with a signature. The request says plainly that the account is held by Suwappu.</Notice>
       {st === 'error' && <Notice tone="bad">{msg}</Notice>}
-      <div className="mt-5 space-y-1"><Button block loading={st === 'working'} onClick={() => void open()}>{st === 'working' ? 'Approve in your wallet…' : 'Open a Suwappu account'}</Button><Button variant="text" className="w-full" onClick={() => nav('/bank/wallet')}>Not now</Button></div>
+      <div className="mt-5 space-y-1"><Button block loading={st === 'working'} onClick={() => void open()}>{st === 'working' ? 'Waiting for your approval…' : 'Open a Suwappu account'}</Button><Button variant="text" className="w-full" onClick={() => nav('/bank/wallet')}>Not now</Button></div>
     </WalletPage>
   )
 }

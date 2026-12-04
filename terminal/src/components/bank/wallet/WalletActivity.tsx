@@ -9,7 +9,7 @@ function TxRow({ t }: { t: WalletTx }) {
     <li className="py-3 border-b border-[var(--bk-line)] last:border-b-0" data-testid="wallet-tx" data-status={t.status}>
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0"><p className="text-[15px] leading-5 font-medium">Sent to <span className="bk-mono">{shortAddr(t.to)}</span></p><p className="text-[12px] leading-4 text-[var(--bk-ink-2)]">{t.chain} · {new Date(t.createdAt).toLocaleString()}</p></div>
-        <div className="text-right shrink-0"><p className="bk-num text-[15px] leading-5 font-semibold">−{formatMinor(t.amountMinor, t.decimals, { maxFrac: t.decimals })} {t.asset}</p><StatusPill status={t.status} /></div>
+        <div className="text-right shrink-0"><p className="bk-num text-[15px] leading-5 font-semibold">−{formatMinor(t.amountMinor, t.decimals, { maxFrac: t.decimals })} {t.asset}</p><StatusPill status={t.status} label={t.status === "confirmed" ? "Confirmed" : t.status === "failed" ? "Failed" : "Pending"} /></div>
       </div>
       <p className="mt-1 text-[12px] leading-4"><a className="bk-focus text-[var(--bk-accent)] underline" href={t.explorerUrl} target="_blank" rel="noreferrer noopener">View on the explorer{t.blockNumber ? ` · block ${t.blockNumber}` : ''}</a></p>
     </li>
