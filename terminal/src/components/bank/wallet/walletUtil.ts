@@ -37,3 +37,12 @@ export function prepareTypedData(td: WalletTypedData) {
   if (domain.chainId != null) domain.chainId = Number(domain.chainId)
   return { domain, types: td.types, primaryType: td.primaryType, message: coerceValue(td.types, td.primaryType, td.message) as Record<string, unknown> }
 }
+
+/** Last-used bank wallet (id + name only, no address, no secrets). Lets the sign-in screen offer "Continue with ..." and the session reconnect silently. */
+const LAST_KEY = 'suwappu-bank.last-wallet'
+export type LastWallet = { id: string; name: string }
+export function readLastWallet(): LastWallet | null {
+  try { const j = JSON.parse(localStorage.getItem(LAST_KEY) ?? 'null'); return j && typeof j.id === 'string' && typeof j.name === 'string' ? { id: j.id, name: j.name } : null } catch { return null }
+}
+export function rememberWallet(w: LastWallet) { try { localStorage.setItem(LAST_KEY, JSON.stringify(w)) } catch { /* private mode */ } }
+export function forgetWallet() { try { localStorage.removeItem(LAST_KEY) } catch { /* private mode */ } }

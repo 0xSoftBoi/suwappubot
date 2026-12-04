@@ -1,12 +1,8 @@
 import type { ReactNode } from 'react'
 import { WagmiProvider } from 'wagmi'
-import { RainbowKitProvider, darkTheme } from '@rainbow-me/rainbowkit'
 import { bankWagmiConfig } from '../../../lib/bankWagmi'
 
+/** The bank's own WagmiProvider (nearest provider wins, so every wagmi hook under /bank reads THIS config, not the trading terminal's). No RainbowKit. */
 export default function BankWalletProviderInner({ children }: { children: ReactNode }) {
-  return (
-    <WagmiProvider config={bankWagmiConfig} reconnectOnMount={false}>
-      <RainbowKitProvider modalSize="compact" theme={darkTheme({ accentColor: '#e58d2b', accentColorForeground: '#1a1206', borderRadius: 'medium' })}>{children}</RainbowKitProvider>
-    </WagmiProvider>
-  )
+  return <WagmiProvider config={bankWagmiConfig} reconnectOnMount={false}>{children}</WagmiProvider>
 }
