@@ -8,6 +8,8 @@
 
 export const WEB_SAFE: ReadonlySet<string> = new Set([
 	'POST /session/logout',
+	'POST /session/revoke-others', // R2: sign-in visibility; owner-scoped session revoke, moves no money
+	'POST /session/revoke',
 	'POST /fx/quote',
 	'POST /ramps/quote',
 	'POST /remittance/quote',
@@ -55,6 +57,7 @@ export const MINIAPP_ONLY: readonly string[] = [
 /** Reviewed GET routes a browser may read. Keep sorted by area. */
 export const WEB_OK_GET: readonly string[] = [
 	'/session',
+	'/session/sessions',
 	'/wallet/balances', '/remittance/claim/:token', '/wallet/activity', '/wallet/me', // WP-W3: read-only, scoped to the session wallet (handler 403s non-wallet sessions)
 	'/summary', '/inbox', '/feed', '/integrity',
 	'/assets', '/ops/alerts', '/accounts', '/accounts/:id', '/accounts/:id/statement', '/accounts/:id/reconcile', '/accounts/:id/features',

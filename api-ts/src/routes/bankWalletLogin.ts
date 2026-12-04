@@ -12,7 +12,6 @@ import { and, eq, gt, isNull, lt, sql } from 'drizzle-orm'
 import { Either } from 'effect'
 import { Hono, type Context } from 'hono'
 import { getCookie, setCookie } from 'hono/cookie'
-import { isCorsOriginAllowed } from '../middleware/cors'
 import { createSiweMessage, parseSiweMessage } from 'viem/siwe'
 import { EnvService } from '../config/EnvService'
 import { bankWalletLoginNonces } from '../db/schema'
@@ -20,6 +19,7 @@ import { isBankWebHost } from '../lib/bankWebHost'
 import { BANK_WEB_COOKIE, BANK_WEB_COOKIE_PATH, BANK_WEB_SESSION_SECONDS, signBankWebToken } from '../lib/bankWebToken'
 import { logger } from '../lib/logger'
 import { runEffectEither } from '../runtime'
+import { BANK_ASSETS } from '../services/bank/assets'
 import { notifyWebSignIn } from '../services/bank/approvalNotify'
 import { maskIp, parseUa } from '../services/bank/approvalSummary'
 import { ownerRateLimit } from '../services/bank/ownerRateLimit'
@@ -108,15 +108,21 @@ bankWalletLoginRoutes.post('/challenge', async (c) => {
 
 const INVALID = 'This sign-in is not valid; start again'
 
+const chainLabel = (id: number): string => BANK_ASSETS.find((a) => a.chainId === id)?.chain ?? `chain id ${id}`
+
 bankWalletLoginRoutes.post('/verify', async (c) => {
 	const ip = webLoginIp(c)
 	if (limited('wl-wv-ip', ip, 30)) return err(c, 429, 'RATE_LIMITED', 'Too many sign-in attempts from this network; try again in a minute')
 	if (limited('wl-wv-all', 'global', 240)) return err(c, 429, 'LOGIN_BUSY', 'Sign-in is busy right now; try again in a minute')
-	// Origin allow-list (same list as the bank CSRF check): a browser always sends Origin on a cross-site POST; a foreign page is refused.
+	// Origin allow-list: ONLY https://<host in BANK_WEB_HOSTS> (not the shared API CORS list); localhost only when NODE_ENV is explicitly development/test.
 	{
 		const envO = await runEffectEither(EnvService)
 		const origin = c.req.header('Origin')
-		if (!origin || !Either.isRight(envO) || !isCorsOriginAllowed(origin, envO.right.ALLOWED_ORIGINS, process.env.NODE_ENV === 'production')) return err(c, 403, 'WALLET_LOGIN_ORIGIN', 'Sign-in must be started from the Suwappu Bank site')
+		const hosts = (Either.isRight(envO) ? envO.right.BANK_WEB_HOSTS : 'terminal.suwappu.bot').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean)
+		const rawEnv = process.env.NODE_ENV
+		const devLike = rawEnv === 'development' || rawEnv === 'test'
+		const originOk = !!origin && (hosts.some((h) => origin.toLowerCase() === `https://${h}`) || (devLike && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)))
+		if (!originOk) return err(c, 403, 'WALLET_LOGIN_ORIGIN', 'Sign-in must be started from the Suwappu Bank site')
 	}
 	const body = (await c.req.json().catch(() => null)) as { message?: unknown; signature?: unknown } | null
 	const message = body?.message
@@ -172,7 +178,7 @@ bankWalletLoginRoutes.post('/verify', async (c) => {
 		return c.json({ success: false, error: resolved.code, error_code: resolved.code, message: 'This address is registered with a different kind of wallet (smart-contract vs. regular account). Use the wallet you first signed in with.' }, 409)
 	}
 	if (!resolved.ok) {
-		return c.json({ success: false, error: resolved.code, error_code: resolved.code, provenChainId: resolved.provenChainId, message: resolved.provenChainId ? `This smart-contract wallet account was created on network ${resolved.provenChainId}. Switch your wallet to that network and sign in again.` : 'This smart-contract wallet account belongs to a different network. Switch networks and sign in again.' }, 409)
+		return c.json({ success: false, error: resolved.code, error_code: resolved.code, provenChainId: resolved.provenChainId, message: resolved.provenChainId ? `This smart-contract wallet address was first signed in on network ${resolved.provenChainId} (${chainLabel(resolved.provenChainId)}), and sign-in for it is only accepted on that network. Switch your wallet to that network and sign in again.` : 'This smart-contract wallet account belongs to a different network. Switch networks and sign in again.' }, 409)
 	}
 	const userId = resolved.userId
 	const ua = c.req.header('User-Agent') ?? null

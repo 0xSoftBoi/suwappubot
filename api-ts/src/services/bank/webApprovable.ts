@@ -10,7 +10,7 @@ import { z } from 'zod'
 import type { DbClient } from '../../db'
 import { getAddress, isAddress } from 'viem'
 import { bankAccounts, bankInvoices, bankOrgs, users, wallets } from '../../db/schema'
-import { findAsset, fromMinor, toMinor } from './assets'
+import { BANK_ASSETS, findAsset, fromMinor, toMinor } from './assets'
 import { type ApprovalSummary, shortAddress } from './approvalSummary'
 import { gasPreflightForTransfer, type GasPreflight } from './gasPreflight'
 import { isSystemKind } from './systemDebit'
@@ -149,12 +149,16 @@ function gasNote(g: GasPreflight): string {
 }
 
 /** Whose wallet is this address? Display-only labels in summaries / typed data: own connected wallet, own Suwappu wallet, another Suwappu user, or unknown. */
-async function labelAddress(db: DbClient, o: Owner, sess: SessionCtx | undefined, address: string): Promise<string> {
+async function labelAddress(db: DbClient, o: Owner, sess: SessionCtx | undefined, address: string, destChain: string): Promise<string> {
 	const a = address.toLowerCase()
 	const short = isAddress(address) ? getAddress(address) : address
-	if (sess?.wallet && sess.wallet.toLowerCase() === a && (sess.proof !== 'contract' || sess.chainId != null)) return `your connected wallet ${short}`
-	const rows = await db.select({ userId: wallets.userId, provider: wallets.walletProvider, proof: wallets.ownershipProof }).from(wallets).where(sql`lower(${wallets.address}) = ${a}`).limit(5)
-	if (rows.some((r) => o.ownerType === 'user' && String(r.userId) === o.ownerId && r.provider === 'external' && r.proof != null)) return `your connected wallet ${short}`
+	// R2: a contract (Safe/smart) wallet address is only "yours" on the chain it was proven on; same address elsewhere is an ordinary external address.
+	const destChainId = BANK_ASSETS.find((x) => x.chain === destChain)?.chainId ?? null
+	const sessChainOk = sess?.proof === 'eoa' || (destChainId != null && sess?.chainId === destChainId)
+	if (sess?.wallet && sess.wallet.toLowerCase() === a && sessChainOk) return `your connected wallet ${short}`
+	const rows = await db.select({ userId: wallets.userId, provider: wallets.walletProvider, proof: wallets.ownershipProof, pc: wallets.proofChainId }).from(wallets).where(sql`lower(${wallets.address}) = ${a}`).limit(5)
+	const rowChainOk = (r: { proof: string | null; pc: number | null }) => r.proof === 'siwe_eoa' || (r.proof === 'siwe_contract' && destChainId != null && r.pc === destChainId) || (r.proof !== 'siwe_contract' && r.proof !== 'siwe_eoa' && sessChainOk)
+	if (rows.some((r) => o.ownerType === 'user' && String(r.userId) === o.ownerId && r.provider === 'external' && r.proof != null && rowChainOk(r))) return `your connected wallet ${short}`
 	if (rows.some((r) => o.ownerType === 'user' && String(r.userId) === o.ownerId)) return `your Suwappu wallet ${short}`
 	if (rows.length) return `Suwappu user ${short}`
 	return address
@@ -203,7 +207,7 @@ const transfers: Approvable = {
 		const address = b.toExternal!.address
 		if (!addrOk(from.acct.chain, address)) return refuse(400, 'INVALID_ADDRESS', `Not a valid ${from.acct.chain} address`)
 		const gas = await gasPreflightForTransfer({ chain: from.acct.chain, assetSymbol: from.acct.asset, from: from.acct.address, amountMinor: amt.minor })
-		const lbl = await labelAddress(db, o, sess, address)
+		const lbl = await labelAddress(db, o, sess, address, from.acct.chain)
 		lines.push({ label: 'To address', value: lbl }, { label: 'Network fee', value: gasNote(gas) }, ...memoL)
 		return { ...base, title: 'Send to an address', lines, to: { kind: 'address', display: lbl, telegram: lbl === address ? shortAddress(address) : lbl.replace(address, shortAddress(address)), chain: from.acct.chain } }
 	},
@@ -244,7 +248,7 @@ const send: Approvable = {
 			const ca = getAddress(rec.address)
 			if (rec.chainId != null && !isBankEvmChain(rec.chainId)) return refuse(400, 'VALIDATION', 'Unsupported network for a wallet-bound claim link')
 			if (sess?.wallet && sess.wallet.toLowerCase() === ca.toLowerCase()) return refuse(400, 'VALIDATION', 'A claim link cannot be addressed to your own wallet')
-			const own = await labelAddress(db, o, sess, ca)
+			const own = await labelAddress(db, o, sess, ca, from.acct.chain)
 			if (own.startsWith('your ')) return refuse(400, 'VALIDATION', 'A claim link cannot be addressed to your own wallet')
 			const who = own.startsWith('Suwappu user') ? `Claim link for wallet ${ca} (a Suwappu user's wallet)` : `Claim link for wallet ${ca}`
 			lines.push({ label: 'Claim link for wallet', value: ca }, { label: 'Wallet network (chain id)', value: String(rec.chainId ?? 8453) }, { label: 'Who can claim', value: 'Only a Suwappu Bank session signed in with that wallet. Anyone else with the link is refused' }, { label: 'If unclaimed', value: 'Refunded to you when the link expires' }, { label: 'Network fee', value: 'None (held inside Suwappu until claimed)' }, ...memoL)
@@ -252,7 +256,7 @@ const send: Approvable = {
 		}
 		if (!addrOk(from.acct.chain, rec.address)) return refuse(400, 'INVALID_ADDRESS', `Not a valid ${from.acct.chain} address`)
 		const gas = await gasPreflightForTransfer({ chain: from.acct.chain, assetSymbol: from.acct.asset, from: from.acct.address, amountMinor: amt.minor })
-		const lbl = await labelAddress(db, o, sess, rec.address)
+		const lbl = await labelAddress(db, o, sess, rec.address, from.acct.chain)
 		lines.push({ label: 'To address', value: lbl }, { label: 'Network fee', value: gasNote(gas) }, ...memoL)
 		return { ...base, title: 'Send to an address', lines, to: { kind: 'address', display: lbl, telegram: lbl === rec.address ? shortAddress(rec.address) : lbl.replace(rec.address, shortAddress(rec.address)), chain: from.acct.chain } }
 	},

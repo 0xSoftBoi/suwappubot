@@ -4,7 +4,7 @@
  * worst-case revocation latency on ANOTHER instance; on the instance that performs the revoke the cache entry is dropped at once.
  * Only positive results are cached; a missing/revoked row is never cached as live.
  */
-import { and, asc, desc, eq, gt, isNull, lt, or } from 'drizzle-orm'
+import { and, asc, desc, eq, gt, isNull, lt, ne, or } from 'drizzle-orm'
 import { bankWebSessions, type BankWebSession } from '../../db/schema'
 import { logger } from '../../lib/logger'
 import { BANK_WEB_SESSION_SECONDS, newSessionId } from '../../lib/bankWebToken'
@@ -87,6 +87,7 @@ export interface WebSessionView {
 	expiresAt: string
 	ua: string | null
 	ipMasked: string | null
+	authMethod: 'telegram' | 'wallet'
 }
 
 export async function listActive(ownerId: string): Promise<BankWebSession[]> {
@@ -105,6 +106,7 @@ export const toSessionView = (r: BankWebSession): WebSessionView => ({
 	expiresAt: r.expiresAt.toISOString(),
 	ua: r.ua,
 	ipMasked: r.ipMasked,
+	authMethod: r.authMethod,
 })
 
 /** Drop session rows 7 days after they expired or were revoked. */
@@ -119,3 +121,22 @@ export async function pruneSessions(): Promise<number> {
 	return rows.length
 }
 registerBankJob('bank-web-sessions-prune', 3600, pruneSessions)
+
+/** Sign-in visibility for a web session: other live sessions of the same owner + the PREVIOUS sign-in (most recent other session by creation time, revoked or not). */
+export async function signInContext(ownerId: string, currentId: string): Promise<{ otherActiveSessions: number; lastSignIn: { at: string; ip?: string; userAgent?: string; authMethod: 'telegram' | 'wallet' } | null }> {
+	const db = await getDb()
+	const active = await listActive(ownerId)
+	const [prev] = await db.select().from(bankWebSessions).where(and(eq(bankWebSessions.ownerId, ownerId), ne(bankWebSessions.id, currentId))).orderBy(desc(bankWebSessions.createdAt)).limit(1)
+	return {
+		otherActiveSessions: active.filter((r) => r.id !== currentId).length,
+		lastSignIn: prev ? { at: prev.createdAt.toISOString(), ...(prev.ipMasked ? { ip: prev.ipMasked } : {}), ...(prev.ua ? { userAgent: prev.ua } : {}), authMethod: prev.authMethod } : null,
+	}
+}
+
+/** Revoke every live session of the owner except `keepId`. */
+export async function revokeOthers(ownerId: string, keepId: string): Promise<number> {
+	const db = await getDb()
+	const rows = await db.update(bankWebSessions).set({ revokedAt: new Date() }).where(and(eq(bankWebSessions.ownerId, ownerId), ne(bankWebSessions.id, keepId), isNull(bankWebSessions.revokedAt))).returning({ id: bankWebSessions.id })
+	for (const r of rows) live.delete(r.id)
+	return rows.length
+}

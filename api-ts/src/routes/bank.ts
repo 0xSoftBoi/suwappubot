@@ -16,7 +16,7 @@ import type { Agent } from '../db'
 import { agentFlexAuth, bankAuth, rateLimit } from '../middleware'
 import { deleteCookie } from 'hono/cookie'
 import { BANK_WEB_COOKIE, BANK_WEB_COOKIE_PATH } from '../lib/bankWebToken'
-import { revokeOne } from '../services/bank/webSessions'
+import { listActive, revokeOne, revokeOthers, signInContext, toSessionView } from '../services/bank/webSessions'
 import { runEffectEither } from '../runtime'
 import { UserService } from '../services'
 import { BankError } from '../services/bank/errors'
@@ -130,7 +130,9 @@ bankWebappRoutes.use('*', failureScrubber)
 bankWebappRoutes.get('/session', async (c) => {
 	const ba = c.get('bankAuth')
 	if (ba.source === 'web') {
+		const sic = ba.sessionId && ba.userId ? await signInContext(String(ba.userId), ba.sessionId) : { otherActiveSessions: 0, lastSignIn: null }
 		return c.json({
+			...sic,
 			source: 'web',
 			sessionId: ba.sessionId,
 			user: { displayName: ba.displayName ?? 'Suwappu user', ...(ba.handle ? { handle: ba.handle } : {}) },
@@ -148,6 +150,25 @@ bankWebappRoutes.get('/session', async (c) => {
 		approvalsRequired: false,
 		approvalMethod: 'telegram',
 	})
+})
+
+// Sign-in visibility for a browser session (not a money action; WEB_OK_GET / WEB_SAFE). Owner-scoped via ba.userId; the current session is flagged.
+bankWebappRoutes.get('/session/sessions', async (c) => {
+	const ba = c.get('bankAuth')
+	if (ba?.source !== 'web' || !ba.userId) return c.json({ success: false, error: 'WEB_SESSION_REQUIRED', error_code: 'WEB_SESSION_REQUIRED' }, 403)
+	return c.json({ success: true, sessions: (await listActive(String(ba.userId))).map((r) => ({ ...toSessionView(r), current: r.id === ba.sessionId })) })
+})
+bankWebappRoutes.post('/session/revoke-others', async (c) => {
+	const ba = c.get('bankAuth')
+	if (ba?.source !== 'web' || !ba.userId || !ba.sessionId) return c.json({ success: false, error: 'WEB_SESSION_REQUIRED', error_code: 'WEB_SESSION_REQUIRED' }, 403)
+	return c.json({ success: true, revoked: await revokeOthers(String(ba.userId), ba.sessionId) })
+})
+bankWebappRoutes.post('/session/revoke', async (c) => {
+	const ba = c.get('bankAuth')
+	if (ba?.source !== 'web' || !ba.userId) return c.json({ success: false, error: 'WEB_SESSION_REQUIRED', error_code: 'WEB_SESSION_REQUIRED' }, 403)
+	const b = (await c.req.json().catch(() => null)) as { sessionId?: unknown } | null
+	if (typeof b?.sessionId !== 'string' || !b.sessionId || b.sessionId.length > 80) return c.json({ success: false, error: 'VALIDATION_ERROR', error_code: 'VALIDATION_ERROR' }, 400)
+	return c.json({ success: true, revoked: await revokeOne(String(ba.userId), b.sessionId) })
 })
 
 // Safe for both sources (listed in WEB_SAFE). A web session is revoked server-side (the copied cookie dies too) and the bank cookie cleared.
