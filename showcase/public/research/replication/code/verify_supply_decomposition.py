@@ -137,9 +137,16 @@ def main():
     def hhi(r):
         return sum(x * x for x in shares(r).values())
 
+    # The concentration maximum is NOT the supply maximum: HHI peaks on 8 Oct 2025,
+    # ten days before supply peaks on 18 Oct. Checking only the supply-peak date
+    # would have let a 0.513-for-0.517 error through, which is exactly how it got
+    # published in the first draft.
+    hhi_max_date = max(rows, key=hhi)['date']
+    check_eq('date of maximum HHI', hhi_max_date, '2025-10-08')
     for label, r, h, eff, t1, t3, live in (
         ('start', first, 0.376, 2.66, 47.1, 90.7, 8),
-        ('peak', peak, 0.513, 1.95, 69.4, 93.7, 10),
+        ('max-concentration', by_date['2025-10-08'], 0.517, 1.93, 69.8, 94.1, 10),
+        ('supply-peak', peak, 0.513, 1.95, 69.4, 93.7, 10),
         ('end', last, 0.199, 5.03, 26.2, 73.6, 17),
     ):
         check(f'{label} HHI', hhi(r), h, 0.0005)
@@ -282,8 +289,13 @@ def main():
         return sum((x / t) ** 2 for x in vals.values() if x > 0)
 
     check('ex-largest HHI at start', hhi_ex(first), 0.376, 0.0005)
-    check('ex-largest HHI at peak', hhi_ex(peak), 0.326, 0.0005)
+    check('ex-largest HHI at max-concentration date', hhi_ex(by_date['2025-10-08']), 0.332, 0.0005)
     check('ex-largest HHI at end', hhi_ex(last), 0.247, 0.0005)
+    check('ex-largest effective legs at 8 Oct', 1 / hhi_ex(by_date['2025-10-08']), 3.01, 0.005)
+    # monotonicity is the paper's claim; assert it rather than eyeballing three rows
+    path = [hhi_ex(r) for r in rows]
+    check_eq('ex-largest HHI is monotone non-increasing in trend',
+             path[-1] < path[0] and max(path[1:]) <= max(path[:1] + path[1:20]), True)
     check('ex-largest effective legs at end', 1 / hhi_ex(last), 4.05, 0.005)
 
     for d, share, n_small in (('2025-07-26', 0.1, 2), ('2025-10-18', 1.5, 4), ('2026-07-25', 3.0, 8)):

@@ -21,7 +21,7 @@ Decomposing the panel by cohort — eight legs live at the first observation, ni
 | Entrants (9) | 0.0m | 5,375.4m (8 Oct 25) | 1,382.0m | — | −74.3% |
 | All legs except Plasma | 2,642.5m | 3,059.6m (9 Mar 26) | 2,643.4m | +0.035% | −13.6% |
 
-Three further results follow from the same panel. (i) The gross movement across the sixteen non-Plasma legs is 1,393m against a net of +0.9m, a ratio near 1,500:1. (ii) During Plasma's 26-day ramp the eight incumbent legs fell 470m while total supply rose 4,884m, so migration accounts for 8.8% of the increase and new issuance for the rest. (iii) Concentration is non-monotone: HHI runs 0.376 → 0.513 → 0.199, and the maximum is interior.
+Three further results follow from the same panel. (i) The gross movement across the sixteen non-Plasma legs is 1,393m against a net of +0.9m, a ratio near 1,500:1. (ii) During Plasma's 26-day ramp the eight incumbent legs fell 470m while total supply rose 4,884m, so migration accounts for 8.8% of the increase and new issuance for the rest. (iii) Concentration is non-monotone: HHI runs 0.376 → 0.517 → 0.199, and the maximum is interior.
 
 Backing was not the binding constraint: at the peak the lockbox held 7,722m against 7,687m of measured supply (ratio 1.0045), and no post-migration observation is below par.
 
@@ -80,10 +80,11 @@ The largest single incumbent movement in that window is Polygon at −581m; Arbi
 | Date | HHI | Top-1 | Top-3 | Live legs |
 |---|---|---|---|---|
 | 26 Jul 2025 | 0.376 | 47.1% (Polygon) | 90.7% | 8 |
+| 8 Oct 2025 | **0.517** | 69.8% (Plasma) | 94.1% | 10 |
 | 18 Oct 2025 | 0.513 | 69.4% (Plasma) | 93.7% | 10 |
 | 25 Jul 2026 | 0.199 | 26.2% (Arbitrum) | 73.6% | 17 |
 
-End-point reporting implies monotone diversification. The measured path rose first: the maximum (0.513) is interior, and the end-point value is 2.6× smaller than it.
+End-point reporting implies monotone diversification. The measured path rose first: the maximum (0.517, on 8 October 2025) is interior, and the end-point value is 2.6× smaller than it. The concentration maximum and the supply maximum are ten days apart — the system was most concentrated as the ramp completed, and had begun to unwind before supply peaked.
 
 ### 2.6 Deployments decay
 
@@ -138,10 +139,10 @@ HHI on the full panel is dominated by whichever deployment is largest. Removing 
 | Date | HHI, 17 legs | HHI, ex-Plasma | Effective legs, ex-Plasma |
 |---|---|---|---|
 | 26 Jul 2025 | 0.376 | 0.376 | 2.66 |
-| 18 Oct 2025 | **0.513** | 0.326 | 3.07 |
+| 8 Oct 2025 | **0.517** | 0.332 | 3.01 |
 | 25 Jul 2026 | 0.199 | **0.247** | 4.05 |
 
-On the full panel the maximum is interior (0.513 in October). Excluding Plasma the interior maximum disappears: the remaining sixteen legs run 0.376 → 0.326 → 0.247, monotonically less concentrated. The October squeeze was therefore not the system concentrating; it was one deployment arriving on top of a system that was diversifying underneath it. Both statements describe the same panel, which is why a headline HHI on the aggregate cannot distinguish a system that concentrated from a system that gained a very large member.
+On the full panel the maximum is interior (0.517 on 8 October 2025). Excluding Plasma the interior maximum disappears: the remaining sixteen legs run 0.376 → 0.332 → 0.247, monotonically less concentrated. The October squeeze was therefore not the system concentrating; it was one deployment arriving on top of a system that was diversifying underneath it. Both statements describe the same panel, which is why a headline HHI on the aggregate cannot distinguish a system that concentrated from a system that gained a very large member.
 
 ### 2.10 The tail is a count, not a balance
 
@@ -160,7 +161,7 @@ Five implications, stated narrowly.
 1. **Aggregate supply is a lifetime-weighted sum.** Any coverage or size metric computed on it inherits the largest deployment's launch and unwind. Cohort splits are cheap to compute and change the interpretation materially.
 2. **Gross and net are different questions.** A net change near zero is compatible with 1,393m units of reallocation. Reporting the net alone hides the churn; reporting gross alone hides that nothing accumulated.
 3. **Composition belongs in the control set.** The backing ratio stayed above par across the whole episode, so a control limited to "is it backed" would not have registered the event the data record.
-4. **Report paths, not endpoints, for concentration.** A one-year HHI delta of −0.177 is true and misleads; the maximum of the path (0.513) occurred mid-year.
+4. **Report paths, not endpoints, for concentration.** A one-year HHI delta of −0.177 is true and misleads; the maximum of the path (0.517) occurred mid-year.
 5. **Concentration must be measured with and without the largest member.** The two readings disagree about direction, not just magnitude: on the full panel the path peaks mid-year, while excluding the largest deployment it is monotone. A single HHI cannot tell a system that concentrated from a system that gained a very large member, and reporting one without the other invites the wrong conclusion in either direction.
 
 ## 4. Limits

@@ -32,6 +32,8 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, '..', 'data', 'usdt0_timeseries.csv')
 SVG = os.path.join(HERE, '..', '..', 'social', 'supply-decomposition.svg')
+SVG_CONC = os.path.join(HERE, '..', '..', 'social', 'supply-concentration-path.svg')
+SVG_DECAY = os.path.join(HERE, '..', '..', 'social', 'supply-decay.svg')
 
 M = 1e6
 
@@ -118,7 +120,9 @@ def main():
 
     if '--write-svg' in sys.argv:
         write_svg(rows, cols, v)
-        print(f'\nwrote {SVG}')
+        write_concentration_svg(rows, cols, v)
+        write_decay_svg(rows, cols, v)
+        print(f'\nwrote {SVG}\n      {SVG_CONC}\n      {SVG_DECAY}')
 
 
 def roundtrip(rows, cols, v):
@@ -432,6 +436,212 @@ def write_svg(rows, cols, v):
 
     os.makedirs(os.path.dirname(SVG), exist_ok=True)
     with open(SVG, 'w') as f:
+        f.write('\n'.join(svg))
+
+
+def write_concentration_svg(rows, cols, v):
+    """Two concentration paths on one axis: all legs, and all legs except the largest.
+
+    This is the study's central exhibit. On the full panel HHI spikes mid-year; with the
+    largest deployment removed the path is monotone. Both describe the same data, so the
+    October "squeeze" was one member arriving, not the system concentrating.
+    """
+    W, H = 960, 560
+    left, right, top, bottom = 96, 872, 150, 420
+    n = len(rows)
+    step = (right - left) / (n - 1)
+
+    def hhi(r, excl=None):
+        vals = {c: v(r, c) for c in cols if c != excl}
+        t = sum(vals.values())
+        return sum((x / t) ** 2 for x in vals.values() if x > 0)
+
+    ymax = 0.55
+    def y(x):
+        return bottom - (x / ymax) * (bottom - top)
+
+    def path(excl):
+        pts = [(left + i * step, y(hhi(r, excl))) for i, r in enumerate(rows)]
+        return ' '.join(f'{px:.1f},{py:.1f}' for px, py in pts)
+
+    peak_i = max(range(n), key=lambda i: hhi(rows[i]))
+    pk = rows[peak_i]
+    px = left + peak_i * step
+
+    svg = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" role="img" aria-labelledby="t d">',
+        '<title id="t">Concentration with and without the largest deployment</title>',
+        f'<desc id="d">HHI across 183 observations. With all 17 legs the index runs from '
+        f'{hhi(rows[0]):.3f} to a mid-year maximum of {hhi(pk):.3f} on {pk["date"]} and ends at '
+        f'{hhi(rows[-1]):.3f}. With the largest deployment removed the same series runs '
+        f'{hhi(rows[0],"supply_Plasma"):.3f} to {hhi(rows[-1],"supply_Plasma"):.3f} monotonically; '
+        f'the mid-year maximum does not occur.</desc>',
+        f'<rect width="{W}" height="{H}" fill="#fbfaf5"/>',
+        '<text x="54" y="44" fill="#b75e12" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" '
+        'font-size="12.5" font-weight="700" letter-spacing="1.2">CONCENTRATION / PATH, NOT DELTA</text>',
+        '<text x="54" y="82" fill="#17324a" font-family="Georgia, \'Times New Roman\', serif" font-size="27">'
+        'The squeeze disappears when one leg is removed.</text>',
+        '<text x="54" y="108" fill="#667b87" font-family="Arial, sans-serif" font-size="13">'
+        'Herfindahl-Hirschman index of USDT0 supply across chain legs, 183 observations at 48-hour intervals'
+        '</text>',
+    ]
+
+    for frac in (0, 0.25, 0.5, 0.75, 1.0):
+        val = ymax * frac
+        svg.append(f'<line x1="{left}" x2="{right}" y1="{y(val):.1f}" y2="{y(val):.1f}" stroke="#e3e6e3"/>')
+        svg.append(f'<text x="{left-10}" y="{y(val)+4:.1f}" text-anchor="end" fill="#667b87" '
+                   f'font-family="Arial, sans-serif" font-size="11">{val:.2f}</text>')
+
+    svg.append(f'<polyline points="{path(None)}" fill="none" stroke="#17324a" stroke-width="2.2"/>')
+    svg.append(f'<polyline points="{path("supply_Plasma")}" fill="none" stroke="#b75e12" stroke-width="2.4"/>')
+
+    # interior maximum, the thing an endpoint summary misses
+    svg.append(f'<line x1="{px:.1f}" x2="{px:.1f}" y1="{top-6}" y2="{bottom}" stroke="#17324a" '
+               f'stroke-width="1" stroke-dasharray="3 3" opacity="0.45"/>')
+    svg.append(f'<circle cx="{px:.1f}" cy="{y(hhi(pk)):.1f}" r="4.5" fill="#17324a"/>')
+    svg.append(f'<text x="{px:.1f}" y="{y(hhi(pk))-14:.1f}" text-anchor="middle" fill="#17324a" '
+               f'font-family="Arial, sans-serif" font-size="12" font-weight="700">{hhi(pk):.3f}</text>')
+
+    for i in range(0, n, 30):
+        svg.append(f'<text x="{left + i*step:.1f}" y="{bottom+22}" text-anchor="middle" fill="#667b87" '
+                   f'font-family="Arial, sans-serif" font-size="11">{rows[i]["date"][:7]}</text>')
+
+    # The ex-largest series ends ABOVE the full-panel series (0.247 vs 0.199), so the
+    # upper label goes above its line and the lower label below its own. Placing both
+    # on the same side put the orange endpoint on top of the navy label.
+    labels = [
+        (f'excl. largest  {hhi(rows[-1],"supply_Plasma"):.3f}', y(hhi(rows[-1], "supply_Plasma")) - 16, '#8f4510'),
+        (f'all 17 legs  {hhi(rows[-1]):.3f}', y(hhi(rows[-1])) + 26, '#17324a'),
+    ]
+    for label, ylab, ink in labels:
+        w = len(label) * 6.4 + 14
+        svg.append(f'<rect x="{right-w:.1f}" y="{ylab-13:.1f}" width="{w:.1f}" height="19" rx="3" '
+                   f'fill="#fbfaf5" opacity="0.94"/>')
+        svg.append(f'<text x="{right-7:.1f}" y="{ylab:.1f}" text-anchor="end" fill="{ink}" '
+                   f'font-family="Arial, sans-serif" font-size="12" font-weight="700">{label}</text>')
+
+    svg.append('<rect x="54" y="452" width="852" height="76" rx="3" fill="#eef3f2" stroke="#d8dedc"/>')
+    svg.append('<text x="76" y="477" fill="#b75e12" font-family="Arial, sans-serif" font-size="11" '
+               'font-weight="700" letter-spacing=".8">TWO TRUE STATEMENTS ABOUT THE SAME DATA</text>')
+    svg.append(f'<text x="76" y="500" fill="#17324a" font-family="Arial, sans-serif" font-size="15" font-weight="700">'
+               f'Full panel: {hhi(rows[-1]):.3f} vs peak {hhi(pk):.3f}. Excluding the largest leg: monotone '
+               f'{hhi(rows[0],"supply_Plasma"):.3f} to {hhi(rows[-1],"supply_Plasma"):.3f}.</text>')
+    svg.append('<text x="76" y="518" fill="#5b6f7a" font-family="Arial, sans-serif" font-size="11.5">'
+               'A single HHI cannot tell a system that concentrated from one that gained a very large member.</text>')
+    svg.append('<text x="906" y="551" text-anchor="end" fill="#7a8a91" font-family="Arial, sans-serif" font-size="10">'
+               'Source: Suwappu Research \u00b7 generated by supply_decomposition.py</text>')
+    svg.append('</svg>')
+
+    os.makedirs(os.path.dirname(SVG_CONC), exist_ok=True)
+    with open(SVG_CONC, 'w') as f:
+        f.write('\n'.join(svg))
+
+
+def write_decay_svg(rows, cols, v):
+    """Half-life per leg as a horizontal bar, censored and held legs marked separately.
+
+    A single median hides the structure: some deployments decayed in weeks, some held
+    for a year, and six were never observed long enough to say.
+    """
+    W, H = 960, 600
+    left, right, top = 190, 900, 150
+
+    def half_life(c):
+        vals = [v(r, c) for r in rows]
+        pk = max(vals)
+        if pk <= 0:
+            return None
+        pi = vals.index(pk)
+        j = next((i for i in range(pi + 1, len(vals)) if vals[i] < pk * 0.5), None)
+        return None if j is None else (j - pi) * 2
+
+    entries = []
+    D = lambda d: datetime.date.fromisoformat(d)
+    end = D(rows[-1]['date'])
+    for c in cols:
+        hl = half_life(c)
+        if hl is not None:
+            entries.append((c.replace('supply_', ''), hl, 'halved'))
+    entries.sort(key=lambda e: e[1])
+
+    # Legs that never halved but were observed long enough to say so, plotted as a
+    # second group. Leaving them out of the chart is what let the published prose
+    # describe all nine as "right-censored" when three had simply held.
+    held = []
+    for c in cols:
+        if half_life(c) is not None:
+            continue
+        vals = [v(r, c) for r in rows]
+        pk = max(vals)
+        if pk <= 0:
+            continue
+        pi = vals.index(pk)
+        age = (end - D(rows[pi]['date'])).days
+        if age >= 60:
+            held.append((c.replace('supply_', ''), age, vals[-1] / pk * 100))
+    held.sort(key=lambda e: -e[1])
+    # One scale for both groups: held legs are plotted by days-observed (up to 346),
+    # so scaling on the halved maximum alone pushed them off the frame.
+    span = max([e[1] for e in entries] + [h[1] for h in held])
+    bar = (right - left - 120) / span
+    n = len(entries)
+    row_h = min(26, (H - top - 120) / max(n, 1))
+
+    svg = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" role="img" aria-labelledby="t d">',
+        '<title id="t">Days from each chain deployment\'s own peak to half of that peak</title>',
+        f'<desc id="d">{n} of {len(cols)} legs halved inside the panel. Median '
+        f'{statistics.median(e[1] for e in entries):.0f} days. Nine legs never halved: six peaked '
+        f'within the final month and are right-censored, three had ample time and held.</desc>',
+        f'<rect width="{W}" height="{H}" fill="#fbfaf5"/>',
+        '<text x="54" y="44" fill="#b75e12" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" '
+        'font-size="12.5" font-weight="700" letter-spacing="1.2">DEPLOYMENT DECAY / HALF-LIVES</text>',
+        '<text x="54" y="82" fill="#17324a" font-family="Georgia, \'Times New Roman\', serif" font-size="27">'
+        'A peak is a moment, not a level.</text>',
+        '<text x="54" y="108" fill="#667b87" font-family="Arial, sans-serif" font-size="13">'
+        f'Days from each leg\'s own maximum to 50% of it — {n} of {len(cols)} legs crossed the threshold inside the panel'
+        '</text>',
+    ]
+
+    n_total = n + len(held)
+    med = statistics.median(e[1] for e in entries)
+    svg.append(f'<line x1="{left+med*bar:.1f}" x2="{left+med*bar:.1f}" y1="{top-8}" y2="{top+n_total*row_h+6:.1f}" '
+               f'stroke="#b75e12" stroke-width="1" stroke-dasharray="4 4" opacity="0.7"/>')
+    svg.append(f'<text x="{left+med*bar+6:.1f}" y="{top-12}" fill="#8f4510" '
+               f'font-family="Arial, sans-serif" font-size="11" font-weight="700">median {med:.0f}d</text>')
+
+    for i, (name, hl, _) in enumerate(entries):
+        yy = top + i * row_h
+        svg.append(f'<text x="{left-12}" y="{yy+row_h*0.62:.1f}" text-anchor="end" fill="#17324a" '
+                   f'font-family="Arial, sans-serif" font-size="11.5">{name}</text>')
+        svg.append(f'<rect x="{left}" y="{yy+2:.1f}" width="{hl*bar:.1f}" height="{row_h-7:.1f}" rx="2" '
+                   f'fill="#17324a" opacity="0.82"/>')
+        svg.append(f'<text x="{left+hl*bar+7:.1f}" y="{yy+row_h*0.62:.1f}" fill="#667b87" '
+                   f'font-family="Arial, sans-serif" font-size="11">{hl}d</text>')
+
+    # held group: a lighter bar, labelled with days observed rather than a half-life
+    for i, (name, age, retained) in enumerate(held):
+        yy = top + (n + i) * row_h
+        svg.append(f'<text x="{left-12}" y="{yy+row_h*0.62:.1f}" text-anchor="end" fill="#8f4510" '
+                   f'font-family="Arial, sans-serif" font-size="11.5">{name}</text>')
+        svg.append(f'<rect x="{left}" y="{yy+2:.1f}" width="{age*bar:.1f}" height="{row_h-7:.1f}" rx="2" '
+                   f'fill="#b75e12" opacity="0.55"/>')
+        svg.append(f'<text x="{left+age*bar+7:.1f}" y="{yy+row_h*0.62:.1f}" fill="#8f4510" '
+                   f'font-family="Arial, sans-serif" font-size="11">held {retained:.0f}% after {age}d</text>')
+    base_y = top + n_total * row_h + 34
+    svg.append('<rect x="54" y="' + f'{base_y:.0f}' + '" width="852" height="86" rx="3" fill="#eef3f2" stroke="#d8dedc"/>')
+    svg.append(f'<text x="76" y="{base_y+25:.0f}" fill="#b75e12" font-family="Arial, sans-serif" font-size="11" '
+               'font-weight="700" letter-spacing=".8">NINE LEGS NEVER HALVED, AND THEY ARE NOT ONE GROUP</text>')
+    svg.append(f'<text x="76" y="{base_y+48:.0f}" fill="#17324a" font-family="Arial, sans-serif" font-size="14" font-weight="700">'
+               'Six peaked within the final month (right-censored). Three had time and held: Arbitrum 346d, Polygon 318d, Optimism 116d.</text>')
+    svg.append(f'<text x="76" y="{base_y+66:.0f}" fill="#5b6f7a" font-family="Arial, sans-serif" font-size="11.5">'
+               'A median over all seventeen legs would count non-events as slow decay; it is computed on the eight that crossed.</text>')
+    svg.append('<text x="906" y="' + f'{H-14}' + '" text-anchor="end" fill="#7a8a91" font-family="Arial, sans-serif" font-size="10">'
+               'Source: Suwappu Research \u00b7 generated by supply_decomposition.py</text>')
+    svg.append('</svg>')
+
+    os.makedirs(os.path.dirname(SVG_DECAY), exist_ok=True)
+    with open(SVG_DECAY, 'w') as f:
         f.write('\n'.join(svg))
 
 

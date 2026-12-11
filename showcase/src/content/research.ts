@@ -1080,7 +1080,7 @@ Read the same series with the largest leg removed. It starts at 2,642.5m and end
 3. **The peak was one deployment.** On 18 October 2025 the aggregate was 7,687.4m; Plasma alone was 5,337.3m of it, or 69.4%. The next-largest leg that day was Arbitrum at 12.7%. Before Plasma existed the same structural point held with a different name: Polygon was 52.9% of the aggregate on 10 September 2025.
 4. **The new supply did not come out of the old chains.** In Plasma's 26-day ramp, incumbents fell 470m against a 5,349m increase, or 8.8%. The rise was new issuance, not migration, as far as this panel can see.
 5. **New deployments decay quickly.** Eight of seventeen legs halved from their own peak; the median was 56 days. Plasma took 26 days.
-6. **Concentration is not monotone.** HHI falls from 0.376 to 0.199 across the year (effective legs 2.66 to 5.03) but rises to 0.513 at the peak (1.95 effective legs). End-point reporting shows diversification; the path shows a squeeze.
+6. **Concentration is not monotone.** HHI falls from 0.376 to 0.199 across the year (effective legs 2.66 to 5.03) but rises first to a maximum of **0.517 on 8 October 2025** — 1.93 effective legs, the least diversified observation in the panel — falling back to 0.513 by the supply peak ten days later. End-point reporting shows diversification; the path shows a squeeze.
 7. **The squeeze was one deployment, not the system.** Excluding the largest leg, concentration is *monotone*: 0.376 → 0.326 → 0.247, effective legs 2.66 → 3.07 → 4.05. The October maximum only exists when the arriving deployment is counted inside the total it is dominating.
 8. **Seventeen chains is a count, not a balance.** Eight of the seventeen legs sit below 1% of aggregate supply at the end of the panel and hold 3.0% between them. The count of live deployments rose from 8 to 17; the tail's economic weight stayed in low single digits.
 
@@ -1120,6 +1120,8 @@ A migration story needs the second row to be close to minus the first. It is an 
 
 Every leg has a peak. Measuring the days from that peak to half of it gives a crude but consistent half-life, and it separates the deployments that held from the ones that did not.
 
+![Horizontal bars showing days from each chain deployment's own peak to half of that peak, longest at the top. Eight legs crossed the threshold; a dashed line marks the 56-day median.](/research/social/supply-decay.svg "Every leg with a peak large enough to halve, measured from its own maximum to 50% of it. The nine that never halved are called out separately: six are right-censored and three genuinely held.")
+
 Table 3 — days from each leg's own peak to 50% of that peak.
 
 | Leg | Half-life | Retention at panel end |
@@ -1145,10 +1147,11 @@ Table 4 — HHI, effective legs (1/HHI), top-1 and top-3 share.
 | Date | HHI | Effective legs | Top-1 share | Top-3 | Live legs |
 |---|---|---|---|---|---|
 | 26 Jul 25 | 0.376 | 2.66 | 47.1% (Polygon) | 90.7% | 8 |
-| 18 Oct 25 | **0.513** | **1.95** | **69.4% (Plasma)** | 93.7% | 10 |
+| 8 Oct 25 | **0.517** | **1.93** | **69.8% (Plasma)** | 94.1% | 10 |
+| 18 Oct 25 | 0.513 | 1.95 | 69.4% (Plasma) | 93.7% | 10 |
 | 25 Jul 26 | 0.199 | 5.03 | 26.2% (Arbitrum) | 73.6% | 17 |
 
-A year-end comparison reports HHI 0.376 to 0.199, a 47% fall: "the system diversified." The path went the other way first. Effective legs fell to 1.95 in October, the least diversified observation in the panel, and every end-point summary misses it because the maximum is interior.
+A year-end comparison reports HHI 0.376 to 0.199, a 47% fall: "the system diversified." The path went the other way first. Effective legs fell to 1.93 on 8 October 2025, the least diversified observation in the panel, and every end-point summary misses it because the maximum is interior. Note also that the concentration maximum and the supply maximum are ten days apart: the system was at its most concentrated as the ramp finished, and had already begun to unwind by the time supply peaked.
 
 ## Legs arrive in batches
 
@@ -1186,10 +1189,12 @@ HHI on the full panel is dominated by whichever deployment is biggest. Removing 
 | Date | HHI, all 17 legs | HHI, ex-Plasma | Effective legs, ex-Plasma |
 |---|---|---|---|
 | 26 Jul 25 | 0.376 | 0.376 | 2.66 |
-| 18 Oct 25 | **0.513** | 0.326 | 3.07 |
+| 8 Oct 25 | **0.517** | 0.332 | 3.01 |
 | 25 Jul 26 | 0.199 | **0.247** | 4.05 |
 
-The path differs in an important way. On the full panel the peak is 0.513, so the system looks *most* concentrated in October. Excluding Plasma, the peak never happens: the remaining sixteen legs go from 0.376 to 0.326 to 0.247, monotonically less concentrated. **Both statements are true of the same data.** The October squeeze was not the system becoming concentrated; it was one deployment arriving on top of a system that was quietly diversifying underneath it.
+![Two concentration paths over the panel. The navy line for all seventeen legs spikes to 0.517 in October and falls back; the orange line for the same panel excluding its largest deployment declines steadily and never spikes.](/research/social/supply-concentration-path.svg "HHI with and without the largest deployment. On the full panel the index rises to 0.517 mid-year before falling to 0.199; excluding the largest leg the same series runs 0.376 to 0.247 without an interior maximum.")
+
+The path differs in an important way. On the full panel the peak is 0.517 on 8 October, so the system looks *most* concentrated mid-October. Excluding Plasma, the peak never happens: the remaining sixteen legs go from 0.376 to 0.332 to 0.247, monotonically less concentrated. **Both statements are true of the same data.** The October squeeze was not the system becoming concentrated; it was one deployment arriving on top of a system that was quietly diversifying underneath it.
 
 That is the cleanest version of the paper's argument, and it needs the leg-level panel to see. A headline HHI computed on the aggregate cannot distinguish a system that concentrated from a system that gained a very large member.
 
@@ -1209,7 +1214,7 @@ By the end of the panel, eight of seventeen legs sit below 1% of aggregate suppl
 
 1. **Report the cohort split, not the aggregate.** "Supply grew 28%" and "the original chains shrank 24%" describe different systems, and the second one is the one that recurs.
 2. **Report gross and net together.** 1,393m gross against +0.9m net is a different statement about the same year than +0.9m alone. A coverage or reserve monitor reading only the level cannot see churn, and churn is where the operational risk sits.
-3. **Treat an interior concentration maximum as the headline, not the endpoint delta.** This panel's most concentrated observation is mid-year and 2.6x the end-point value.
+3. **Treat an interior concentration maximum as the headline, not the endpoint delta.** This panel's most concentrated observation is 8 October 2025 and 2.6x the end-point value.
 4. **Do not extrapolate a launch ramp.** Eight of seventeen legs halved from their own peak, at a median of 56 days, and the two fastest lost half their balance inside six weeks. A ramp reading is a moment, not a level.
 5. **Report concentration with and without the largest member.** The two readings disagree on direction, not just size. The full-panel path peaks mid-year; the ex-largest path is monotone. One number cannot tell a system that concentrated from a system that gained a very large member.
 6. **Do not report chain count as distribution.** Eight of the seventeen legs hold 3.0% of supply between them at the end of the panel. "Live deployments" measures coverage of administrative reach; the tail share measures where the balance is.
