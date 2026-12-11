@@ -17,11 +17,20 @@ import './hero-d/hero-d.css';
 import './site.css';
 import './home-v3.css';
 
+// The title and description carry the two things that are actually ours: the route is
+// shown before signing, and execution stops at an unsigned transaction unless authority
+// is granted. "Full-stack cross-chain trading platform" described the category, not us.
+const HOME_TITLE = `Suwappu | ${productStats.platformChains}-chain swaps, and the route before you sign`;
+const HOME_DESC =
+  'Every venue that can serve the pair is quoted, the winner is named, and execution stops at an ' +
+  'unsigned transaction. Terminal, Telegram, API and MCP.';
+
 export const metadata: Metadata = {
-  title: 'Suwappu | The full-stack cross-chain trading platform',
-  description:
-    'Suwappu is the full-stack cross-chain trading platform: execution, routing, research, ' +
-    `and portfolio management across ${productStats.platformChains} chains, from one venue.`,
+  title: { absolute: HOME_TITLE },
+  description: HOME_DESC,
+  alternates: { canonical: '/' },
+  openGraph: { type: 'website', url: '/', title: HOME_TITLE, description: HOME_DESC, siteName: 'Suwappu' },
+  twitter: { card: 'summary_large_image', title: HOME_TITLE, description: HOME_DESC },
 };
 
 export const revalidate = 60;

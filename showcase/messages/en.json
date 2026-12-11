@@ -137,8 +137,8 @@
   },
   "home": {
     "hero": {
-      "h1": "Swap any token across {platformChains} chains.",
-      "lead": "One venue for people and AI agents: a Terminal and Telegram bot to trade, an API and MCP server to build.",
+      "h1": "Swap across {platformChains} chains. Check the route before you sign.",
+      "lead": "Every venue that can serve your pair is quoted and the winner is named. Execution stops at an unsigned transaction unless you grant signing authority. Trade in the Terminal or Telegram; build with the REST API, SDK or MCP server.",
       "ctaTerminal": "Launch Terminal",
       "ctaApi": "Get an API key",
       "ctaTelegram": "Trade in Telegram",
