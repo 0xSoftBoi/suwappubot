@@ -19,6 +19,9 @@ import styles from '../dashboard.module.css';
 // ── Types (mirror api-ts/src/routes/billing.ts responses) ───────────────────
 
 /** `chargeUsd` is what Stripe charges; `balanceUsd` is what lands in the balance. */
+// Order of plans, so a button can say whether it is an upgrade or a step down.
+const TIER_RANK: Record<string, number> = { free: 0, pro: 1, premium: 2, enterprise: 3 };
+
 interface CreditPack {
   id: string;
   chargeUsd: number;
@@ -81,7 +84,11 @@ const UPGRADE_TIERS = [
   { id: 'premium', label: 'Premium', usd: 29.99, blurb: '0.3% swap fee · priority routing' },
 ] as const;
 
-function fmtUsd(n: number): string {
+function fmtUsd(n: number | null | undefined): string {
+  // Tolerate a partial payload: one missing number must render as a dash,
+  // not throw and take the entire dashboard down with a blank
+  // "Application error" screen.
+  if (typeof n !== 'number' || !Number.isFinite(n)) return '—';
   return n.toLocaleString(undefined, {
     style: 'currency',
     currency: 'USD',
@@ -247,7 +254,9 @@ export default function BillingPanel({
           <div className={styles.billingPlan}>
             <span className={styles.tierBadge}>{tier.toUpperCase()}</span>
             <span className={styles.billingPlanName}>
-              {status ? `${status.fee_rate_percent}% swap fee` : '—'}
+              {typeof status?.fee_rate_percent === 'number'
+                ? `${status.fee_rate_percent}% swap fee`
+                : '—'}
             </span>
           </div>
           {(status?.expires_at || renewsAt) && (
@@ -280,7 +289,9 @@ export default function BillingPanel({
                     ? 'Current plan'
                     : busy === `tier:${t.id}`
                       ? 'Opening Stripe…'
-                      : `Switch to ${t.label}`}
+                      : (TIER_RANK[t.id] ?? 0) > (TIER_RANK[tier] ?? 0)
+                        ? `Upgrade to ${t.label}`
+                        : `Move down to ${t.label}`}
                 </button>
               </div>
             );
@@ -408,8 +419,8 @@ export default function BillingPanel({
           )}
         </div>
 
-        {invoices && invoices.invoices.length > 0 ? (
-          <table className={styles.table}>
+        {(invoices?.invoices?.length ?? 0) > 0 ? (
+          <div className={styles.tableScroll}><table className={styles.table}>
             <thead>
               <tr>
                 <th>Invoice</th>
@@ -420,7 +431,7 @@ export default function BillingPanel({
               </tr>
             </thead>
             <tbody>
-              {invoices.invoices.map((inv) => (
+              {(invoices?.invoices ?? []).map((inv) => (
                 <tr key={inv.id}>
                   <td className={styles.mono}>{inv.number ?? inv.id}</td>
                   <td>{fmtDate(inv.createdAt)}</td>
@@ -445,7 +456,7 @@ export default function BillingPanel({
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
         ) : (
           <p className={styles.billingMeta}>
             {loading

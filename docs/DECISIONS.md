@@ -13,6 +13,27 @@ ADRs 0001–0005.
 
 ## Deployment & Operations
 
+### python-worker memory: bound it in-process, don't hunt it cold (2026-09)
+- **What**: `bot/services/memory_guard.py` samples RSS every 15s. Above
+  `MEMORY_GUARD_SOFT_GB` (3) it arms `tracemalloc` and logs the top allocation
+  sites, live-task histogram and gc type histogram; above
+  `MEMORY_GUARD_HARD_GB` (6) it logs the same and `os._exit(137)` so Railway's
+  `ON_FAILURE` policy restarts it. `railway.python-worker.json` also carries
+  `deploy.limitOverride.containers.memoryBytes` (8 GB) as the platform-side
+  ceiling, and `api/Dockerfile.railway` sets `MALLOC_ARENA_MAX=2`.
+- **Why**: the worker ballooned 2 GB → 27–31 GB on 2026-08-22 and again
+  2026-09-07 ~09:39Z, then vanished from the logs with no traceback — a
+  platform SIGKILL at the 32 GB plan ceiling. Two weeks of static analysis
+  (cost audit F2) found nothing because a SIGKILL leaves no evidence; the
+  only way to learn the cause is to have the process report *while* it is
+  climbing. Railway bills RAM per minute, so a 6 GB self-restart is ~5x
+  cheaper per incident than the kill it replaces, and `ON_FAILURE` only
+  restarts on a nonzero exit — a graceful SIGTERM exits 0 and would stay down.
+- **Consequence if ignored**: every recurrence costs a silent multi-GB-hour,
+  stops `fee_sweeper`/`order_service`/`tx_poller` until the retry cap is hit,
+  and teaches us nothing. When the soft report fires, read it and fix the
+  loop it names; do not raise the thresholds to make it quiet.
+
 ### Railway: a service's source config is not a GitHub connection (2026-08)
 - **What**: `serviceInstanceUpdate` writes `repo`/`branch` onto a service;
   `serviceConnect` performs the GitHub authorization and webhook handshake.
@@ -211,3 +232,63 @@ ADRs 0001–0005.
   2,900 sequential partial sells drifted 4.8e-9 USD from exact `Decimal`. Downgraded to
   low. Prefer `Numeric` for new columns because exact representation helps audit and
   comparison, not because doubles lose money here.
+
+### Demo hardening 2026-09-26: eight prod bugs, one root cause each (see docs/demo-readiness.md)
+- **What**: On the World ID → ENS passport path alone, prod had: trust layer never
+  enabled; secret set under the wrong env name; verifier sent the IDKit envelope
+  instead of the bare proof; response checked for a field World never returns;
+  staging token header missing; link signal derived from data created in the same
+  request; `agent_link_codes.id` with no Postgres sequence (Python-created table,
+  Drizzle-inserted); free-tier RPCs exhausted. Every one was invisible to CI.
+- **Why**: "verified" in docs pointed at since-replaced code and a laptop, not prod;
+  integrations were coded from assumed API shapes with mocked tests; two ORMs own one
+  schema and the contract job compares columns, not defaults/sequences; env names
+  are not checked against Railway; upstream error bodies (verifier 400, pg error)
+  were dropped before logging; several sessions edit one `main` checkout in parallel.
+- **Rules from now on**: (1) a claim is "verified" only with an artifact — URL/tx
+  hash/request id + timestamp — and it goes stale when the file it names changes.
+  (2) Every external integration gets a committed smoke script that hits the real
+  sandbox and is re-run after deploy (`scripts/smoke/`). (3) One migration owner per
+  table; the shared-DB CI job must diff `information_schema.columns` incl. defaults
+  and identity. (4) Env parity: variable NAMES in Railway must match the env schema
+  before a deploy (`.env.schema` vs `railway variables`). (5) Never drop an upstream
+  error body; wrap with cause (`raise ... from e`, keep `res.text()`). (6) Parallel
+  sessions use separate worktrees; `main` is PR-only.
+
+## 2026-11-20 — Admin sign-in by Google email; why a session token alone is not enough
+
+- **Context**: the admin dashboard needed a login a non-technical owner can use
+  ("Continue with Google") instead of pasting `ADMIN_API_KEY`.
+- **Trap**: the Google OAuth callback mints `src: "weak"`, the same class api-ts
+  already refuses for proof-of-possession, and `POST /public/swap/auth` mints a
+  token with **no** `src` for a caller-chosen user. "Any valid session JWT" must
+  therefore never unlock `/admin/*`.
+- **Decision** (`api-ts/src/middleware/adminSessionAuth.ts`): accept a session
+  only if it verifies (HS256 pinned), carries a known `src` (absent = reject),
+  the request is `GET`/`HEAD`, and the **database** says the token's user owns a
+  Google identity with `is_verified = true` whose email is on `ADMIN_EMAILS`.
+  Authorisation is a DB fact, not a token claim, so it survives refresh rotation
+  and cannot be minted. Non-Google providers are excluded (Twitter hard-codes
+  `email_verified=True`). Writes still require the key: the session is a cookie
+  and this surface has no CSRF protection.
+- **Also**: marketing funnel events are stored first-party in `web_events` with
+  no IP/user agent/user id, so the team's own dashboard works without a PostHog
+  login. See `docs/deployment/admin-dashboard.md`.
+
+
+## 2026-11-20 — Dependency audit gate: fix in range, override, then one scoped exception
+
+- **Context**: the `Dependency security scan` job blocks `CI gate`, and it had
+  drifted red across six lockfiles, so nothing could merge.
+- **Decision**: clear advisories in this order — in-range lockfile bump, then a
+  manifest `overrides` pin for a transitive package, and only then a documented
+  exception. Exceptions are one advisory and one workspace each
+  (`docs/security/dependency-exceptions.md`), wired as a per-directory
+  `--ignore` in `.github/workflows/test.yml`, never a global ignore.
+- **Gotchas**: `npm audit fix` / `npm update` crash in `webapp/` on a corrupt
+  arborist edge; delete only the affected `packages` entries from
+  `package-lock.json` and run `npm install --package-lock-only` (twice — the
+  first pass can leave an override's own dependencies out, which `npm ci` then
+  rejects). A `[skip ci]` journal commit must never be the head of a push that
+  also carries code commits: GitHub reads the head commit and skips the whole
+  push, so the code is never tested.

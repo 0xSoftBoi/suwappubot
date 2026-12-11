@@ -255,6 +255,7 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
         )
         from bot.models.favorites import FavoriteSwapPair, PriceAlert, UserSettings
         from bot.models.tempo_access_key import TempoAccessKey
+        from bot.models.agent_session_delegation import AgentSessionDelegation
 
         # Token Intel / Dev Tracking — watched deployers + detected new deploys
         from bot.models.intel import DeployerWatch, DeployerWatchHit
@@ -491,6 +492,17 @@ def _ensure_schema(db_engine) -> None:
                 ddl = "ALTER TABLE users ADD COLUMN membership_address VARCHAR(64)"
             else:
                 ddl = "ALTER TABLE users ADD COLUMN IF NOT EXISTS membership_address VARCHAR(64)"
+            with db_engine.begin() as conn:
+                conn.execute(text(ddl))
+
+    # --- users: username freshness (additive; NULL = never verified) ---
+    if "users" in tables:
+        user_cols2 = {c["name"] for c in inspector.get_columns("users")}
+        if "username_verified_at" not in user_cols2:
+            if is_sqlite:
+                ddl = "ALTER TABLE users ADD COLUMN username_verified_at TIMESTAMP"
+            else:
+                ddl = "ALTER TABLE users ADD COLUMN IF NOT EXISTS username_verified_at TIMESTAMP"
             with db_engine.begin() as conn:
                 conn.execute(text(ddl))
 
@@ -785,6 +797,7 @@ def _ensure_schema(db_engine) -> None:
 
     # --- On-chain fee-cashback rewards (weekly Merkle epochs) ---
     _create_onchain_rewards_tables(db_engine, inspector, is_sqlite)
+    _create_agent_session_delegations(db_engine, inspector, is_sqlite)
 
     # --- Token Intel / Dev Tracking: deployer_watches, deployer_watch_hits ---
     _create_token_intel_tables(db_engine, inspector, is_sqlite)
@@ -823,6 +836,11 @@ def _ensure_schema(db_engine) -> None:
     _create_lend_metrics_table(db_engine, inspector, is_sqlite)
     _create_autopilot_tables(db_engine, inspector, is_sqlite)
 
+    # --- Suwappu Bank (auto-discovers database/bank_ddl/*.py) ---
+    from database.bank_ddl import ensure_bank_tables
+
+    ensure_bank_tables(db_engine, is_sqlite)
+
     # --- swap_transactions: execution-savings receipts (best-vs-runner-up) ---
     if "swap_transactions" in tables:
         _add_swap_execution_savings_columns(db_engine, inspector, is_sqlite)
@@ -831,6 +849,42 @@ def _ensure_schema(db_engine) -> None:
     # so `action` can stay a short deposit/withdraw enum that fits its column ---
     if "savings_events" in tables:
         _add_savings_events_venue_column(db_engine, inspector, is_sqlite)
+
+    # --- world_id_nullifiers: subject column so a consumed nullifier can be
+    # traced back to what it was consumed for (e.g. the passport wallet),
+    # surviving a redeploy of api-ts's in-memory nullifier->wallet map ---
+    if "world_id_nullifiers" in tables:
+        _add_world_id_nullifiers_subject_column(db_engine, inspector, is_sqlite)
+
+
+def _add_world_id_nullifiers_subject_column(db_engine, inspector, is_sqlite: bool) -> None:
+    """Add ``world_id_nullifiers.subject`` (nullable text).
+
+    Table is Drizzle-owned (api-ts/src/db/schema/worldIdNullifiers.ts) — the
+    Python side never creates it, only adds this column when it already
+    exists, so a bot boot before api-ts has pushed the table is a no-op.
+    Stores what the nullifier was consumed for (e.g. the lowercased wallet
+    for the `suwappu-passport` action); left NULL for other actions.
+    """
+    try:
+        cols = {c["name"] for c in inspector.get_columns("world_id_nullifiers")}
+    except Exception as e:
+        logger.warning(f"Could not inspect world_id_nullifiers columns: {e}")
+        return
+
+    if "subject" in cols:
+        return
+
+    try:
+        if is_sqlite:
+            ddl = "ALTER TABLE world_id_nullifiers ADD COLUMN subject TEXT"
+        else:
+            ddl = "ALTER TABLE world_id_nullifiers ADD COLUMN IF NOT EXISTS subject TEXT"
+        with db_engine.begin() as conn:
+            conn.execute(text(ddl))
+        logger.info("Added world_id_nullifiers.subject column")
+    except Exception as e:
+        logger.warning(f"Failed to add world_id_nullifiers.subject column: {e}")
 
 
 def _widen_swap_token_columns(db_engine, inspector, is_sqlite: bool) -> None:
@@ -4285,6 +4339,45 @@ def _add_agents_owner_user_id_column(db_engine, inspector, is_sqlite: bool) -> N
         logger.warning(f"Failed to add agents.owner_user_id column: {e}")
 
 
+def _repair_agent_link_codes_id_sequence(db_engine, inspector, is_sqlite: bool) -> None:
+    """Give an existing Postgres agent_link_codes.id a sequence if it has none.
+
+    Earlier builds of _create_agent_link_codes_table created the table with a
+    bare "INTEGER PRIMARY KEY" on Postgres (no default), so api-ts's
+    `insert ... values (default, ...)` failed and /v1/agent/link/code 500'd in
+    production. Idempotent: only acts when the column has no default.
+    """
+    if is_sqlite:
+        return
+    try:
+        with db_engine.begin() as conn:
+            has_default = conn.execute(
+                text(
+                    "SELECT column_default IS NOT NULL OR is_identity = 'YES' "
+                    "FROM information_schema.columns "
+                    "WHERE table_name = 'agent_link_codes' AND column_name = 'id'"
+                )
+            ).scalar()
+            if has_default:
+                return
+            conn.execute(
+                text(
+                    "ALTER TABLE agent_link_codes "
+                    "ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY"
+                )
+            )
+            # Start above any rows inserted by hand so the identity never collides.
+            conn.execute(
+                text(
+                    "SELECT setval(pg_get_serial_sequence('agent_link_codes', 'id'), "
+                    "COALESCE((SELECT MAX(id) FROM agent_link_codes), 0) + 1, false)"
+                )
+            )
+        logger.info("Repaired agent_link_codes.id: added identity sequence")
+    except Exception as e:
+        logger.warning(f"Failed to repair agent_link_codes.id sequence: {e}")
+
+
 def _create_agent_link_codes_table(db_engine, inspector, is_sqlite: bool) -> None:
     """Create agent_link_codes idempotently (agent ownership linking).
 
@@ -4300,17 +4393,22 @@ def _create_agent_link_codes_table(db_engine, inspector, is_sqlite: bool) -> Non
     except Exception:
         return
     if "agent_link_codes" in tables:
+        _repair_agent_link_codes_id_sequence(db_engine, inspector, is_sqlite)
         return
 
     ts_type = "DATETIME" if is_sqlite else "TIMESTAMP"
-    pk_extra = "AUTOINCREMENT" if is_sqlite else ""
+    # SQLite: INTEGER PRIMARY KEY AUTOINCREMENT. Postgres: a bare
+    # "INTEGER PRIMARY KEY" has NO sequence, so api-ts's Drizzle insert
+    # (`values (default, ...)` for id) fails with a NOT NULL violation and
+    # POST /v1/agent/link/code 500s. Use SERIAL there (= Drizzle's serial()).
+    id_col = "id INTEGER PRIMARY KEY AUTOINCREMENT" if is_sqlite else "id SERIAL PRIMARY KEY"
 
     try:
         with db_engine.begin() as conn:
             conn.execute(
                 text(
                     f"CREATE TABLE IF NOT EXISTS agent_link_codes ("
-                    f"id INTEGER PRIMARY KEY {pk_extra}, "
+                    f"{id_col}, "
                     f"agent_id INTEGER NOT NULL, "
                     f"code_hash VARCHAR(64) NOT NULL, "
                     f"expires_at {ts_type} NOT NULL, "
@@ -4338,6 +4436,50 @@ def _create_agent_link_codes_table(db_engine, inspector, is_sqlite: bool) -> Non
 # ---------------------------------------------------------------------------
 # Market data parity Phase 1 — normalized OHLCV candles
 # ---------------------------------------------------------------------------
+
+
+def _ensure_index_lock_safe(db_engine, is_sqlite: bool, index_name: str, create_sql: str) -> None:
+    """Create an index on a hot ingestion table without risking the whole boot.
+
+    `CREATE INDEX IF NOT EXISTS` takes a SHARE lock on the table *before* the
+    existence check, so on tables under continuous write load (market_candles,
+    perp_metrics, ...) it queues behind writers until statement_timeout — and
+    because _ensure_schema failures abort all of DB init, one slow lock put the
+    API in degraded mode and failed the Railway healthcheck on every deploy.
+
+    So: check the catalog first (lock-free), and only when the index is truly
+    missing attempt the build under a short lock_timeout in its own
+    transaction. A build that can't get the lock is logged and skipped — the
+    operator should run CREATE INDEX CONCURRENTLY instead of blocking boots.
+    """
+    try:
+        with db_engine.connect() as conn:
+            if is_sqlite:
+                row = conn.execute(
+                    text("SELECT 1 FROM sqlite_master WHERE type='index' AND name=:n"),
+                    {"n": index_name},
+                ).first()
+            else:
+                row = conn.execute(
+                    text("SELECT 1 FROM pg_indexes WHERE indexname=:n"),
+                    {"n": index_name},
+                ).first()
+        if row is not None:
+            return
+    except Exception as e:
+        logger.warning(f"Index existence check failed for {index_name}: {e}")
+
+    try:
+        with db_engine.begin() as conn:
+            if not is_sqlite:
+                conn.execute(text("SET LOCAL lock_timeout = '10s'"))
+            conn.execute(text(create_sql))
+        logger.info(f"Created index {index_name}")
+    except Exception as e:
+        logger.warning(
+            f"Skipped index {index_name} (table busy or build too slow — "
+            f"create it manually with CREATE INDEX CONCURRENTLY): {e}"
+        )
 
 
 def _create_market_candles_table(db_engine, inspector, is_sqlite: bool) -> None:
@@ -4397,18 +4539,20 @@ def _create_market_candles_table(db_engine, inspector, is_sqlite: bool) -> None:
                 """))
             logger.info("Created market_candles table")
 
-        conn.execute(
-            text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_market_candles_symbol_chain_timeframe_ts "
-                "ON market_candles(symbol, chain, timeframe, ts)"
-            )
-        )
-        conn.execute(
-            text(
-                "CREATE INDEX IF NOT EXISTS ix_market_candles_symbol_chain_timeframe_ts "
-                "ON market_candles(symbol, chain, timeframe, ts DESC)"
-            )
-        )
+    _ensure_index_lock_safe(
+        db_engine,
+        is_sqlite,
+        "uq_market_candles_symbol_chain_timeframe_ts",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_market_candles_symbol_chain_timeframe_ts "
+        "ON market_candles(symbol, chain, timeframe, ts)",
+    )
+    _ensure_index_lock_safe(
+        db_engine,
+        is_sqlite,
+        "ix_market_candles_symbol_chain_timeframe_ts",
+        "CREATE INDEX IF NOT EXISTS ix_market_candles_symbol_chain_timeframe_ts "
+        "ON market_candles(symbol, chain, timeframe, ts DESC)",
+    )
 
 
 def _create_api_usage_daily_table(db_engine, inspector, is_sqlite: bool) -> None:
@@ -4452,18 +4596,20 @@ def _create_api_usage_daily_table(db_engine, inspector, is_sqlite: bool) -> None
                 """))
             logger.info("Created api_usage_daily table")
 
-        conn.execute(
-            text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_api_usage_daily_key_route_day "
-                "ON api_usage_daily(api_key_id, route, day)"
-            )
-        )
-        conn.execute(
-            text(
-                "CREATE INDEX IF NOT EXISTS ix_api_usage_daily_key_day "
-                "ON api_usage_daily(api_key_id, day)"
-            )
-        )
+    _ensure_index_lock_safe(
+        db_engine,
+        is_sqlite,
+        "uq_api_usage_daily_key_route_day",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_api_usage_daily_key_route_day "
+        "ON api_usage_daily(api_key_id, route, day)",
+    )
+    _ensure_index_lock_safe(
+        db_engine,
+        is_sqlite,
+        "ix_api_usage_daily_key_day",
+        "CREATE INDEX IF NOT EXISTS ix_api_usage_daily_key_day "
+        "ON api_usage_daily(api_key_id, day)",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -4521,18 +4667,20 @@ def _create_perp_metrics_table(db_engine, inspector, is_sqlite: bool) -> None:
                 """))
             logger.info("Created perp_metrics table")
 
-        conn.execute(
-            text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_perp_metrics_venue_symbol_ts "
-                "ON perp_metrics(venue, symbol, ts)"
-            )
-        )
-        conn.execute(
-            text(
-                "CREATE INDEX IF NOT EXISTS ix_perp_metrics_venue_symbol_ts "
-                "ON perp_metrics(venue, symbol, ts DESC)"
-            )
-        )
+    _ensure_index_lock_safe(
+        db_engine,
+        is_sqlite,
+        "uq_perp_metrics_venue_symbol_ts",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_perp_metrics_venue_symbol_ts "
+        "ON perp_metrics(venue, symbol, ts)",
+    )
+    _ensure_index_lock_safe(
+        db_engine,
+        is_sqlite,
+        "ix_perp_metrics_venue_symbol_ts",
+        "CREATE INDEX IF NOT EXISTS ix_perp_metrics_venue_symbol_ts "
+        "ON perp_metrics(venue, symbol, ts DESC)",
+    )
 
 
 def _create_prediction_snapshots_table(db_engine, inspector, is_sqlite: bool) -> None:
@@ -4588,19 +4736,21 @@ def _create_prediction_snapshots_table(db_engine, inspector, is_sqlite: bool) ->
                 """))
             logger.info("Created prediction_snapshots table")
 
-        conn.execute(
-            text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS "
-                "uq_prediction_snapshots_venue_market_id_outcome_ts "
-                "ON prediction_snapshots(venue, market_id, outcome, ts)"
-            )
-        )
-        conn.execute(
-            text(
-                "CREATE INDEX IF NOT EXISTS ix_prediction_snapshots_venue_market_id_ts "
-                "ON prediction_snapshots(venue, market_id, ts DESC)"
-            )
-        )
+    _ensure_index_lock_safe(
+        db_engine,
+        is_sqlite,
+        "uq_prediction_snapshots_venue_market_id_outcome_ts",
+        "CREATE UNIQUE INDEX IF NOT EXISTS "
+        "uq_prediction_snapshots_venue_market_id_outcome_ts "
+        "ON prediction_snapshots(venue, market_id, outcome, ts)",
+    )
+    _ensure_index_lock_safe(
+        db_engine,
+        is_sqlite,
+        "ix_prediction_snapshots_venue_market_id_ts",
+        "CREATE INDEX IF NOT EXISTS ix_prediction_snapshots_venue_market_id_ts "
+        "ON prediction_snapshots(venue, market_id, ts DESC)",
+    )
 
 
 def _create_lend_metrics_table(db_engine, inspector, is_sqlite: bool) -> None:
@@ -4656,18 +4806,20 @@ def _create_lend_metrics_table(db_engine, inspector, is_sqlite: bool) -> None:
                 """))
             logger.info("Created lend_metrics table")
 
-        conn.execute(
-            text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_lend_metrics_venue_market_id_ts "
-                "ON lend_metrics(venue, market_id, ts)"
-            )
-        )
-        conn.execute(
-            text(
-                "CREATE INDEX IF NOT EXISTS ix_lend_metrics_venue_market_id_ts "
-                "ON lend_metrics(venue, market_id, ts DESC)"
-            )
-        )
+    _ensure_index_lock_safe(
+        db_engine,
+        is_sqlite,
+        "uq_lend_metrics_venue_market_id_ts",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_lend_metrics_venue_market_id_ts "
+        "ON lend_metrics(venue, market_id, ts)",
+    )
+    _ensure_index_lock_safe(
+        db_engine,
+        is_sqlite,
+        "ix_lend_metrics_venue_market_id_ts",
+        "CREATE INDEX IF NOT EXISTS ix_lend_metrics_venue_market_id_ts "
+        "ON lend_metrics(venue, market_id, ts DESC)",
+    )
 
 
 def _create_autopilot_tables(db_engine, inspector, is_sqlite: bool) -> None:
@@ -4820,3 +4972,75 @@ def _create_autopilot_tables(db_engine, inspector, is_sqlite: bool) -> None:
             "ON autopilot_journal(agent_id, created_at)",
         ):
             conn.execute(text(stmt))
+
+
+def _create_agent_session_delegations(db_engine, inspector, is_sqlite: bool) -> None:
+    """Create agent_session_delegations + indexes idempotently (additive only).
+
+    MONEY-PATH: the partial UNIQUE index guarantees at most one ACTIVE-or-PENDING (setup in
+    flight) session delegation per (agent, chain). Mirrors api-ts agentSessionDelegations.ts and
+    api-ts/drizzle/0052_agent_session_delegations.sql. Partial indexes are supported
+    by both SQLite (>=3.8.0) and PostgreSQL.
+    """
+    try:
+        tables = set(inspector.get_table_names())
+    except Exception:
+        return
+
+    try:
+        with db_engine.begin() as conn:
+            if "agent_session_delegations" not in tables:
+                pk = "INTEGER PRIMARY KEY AUTOINCREMENT" if is_sqlite else "SERIAL PRIMARY KEY"
+                ts = "DATETIME" if is_sqlite else "TIMESTAMP"
+                now = "CURRENT_TIMESTAMP" if is_sqlite else "NOW()"
+                conn.execute(text(f"""
+                    CREATE TABLE IF NOT EXISTS agent_session_delegations (
+                        id {pk},
+                        agent_id INTEGER NOT NULL,
+                        chain_id INTEGER NOT NULL,
+                        owner_address VARCHAR(64) NOT NULL,
+                        session_wallet_id INTEGER NOT NULL,
+                        session_address VARCHAR(64) NOT NULL,
+                        delegator_impl VARCHAR(64) NOT NULL,
+                        swap_delegation TEXT NOT NULL,
+                        gas_delegation TEXT,
+                        per_tx_cap_wei VARCHAR(78) NOT NULL,
+                        daily_cap_wei VARCHAR(78) NOT NULL,
+                        period_start {ts} NOT NULL,
+                        status VARCHAR(20) NOT NULL DEFAULT 'pending',
+                        setup_tx_hash VARCHAR(255),
+                        revoke_tx_hash VARCHAR(255),
+                        created_at {ts} NOT NULL DEFAULT {now},
+                        updated_at {ts} NOT NULL DEFAULT {now},
+                        revoked_at {ts}
+                    )
+                """))
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_agent_session_delegations_agent_chain "
+                    "ON agent_session_delegations(agent_id, chain_id)"
+                )
+            )
+            # Replace a legacy index whose predicate covered only 'active'.
+            if is_sqlite:
+                idx_def_sql = (
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type = 'index' AND name = 'uq_agent_session_delegations_active'"
+                )
+            else:
+                idx_def_sql = (
+                    "SELECT indexdef FROM pg_indexes "
+                    "WHERE indexname = 'uq_agent_session_delegations_active'"
+                )
+            idx_def = conn.execute(text(idx_def_sql)).scalar()
+            if idx_def is not None and "pending" not in str(idx_def):
+                conn.execute(text("DROP INDEX IF EXISTS uq_agent_session_delegations_active"))
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_session_delegations_active "
+                    "ON agent_session_delegations(agent_id, chain_id) "
+                    "WHERE status IN ('active', 'pending')"
+                )
+            )
+    except Exception as e:
+        logger.warning(f"Failed to create agent_session_delegations ({type(e).__name__}): {e}")

@@ -43,6 +43,7 @@ try:
     from api.webapp import router as webapp_router
 except ImportError:
     webapp_router = None
+from sqlalchemy import func  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 from pydantic import BaseModel, ConfigDict  # noqa: E402
 import secrets  # noqa: E402
@@ -91,13 +92,22 @@ from bot.models.agent import RegisteredAgent  # noqa: E402
 from bot.utils.db_monitor import setup_db_monitoring  # noqa: E402
 from bot.utils.rate_limiter import UserRateLimiter, RateLimitExceeded  # noqa: E402
 from bot.utils.telegram_safe import safe_md  # noqa: E402
-from bot.main import add_handlers  # noqa: E402
+
+# NOT `from bot.main import add_handlers` at module level: that pulls the entire
+# Telegram handler tree (40+ modules and everything they import) into a process
+# that, in worker mode, never registers a handler. It is imported lazily inside
+# the RUN_TELEGRAM_BOT branch below. The one side effect the worker *did* rely
+# on from that import — log format + httpx/urllib3 token-leak silencing — is now
+# explicit here.
+from bot.utils.logging_setup import configure_logging  # noqa: E402
+from bot.services.memory_guard import memory_guard, GuardConfig  # noqa: E402
 from telegram.ext import AIORateLimiter, Application, PicklePersistence  # noqa: E402
 from telegram import Update  # noqa: E402
 from contextlib import asynccontextmanager, contextmanager  # noqa: E402
 
 import logging  # noqa: E402
 
+configure_logging()
 logger = logging.getLogger(__name__)
 
 # Tracks optional/non-critical services that failed to start (or, for
@@ -148,6 +158,20 @@ async def lifespan(app: FastAPI):
     """Lifecycle manager for the consolidated API + Bot service."""
     logger.info("🚀 Starting consolidated Suwappu Monolith...")
 
+    # Memory guard first, before anything that can allocate: it is the only
+    # thing standing between a runaway loop and a 30 GB bill (see
+    # bot/services/memory_guard.py). Independent of DB/Redis availability.
+    memory_guard.enabled = bool(settings.memory_guard_enabled)
+    if memory_guard.enabled:
+        try:
+            memory_guard.config = GuardConfig.from_settings()
+            await memory_guard.start()
+        except Exception as e:
+            logger.warning(f"Memory guard failed to start (non-fatal): {e}")
+            _mark_degraded("memory_guard", e)
+    else:
+        logger.warning("Memory guard disabled by MEMORY_GUARD_ENABLED — RSS is unbounded")
+
     # 0. Error tracking (no-op unless SENTRY_DSN is set; never raises)
     from bot.services.sentry_service import init_sentry
 
@@ -178,25 +202,66 @@ async def lifespan(app: FastAPI):
         logger.warning("⚠️ Database monitoring disabled (no connection)")
 
     # Reconcile any EXECUTING rows that have no tx_hash (process died mid-execution)
+    #
+    # These are marked UNKNOWN, never FAILED. We genuinely do not know whether
+    # the broadcast landed: the process died in the window between sending the
+    # transaction and persisting its hash, and with no hash the poller can
+    # never check (it filters on tx_hash IS NOT NULL). FAILED would assert that
+    # no funds moved, and SwapEngine's idempotency guard treats FAILED as safe
+    # to retry — so a swap that actually landed could be re-broadcast with the
+    # user's funds. UNKNOWN is not in that guard's retryable list, so it blocks
+    # the retry and the row waits for human verification instead.
     if db_success:
         try:
             cutoff = datetime.now(timezone.utc) - timedelta(minutes=10)
             with get_session() as session:
-                orphaned = (
-                    session.query(SwapTransaction)
+                # Conditional UPDATE, not a read-modify-write. Selecting the
+                # rows and then mutating the loaded objects would compare a
+                # stale in-session tx_hash: the process that owns a swap (or
+                # another replica) can persist its hash and move it to
+                # SUBMITTED between the select and the commit, and overwriting
+                # that would strand a row whose hash was perfectly pollable.
+                # Pushing the predicate into the UPDATE lets the database
+                # decide, so a row that acquired a hash is simply not matched.
+                orphan_ids = [
+                    row.id
+                    for row in session.query(SwapTransaction.id)
                     .filter(
                         SwapTransaction.status == SwapStatus.EXECUTING.value,
                         SwapTransaction.tx_hash.is_(None),
                         SwapTransaction.created_at < cutoff,
                     )
                     .all()
-                )
-                if orphaned:
-                    for row in orphaned:
-                        row.status = SwapStatus.FAILED.value
-                        row.error_message = "Reconciled at startup: EXECUTING with no tx_hash"
+                ]
+                if orphan_ids:
+                    updated = (
+                        session.query(SwapTransaction)
+                        .filter(
+                            SwapTransaction.id.in_(orphan_ids),
+                            SwapTransaction.status == SwapStatus.EXECUTING.value,
+                            SwapTransaction.tx_hash.is_(None),
+                        )
+                        .update(
+                            {
+                                SwapTransaction.status: SwapStatus.UNKNOWN.value,
+                                SwapTransaction.error_message: (
+                                    "Reconciled at startup: EXECUTING with no tx_hash. The "
+                                    "broadcast may have succeeded; outcome unverified. Not "
+                                    "retried to avoid a duplicate send."
+                                ),
+                            },
+                            synchronize_session=False,
+                        )
+                    )
                     session.commit()
-                    logger.warning("Reconciled %d orphaned EXECUTING transactions", len(orphaned))
+                    if updated:
+                        logger.error(
+                            "Reconciled %d orphaned EXECUTING transactions to UNKNOWN "
+                            "(may have broadcast, outcome unverified, retry blocked) — "
+                            "needs on-chain verification: swap ids %s",
+                            updated,
+                            orphan_ids,
+                        )
         except Exception as e:
             logger.warning(f"Orphan reconciliation error (non-fatal): {e}")
 
@@ -222,6 +287,8 @@ async def lifespan(app: FastAPI):
                 .rate_limiter(AIORateLimiter(max_retries=3))
             )
         bot_app = _bot_builder.build()
+        from bot.main import add_handlers
+
         add_handlers(bot_app)
 
     # Store bot_app (or None in worker mode) in app.state for webhook endpoint access
@@ -548,6 +615,8 @@ async def lifespan(app: FastAPI):
             await bot_app.shutdown()
         except Exception:
             pass
+
+    await memory_guard.stop()
 
     # Only stop services if they were started
     if db_success and enable_background_services:
@@ -1192,7 +1261,7 @@ async def admin_activation_funnel(_: str = Depends(get_admin_key)):
         return activation_funnel.compute()
     except Exception as e:
         logger.error(f"activation funnel failed: {e}", exc_info=True)
-        raise HTTPException(status_code=503, detail="Funnel unavailable")
+        raise HTTPException(status_code=503, detail="Funnel unavailable") from e
 
 
 @app.get("/health/live", tags=["Health"], summary="Liveness probe")
@@ -1295,6 +1364,9 @@ async def health_ready():
         "redis": redis_ok,
         "bot": bot_status in ("polling", "webhook"),
         "services": svc_heartbeats,
+        # RSS as seen by the process itself; peak_gb is the tell for a balloon
+        # that already came and went since the last restart.
+        "memory": memory_guard.snapshot(),
     }
     # Critical: DB must be up; Redis + bot strongly preferred
     is_ready = checks["database"]
@@ -1315,6 +1387,7 @@ async def health_ready():
                 "redis": "connected" if redis_ok else "memory-fallback",
                 "bot": bot_status,
                 "background_services": svc_heartbeats,
+                "memory": checks["memory"],
             },
             # Optional non-critical services that failed to start (or, for
             # periodic tasks, most recently failed) — never affects
@@ -1687,6 +1760,7 @@ async def _complete_telegram_login(tg_user: Dict[str, Any], response: Response, 
         user = User(
             telegram_id=telegram_id,
             username=tg_user.get("username"),
+            username_verified_at=datetime.utcnow() if tg_user.get("username") else None,
             first_name=tg_user.get("first_name"),
             last_name=tg_user.get("last_name"),
             created_at=datetime.utcnow(),
@@ -1696,6 +1770,17 @@ async def _complete_telegram_login(tg_user: Dict[str, Any], response: Response, 
         user.last_active_at = datetime.now(timezone.utc)
         if tg_user.get("username"):
             user.username = tg_user.get("username")
+            user.username_verified_at = datetime.utcnow()
+        else:
+            user.username = None
+            user.username_verified_at = None
+    if tg_user.get("username"):
+        # Verified login: this account is the CURRENT holder of the username; release it from every other row (same transaction).
+        db.flush()
+        db.query(User).filter(
+            User.id != user.id,
+            func.lower(User.username) == str(tg_user["username"]).lower(),
+        ).update({User.username: None, User.username_verified_at: None}, synchronize_session=False)
     # Commit so the user (and its id) is visible to the WalletService session below.
     db.commit()
     db.refresh(user)
@@ -2537,106 +2622,9 @@ async def provision_agent_wallet(
 # ==========================================
 
 
-@app.post("/internal/agent/provision-wallet", tags=["Internal"])
-async def internal_provision_wallet(request: Request):
-    """Create User + Wallet for an agent. Called by TS API during wallet creation."""
-    key = request.headers.get("X-Internal-Key", "")
-    expected = os.environ.get("INTERNAL_API_KEY", "")
-    if not expected or key != expected:
-        raise HTTPException(status_code=401, detail="Invalid internal key")
-
-    body = await request.json()
-    agent_uuid = body.get("agent_uuid", "")
-    chain_type = body.get("chain_type", "evm")
-    if not agent_uuid:
-        raise HTTPException(status_code=400, detail="agent_uuid required")
-
-    agent_int_id = abs(hash(agent_uuid)) % (2**31 - 1)
-
-    with get_session() as session:
-        user = session.query(User).filter(User.telegram_id == agent_int_id).first()
-        if not user:
-            user = User(
-                telegram_id=agent_int_id, username=f"agent_{agent_uuid[:8]}", first_name="Agent"
-            )
-            session.add(user)
-            session.flush()
-        user_id = user.id
-
-    # Create Turnkey-managed wallet row — no local key encryption
-    turnkey_wallet_id = body.get("turnkey_wallet_id")
-    turnkey_sub_org_id = body.get("turnkey_sub_org_id")
-
-    with get_session() as session:
-        wallet = Wallet(
-            user_id=user_id,
-            name=f"agent_{agent_uuid[:8]}",
-            address="pending",
-            encrypted_private_key="turnkey_managed",
-            encryption_scheme="turnkey",
-            wallet_provider="turnkey",
-            turnkey_wallet_id=turnkey_wallet_id,
-            turnkey_sub_org_id=turnkey_sub_org_id,
-            chain_type=chain_type,
-            is_active=True,
-            is_default=True,
-            created_at=datetime.utcnow(),
-        )
-        session.add(wallet)
-        session.flush()
-        wallet_id = wallet.id
-
-    return {"internal_user_id": user_id, "internal_wallet_id": wallet_id}
-
-
-@app.post("/internal/agent/execute-swap", tags=["Internal"])
-async def internal_execute_swap(request: Request):
-    """Execute swap via Python pipeline. Called by TS API."""
-    key = request.headers.get("X-Internal-Key", "")
-    expected = os.environ.get("INTERNAL_API_KEY", "")
-    if not expected or key != expected:
-        raise HTTPException(status_code=401, detail="Invalid internal key")
-
-    body = await request.json()
-    from bot.services.swap_engine import SwapEngine, SwapQuote
-    from bot.services.fee_service import fee_service
-
-    swap_engine = SwapEngine()
-
-    qd = body.get("quote_data", {})
-    # Carry the platform fee so EVM execution re-fetches the tx WITH the fee
-    # (this internal/webapp execute path was dropping it). Falls back to the
-    # default rate; collection stays gated per-provider on a configured collector.
-    quote = SwapQuote(
-        provider=qd.get("provider", "lifi"),
-        from_chain=str(qd.get("from_chain", "base")),
-        to_chain=str(qd.get("to_chain", "base")),
-        from_token=str(qd.get("from_token", "")),
-        to_token=str(qd.get("to_token", "")),
-        from_amount=str(qd.get("from_amount", "0")),
-        from_amount_human=float(qd.get("from_amount_human", 0)),
-        to_amount=str(qd.get("to_amount", "0")),
-        to_amount_human=float(qd.get("to_amount_human", 0)),
-        to_amount_min=str(qd.get("to_amount_min", qd.get("to_amount", "0"))),
-        gas_cost_usd=float(qd.get("gas_cost_usd", 0)),
-        fee_cost_usd=float(qd.get("fee_cost_usd", 0)),
-        total_cost_usd=float(qd.get("total_cost_usd", 0)),
-        estimated_time=int(qd.get("estimated_time", 60)),
-        price_impact=float(qd.get("price_impact", 0)),
-        exchange_rate=float(qd.get("exchange_rate", 0)),
-        raw_quote=qd.get("raw_quote", {}),
-        timestamp=datetime.now(),
-        platform_fee_bps=qd.get("platform_fee_bps") or fee_service.get_fee_bps(),
-    )
-
-    swap_tx = await swap_engine.execute_swap(
-        quote=quote,
-        wallet_id=body.get("internal_wallet_id"),
-        user_id=body.get("internal_user_id"),
-        idempotency_key=body.get("idempotency_key"),
-    )
-
-    return {"swap_id": swap_tx.id, "tx_hash": swap_tx.tx_hash, "status": swap_tx.status}
+# /internal/agent/provision-wallet and /internal/agent/execute-swap live in
+# api/routes/internal.py (ownership-guarded). No fallback copies here: if that
+# router fails to import, these must 404, not silently skip the guard.
 
 
 # --- Dependencies ---

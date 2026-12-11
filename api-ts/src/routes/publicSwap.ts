@@ -8,6 +8,7 @@ import { DEFAULT_SLIPPAGE } from '../config/constants'
 import { logger } from '../lib/logger'
 import { DrizzleService, requireDb, wallets } from '../db'
 import { mapErrorToResponse, NotFoundError, UnauthorizedError, ValidationError } from '../errors'
+import { assertQuoteReceiverMatchesWallet } from '../lib/quoteReceiver'
 import { fetchWithRetry } from '../lib/retry'
 import { withSigningFallback } from '../services/FallbackSigningService'
 import { type AuthUser, flexAuth } from '../middleware/flexAuth'
@@ -15,6 +16,7 @@ import { ipRateLimit } from '../middleware/ipRateLimit'
 import { runEffectEither } from '../runtime'
 import {
 	cacheKeys,
+	chainKeyFromId,
 	QUOTE_TTL,
 	type QuoteParams,
 	RedisService,
@@ -31,33 +33,34 @@ const publicSwapRoutes = new Hono()
 
 // Chain ID to RPC endpoint mapping (shared with swap.ts)
 const alchemyKey = process.env.ALCHEMY_API_KEY || ''
+// NOTE: duplicate of RPC_ENDPOINTS in config/chains.ts (keyed by chain id; also in swap.ts/publicSwap.ts). Keep defaults in sync.
 const CHAIN_RPC_ENDPOINTS: Record<number, string> = {
 	1:
 		process.env.ETH_RPC_URL ||
 		(alchemyKey
 			? `https://eth-mainnet.g.alchemy.com/v2/${alchemyKey}`
-			: 'https://eth.llamarpc.com'),
+			: 'https://ethereum-rpc.publicnode.com'),
 	10:
 		process.env.OPTIMISM_RPC_URL ||
 		(alchemyKey
 			? `https://opt-mainnet.g.alchemy.com/v2/${alchemyKey}`
-			: 'https://optimism.llamarpc.com'),
-	56: process.env.BSC_RPC_URL || 'https://bsc.llamarpc.com',
+			: 'https://mainnet.optimism.io'),
+	56: process.env.BSC_RPC_URL || 'https://bsc-dataseed.bnbchain.org',
 	137:
 		process.env.POLYGON_RPC_URL ||
 		(alchemyKey
 			? `https://polygon-mainnet.g.alchemy.com/v2/${alchemyKey}`
-			: 'https://polygon.llamarpc.com'),
+			: 'https://polygon-bor-rpc.publicnode.com'),
 	8453:
 		process.env.BASE_RPC_URL ||
 		(alchemyKey
 			? `https://base-mainnet.g.alchemy.com/v2/${alchemyKey}`
-			: 'https://base.llamarpc.com'),
+			: 'https://mainnet.base.org'),
 	42161:
 		process.env.ARBITRUM_RPC_URL ||
 		(alchemyKey
 			? `https://arb-mainnet.g.alchemy.com/v2/${alchemyKey}`
-			: 'https://arbitrum.llamarpc.com'),
+			: 'https://arb1.arbitrum.io/rpc'),
 	43114: process.env.AVALANCHE_RPC_URL || 'https://api.avax.network/ext/bc/C/rpc',
 	59144: process.env.LINEA_RPC_URL || 'https://rpc.linea.build',
 	324: process.env.ZKSYNC_RPC_URL || 'https://mainnet.era.zksync.io',
@@ -122,19 +125,7 @@ const deleteCachedQuote = (
  * without spinning up the Effect/DB/Turnkey stack (same pattern as
  * resolveSwapExecuteDecimals in routes/agent.ts).
  */
-export function assertQuoteReceiverMatchesWallet(
-	quote: { _rawQuote?: { action?: { toAddress?: string } } },
-	walletAddress: string,
-): { ok: true } | { ok: false; reason: string } {
-	const receiver = quote._rawQuote?.action?.toAddress
-	if (!receiver || !walletAddress || receiver.toLowerCase() !== walletAddress.toLowerCase()) {
-		return {
-			ok: false,
-			reason: 'Quote receiver does not match the executing wallet. Please request a new quote.',
-		}
-	}
-	return { ok: true }
-}
+export { assertQuoteReceiverMatchesWallet }
 
 /**
  * Human-readable amount -> base units, in integer math.
@@ -199,6 +190,103 @@ async function resolveTokenDecimals(chain: string, token: string): Promise<numbe
 	}
 	decimalsCache.set(key, { decimals: body.decimals, expiry: Date.now() + DECIMALS_TTL_MS })
 	return body.decimals
+}
+
+/**
+ * One leg of a routed swap, display-shaped for the preview response. Most
+ * cross-chain routes are more than one transaction — a swap on the source
+ * chain, a bridge relay, a swap on the destination — and the desk's agents
+ * reason about each leg, so the preview must not flatten them into a string.
+ */
+export interface PreviewHop {
+	index: number
+	/** Li.Fi step type: 'swap' (same-chain DEX), 'cross' (bridge/relay), 'protocol', … */
+	type: string
+	tool: string
+	toolName: string
+	fromChain: string | null
+	toChain: string | null
+	fromToken: string | null
+	toToken: string | null
+	/** Human-readable amounts, like the rest of the preview. */
+	fromAmount: string | null
+	toAmount: string | null
+	estimatedGasUsd: string | null
+	feeUsd: string | null
+	estimatedDurationSeconds: number | null
+}
+
+/** Loosely-typed view of an includedStep's action — Li.Fi-shaped, guarded. */
+interface HopAction {
+	fromChainId?: number
+	toChainId?: number
+	fromToken?: { symbol?: string; decimals?: number }
+	toToken?: { symbol?: string; decimals?: number }
+}
+
+const sumUsd = (rows: Array<{ amountUSD?: string }> | undefined): string | null => {
+	if (!Array.isArray(rows) || rows.length === 0) return null
+	const total = rows.reduce((acc, r) => acc + (Number.parseFloat(r.amountUSD ?? '') || 0), 0)
+	return total.toFixed(4)
+}
+
+/**
+ * Maps the aggregator's real route legs (`_rawQuote.includedSteps`) into the
+ * preview's hop list. Read-only over the raw quote — this never selects or
+ * mutates a route (see the comparison-only note in SwapService). Falls back to
+ * a single synthetic hop when a provider answers without step detail, so
+ * `hops` is never empty and `hopCount` is always honest about what we know.
+ */
+export function buildPreviewHops(quote: SwapQuote): PreviewHop[] {
+	const steps = quote._rawQuote?.includedSteps
+	if (Array.isArray(steps) && steps.length > 0) {
+		return steps.map((step, index) => {
+			const action = (step.action ?? {}) as HopAction
+			const fromChainId = typeof action.fromChainId === 'number' ? action.fromChainId : null
+			const toChainId = typeof action.toChainId === 'number' ? action.toChainId : null
+			const fromDecimals = action.fromToken?.decimals
+			const toDecimals = action.toToken?.decimals
+			return {
+				index,
+				type: step.type || 'swap',
+				tool: step.tool,
+				toolName: step.toolDetails?.name ?? step.tool,
+				fromChain: fromChainId !== null ? (chainKeyFromId(fromChainId) ?? String(fromChainId)) : null,
+				toChain: toChainId !== null ? (chainKeyFromId(toChainId) ?? String(toChainId)) : null,
+				fromToken: action.fromToken?.symbol ?? null,
+				toToken: action.toToken?.symbol ?? null,
+				fromAmount:
+					typeof fromDecimals === 'number' && step.estimate?.fromAmount
+						? fromBaseUnits(step.estimate.fromAmount, fromDecimals)
+						: null,
+				toAmount:
+					typeof toDecimals === 'number' && step.estimate?.toAmount
+						? fromBaseUnits(step.estimate.toAmount, toDecimals)
+						: null,
+				estimatedGasUsd: sumUsd(step.estimate?.gasCosts),
+				feeUsd: sumUsd(step.estimate?.feeCosts),
+				estimatedDurationSeconds: step.estimate?.executionDuration ?? null,
+			}
+		})
+	}
+	// Provider gave no step breakdown: report the whole quote as one hop.
+	return [
+		{
+			index: 0,
+			type: quote.fromChain === quote.toChain ? 'swap' : 'cross',
+			tool: quote.route,
+			toolName: quote.route,
+			fromChain: quote.fromChain,
+			toChain: quote.toChain,
+			fromToken: quote.fromToken.symbol,
+			toToken: quote.toToken.symbol,
+			fromAmount: fromBaseUnits(quote.fromAmount, quote.fromToken.decimals),
+			toAmount: fromBaseUnits(quote.toAmount, quote.toToken.decimals),
+			estimatedGasUsd: quote.estimatedGasUsd || null,
+			feeUsd: quote.bridgeFeeUsd || null,
+			estimatedDurationSeconds: quote.estimatedDuration ?? null,
+		},
+	]
 }
 
 // ─── Public Routes (IP rate-limited, no auth) ───
@@ -467,6 +555,8 @@ publicSwapRoutes.get('/preview', ipRateLimit(), async (c) => {
 					),
 				)
 
+			const hops = buildPreviewHops(quote)
+
 			return {
 				indicative: true,
 				executable: false,
@@ -497,6 +587,10 @@ publicSwapRoutes.get('/preview', ipRateLimit(), async (c) => {
 				estimatedDurationSeconds: quote.estimatedDuration,
 				slippage: quote.slippage,
 				route: quote.route,
+				// The real legs of the route. Most cross-chain routes are more
+				// than one transaction; agents plan against hops, not the string.
+				hops,
+				hopCount: hops.length,
 				pricedFor: fromAddress,
 				notice:
 					'Indicative preview only. Not executable and not tied to a wallet — ' +
@@ -678,6 +772,16 @@ publicSwapRoutes.post('/execute', flexAuth(), async (c) => {
 				bridgeFee: parseFloat(quote.bridgeFeeUsd) || null,
 				idempotencyKey,
 			})
+
+			// Idempotency replay: this key already has a live (pending/completed)
+			// swap. Signing again would send a second transaction, so stop here.
+			if (swapRecord.replayed) {
+				return yield* Effect.fail(
+					new ValidationError({
+						message: `This swap was already submitted (status: ${swapRecord.status}${swapRecord.txHash ? `, tx ${swapRecord.txHash}` : ''}). Check its status instead of retrying, or use a new idempotency key for a new swap.`,
+					}),
+				)
+			}
 
 			if (
 				!env.TURNKEY_API_PUBLIC_KEY ||

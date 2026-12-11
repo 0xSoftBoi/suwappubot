@@ -100,8 +100,11 @@ def main():
         dupes = {t for t in titles if titles.count(t) > 1}
         check(not dupes, f"lessons.md duplicate titles: {sorted(dupes)}")
 
-    # 6. journal integrity
-    for path in glob.glob(os.path.join(ROOT, ".claude", "harness", "journal", "*.jsonl")):
+    # 6. journal integrity (legacy monthly files + per-session shards)
+    journal_dir = os.path.join(ROOT, ".claude", "harness", "journal")
+    for path in glob.glob(os.path.join(journal_dir, "*.jsonl")) + glob.glob(
+        os.path.join(journal_dir, "*.d", "*.jsonl")
+    ):
         with open(path, errors="replace") as fh:
             for i, line in enumerate(fh, 1):
                 if line.strip():

@@ -26,7 +26,10 @@ def main():
     cutoff = datetime.now(timezone.utc) - timedelta(days=args.days)
 
     records = []
-    for path in sorted(glob.glob(os.path.join(JOURNAL_DIR, "*.jsonl"))):
+    paths = glob.glob(os.path.join(JOURNAL_DIR, "*.jsonl")) + glob.glob(
+        os.path.join(JOURNAL_DIR, "*.d", "*.jsonl")
+    )
+    for path in sorted(paths):
         with open(path, errors="replace") as fh:
             for raw in fh:
                 try:

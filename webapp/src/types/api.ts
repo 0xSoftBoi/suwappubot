@@ -29,7 +29,7 @@ export interface Swap {
   toAmount?: string
   fromAmountUsd?: number
   toAmountUsd?: number
-  status: 'pending' | 'completed' | 'failed' | 'cancelled'
+  status: 'pending' | 'completed' | 'failed' | 'cancelled' | 'unknown'
   txHash?: string
   bridgeTxHash?: string
   destinationTxHash?: string
@@ -49,6 +49,8 @@ export interface User {
 export interface ApiError {
   detail: string
   status: number
+  /** Machine-readable error code from the API body, e.g. 'REGION_RESTRICTED' */
+  code?: string
 }
 
 export interface HealthStatus {

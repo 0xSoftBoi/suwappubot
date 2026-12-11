@@ -1,0 +1,27 @@
+# Web regression run (production-like W context: Telegram stub present, initData empty)
+
+Screenshots: /tmp/claude-0/-home-user-suwappubot/56f114d7-35df-54d5-b0c2-8208538647f9/scratchpad/design/web-regression/ (script reg.cjs there). Rows merged from three runs of the same script (second/third re-ran fixed scenarios).
+
+S6 cause: not a product bug. On desktop widths Convert has no keypad; the amount only takes keys when the hidden amount input is focused, and the old script never focused it, so Review stayed disabled and 'Request approval' never appeared. Fixed in the script (focus the amount input / keypad at 390px). Convert with approval now PASSES (R5).
+
+Fix made: invoice PUBLISH is no longer gated on web (Payments.tsx, bankWebCapabilities.ts); accept/void remain Telegram-only.
+
+Findings: (1) idle web tab is not signed out by revocation until the next API call or tab focus (R11; no timer). (2) Send does not autofocus the recipient field on desktop (keyboard users Tab to it; R10). (3) R14 waiting sheet at 390x844 scrolls; 'Cancel request' sits below the fold until scrolled. (4) M approve screen in R3 shows network as lowercase 'base'.
+
+| Scenario | Result | Evidence |
+|---|---|---|
+| R1 | PASS | code 82XN-27AN; wrong-code message: 4 tries left; signed in: true |
+| R2a Home real balances | PASS | balances: 401.06,8.00,211.22,82.72,100.00 |
+| R3 | PASS | button visible/enabled true/true; ledger transfers/entries while pending 0/0; after approve transfers +1 entries +4; M screen: Skip to content / Approve request /  / Send to a Suwappu user /  / 1.00USDC /  / Paying from A USD main - USDC on base /  / To /  / Bob (@bob_b) /  / Amount / 1 USDC / Network / base / Recipient name and handle / Chosen by the recipient themselves; check the @ (bob+@bob_b+USDC+Base: true); W dialog: Approve in Telegram /  / Send to a Suwappu user /  / 1.00USDC /  / Paying from A USD main - USDC on base /  / To /  / Bob (@bob_b) /  / Amount / 1 USDC / Networ; Activity shows true |
+| R4 | PASS | M shows full address true; W shows declined true; transfers 82->82 entries 282->282 |
+| R5 | PASS | convert page: Skip to content / Suwappu Bank / Money moves need your approval in Telegram / Alice @alice_a / Signed in on this browser; picker: Convert to / A / A Euro / EURC on Base / €82.72; buttons at review: Log out,,A USD main USDC on Base $210.22,,A Euro EURC on Base €82.72,Use max,Review,Request approval,Edit; transfers +1 entries +2 |
+| R9 | PASS | typed 12 -> "12"; paste 1,234 -> "" msg true; paste 1,234.56 -> "1234.56"; paste 0.5 -> "0.5"; review shows: Review /  / You send /  / $0.50 / B / @bob_b / Suwappu user on Telegram / From / A USD main · USDC on Base / Network fee; request body: {"fromAccountId":"acct_1f89874c0735493999d2dc1cbb7c5f2f","amountMinor":"500000","recipient":{"kind":"user","username":"bob_b"},"idempotencyKey":"ui_018f7160-8ff3-467a-9daf-abb3141a8369"} |
+| R7 | PASS | payroll:true cards:true privacy:true escrow:true earn:true; open account: sheet (invoice void: see R6) |
+| R8 | PASS | Open this link in Telegram to claim /  / Claiming money needs Telegram to confirm it's you, so it can't be done in a browser. /  / Open in Telegram |
+| R2 | REVIEW | requests 182 (log /tmp/claude-0/-home-user-suwappubot/56f114d7-35df-54d5-b0c2-8208538647f9/scratchpad/design/web-regression/w-network.txt); 4xx/5xx: GET /bank/app/session 401 |
+| R10 | PASS | recipient auto-focused on arrival: false (active BODY); tab presses to Send 6; url http://localhost:5411/bank/send; Enter on amount opened review (Request approval present 1); Escape closed sheet (dialogs left 0); no request created: pending 0 |
+| R14 | PASS | 390x844 waiting state: all buttons in viewport without scrolling true; {"dlgScrolls":true,"cancelFound":true,"cancelInViewBeforeScroll":false,"cancelInViewAfterScroll":true} |
+| R13 | PASS | Home loads true; pending web approval listed before Accounts true; MainButton log at Home []; Send: in-page Review buttons 0 (native MainButton used: ["show","params:Review:true","show"], then ["show","params:Send $1.00:true","show"]); Request approval buttons 0; approvals POSTs 0; transfers +1; Convert: Skip to content Convert  From  A USD main USDC on Base $207.22  To  Choose where; Payments: Skip to content Get paid  Outstanding  $11.00  across 7 invoices  Waiting for pa |
+| R6 | PASS (combined) | created UI true slug q6-WJ_ltDmMfbKbf status open; draft create 200 {"success":true,"invoice":{"id":"inv_dcc84d6803c74552878e171de39b6ef9","slug":"fF0QxsJs-SoREpby","ownerType":"user","own; Publish link button 1, no sheet, status after open; void: no void button; /pay: 1440x900: {"controls":5,"scrollable":true,"sh":1038,"ch":900,"btns":["Copy amount","Copy","Copy payment link"]} bottom-buttons-in-viewport true ;; 1280x600: {"controls":5,"scrollable":true,"sh":1038,"ch":600,"btns":["Copy amount","Copy","Copy payment link"]} bottom-buttons-in-viewport false | [run1: Publish link on a draft from web: no Telegram sheet, status draft->open; run2: Cancel this link -> Do this in Telegram sheet; /pay scrolls to every control at both sizes (script predicate in run1 was too strict)]
+| R11 | PARTIAL | M lists browsers true; idle W tab signed out within 22s: false (no timer poll exists: useSessionWatch only rechecks on tab focus/expiry); after in-app navigation (first API call -> 401): true |
+| R12 | PASS | failed logout keeps session + error true; successful logout -> sign-in 1; /bank/app/summary 401 |

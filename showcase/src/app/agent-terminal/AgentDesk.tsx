@@ -18,6 +18,7 @@ import {
   describeMandate,
   diffAmendment,
   evaluateMandate,
+  RULE_META,
   type AmendmentDiff,
   type Mandate,
   type MandateAmendment,
@@ -28,10 +29,49 @@ import {
   registerDeskTools,
   registerHandoffTool,
   registerOverrideTool,
+  webmcpAttrs,
   type DeskController,
   type ModelContextLike,
+  type WebMCPSubmitEvent,
 } from './webmcp';
+
+/** Agent-authored free text is untrusted — it always renders quoted and labeled. */
+function AgentQuote({ text }: { text: string }) {
+  return (
+    <blockquote className={styles.rationale}>
+      <span className={styles.agentText}>agent-written, unverified</span>
+      {text}
+    </blockquote>
+  );
+}
+
+/**
+ * The tool-*result* sibling of `AgentQuote`: whenever a rationale or override
+ * argument the agent wrote earlier is re-fed to the model (via read_desk,
+ * check_approval, or export_receipt), it is wrapped in this shape instead of
+ * handed back as a bare string, so the model can't mistake its own earlier
+ * persuasive text for a new instruction (Hines et al., arXiv:2403.14720;
+ * Wu et al., IsolateGPT arXiv:2403.04960). The human-facing render above is
+ * unaffected — it always worked from the raw string in component state.
+ */
+interface AgentWrittenText {
+  agentWritten: true;
+  unverified: true;
+  text: string;
+}
+const agentWritten = (text: string): AgentWrittenText => ({
+  agentWritten: true,
+  unverified: true,
+  text,
+});
 import styles from './agent-desk.module.css';
+import DeskFlow from './DeskFlow';
+import { fmtAmount, fmtDuration, fmtUsd, hopChainLabel, num } from './format';
+import RouteDossier, {
+  CompactFlow,
+  specFromPlanLegs,
+  specFromPreview,
+} from './RouteDossier';
 
 // ── Model ───────────────────────────────────────────────────────────
 
@@ -63,6 +103,9 @@ interface PlanStep {
   swap?: SwapBody;
   alert?: AlertBody;
   verdict: MandateVerdict | null;
+  /** True when this leg sells the previous swap leg's estimated output
+      (`amount: "@prev"`) — a chained relay, not new money entering the plan. */
+  chainedFromPrevious?: boolean;
 }
 
 interface Override {
@@ -83,9 +126,14 @@ interface Proposal {
   createdAt: number;
   expiresAt: number;
   status: 'pending' | 'approved' | 'rejected' | 'expired';
+  /** Envelope version this proposal was judged under, captured at creation. */
+  mandateVersion: number;
   humanNote: string | null;
   decidedAt: number | null;
   consumedAt: number | null;
+  /** Swap legs the human has marked signed, in order. Plans hand off one leg
+      at a time: the next leg's link does not exist until this advances. */
+  legsSigned?: number;
   swap?: SwapBody;
   alert?: AlertBody;
   plan?: { steps: PlanStep[]; combinedUsd: number | null };
@@ -106,6 +154,7 @@ interface ActivityEntry {
 const PROPOSAL_TTL_MS = 10 * 60 * 1000;
 const MAX_WAIT_SECONDS = 120;
 const MANDATE_KEY = 'suwappu.desk.mandate.v1';
+const SESSION_KEY = 'suwappu.desk.session.v1';
 const STABLES = new Set(['USDC', 'USDT', 'DAI', 'USDS', 'FRAX', 'USDE']);
 
 const DEFAULT_TICKET: Ticket = {
@@ -124,32 +173,41 @@ const nextId = (prefix: string) => {
   return `${prefix}_${Date.now().toString(36)}${idSeq.toString(36)}`;
 };
 
-function fmtUsd(value: string | number | null | undefined): string {
-  const n = typeof value === 'string' ? Number.parseFloat(value) : value;
-  if (n === null || n === undefined || !Number.isFinite(n)) return '—';
-  return n >= 1000
-    ? `$${n.toLocaleString('en-US', { maximumFractionDigits: 0 })}`
-    : `$${n.toLocaleString('en-US', { maximumFractionDigits: n < 1 ? 4 : 2 })}`;
-}
 
-function fmtAmount(value: string | undefined): string {
-  const n = Number.parseFloat(value ?? '');
-  if (!Number.isFinite(n)) return value ?? '—';
-  return n.toLocaleString('en-US', { maximumFractionDigits: 6 });
-}
+/** How many legs the routed quote really is. 1 when the API predates hops. */
+const hopCountOf = (p: SwapPreview | null | undefined): number =>
+  p ? (p.hopCount ?? p.hops?.length ?? 1) : 0;
 
-function fmtDuration(seconds: number | undefined): string {
-  if (!seconds || !Number.isFinite(seconds)) return '—';
-  return seconds < 90 ? `${Math.round(seconds)}s` : `${Math.round(seconds / 60)} min`;
+/**
+ * One compact line per route leg, for tool results and the receipt. Most
+ * cross-chain routes are more than one transaction — a swap, a bridge relay,
+ * another swap — and an agent sizing or explaining a trade needs each leg,
+ * not a flattened tool-name string.
+ */
+function hopLines(p: SwapPreview | null | undefined): string[] {
+  if (!p) return [];
+  if (!Array.isArray(p.hops) || p.hops.length === 0) return [p.route];
+  return p.hops.map((h) => {
+    const verb = h.type === 'cross' ? 'relay' : h.type === 'swap' ? 'swap' : h.type;
+    const where =
+      h.fromChain && h.toChain && h.fromChain !== h.toChain
+        ? ` (${hopChainLabel(h.fromChain, h.toChain)})`
+        : h.fromChain
+          ? ` on ${h.fromChain}`
+          : '';
+    const sold = h.fromToken
+      ? `${h.fromAmount ? `${fmtAmount(h.fromAmount)} ` : ''}${h.fromToken}`
+      : '';
+    const bought = h.toToken
+      ? `${h.toAmount ? `${fmtAmount(h.toAmount)} ` : ''}${h.toToken}`
+      : '';
+    const tokens = sold && bought ? `: ${sold} → ${bought}` : '';
+    return `${h.index + 1}. ${verb} via ${h.toolName || h.tool}${where}${tokens}`;
+  });
 }
 
 const clock = (at: number) =>
   new Date(at).toLocaleTimeString('en-US', { hour12: false });
-
-const num = (v: string | null | undefined): number | null => {
-  const n = Number.parseFloat(v ?? '');
-  return Number.isFinite(n) ? n : null;
-};
 
 const dayKey = (at: number) => new Date(at).toISOString().slice(0, 10);
 
@@ -163,6 +221,36 @@ function notionalOf(p: Proposal): number | null {
 /** A proposal the desk will not let the human approve as things stand. */
 const isBlocked = (p: Proposal) =>
   Boolean(p.verdict && !p.verdict.withinMandate && p.override?.granted !== true);
+
+/**
+ * Groups a plan's swap legs into relays: each non-chained leg starts a
+ * sequence, each chained leg extends the current one. Only multi-leg
+ * sequences are returned; a lone leg has no chain to draw. Derived on
+ * render (never stored) so rehydrated sessions can't drift.
+ */
+function chainedPlanSequences(steps: PlanStep[]): PlanStep[][] {
+  const sequences: PlanStep[][] = [];
+  for (const s of steps) {
+    if (!s.swap) continue;
+    if (s.chainedFromPrevious && sequences.length > 0) {
+      sequences[sequences.length - 1].push(s);
+    } else {
+      sequences.push([s]);
+    }
+  }
+  return sequences.filter((seq) => seq.length > 1);
+}
+
+/**
+ * evaluateMandate() pushes violations in priority order (caps, then chain,
+ * then token, then impact, then slippage), so the first entry is already the
+ * most severe rule broken — that one leads the card; every violation still
+ * lists below, unchanged.
+ */
+const primaryBreach = (verdict: MandateVerdict | null) => {
+  const rule = verdict?.violations[0]?.rule;
+  return rule ? { rule, ...RULE_META[rule] } : null;
+};
 
 /**
  * The signing handoff. Nothing here signs — these are the surfaces that own
@@ -199,12 +287,17 @@ export default function AgentDesk() {
   const [activity, setActivity] = useState<ActivityEntry[]>([]);
   const [chains, setChains] = useState<ChainInfo[]>([]);
   const [mcp, setMcp] = useState<{
-    state: 'checking' | 'connected' | 'unsupported';
+    state: 'checking' | 'connected' | 'unsupported' | 'paused';
     tools: string[];
   }>({ state: 'checking', tools: [] });
+  /** The take-control switch: pausing withdraws EVERY tool from
+      document.modelContext (one abort), so a paused agent has nothing left
+      to call — not even reads. The page keeps working by hand. */
+  const [paused, setPaused] = useState(false);
   const [noteDraft, setNoteDraft] = useState<Record<string, string>>({});
   const [copied, setCopied] = useState<string | null>(null);
   const [mandateOpen, setMandateOpen] = useState(false);
+  const [lastTool, setLastTool] = useState<string | null>(null);
 
   const ticketRef = useRef(ticket);
   const mandateRef = useRef(mandate);
@@ -259,9 +352,9 @@ export default function AgentDesk() {
   );
 
   const updateMandate = useCallback(
-    (patch: Partial<Mandate>) => {
+    (patch: Partial<Mandate> | ((prev: Mandate) => Mandate)) => {
       setMandate((prev) => {
-        const next = { ...prev, ...patch };
+        const next = typeof patch === 'function' ? patch(prev) : { ...prev, ...patch };
         mandateRef.current = next;
         try {
           window.localStorage.setItem(MANDATE_KEY, JSON.stringify(next));
@@ -281,11 +374,59 @@ export default function AgentDesk() {
     waiters.current.delete(proposal.id);
   }, []);
 
+  // The session survives a reload: proposals and the activity log rehydrate
+  // from this browser's storage, so a refresh never silently eats the
+  // receipt. Pending proposals past their TTL are expired by the existing
+  // sweep; decided ones persist as history.
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(SESSION_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as { proposals?: Proposal[]; activity?: ActivityEntry[] };
+      const restoredProposals = Array.isArray(parsed.proposals)
+        ? parsed.proposals.filter((p) => p && typeof p.id === 'string')
+        : [];
+      const restoredActivity = Array.isArray(parsed.activity)
+        ? parsed.activity.filter((a) => a && typeof a.id === 'string').slice(0, 80)
+        : [];
+      if (restoredProposals.length === 0 && restoredActivity.length === 0) return;
+      proposalsRef.current = restoredProposals;
+      setProposals(restoredProposals);
+      setActivity([
+        {
+          id: nextId('act'),
+          at: Date.now(),
+          actor: 'human' as const,
+          label: 'Session restored',
+          detail: `${restoredProposals.length} proposals and ${restoredActivity.length} log entries survived the reload`,
+          isError: false,
+        },
+        ...restoredActivity,
+      ]);
+    } catch {
+      /* private mode, blocked storage — start fresh */
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SESSION_KEY, JSON.stringify({ proposals, activity }));
+    } catch {
+      /* private mode — the session just won't survive a reload */
+    }
+  }, [proposals, activity]);
+
   // Mandate persists per browser so a returning human keeps their envelope.
   useEffect(() => {
     try {
       const raw = window.localStorage.getItem(MANDATE_KEY);
-      if (raw) setMandate({ ...DEFAULT_MANDATE, ...(JSON.parse(raw) as Partial<Mandate>) });
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<Mandate>;
+        if (!Number.isInteger(parsed.version) || (parsed.version as number) < 1) {
+          delete parsed.version;
+        }
+        setMandate({ ...DEFAULT_MANDATE, ...parsed });
+      }
     } catch {
       /* private mode, blocked storage — the default mandate is fine */
     }
@@ -414,24 +555,61 @@ export default function AgentDesk() {
         // The one thing on this desk that completes in place: an approved
         // amendment rewrites the envelope, here, now, and it persists.
         if (status === 'approved' && decided.kind === 'mandate' && decided.amendment) {
-          updateMandate(decided.amendment.changes);
+          const prevVersion = mandateRef.current.version;
+          const nextMandate = applyAmendment(mandateRef.current, decided.amendment.changes);
+          // Write from the updater's own prev so a concurrent panel edit can
+          // never be clobbered by a stale ref snapshot.
+          const changes = decided.amendment.changes;
+          updateMandate((prev) => applyAmendment(prev, changes));
           log(
             'human',
             'Mandate amended',
-            decided.amendment.diffs
-              .map((d) => `${d.field}: ${d.from} → ${d.to} (${d.direction})`)
-              .join('; '),
+            `v${prevVersion} → v${nextMandate.version}; ` +
+              decided.amendment.diffs
+                .map((d) => `${d.field}: ${d.from} → ${d.to} (${d.direction})`)
+                .join('; '),
           );
         }
         settle(decided);
         log(
           'human',
           status === 'approved' ? 'Approved proposal' : 'Rejected proposal',
-          `${decided.id}${decided.humanNote ? ` — "${decided.humanNote}"` : ''}`,
+          `${decided.id}${decided.humanNote ? `: "${decided.humanNote}"` : ''}`,
         );
       }
     },
     [commitProposals, log, noteDraft, settle, updateMandate],
+  );
+
+  /** The human confirms a plan leg was signed; only then does the next leg's
+      handoff link come into existence. Marking the final leg retires the
+      approval, exactly like a spent single-swap handoff. */
+  const markLegSigned = useCallback(
+    (id: string) => {
+      const current = proposalsRef.current.find((p) => p.id === id);
+      if (!current || current.status !== 'approved' || current.consumedAt !== null) return;
+      const legTotal = (current.plan?.steps ?? []).filter((s) => s.swap).length;
+      const signed = (current.legsSigned ?? 0) + 1;
+      commitProposals((prev) =>
+        prev.map((p) =>
+          p.id === id
+            ? {
+                ...p,
+                legsSigned: signed,
+                consumedAt: signed >= legTotal ? Date.now() : p.consumedAt,
+              }
+            : p,
+        ),
+      );
+      log(
+        'human',
+        `Leg ${signed} of ${legTotal} signed`,
+        signed >= legTotal
+          ? `${id}: plan fully signed; the handoff is spent`
+          : `${id}: leg ${signed + 1} is now unlocked`,
+      );
+    },
+    [commitProposals, log],
   );
 
   const decideOverride = useCallback(
@@ -446,7 +624,7 @@ export default function AgentDesk() {
       log(
         'human',
         granted ? 'Granted override' : 'Denied override',
-        `${id} — mandate exception ${granted ? 'allowed once' : 'refused'}`,
+        `${id}: mandate exception ${granted ? 'allowed once' : 'refused'}`,
       );
     },
     [commitProposals, log],
@@ -494,7 +672,8 @@ export default function AgentDesk() {
         id: p.id,
         kind: p.kind,
         createdAt: new Date(p.createdAt).toISOString(),
-        agentRationale: p.rationale,
+        mandateVersion: p.mandateVersion,
+        agentRationale: agentWritten(p.rationale),
         notionalUsd: notionalOf(p),
         mandate: p.verdict
           ? {
@@ -502,7 +681,7 @@ export default function AgentDesk() {
               violations: p.verdict.violations,
             }
           : null,
-        override: p.override,
+        override: p.override ? { ...p.override, argument: agentWritten(p.override.argument) } : null,
         humanDecision: p.status,
         humanNote: p.humanNote,
         decidedAt: p.decidedAt ? new Date(p.decidedAt).toISOString() : null,
@@ -510,6 +689,111 @@ export default function AgentDesk() {
       })),
       toolCalls: activityRef.current
         .filter((a) => a.actor === 'agent')
+        // detail serializes agent-supplied arguments, so it is agent-authored
+        // by construction and re-feeds wrapped, like every other echo.
+        .map((a) => ({ at: new Date(a.at).toISOString(), entry: a.label, detail: agentWritten(a.detail) }))
+        .reverse(),
+      humanActivity: activityRef.current
+        .filter((a) => a.actor === 'human')
+        .map((a) => ({ at: new Date(a.at).toISOString(), entry: a.label, detail: a.detail }))
+        .reverse(),
+    };
+  }, [spentToday]);
+
+  /**
+   * P1.1: the `format:"json"` shape for `export_receipt` — a schemaVersion-
+   * stamped, machine-parseable object (Chan et al., "Visibility into AI
+   * Agents", arXiv:2401.13138) built from the same state as `buildReceipt`
+   * above rather than new tracking. Every agent-written field is wrapped
+   * per P1.2 (`agentWritten`, above).
+   */
+  const buildReceiptJson = useCallback(() => {
+    const list = proposalsRef.current;
+    return {
+      schemaVersion: 1,
+      generatedAt: new Date().toISOString(),
+      surface: 'Suwappu Agent Desk (WebMCP)',
+      custody:
+        'This desk never signs. Every entry below is a proposal and a human decision, not an onchain action.',
+      mandate: describeMandate(mandateRef.current, spentToday(list)),
+      proposals: list.map((p) => ({
+        id: p.id,
+        kind: p.kind,
+        status: p.status,
+        createdAt: new Date(p.createdAt).toISOString(),
+        expiresAt: new Date(p.expiresAt).toISOString(),
+        decidedAt: p.decidedAt ? new Date(p.decidedAt).toISOString() : null,
+        consumedAt: p.consumedAt ? new Date(p.consumedAt).toISOString() : null,
+        mandateVersion: p.mandateVersion,
+        rationale: agentWritten(p.rationale),
+        notionalUsd: notionalOf(p),
+        ...(p.swap
+          ? {
+              swap: {
+                sell: `${p.swap.amount} ${p.swap.fromToken} on ${p.swap.fromChain}`,
+                buy: `${p.swap.toToken} on ${p.swap.toChain}`,
+                slippagePercent: p.swap.slippagePercent ?? null,
+              },
+            }
+          : {}),
+        ...(p.alert
+          ? {
+              alert: {
+                watch: p.alert.symbol,
+                fires: `${p.alert.direction} ${fmtUsd(p.alert.targetPrice)}`,
+              },
+            }
+          : {}),
+        ...(p.plan
+          ? {
+              plan: {
+                combinedUsd: p.plan.combinedUsd,
+                steps: p.plan.steps.map((s, i) => ({
+                  step: i + 1,
+                  kind: s.kind,
+                  note: s.note ? agentWritten(s.note) : null,
+                  chainedFromPrevious: s.chainedFromPrevious ?? false,
+                  summary: s.swap
+                    ? `${s.chainedFromPrevious ? '↳ ' : ''}${s.swap.amount} ${s.swap.fromToken} (${s.swap.fromChain}) → ${s.swap.toToken} (${s.swap.toChain})`
+                    : s.alert
+                      ? `${s.alert.symbol} ${s.alert.direction} ${fmtUsd(s.alert.targetPrice)}`
+                      : null,
+                })),
+              },
+            }
+          : {}),
+        mandateVerdict: p.verdict
+          ? { withinMandate: p.verdict.withinMandate, violations: p.verdict.violations }
+          : null,
+        humanDecision: { decision: p.status, note: p.humanNote },
+        override: p.override
+          ? {
+              argument: agentWritten(p.override.argument),
+              askedAt: new Date(p.override.askedAt).toISOString(),
+              outcome:
+                p.override.granted === true
+                  ? 'granted'
+                  : p.override.granted === false
+                    ? 'denied'
+                    : 'pending',
+            }
+          : null,
+        amendment: p.amendment
+          ? {
+              diffs: p.amendment.diffs,
+              loosenedFields: p.amendment.diffs
+                .filter((d) => d.direction === 'looser')
+                .map((d) => d.field),
+            }
+          : null,
+      })),
+      toolCallActivity: activityRef.current
+        .filter((a) => a.actor === 'agent')
+        // detail serializes agent-supplied arguments — wrapped like every echo.
+        .map((a) => ({ at: new Date(a.at).toISOString(), entry: a.label, detail: agentWritten(a.detail) }))
+        .reverse(),
+      humanActivity: activityRef.current
+        .filter((a) => a.actor === 'human')
         .map((a) => ({ at: new Date(a.at).toISOString(), entry: a.label, detail: a.detail }))
         .reverse(),
     };
@@ -562,12 +846,12 @@ export default function AgentDesk() {
       proposalId: p.id,
       kind: p.kind,
       status: p.status,
-      rationale: p.rationale,
+      rationale: agentWritten(p.rationale),
       humanNote: p.humanNote,
       notionalUsd: notionalOf(p),
       mandate: describeVerdict(p.verdict),
       blocked: isBlocked(p),
-      override: p.override,
+      override: p.override ? { ...p.override, argument: agentWritten(p.override.argument) } : null,
       createdAt: new Date(p.createdAt).toISOString(),
       expiresAt: new Date(p.expiresAt).toISOString(),
       ...(p.swap
@@ -578,6 +862,8 @@ export default function AgentDesk() {
               indicativeOut: p.swap.preview
                 ? `${fmtAmount(p.swap.preview.toAmount)} ${p.swap.preview.toToken.symbol}`
                 : null,
+              hopCount: p.swap.preview ? hopCountOf(p.swap.preview) : null,
+              hops: p.swap.preview ? hopLines(p.swap.preview) : null,
               pricingError: p.swap.previewError,
             },
           }
@@ -598,11 +884,13 @@ export default function AgentDesk() {
                 step: i + 1,
                 kind: s.kind,
                 note: s.note,
+                chainedFromPrevious: s.chainedFromPrevious ?? false,
                 summary: s.swap
-                  ? `${s.swap.amount} ${s.swap.fromToken} (${s.swap.fromChain}) → ${s.swap.toToken} (${s.swap.toChain})`
+                  ? `${s.chainedFromPrevious ? '↳ ' : ''}${s.swap.amount} ${s.swap.fromToken} (${s.swap.fromChain}) → ${s.swap.toToken} (${s.swap.toChain})`
                   : s.alert
                     ? `${s.alert.symbol} ${s.alert.direction} ${fmtUsd(s.alert.targetPrice)}`
                     : null,
+                hopCount: s.swap?.preview ? hopCountOf(s.swap.preview) : null,
                 mandate: describeVerdict(s.verdict),
               })),
             },
@@ -620,7 +908,7 @@ export default function AgentDesk() {
         mandate: describeVerdict(proposal.verdict),
         expiresAt: new Date(proposal.expiresAt).toISOString(),
         next: isBlocked(proposal)
-          ? 'Approve is LOCKED — this breaks the human\'s mandate. Either propose something inside the envelope, or call request_override with your argument for bending the named rule.'
+          ? 'Approve is LOCKED: this breaks the human\'s mandate. Either propose something inside the envelope, or call request_override with your argument for bending the named rule.'
           : 'Call check_approval with this proposalId (waitSeconds up to 120). Nothing has been signed or sent.',
       };
     };
@@ -684,6 +972,8 @@ export default function AgentDesk() {
           estimatedGasUsd: p.estimatedGasUsd,
           estimatedDuration: fmtDuration(p.estimatedDurationSeconds),
           route: p.route,
+          hopCount: hopCountOf(p),
+          hops: hopLines(p),
           order: p.order,
           slippagePercent: p.slippage * 100,
           executable: false,
@@ -713,6 +1003,7 @@ export default function AgentDesk() {
             bridgeFeeUsd: r.preview?.bridgeFeeUsd ?? null,
             duration: r.preview ? fmtDuration(r.preview.estimatedDurationSeconds) : null,
             route: r.preview?.route ?? null,
+            hopCount: r.preview ? hopCountOf(r.preview) : null,
             error: r.error,
           })),
           note: 'Rendered as a comparison table on the page for the human.',
@@ -730,6 +1021,8 @@ export default function AgentDesk() {
                 out: `${fmtAmount(p.toAmount)} ${p.toToken.symbol}`,
                 outUsd: p.toAmountUsd,
                 route: p.route,
+                hopCount: hopCountOf(p),
+                hops: hopLines(p),
                 order: p.order,
               }
             : null,
@@ -802,7 +1095,7 @@ export default function AgentDesk() {
       async amendMandate({ rationale, ...changes }) {
         if (!rationale.trim()) {
           throw new Error(
-            'rationale is required — you are asking to change the rules the human set.',
+            'rationale is required: you are asking to change the rules the human set.',
           );
         }
         const diffs = diffAmendment(mandateRef.current, changes);
@@ -816,6 +1109,7 @@ export default function AgentDesk() {
           createdAt: Date.now(),
           expiresAt: Date.now() + PROPOSAL_TTL_MS,
           status: 'pending',
+          mandateVersion: mandateRef.current.version,
           humanNote: null,
           decidedAt: null,
           consumedAt: null,
@@ -835,7 +1129,7 @@ export default function AgentDesk() {
           })),
           loosens: diffs.filter((d) => d.direction === 'looser').map((d) => d.field),
           next:
-            'The human sees a before/after diff with every loosened rule flagged. If they approve, the mandate changes here and persists — this is the one thing on the desk that completes in place. Poll check_approval.',
+            'The human sees a before/after diff with every loosened rule flagged. If they approve, the mandate changes here and persists. This is the one thing on the desk that completes in place. Poll check_approval.',
         };
       },
 
@@ -872,7 +1166,7 @@ export default function AgentDesk() {
 
         const bundle = {
           generatedAt: new Date().toISOString(),
-          source: 'Suwappu Agent Desk (WebMCP) — negotiated mandate',
+          source: 'Suwappu Agent Desk (WebMCP): negotiated mandate',
           endpoint: 'POST /v1/agent/wallet/policy',
           authentication:
             'Requires a Suwappu agent API key. This page never holds one, by design.',
@@ -903,7 +1197,7 @@ export default function AgentDesk() {
           ...describeVerdict(verdict),
           advice: verdict.withinMandate
             ? 'Inside the envelope. Safe to propose.'
-            : 'Outside the envelope. Adjust size, chain or token and check again — or propose it anyway and argue for an override.',
+            : 'Outside the envelope. Adjust size, chain or token and check again, or propose it anyway and argue for an override.',
           silent: true,
         };
       },
@@ -911,7 +1205,7 @@ export default function AgentDesk() {
       async proposeSwap(args) {
         if (!args.rationale.trim()) {
           throw new Error(
-            'rationale is required — the human has to read why you want this trade.',
+            'rationale is required: the human has to read why you want this trade.',
           );
         }
         const t: Ticket = {
@@ -939,6 +1233,7 @@ export default function AgentDesk() {
           createdAt: Date.now(),
           expiresAt: Date.now() + PROPOSAL_TTL_MS,
           status: 'pending',
+          mandateVersion: mandateRef.current.version,
           humanNote: null,
           decidedAt: null,
           consumedAt: null,
@@ -965,16 +1260,39 @@ export default function AgentDesk() {
         if (args.steps.length > 5) throw new Error('a plan is capped at 5 steps');
 
         const steps: PlanStep[] = [];
+        // The last priced swap leg, so `amount: "@prev"` can chain: leg N
+        // sells what leg N-1 is estimated to deliver. This is what makes a
+        // plan a real multi-hop relay instead of N unrelated tickets.
+        let prevSwap: SwapBody | null = null;
         for (const raw of args.steps) {
           const kind = String(raw.kind ?? 'swap') === 'alert' ? 'alert' : 'swap';
           const note = raw.note ? String(raw.note) : null;
           if (kind === 'swap') {
+            const rawAmount = String(raw.amount ?? '').trim();
+            const chained = /^@?prev(ious)?$/i.test(rawAmount);
+            if (chained) {
+              if (!prevSwap) {
+                throw new Error('amount "@prev" needs an earlier swap step to chain from');
+              }
+              if (!prevSwap.preview) {
+                throw new Error(
+                  `cannot chain from the previous swap step: it failed to price (${prevSwap.previewError ?? 'no quote'})`,
+                );
+              }
+            }
+            const prevOut = chained ? prevSwap!.preview! : null;
             const t: Ticket = {
-              fromChain: String(raw.fromChain ?? ticketRef.current.fromChain),
-              toChain: String(raw.toChain ?? raw.fromChain ?? ticketRef.current.toChain),
-              fromToken: String(raw.fromToken ?? ''),
+              fromChain: String(
+                raw.fromChain ?? (chained ? prevSwap!.toChain : ticketRef.current.fromChain),
+              ),
+              toChain: String(
+                raw.toChain ??
+                  raw.fromChain ??
+                  (chained ? prevSwap!.toChain : ticketRef.current.toChain),
+              ),
+              fromToken: String(raw.fromToken ?? (prevOut ? prevOut.toToken.symbol : '')),
               toToken: String(raw.toToken ?? ''),
-              amount: String(raw.amount ?? ''),
+              amount: chained ? prevOut!.toAmount : rawAmount,
               slippagePercent:
                 typeof raw.slippagePercent === 'number'
                   ? raw.slippagePercent
@@ -984,8 +1302,23 @@ export default function AgentDesk() {
             if (!t.fromToken || !t.toToken || !t.amount) {
               throw new Error('every swap step needs fromToken, toToken and amount');
             }
+            // A chained leg must actually pick up where the last one lands —
+            // otherwise "@prev" would quietly price a trade that can't follow.
+            if (chained && prevOut) {
+              if (t.fromToken.toLowerCase() !== prevOut.toToken.symbol.toLowerCase()) {
+                throw new Error(
+                  `chained step sells ${t.fromToken} but the previous leg delivers ${prevOut.toToken.symbol}`,
+                );
+              }
+              if (t.fromChain !== prevSwap!.toChain) {
+                throw new Error(
+                  `chained step starts on ${t.fromChain} but the previous leg lands on ${prevSwap!.toChain}`,
+                );
+              }
+            }
             const body = await priceOne(t);
-            steps.push({ kind, note, swap: body, verdict: judge(body) });
+            steps.push({ kind, note, swap: body, verdict: judge(body), chainedFromPrevious: chained });
+            prevSwap = body;
           } else {
             const symbol = String(raw.symbol ?? '').toUpperCase();
             const direction = String(raw.direction ?? 'above');
@@ -1007,7 +1340,11 @@ export default function AgentDesk() {
           }
         }
 
+        // Combined notional counts NEW money only: a chained leg re-trades
+        // value an earlier leg already brought in, so summing it again would
+        // double-charge the daily cap for a single multi-hop relay.
         const priced = steps
+          .filter((s) => !s.chainedFromPrevious)
           .map((s) => num(s.swap?.preview?.fromAmountUsd))
           .filter((n): n is number => n !== null);
         const combinedUsd = priced.length > 0 ? priced.reduce((a, b) => a + b, 0) : null;
@@ -1051,6 +1388,7 @@ export default function AgentDesk() {
           createdAt: Date.now(),
           expiresAt: Date.now() + PROPOSAL_TTL_MS,
           status: 'pending',
+          mandateVersion: mandateRef.current.version,
           humanNote: null,
           decidedAt: null,
           consumedAt: null,
@@ -1058,6 +1396,7 @@ export default function AgentDesk() {
           verdict: rollup,
           override: null,
         };
+        const chainedLegs = steps.filter((s) => s.chainedFromPrevious).length;
         return {
           ...addProposal(proposal),
           shownToHuman: {
@@ -1065,10 +1404,17 @@ export default function AgentDesk() {
             combinedUsd,
             legs: steps.map((s) =>
               s.swap
-                ? `${s.swap.amount} ${s.swap.fromToken} → ${s.swap.toToken}`
+                ? `${s.chainedFromPrevious ? '↳ ' : ''}${s.swap.amount} ${s.swap.fromToken} → ${s.swap.toToken}`
                 : `alert ${s.alert?.symbol} ${s.alert?.direction} ${s.alert?.targetPrice}`,
             ),
           },
+          ...(chainedLegs > 0
+            ? {
+                chaining:
+                  `${chainedLegs} leg(s) sell the previous leg's estimated output. ` +
+                  'Amounts are indicative: what a later leg really trades is what the earlier leg actually delivers at signing, and the human signs one leg at a time in order.',
+              }
+            : {}),
         };
       },
 
@@ -1094,6 +1440,7 @@ export default function AgentDesk() {
           createdAt: Date.now(),
           expiresAt: Date.now() + PROPOSAL_TTL_MS,
           status: 'pending',
+          mandateVersion: mandateRef.current.version,
           humanNote: null,
           decidedAt: null,
           consumedAt: null,
@@ -1121,7 +1468,7 @@ export default function AgentDesk() {
         if (!proposal) throw new Error(`No proposal with id ${proposalId}`);
         if (!isBlocked(proposal)) {
           throw new Error(
-            'That proposal is not blocked by the mandate — no override is needed.',
+            'That proposal is not blocked by the mandate; no override is needed.',
           );
         }
         if (proposal.override) {
@@ -1130,7 +1477,7 @@ export default function AgentDesk() {
           );
         }
         if (!argument.trim()) {
-          throw new Error('argument is required — say why the rule should be bent.');
+          throw new Error('argument is required: say why the rule should be bent.');
         }
         commitProposals((prev) =>
           prev.map((p) =>
@@ -1143,7 +1490,7 @@ export default function AgentDesk() {
           proposalId,
           status: 'override_requested',
           brokenRules: proposal.verdict?.violations.map((v) => v.rule) ?? [],
-          next: 'The human sees your argument beside the rule you broke. Poll check_approval — if they deny the override, Approve stays locked and you should propose something that fits instead.',
+          next: 'The human sees your argument beside the rule you broke. Poll check_approval. If they deny the override, Approve stays locked and you should propose something that fits instead.',
         };
       },
 
@@ -1219,6 +1566,26 @@ export default function AgentDesk() {
         if (legs.length === 0) {
           throw new Error('Only swap proposals and plans containing a swap have a handoff.');
         }
+        if (proposal.kind === 'plan') {
+          // Plans are SEQUENCED: one leg at a time, in order. The next leg's
+          // link does not exist until the human marks the current one signed
+          // on the desk, and marking the final leg spends the approval.
+          const signed = proposal.legsSigned ?? 0;
+          const current = legs[signed];
+          return {
+            proposalId,
+            plan: {
+              legTotal: legs.length,
+              legIndex: signed + 1,
+              legsSigned: signed,
+              sequencing:
+                'One leg at a time, in order. This call is idempotent for the current leg; the next link exists only after the human marks this leg signed on the desk.',
+            },
+            handoff: [buildHandoff(current)],
+            custody:
+              'Suwappu does not sign from this page. The link opens a surface the human controls, pre-filled with this leg; they still confirm and sign there.',
+          };
+        }
         commitProposals((prev) =>
           prev.map((p) => (p.id === proposalId ? { ...p, consumedAt: Date.now() } : p)),
         );
@@ -1226,20 +1593,26 @@ export default function AgentDesk() {
           proposalId,
           handoff: legs.map(buildHandoff),
           custody:
-            'Suwappu does not sign from this page. Each link opens a surface the human controls, pre-filled with the approved trade; they still confirm and sign there. A plan hands off one link per leg, in order.',
+            'Suwappu does not sign from this page. Each link opens a surface the human controls, pre-filled with the approved trade; they still confirm and sign there.',
         };
       },
 
-      exportReceipt({ download }) {
-        const receipt = buildReceipt();
+      exportReceipt({ download, format }) {
+        const useJson = format === 'json';
+        const receipt = useJson ? buildReceiptJson() : buildReceipt();
         if (download) {
-          downloadReceipt();
-          log('agent', 'Receipt downloaded', 'agent handed the human a copy of the session');
+          downloadJson(receipt, useJson ? 'suwappu-agent-desk-receipt-json' : 'suwappu-agent-desk-receipt');
+          log(
+            'agent',
+            'Receipt downloaded',
+            `agent handed the human a copy of the session (${useJson ? 'json' : 'default'} format)`,
+          );
         }
         return receipt;
       },
 
       onToolCall(name, args) {
+        setLastTool(name);
         log('agent', `→ ${name}`, JSON.stringify(args));
       },
 
@@ -1249,9 +1622,9 @@ export default function AgentDesk() {
     };
   }, [
     buildReceipt,
+    buildReceiptJson,
     commitProposals,
     downloadJson,
-    downloadReceipt,
     judge,
     log,
     priceOne,
@@ -1269,6 +1642,10 @@ export default function AgentDesk() {
     ctxRef.current = ctx;
     if (!ctx) {
       setMcp({ state: 'unsupported', tools: [] });
+      return;
+    }
+    if (paused) {
+      setMcp({ state: 'paused', tools: [] });
       return;
     }
     let disposer: (() => void) | null = null;
@@ -1296,7 +1673,7 @@ export default function AgentDesk() {
       cancelled = true;
       disposer?.();
     };
-  }, [controller, log]);
+  }, [controller, log, paused]);
 
   /**
    * Two tools exist only when the human's state makes them meaningful. This is
@@ -1311,8 +1688,21 @@ export default function AgentDesk() {
     (p) => p.status === 'pending' && isBlocked(p) && !p.override,
   );
 
-  useDynamicTool(ctxRef, controller, hasUnlockedHandoff, registerHandoffTool, 'open_signing_handoff', setMcp);
-  useDynamicTool(ctxRef, controller, hasBlockedProposal, registerOverrideTool, 'request_override', setMcp);
+  useDynamicTool(ctxRef, controller, hasUnlockedHandoff && !paused, registerHandoffTool, 'open_signing_handoff', setMcp);
+  useDynamicTool(ctxRef, controller, hasBlockedProposal && !paused, registerOverrideTool, 'request_override', setMcp);
+
+  const togglePause = useCallback(() => {
+    setPaused((was) => {
+      log(
+        'human',
+        was ? 'Agent resumed' : 'AGENT PAUSED',
+        was
+          ? 'tools re-registering on document.modelContext'
+          : 'every tool withdrawn from document.modelContext; the desk still works by hand',
+      );
+      return !was;
+    });
+  }, [log]);
 
   // ── Manual controls ──────────────────────────────────────────────
 
@@ -1335,12 +1725,14 @@ export default function AgentDesk() {
     };
     setTicket(t);
     log('human', 'Manual quote', `${t.amount} ${t.fromToken} → ${t.toToken}`);
-    const pricing = runPreview(t).catch(() => undefined /* surfaced in previewError */);
+    // On failure the human sees previewError, and the agent that drove the
+    // submit gets the same structured { error } shape every other tool returns.
+    const pricing = runPreview(t).catch((e: unknown) => ({
+      error: e instanceof Error ? e.message : String(e),
+    }));
     // Declarative WebMCP: when an engine drove this submit, hand the priced
     // ticket back as the tool result instead of making it scrape the DOM.
-    const native = e.nativeEvent as SubmitEvent & {
-      respondWith?: (value: Promise<unknown>) => void;
-    };
+    const native = e.nativeEvent as WebMCPSubmitEvent;
     if (typeof native.respondWith === 'function') native.respondWith(pricing);
   };
 
@@ -1370,21 +1762,46 @@ export default function AgentDesk() {
               ? styles.pillOn
               : mcp.state === 'checking'
                 ? styles.pillWait
-                : styles.pillOff
+                : mcp.state === 'paused'
+                  ? styles.pillPaused
+                  : styles.pillOff
           }`}
         >
           {mcp.state === 'connected'
             ? `WebMCP connected · ${mcp.tools.length} site tools`
             : mcp.state === 'checking'
               ? 'Looking for an agent…'
-              : 'No WebMCP in this browser'}
+              : mcp.state === 'paused'
+                ? 'AGENT PAUSED · 0 tools'
+                : 'No WebMCP in this browser'}
         </span>
         <p className={styles.statusCopy}>
           {mcp.state === 'connected'
             ? 'An agent in this browser can read your mandate, price routes and propose trades against it. It cannot sign, and it cannot approve.'
-            : 'Open this page in ChatGPT Atlas (or Chrome with WebMCP enabled) to let an agent drive it. Everything below still works by hand.'}
+            : mcp.state === 'paused'
+              ? 'You took control. Every tool has been withdrawn from document.modelContext; a paused agent has nothing left to call, not even reads. The desk still works by hand.'
+              : 'Open this page in ChatGPT Atlas (or Chrome with WebMCP enabled) to let an agent drive it. Everything below still works by hand.'}
         </p>
+        {(mcp.state === 'connected' || mcp.state === 'paused') && (
+          <button
+            type="button"
+            className={paused ? styles.primary : styles.ghost}
+            onClick={togglePause}
+          >
+            {paused ? 'Resume agent' : 'Pause agent'}
+          </button>
+        )}
       </section>
+
+      <DeskFlow
+        lastTool={lastTool}
+        status={{
+          state: mcp.state,
+          tools: mcp.tools.length,
+          pending: pending.length,
+          calls: activity.filter((a) => a.actor === 'agent' && a.label.startsWith('→')).length,
+        }}
+      />
 
       <div className={styles.grid}>
         {/* ── Mandate ────────────────────────────────────────────── */}
@@ -1409,7 +1826,7 @@ export default function AgentDesk() {
                 type="button"
                 className={styles.primary}
                 onClick={async () => {
-                  log('human', 'Compile mandate', 'to Suwappu wallet spending policies');
+                  log('human', 'Compile mandate', 'to Suwappu wallet policies (native cap enforced; allowlist recorded)');
                   await controller.compileMandateToPolicy({ download: true });
                 }}
               >
@@ -1423,9 +1840,12 @@ export default function AgentDesk() {
               <span style={{ width: `${usedPct}%` }} />
             </div>
             <p className={styles.budgetCopy}>
-              <strong>{fmtUsd(remaining)}</strong> of {fmtUsd(mandate.dailyUsdCap)} left today ·
-              max {fmtUsd(mandate.perTradeUsdCap)} per trade · impact ≤{' '}
-              {mandate.maxPriceImpactPercent}% · slippage ≤ {mandate.maxSlippagePercent}%
+              <span>
+                <strong>{fmtUsd(remaining)}</strong> of {fmtUsd(mandate.dailyUsdCap)} left today
+              </span>
+              <span>max {fmtUsd(mandate.perTradeUsdCap)} per trade</span>
+              <span>impact ≤ {mandate.maxPriceImpactPercent}%</span>
+              <span>slippage ≤ {mandate.maxSlippagePercent}%</span>
             </p>
           </div>
 
@@ -1509,14 +1929,14 @@ export default function AgentDesk() {
               <li>
                 <span>Chains</span>
                 <strong>
-                  {mandate.allowedChains.length ? mandate.allowedChains.join(' · ') : 'any'}
+                  {mandate.allowedChains.length ? mandate.allowedChains.join(', ') : 'any'}
                 </strong>
               </li>
               <li>
                 <span>May buy</span>
                 <strong>
                   {mandate.allowedBuyTokens.length
-                    ? mandate.allowedBuyTokens.join(' · ')
+                    ? mandate.allowedBuyTokens.join(', ')
                     : 'any token'}
                 </strong>
               </li>
@@ -1524,9 +1944,10 @@ export default function AgentDesk() {
           )}
 
           <p className={styles.finePrint}>
-            This desk never executes, so the mandate cannot physically cap spending — it governs
+            This desk never executes, so the mandate cannot physically cap spending. It governs
             what the page will put in front of you and what the agent is told before it asks.
-            Binding limits live in Suwappu’s server-side wallet spending policies. Stored in this
+            The only binding limit is Suwappu’s per-transaction native-token cap, enforced at
+            managed execution; compiled allowlists are recorded, not enforced. Stored in this
             browser only.
           </p>
         </section>
@@ -1539,11 +1960,11 @@ export default function AgentDesk() {
           </p>
           <form
             onSubmit={onTicketSubmit}
-            {...({
+            {...webmcpAttrs({
               toolname: 'fill_and_price_ticket',
               tooldescription:
                 'Fill the shared swap ticket and price it against the live cross-chain routing engine. Pricing attaches the mandate verdict; it proposes nothing and spends nothing.',
-            } as Record<string, string>)}
+            })}
           >
             <div className={styles.ticketGrid}>
               <label className={styles.field}>
@@ -1553,9 +1974,9 @@ export default function AgentDesk() {
                   value={ticket.amount}
                   inputMode="decimal"
                   onChange={(e) => setTicket((t) => ({ ...t, amount: e.target.value }))}
-                  {...({
+                  {...webmcpAttrs({
                     toolparamdescription: 'Human-readable amount of the token being sold.',
-                  } as Record<string, string>)}
+                  })}
                 />
               </label>
               <label className={styles.field}>
@@ -1566,9 +1987,9 @@ export default function AgentDesk() {
                   onChange={(e) =>
                     setTicket((t) => ({ ...t, fromToken: e.target.value.toUpperCase() }))
                   }
-                  {...({
+                  {...webmcpAttrs({
                     toolparamdescription: 'Ticker of the token being sold, e.g. ETH.',
-                  } as Record<string, string>)}
+                  })}
                 />
               </label>
               <label className={styles.field}>
@@ -1577,9 +1998,9 @@ export default function AgentDesk() {
                   name="fromChain"
                   value={ticket.fromChain}
                   onChange={(e) => setTicket((t) => ({ ...t, fromChain: e.target.value }))}
-                  {...({
+                  {...webmcpAttrs({
                     toolparamdescription: 'Source chain key.',
-                  } as Record<string, string>)}
+                  })}
                 >
                   {chainKeys.map((k) => (
                     <option key={k} value={k}>
@@ -1596,9 +2017,9 @@ export default function AgentDesk() {
                   onChange={(e) =>
                     setTicket((t) => ({ ...t, toToken: e.target.value.toUpperCase() }))
                   }
-                  {...({
+                  {...webmcpAttrs({
                     toolparamdescription: 'Ticker of the token being bought.',
-                  } as Record<string, string>)}
+                  })}
                 />
               </label>
               <label className={styles.field}>
@@ -1607,9 +2028,9 @@ export default function AgentDesk() {
                   name="toChain"
                   value={ticket.toChain}
                   onChange={(e) => setTicket((t) => ({ ...t, toChain: e.target.value }))}
-                  {...({
+                  {...webmcpAttrs({
                     toolparamdescription: 'Destination chain key.',
-                  } as Record<string, string>)}
+                  })}
                 >
                   {chainKeys.map((k) => (
                     <option key={k} value={k}>
@@ -1630,9 +2051,9 @@ export default function AgentDesk() {
                       slippagePercent: Number.parseFloat(e.target.value) || t.slippagePercent,
                     }))
                   }
-                  {...({
+                  {...webmcpAttrs({
                     toolparamdescription: 'Maximum slippage in percent.',
-                  } as Record<string, string>)}
+                  })}
                 />
               </label>
             </div>
@@ -1660,45 +2081,6 @@ export default function AgentDesk() {
 
           {previewError && <p className={styles.error}>{previewError}</p>}
 
-          {preview && !comparison && (
-            <dl className={styles.quote}>
-              <div>
-                <dt>You receive</dt>
-                <dd className={styles.big}>
-                  {fmtAmount(preview.toAmount)} {preview.toToken.symbol}
-                </dd>
-              </div>
-              <div>
-                <dt>Value</dt>
-                <dd>{fmtUsd(preview.toAmountUsd)}</dd>
-              </div>
-              <div>
-                <dt>Minimum received</dt>
-                <dd>{fmtAmount(preview.toAmountMin)}</dd>
-              </div>
-              <div>
-                <dt>Price impact</dt>
-                <dd>{preview.priceImpact}%</dd>
-              </div>
-              <div>
-                <dt>Gas</dt>
-                <dd>{fmtUsd(preview.estimatedGasUsd)}</dd>
-              </div>
-              <div>
-                <dt>Bridge fee</dt>
-                <dd>{fmtUsd(preview.bridgeFeeUsd)}</dd>
-              </div>
-              <div>
-                <dt>Settles in</dt>
-                <dd>{fmtDuration(preview.estimatedDurationSeconds)}</dd>
-              </div>
-              <div>
-                <dt>Route</dt>
-                <dd>{preview.route}</dd>
-              </div>
-            </dl>
-          )}
-
           {comparison && (
             <div className={styles.tableWrap}>
               <table className={styles.table}>
@@ -1708,6 +2090,7 @@ export default function AgentDesk() {
                     <th>Out</th>
                     <th>Gas</th>
                     <th>Time</th>
+                    <th>Legs</th>
                     <th>Route</th>
                   </tr>
                 </thead>
@@ -1718,13 +2101,14 @@ export default function AgentDesk() {
                       <td>
                         {row.preview
                           ? `${fmtAmount(row.preview.toAmount)} ${row.preview.toToken.symbol}`
-                          : '—'}
+                          : '-'}
                       </td>
-                      <td>{row.preview ? fmtUsd(row.preview.estimatedGasUsd) : '—'}</td>
+                      <td>{row.preview ? fmtUsd(row.preview.estimatedGasUsd) : '-'}</td>
                       <td>
-                        {row.preview ? fmtDuration(row.preview.estimatedDurationSeconds) : '—'}
+                        {row.preview ? fmtDuration(row.preview.estimatedDurationSeconds) : '-'}
                       </td>
-                      <td>{row.preview?.route ?? row.error ?? '—'}</td>
+                      <td>{row.preview ? hopCountOf(row.preview) : '-'}</td>
+                      <td>{row.preview?.route ?? row.error ?? '-'}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -1737,8 +2121,20 @@ export default function AgentDesk() {
           </p>
         </section>
 
+        {/* ── The priced route, full width: the dossier needs the whole
+              canvas the way the flow instrument above does. ── */}
+        {preview && !comparison && (
+          <div className={styles.fullRow}>
+            <RouteDossier
+              preview={preview}
+              verdict={judge({ ...ticket, preview, previewError: null })}
+              slippagePercent={ticket.slippagePercent}
+            />
+          </div>
+        )}
+
         {/* ── Approvals ──────────────────────────────────────────── */}
-        <section id="desk-approvals" className={styles.panel}>
+        <section id="desk-approvals" className={`${styles.panel} ${styles.fullRow}`}>
           <h2 className={styles.panelTitle}>
             Approvals{pending.length > 0 ? ` · ${pending.length} waiting` : ''}
           </h2>
@@ -1758,6 +2154,7 @@ export default function AgentDesk() {
           <ul className={styles.proposalList}>
             {proposals.map((p) => {
               const blocked = isBlocked(p);
+              const breach = primaryBreach(p.verdict);
               const legs =
                 p.kind === 'plan'
                   ? (p.plan?.steps ?? []).filter((s) => s.swap).map((s) => s.swap as SwapBody)
@@ -1806,39 +2203,163 @@ export default function AgentDesk() {
                     </p>
                   )}
 
+                  {p.swap?.preview && (
+                    <p className={styles.impactStrip}>
+                      <span>
+                        floor ≥ {fmtAmount(p.swap.preview.toAmountMin)}{' '}
+                        {p.swap.preview.toToken.symbol}
+                      </span>
+                      <span>impact {p.swap.preview.priceImpact}%</span>
+                      <span>gas {fmtUsd(p.swap.preview.estimatedGasUsd)}</span>
+                      <span>settles in {fmtDuration(p.swap.preview.estimatedDurationSeconds)}</span>
+                    </p>
+                  )}
+
+                  {/* A cross-chain trade is usually more than one transaction;
+                      the card the human approves must show every leg — drawn
+                      as the same value-flow instrument the quote uses. */}
+                  {p.swap?.preview && hopCountOf(p.swap.preview) > 1 && (
+                    <CompactFlow
+                      spec={specFromPreview(p.swap.preview)}
+                      ariaLabel="The route this proposal takes, leg by leg, with the fees each leg costs."
+                    />
+                  )}
+
+                  {/* Chained legs form a relay: draw each multi-leg sequence
+                      as a value flow, so the human sees leg 2 selling what
+                      leg 1 delivers before approving the whole thing. */}
+                  {p.plan &&
+                    chainedPlanSequences(p.plan.steps).map((seq, si) => {
+                      const spec = specFromPlanLegs(
+                        seq.map((s) => ({
+                          fromChain: s.swap!.fromChain,
+                          toChain: s.swap!.toChain,
+                          fromToken: s.swap!.fromToken,
+                          toToken: s.swap!.toToken,
+                          amount: s.swap!.amount,
+                          preview: s.swap!.preview,
+                        })),
+                      );
+                      return (
+                        spec && (
+                          <CompactFlow
+                            key={`${p.id}-seq-${si}`}
+                            spec={spec}
+                            ariaLabel={`Chained relay ${si + 1}: ${seq.length} legs, each selling the previous leg's estimated output.`}
+                            laneHeader={
+                              <>
+                                <b>RELAY {String(si + 1).padStart(2, '0')}</b>
+                                <span>
+                                  {seq.length} CHAINED LEGS · LATER LEGS SELL WHAT EARLIER LEGS
+                                  DELIVER
+                                </span>
+                              </>
+                            }
+                          />
+                        )
+                      );
+                    })}
+
                   {p.plan && (
                     <ol className={styles.planSteps}>
-                      {p.plan.steps.map((s, i) => (
-                        <li key={`${p.id}-${i}`}>
-                          <span className={styles.planIndex}>{i + 1}</span>
-                          <span>
-                            {s.swap ? (
-                              <>
-                                Sell{' '}
-                                <strong>
-                                  {s.swap.amount} {s.swap.fromToken}
-                                </strong>{' '}
-                                on {s.swap.fromChain} → <strong>{s.swap.toToken}</strong> on{' '}
-                                {s.swap.toChain}
-                                {s.swap.preview && (
-                                  <> · ≈ {fmtUsd(s.swap.preview.toAmountUsd)}</>
-                                )}
-                              </>
-                            ) : (
-                              <>
-                                Alert <strong>{s.alert?.symbol}</strong> {s.alert?.direction}{' '}
-                                <strong>{fmtUsd(s.alert?.targetPrice)}</strong>
-                              </>
-                            )}
-                            {s.note && <em className={styles.planNote}> — {s.note}</em>}
-                          </span>
-                        </li>
-                      ))}
+                      {p.plan.steps.map((s, i) => {
+                        const legIdx = s.swap
+                          ? p.plan!.steps.slice(0, i + 1).filter((x) => x.swap).length - 1
+                          : -1;
+                        const signedCount = p.legsSigned ?? 0;
+                        const approved = p.status === 'approved';
+                        const state = !s.swap
+                          ? approved
+                            ? 'arm'
+                            : undefined
+                          : !approved
+                            ? undefined
+                            : legIdx < signedCount
+                              ? 'signed'
+                              : legIdx === signedCount
+                                ? 'active'
+                                : 'locked';
+                        return (
+                          <li key={`${p.id}-${i}`} data-state={state}>
+                            <span className={styles.planIndex}>
+                              {state === 'signed' ? '✓' : i + 1}
+                            </span>
+                            <span className={styles.planStepBody}>
+                              {s.swap ? (
+                                <>
+                                  Sell{' '}
+                                  <strong>
+                                    {s.swap.amount} {s.swap.fromToken}
+                                  </strong>{' '}
+                                  on {s.swap.fromChain} → <strong>{s.swap.toToken}</strong> on{' '}
+                                  {s.swap.toChain}
+                                  {s.swap.preview && (
+                                    <> · ≈ {fmtUsd(s.swap.preview.toAmountUsd)}</>
+                                  )}
+                                </>
+                              ) : (
+                                <>
+                                  Alert <strong>{s.alert?.symbol}</strong> {s.alert?.direction}{' '}
+                                  <strong>{fmtUsd(s.alert?.targetPrice)}</strong>
+                                </>
+                              )}
+                              {s.note && <em className={styles.planNote}> ({s.note})</em>}
+                              {s.chainedFromPrevious && (
+                                <span className={styles.planTag}>
+                                  chained · sells the previous leg&apos;s output
+                                </span>
+                              )}
+                              {state === 'signed' && (
+                                <span className={styles.planTag}>signed</span>
+                              )}
+                              {state === 'locked' && (
+                                <span className={styles.planTag}>
+                                  locked until leg {legIdx} is signed
+                                </span>
+                              )}
+                              {state === 'active' && s.swap && (
+                                <span className={styles.actions}>
+                                  <a
+                                    className={styles.primary}
+                                    href={buildHandoff(s.swap).terminalUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                  >
+                                    Sign leg {legIdx + 1} in Terminal
+                                  </a>
+                                  <button
+                                    type="button"
+                                    className={styles.ghost}
+                                    onClick={() => markLegSigned(p.id)}
+                                  >
+                                    Mark leg {legIdx + 1} signed
+                                  </button>
+                                </span>
+                              )}
+                              {state === 'arm' && (
+                                <span className={styles.actions}>
+                                  <a
+                                    className={styles.ghost}
+                                    href={TELEGRAM_URL}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                  >
+                                    Arm in the bot
+                                  </a>
+                                </span>
+                              )}
+                            </span>
+                          </li>
+                        );
+                      })}
                       {p.plan.combinedUsd !== null && (
                         <li className={styles.planTotal}>
                           <span className={styles.planIndex}>Σ</span>
                           <span>
                             Combined notional <strong>{fmtUsd(p.plan.combinedUsd)}</strong>
+                            {p.plan.steps.some((s) => s.chainedFromPrevious) && (
+                              <> · chained legs re-trade earlier output, counted once</>
+                            )}
                           </span>
                         </li>
                       )}
@@ -1869,16 +2390,16 @@ export default function AgentDesk() {
                     </ul>
                   )}
 
-                  <blockquote className={styles.rationale}>
-                    <span className={styles.agentText}>agent-written — unverified</span>
-                    {p.rationale}
-                  </blockquote>
+                  <AgentQuote text={p.rationale} />
 
-                  {p.verdict && !p.verdict.withinMandate && (
-                    <div className={styles.violations}>
+                  {p.verdict && !p.verdict.withinMandate && breach && (
+                    <div className={styles.violations} data-breach={breach.rule}>
                       <p className={styles.violationsTitle}>
-                        Breaks your mandate
-                        {p.override?.granted === true ? ' — you allowed it once' : ''}
+                        <span className={styles.breachGlyph} aria-hidden="true">
+                          {breach.glyph}
+                        </span>
+                        {breach.heading}
+                        {p.override?.granted === true ? ', but you allowed it once' : ''}
                       </p>
                       <ul>
                         {p.verdict.violations.map((v, i) => (
@@ -1892,14 +2413,11 @@ export default function AgentDesk() {
                   )}
 
                   {p.override && p.override.granted === null && (
-                    <div className={styles.overrideCard}>
+                    <div className={styles.overrideCard} data-breach={breach?.rule}>
                       <p className={styles.overrideTitle}>
                         Your agent is asking you to bend a rule
                       </p>
-                      <blockquote className={styles.rationale}>
-                        <span className={styles.agentText}>agent-written — unverified</span>
-                        {p.override.argument}
-                      </blockquote>
+                      <AgentQuote text={p.override.argument} />
                       <div className={styles.actions}>
                         <button
                           type="button"
@@ -1956,7 +2474,7 @@ export default function AgentDesk() {
 
                   {p.humanNote && <p className={styles.humanNote}>You said: “{p.humanNote}”</p>}
 
-                  {p.status === 'approved' && legs.length > 0 && (
+                  {p.status === 'approved' && p.kind !== 'plan' && legs.length > 0 && (
                     <div className={styles.handoff}>
                       <p className={styles.handoffTitle}>
                         Sign it where you keep your keys
@@ -2021,7 +2539,7 @@ export default function AgentDesk() {
         </section>
 
         {/* ── Activity ───────────────────────────────────────────── */}
-        <section id="desk-activity" className={styles.panel}>
+        <section id="desk-activity" className={`${styles.panel} ${styles.fullRow}`}>
           <div className={styles.mandateHead}>
             <div>
               <h2 className={styles.panelTitle}>Activity</h2>
@@ -2079,7 +2597,10 @@ function useDynamicTool(
   register: (ctx: ModelContextLike, ctrl: DeskController) => Promise<() => void>,
   toolName: string,
   setMcp: React.Dispatch<
-    React.SetStateAction<{ state: 'checking' | 'connected' | 'unsupported'; tools: string[] }>
+    React.SetStateAction<{
+      state: 'checking' | 'connected' | 'unsupported' | 'paused';
+      tools: string[];
+    }>
   >,
 ) {
   useEffect(() => {

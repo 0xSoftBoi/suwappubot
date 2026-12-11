@@ -40,7 +40,9 @@ const solanaAddressSchema = z
 	.regex(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/, 'Invalid Solana address format')
 
 /** Either an EVM or a Solana wallet address — simulate/quote requests are agnostic to chain_type at the schema level. */
-const walletAddressSchema = z.union([evmAddressSchema, solanaAddressSchema])
+const walletAddressSchema = z.union([evmAddressSchema, solanaAddressSchema], {
+	error: 'Invalid wallet address: expected a 0x EVM address or a base58 Solana address',
+})
 
 /** Positive token amount with an upper cap to prevent accidental whole-portfolio swaps. */
 const tokenAmountSchema = z
@@ -59,6 +61,33 @@ const tokenAmountSchema = z
 // Exported schemas
 // ---------------------------------------------------------------------------
 
+// Keys inside agents.metadata that are written exclusively by server-side
+// logic (World ID verification, ENS subname minting, wallet provisioning,
+// internal user/wallet linkage). Callers must never be able to set or
+// overwrite these via public /register or PATCH /me — doing so would let a
+// caller self-grant the World ID fee discount, forge an ENS identity claim,
+// or corrupt the nullifier-uniqueness sybil check. Keep this list in sync
+// with every `metadata.<key>` write in routes/agent.ts and AgentService.ts.
+export const RESERVED_METADATA_KEYS = [
+	'worldId',
+	'ensName',
+	'wallet_address',
+	'wallet_sub_org_id',
+	'internal_user_id',
+	'internal_wallet_id',
+	'intercepta',
+	// camelCase aliases that routes/predict.ts used to trust for signing.
+	'walletAddress',
+	'subOrgId',
+] as const
+
+function rejectReservedMetadataKeys(metadata: Record<string, unknown> | undefined) {
+	if (!metadata) return true
+	return !RESERVED_METADATA_KEYS.some((key) => key in metadata)
+}
+
+const reservedMetadataMessage = `metadata must not contain server-managed keys: ${RESERVED_METADATA_KEYS.join(', ')}`
+
 export const RegisterAgentSchema = z.object({
 	name: z
 		.string()
@@ -67,7 +96,10 @@ export const RegisterAgentSchema = z.object({
 		.regex(/^[a-zA-Z0-9_-]+$/, 'Name must be alphanumeric with underscores and hyphens only'),
 	description: z.string().max(500).optional(),
 	callback_url: callbackUrlSchema.optional(),
-	metadata: z.record(z.string(), z.unknown()).optional(),
+	metadata: z
+		.record(z.string(), z.unknown())
+		.optional()
+		.refine(rejectReservedMetadataKeys, { message: reservedMetadataMessage }),
 })
 
 export const QuoteRequestSchema = z.object({
@@ -77,7 +109,12 @@ export const QuoteRequestSchema = z.object({
 	chain: z.string().optional(),
 	from_chain: z.string().optional(),
 	to_chain: z.string().optional(),
-	wallet_address: evmAddressSchema.optional(),
+	wallet_address: walletAddressSchema.optional(),
+	// Destination address for cross-chain quotes. Required in practice for
+	// EVM<->Solana (one address cannot serve both address families); when
+	// omitted, the agent's managed wallet for the destination chain is used,
+	// falling back to a chain-appropriate quote-only placeholder.
+	to_wallet_address: walletAddressSchema.optional(),
 	slippage: z.number().min(0).max(0.5).optional(),
 })
 
@@ -125,7 +162,10 @@ export const UpdateAgentSchema = z
 	.object({
 		description: z.string().max(500).optional(),
 		callback_url: callbackUrlSchema.nullish(),
-		metadata: z.record(z.string(), z.unknown()).optional(),
+		metadata: z
+			.record(z.string(), z.unknown())
+			.optional()
+			.refine(rejectReservedMetadataKeys, { message: reservedMetadataMessage }),
 	})
 	.refine(
 		(data) =>
@@ -148,6 +188,29 @@ export const CreatePolicySchema = z.object({
 			.optional(),
 	}),
 })
+
+/** POST /v1/agent/wallets body. Defaults to 'evm' so bodyless calls keep working. */
+export const CreateWalletSchema = z.object({
+	chain_type: z.enum(['evm', 'solana']).optional().default('evm'),
+})
+
+/** Upper bound is enforced at the service against AGENT_SESSION_MAX_DAILY_CAP_WEI (env-driven); only sanity here. */
+const sessionWeiString = z
+	.string()
+	.regex(/^[0-9]{1,30}$/, 'digits only (wei)')
+	.refine((v) => BigInt(v) > 0n, 'must be > 0')
+
+/** POST /v1/agent/wallet/session body. */
+export const CreateWalletSessionSchema = z
+	.object({
+		chain: z.literal('base'),
+		per_tx_cap_wei: sessionWeiString,
+		daily_cap_wei: sessionWeiString,
+	})
+	.refine((b) => BigInt(b.per_tx_cap_wei) <= BigInt(b.daily_cap_wei), {
+		message: 'per_tx_cap_wei must be <= daily_cap_wei',
+		path: ['per_tx_cap_wei'],
+	})
 
 /** Format Zod errors into a flat field map */
 export const ExecuteSwapSchema = z.object({

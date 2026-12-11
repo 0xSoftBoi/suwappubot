@@ -7,7 +7,7 @@ const BASE = '/research/replication';
 const AUTHOR_NAME = 'Tsolmondorj Natsagdorj';
 
 export const metadata: Metadata = {
-  title: 'Data & code availability | Suwappu Research',
+  title: { absolute: 'Data & code availability | Suwappu Research' },
   description:
     'Full working papers, collection code and datasets behind Suwappu Research on USDT0 token-unit backing, points-program equilibria, airdrop allocations, ERC-8056 Stock Token interface risk, and cross-chain latency economics.',
   alternates: { canonical: BASE },
@@ -282,9 +282,10 @@ export default function ReplicationPage() {
   };
 
   return (
-    <main id="main-content" className="summer-page docs-shell institutional-page">
+    <div className="summer-page docs-shell institutional-page">
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(datasetLd) }} />
       <SummerNav />
+      <main id="main-content">
       <div className="summer-shell mkt-page repl-page">
         <nav className="doc-breadcrumb">
           <a href="/">Home</a>
@@ -452,7 +453,8 @@ export default function ReplicationPage() {
           ← All research
         </a>
       </div>
+      </main>
       <SummerFooter />
-    </main>
+    </div>
   );
 }
