@@ -30,6 +30,16 @@ Read tools answer freely; anything that costs money is a proposal a human must a
 - Agent-surface swap fees are route/configuration-specific rather than subscription-tier discounts. Inspect the live quote; do not hardcode an EVM/Solana fee into strategy economics.
 - Every docs page is available as clean Markdown by appending `.md` to its URL (or sending `Accept: text/markdown`).
 
+## Execution ladder (what an agent is allowed to do)
+
+- Level 00 Discover: cannot move funds (Read-only). Chains, tokens, prices, portfolio and market metadata. Enough for an agent to be useful while holding no authority at all.
+- Level 01 Quote: cannot move funds (Read-only). Price an intent and compare the venues that can serve that exact pair on those exact chains. Venues are chain-gated, so a quote never lists a provider that cannot deliver.
+- Level 02 Simulate: cannot move funds (Nothing signed). Dry-run the swap: balances, allowances, gas and revert checks. This is the first call that can tell an agent no, and it is the safest place to discover a mistake.
+- Level 03 Prepare: cannot move funds (Nothing signed). Return an unsigned self-custody transaction for the caller to sign and broadcast. Our MCP tool is named execute_swap and lives at this level: it prepares, it does not sign.
+- Level 04 Managed execute: CAN move funds (Can move funds). Server-side execution under a spend policy, with approvals and an audit record. A separate endpoint with separate authorisation, because it is a separate decision.
+
+Only the last level moves funds. `execute_swap` over MCP is a prepare step and returns an unsigned transaction. Full page: https://suwappu.bot/ladder
+
 ## Agent skills
 
 - [suwappu-swaps](https://suwappu.bot/.well-known/skills/suwappu-swaps/SKILL.md): load this skill for the safe call order (get_quote, simulate_swap, execute_swap), units, limits and key registration. It grants no wallet access. Index: https://suwappu.bot/.well-known/skills/index.json

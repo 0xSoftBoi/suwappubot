@@ -1,0 +1,181 @@
+{
+  "_comment": "Single source for /ladder. Every claim here must be checkable against docs/product-status.md and docs/agent-clients.md. If a level changes, change it here and the page, llms.txt and the sitemap follow.",
+  "updated": "2026-12-10",
+  "slug": "ladder",
+  "title": "The execution ladder: what an agent is allowed to do | Suwappu",
+  "metaDescription": "Five levels of authority between an agent's intent and your money. Discover, quote and simulate are read-only; prepare returns an unsigned transaction; only managed execution can move funds. Published per surface.",
+  "h1": "Five levels between an intent and your money.",
+  "answer": "Execution is not one action. Suwappu splits it into five levels and publishes which level each surface stops at. Three levels cannot move funds at all, the fourth hands back an unsigned transaction you sign yourself, and only the fifth executes server-side under a spend policy.",
+  "levels": [
+    {
+      "n": "00",
+      "name": "Discover",
+      "what": "Chains, tokens, prices, portfolio and market metadata. Enough for an agent to be useful while holding no authority at all.",
+      "surfaces": [
+        "REST",
+        "MCP",
+        "SDK",
+        "A2A"
+      ],
+      "movesFunds": false,
+      "badge": "Read-only",
+      "note": "Four discovery tools answer without a key.",
+      "tone": "read"
+    },
+    {
+      "n": "01",
+      "name": "Quote",
+      "what": "Price an intent and compare the venues that can serve that exact pair on those exact chains. Venues are chain-gated, so a quote never lists a provider that cannot deliver.",
+      "surfaces": [
+        "REST",
+        "MCP",
+        "SDK",
+        "A2A"
+      ],
+      "movesFunds": false,
+      "badge": "Read-only",
+      "note": "Returns a quote_id valid for about 60 seconds.",
+      "tone": "read"
+    },
+    {
+      "n": "02",
+      "name": "Simulate",
+      "what": "Dry-run the swap: balances, allowances, gas and revert checks. This is the first call that can tell an agent no, and it is the safest place to discover a mistake.",
+      "surfaces": [
+        "REST",
+        "MCP"
+      ],
+      "movesFunds": false,
+      "badge": "Nothing signed",
+      "note": "No transaction is created by this step.",
+      "tone": "unsigned"
+    },
+    {
+      "n": "03",
+      "name": "Prepare",
+      "what": "Return an unsigned self-custody transaction for the caller to sign and broadcast. Our MCP tool is named execute_swap and lives at this level: it prepares, it does not sign.",
+      "surfaces": [
+        "REST",
+        "MCP",
+        "SDK"
+      ],
+      "movesFunds": false,
+      "badge": "Nothing signed",
+      "note": "Kept the name; wrote the truth in the docs instead.",
+      "tone": "unsigned"
+    },
+    {
+      "n": "04",
+      "name": "Managed execute",
+      "what": "Server-side execution under a spend policy, with approvals and an audit record. A separate endpoint with separate authorisation, because it is a separate decision.",
+      "surfaces": [
+        "REST",
+        "Managed SDK"
+      ],
+      "movesFunds": true,
+      "badge": "Can move funds",
+      "note": "The only level that can move money.",
+      "tone": "moves"
+    }
+  ],
+  "why": {
+    "heading": "A permission you can point at",
+    "intro": "An agent that goes wrong should be limited by something outside its own context window. These are enforced by the platform, not suggested by the prompt.",
+    "items": [
+      {
+        "title": "Spend policies",
+        "body": "Caps per token, per chain and per period. A policy sets what an agent can do before it does anything, so a hallucinated amount is refused rather than argued with."
+      },
+      {
+        "title": "Approvals",
+        "body": "Above a threshold, a human decides. The agent proposes, and the page or the chat asks. Nothing in the agent's context can approve on its own behalf."
+      },
+      {
+        "title": "Audit",
+        "body": "Managed execution leaves a status record to reconcile against, and each intended execution carries a stable Idempotency-Key so a retried request is not a second trade."
+      }
+    ]
+  },
+  "walkthrough": {
+    "heading": "Start at level 0",
+    "intro": "The safe integration path is the same as the cheap one: build the whole feature on read-only calls, then choose authority deliberately.",
+    "steps": [
+      {
+        "title": "Register a credential",
+        "body": "POST /v1/agent/register with a name. The response contains a suwappu_sk_ key, shown once. Store it as an environment variable."
+      },
+      {
+        "title": "Discover at runtime",
+        "body": "GET /v1/agent/chains and GET /v1/agent/tokens. Do not copy a chain count into your application: the list changes."
+      },
+      {
+        "title": "Quote, then simulate",
+        "body": "Both are free of consequence. Ship the feature against them before you touch anything that signs."
+      },
+      {
+        "title": "Choose authority explicitly",
+        "body": "Prepare-and-sign, or managed execution under a policy. The choice belongs in your configuration, never in the model's judgement."
+      }
+    ],
+    "code": {
+      "lang": "bash",
+      "label": "Levels 0 to 3, in order",
+      "code": "# level 0 - register. no funds, no signature\ncurl -X POST https://api.suwappu.bot/v1/agent/register \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"name\":\"my-agent\"}'\n\n# level 1 - quote an intent\ncurl -X POST https://api.suwappu.bot/v1/agent/quote \\\n  -H \"Authorization: Bearer $SUWAPPU_API_KEY\" \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"from\":\"USDC\",\"to\":\"ETH\",\"chain\":\"base\",\"amount\":\"100\"}'\n\n# level 2 - prove it before anything is signed\ncurl -X POST https://api.suwappu.bot/v1/agent/swap/simulate \\\n  -H \"Authorization: Bearer $SUWAPPU_API_KEY\" \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"quote_id\":\"<quote_id>\"}'\n\n# level 3 - prepare: the response is an unsigned transaction\n# you sign and broadcast it yourself\ncurl -X POST https://api.suwappu.bot/v1/agent/swap \\\n  -H \"Authorization: Bearer $SUWAPPU_API_KEY\" \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"quote_id\":\"<quote_id>\",\"wallet_address\":\"0x...\"}'\n\n# level 4 is a different endpoint, a different auth, a different decision"
+    }
+  },
+  "limits": [
+    "MCP execute_swap prepares an unsigned transaction. It never signs and never broadcasts.",
+    "A2A answers discovery, quotes and prices. It has no execution method today.",
+    "Managed execution is a separate endpoint with separate authorisation, not a flag on the prepare call.",
+    "Agent API swap fees are route-specific rather than tier discounts. Read the live quote instead of hardcoding a rate.",
+    "Levels are published per surface. A capability existing somewhere on the platform does not mean the surface you are calling has it."
+  ],
+  "faq": [
+    {
+      "q": "Why is the tool called execute_swap if it does not execute?",
+      "a": "Because renaming it would have made our docs prettier and our position weaker. The tool prepares an unsigned self-custody transaction; the name stays and the docs state the boundary. Managed execution is a different endpoint."
+    },
+    {
+      "q": "Do I need a paid plan to start?",
+      "a": "No. Registration is unauthenticated, discovery and quoting work on the platform, and pay-per-call over HTTP 402 is available if you would rather not hold a subscription."
+    },
+    {
+      "q": "Can my agent raise its own limits?",
+      "a": "Level 4 authority is granted by your configuration and policy, not by anything the model emits. Treat an agent key as a capability with a fixed scope and rotate it like any other credential."
+    },
+    {
+      "q": "How do I know a level is still true today?",
+      "a": "docs/product-status.md is the source of truth and is dated. This page quotes it. If they ever disagree, the status matrix wins and this page is a bug."
+    }
+  ],
+  "proof": [
+    {
+      "label": "Product status matrix (source of truth)",
+      "href": "https://suwappu.bot/product-status"
+    },
+    {
+      "label": "Agent clients: MCP, SDK, REST, A2A semantics",
+      "href": "https://suwappu.bot/docs"
+    },
+    {
+      "label": "llms.txt, including the execution ladder",
+      "href": "https://suwappu.bot/llms.txt"
+    },
+    {
+      "label": "OpenAPI 3.1 for the Agent API",
+      "href": "https://api.suwappu.bot/v1/agent/openapi"
+    },
+    {
+      "label": "How this differs from other agent tooling",
+      "href": "https://suwappu.bot/compare"
+    }
+  ],
+  "cta": {
+    "label": "Register an agent",
+    "href": "https://api.suwappu.bot/v1/agent/register"
+  },
+  "secondaryCta": {
+    "label": "Read the product status",
+    "href": "/product-status"
+  }
+}
