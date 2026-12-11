@@ -9,7 +9,7 @@ export const OpenAccountSchema = z.object({
 	kind: z.enum(['checking', 'savings', 'credit', 'treasury']).default('checking'),
 	asset: z.string().min(2).max(16),
 	chain: z.string().min(2).max(32),
-	label: z.string().max(80).optional(),
+	label: z.string().max(80).refine((v) => !/^\s*(remit|escrow|earn):/i.test(v), { message: 'label cannot start with a reserved prefix (remit:, escrow:, earn:)' }).optional(),
 	segmentProfile: z.string().max(32).optional(),
 })
 

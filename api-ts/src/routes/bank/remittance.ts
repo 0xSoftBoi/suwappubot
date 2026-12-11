@@ -69,14 +69,17 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 		const b = parsed.data
 		const idempotencyKey = b.idempotencyKey ?? c.req.header('Idempotency-Key')?.trim()
 		if (!idempotencyKey) return bad(c, { idempotencyKey: 'required (body field or Idempotency-Key header)' })
+		// Set ONLY by bankWebApproval after consuming a web approval bound to a recipient user id (never from the body).
+		const boundUserId = c.get('approvalBoundUserId' as never) as number | undefined
+		const recipient = boundUserId != null && b.recipient.kind === 'user' ? { ...b.recipient, boundUserId } : b.recipient
 		return run(c, Effect.gen(function* () {
 			const amountMinor = yield* amountOf(owner, b)
-			return yield* (yield* BankRemittanceService).send(owner, { idempotencyKey, fromAccountId: b.fromAccountId, amountMinor, recipient: b.recipient, memo: b.memo, autoEarn: b.autoEarn })
+			return yield* (yield* BankRemittanceService).send(owner, { idempotencyKey, fromAccountId: b.fromAccountId, amountMinor, recipient, memo: b.memo, autoEarn: b.autoEarn })
 		}))
 	})
 
 	// Verified identity of THIS request: Telegram-signed init data (webapp; username may be absent) or an API key (agent: no init data).
-	const liveOf = (c: Parameters<typeof run>[0]): ClaimViewer => (deps.audience === 'webapp' ? { via: 'telegram', username: (c.get('telegramUser' as never) as { username?: string } | undefined)?.username ?? null } : { via: 'agent' })
+	const liveOf = (c: Parameters<typeof run>[0]): ClaimViewer => (deps.audience === 'webapp' ? (c.get('bankAuth' as never) as { source?: string } | undefined)?.source === 'web' ? { via: 'web' } : { via: 'telegram', username: (c.get('telegramUser' as never) as { username?: string } | undefined)?.username ?? null } : { via: 'agent' })
 
 	// Preview of a claim link (token is the capability). Signed-in viewers also get `eligible` (+ `reason`); the bound username is never returned.
 	app.get('/remittance/claim/:token', async (c) => {

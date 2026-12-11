@@ -38,6 +38,7 @@ const columns: { title: string; links: { label: string; href: string; external?:
     title: 'Developers',
     links: [
       { label: 'Problems solved', href: '/solve' },
+      { label: 'Execution levels', href: '/ladder' },
       { label: 'Documentation', href: '/docs' },
       { label: 'API Reference', href: '/docs/api-reference/overview' },
       { label: 'Architecture', href: '/architecture' },

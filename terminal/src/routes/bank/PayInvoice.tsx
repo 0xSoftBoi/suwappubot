@@ -1,3 +1,5 @@
+import { TelegramOnlySheet } from '../../components/bank/TelegramOnly'
+import { isWeb } from '../../lib/bankWebCapabilities'
 import { useEffect, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
@@ -102,7 +104,8 @@ function AcceptBanner({ slug, amount }: { slug: string; amount: string }) {
       <p className="text-[15px] leading-5 font-semibold">This invoice needs your acceptance</p>
       <p className="mt-1 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">The issuer may finance it once you accept. You still pay it as usual.</p>
       <Button block variant="secondary" className="mt-3" onClick={() => setOpen(true)}>Accept invoice</Button>
-      {open && (
+      {open && isWeb() && <TelegramOnlySheet name="Accepting an invoice" why="Accepting an invoice" onClose={() => setOpen(false)} />}
+      {open && !isWeb() && (
         <MoneyAction
           intent={['invoice-accept', target.id]}
           title="Accept invoice"
@@ -346,8 +349,8 @@ export function PayInvoice() {
   )
 
   return (
-    <BankShell bare>
-      <div className="max-w-xl mx-auto w-full" style={{ paddingTop: 'max(16px, env(safe-area-inset-top))', paddingBottom: 'max(72px, calc(env(safe-area-inset-bottom) + 72px))' }}>
+    <BankShell bare title="Pay invoice">
+      <div className="max-w-xl min-[900px]:max-w-[1040px] min-[900px]:px-6 mx-auto w-full" style={{ paddingTop: 'max(16px, env(safe-area-inset-top))', paddingBottom: 'max(72px, calc(env(safe-area-inset-bottom) + 72px))' }}>
         <header className="px-4 flex items-center justify-between">
           <Brand />
           {!inv?.issuerName && <span className="text-[13px] leading-[18px] font-medium text-[var(--bk-ink-2)]">Payment request</span>}
@@ -367,15 +370,20 @@ export function PayInvoice() {
 
         {inv && (
           <>
+          <div className="min-[900px]:grid min-[900px]:grid-cols-2 min-[900px]:grid-rows-[auto_1fr] min-[900px]:gap-x-14 min-[900px]:items-start">
+            <div className="min-w-0 min-[900px]:col-start-1 min-[900px]:row-start-1">
             {(inv.issuerName || inv.memo) && <div className="px-4 pt-8">
               {inv.issuerName && <p className="text-[17px] leading-6 font-medium text-[var(--bk-ink-2)] break-words">Request from {inv.issuerName}{inv.issuerVerified ? '' : ' · name provided by the requester'}</p>}
               {inv.memo && <h1 className={`${inv.issuerName ? 'mt-1' : ''} text-[17px] leading-6 font-semibold break-words`}>{inv.memo}</h1>}
             </div>}
             <Hero inv={inv} due={due} overdue={overdue} partial={partial} />
+            </div>
+            <div className="min-w-0 min-[900px]:col-start-2 min-[900px]:row-start-1 min-[900px]:row-span-2 min-[900px]:pt-8 min-[900px]:[&_section:first-of-type]:mt-0">
             {needsAccept && <AcceptBanner slug={inv.slug} amount={`${formatMinor(inv.amountMinor, inv.decimals)} ${inv.symbol}`} />}
-            {!payable && <Details inv={inv} due={due} />}
             {fundedSuwappu ? <>{suwappu}{!walletOpen ? <div className="px-4 mt-6"><Button variant="text" onClick={() => { track({ e: 'bank_pay_tapped', p: { method: 'wallet' } }); setWalletOpen(true) }}>Pay from another wallet instead</Button></div> : wallet}</> : <>{suwappu}{wallet}</>}
-            {payable && <Details inv={inv} due={due} />}
+            </div>
+            <div className="min-w-0 min-[900px]:col-start-1 min-[900px]:row-start-2"><Details inv={inv} due={due} /></div>
+          </div>
             <footer className="mt-12 px-4 flex items-center gap-2 text-[12px] leading-4 text-[var(--bk-ink-2)]">
               <Icon name="lock" size={14} />
               <span>Payment page by Suwappu Bank</span>

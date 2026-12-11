@@ -27,7 +27,7 @@ export function FlowScreen({ step, total, stepTitle, heading, onBack, action, se
   const native = useMainButton(action ? { text: action.label, enabled: action.enabled, loading: action.loading, onClick: action.onClick } : null)
   const tg = hasTelegramChrome()
   return createPortal(
-    <div className="bk fixed inset-0 z-[58] flex flex-col max-w-xl mx-auto bg-[var(--bk-canvas)]" style={{ paddingTop: SAFE_TOP }} role="dialog" aria-modal="true" aria-label={heading}>
+    <div className="bk fixed inset-0 z-[58] flex flex-col max-w-xl mx-auto bk-overlay bg-[var(--bk-canvas)]" style={{ paddingTop: SAFE_TOP }} role="dialog" aria-modal="true" aria-label={heading}>
       <div className="shrink-0 pt-2 pb-3">
         <div className="flex items-center px-2 min-h-11">
           {!tg && <button type="button" aria-label="Back" onClick={onBack} className="bk-focus w-11 h-11 grid place-items-center text-[var(--bk-ink-2)]"><Icon name="back" size={22} /></button>}

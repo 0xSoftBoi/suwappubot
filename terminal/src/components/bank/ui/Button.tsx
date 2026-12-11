@@ -3,8 +3,8 @@ import { telegramTapHaptic } from '../../../lib/telegramHaptics'
 
 type Variant = 'primary' | 'secondary' | 'text' | 'destructive' | 'destructive-filled'
 const V: Record<Variant, string> = {
-  primary: 'h-[52px] px-5 bg-[var(--bk-accent)] text-[var(--bk-on-accent)] active:bg-[var(--bk-accent-press)] font-semibold',
-  secondary: 'h-[52px] px-5 bg-[var(--bk-raised)] text-[var(--bk-ink)] border border-[var(--bk-line-strong)] font-semibold',
+  primary: 'h-[52px] px-5 bg-[var(--bk-accent)] text-[var(--bk-on-accent)] active:bg-[var(--bk-accent-press)] hover:bg-[var(--bk-accent-press)] font-semibold',
+  secondary: 'h-[52px] px-5 hover:bg-[var(--bk-sunk)] bg-[var(--bk-raised)] text-[var(--bk-ink)] border border-[var(--bk-line-strong)] font-semibold',
   text: 'min-h-[44px] px-2 text-[var(--bk-accent)] font-semibold',
   destructive: 'min-h-[44px] px-2 text-[var(--bk-fail)] font-semibold',
   'destructive-filled': 'h-[52px] px-5 bg-[var(--bk-fail)] text-[var(--bk-canvas)] font-semibold',

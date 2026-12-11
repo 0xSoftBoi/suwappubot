@@ -137,16 +137,16 @@
   },
   "home": {
     "hero": {
-      "h1": "Swap any token across {platformChains} chains.",
-      "lead": "One venue for people and AI agents: a Terminal and Telegram bot to trade, an API and MCP server to build.",
-      "ctaTerminal": "Launch Terminal",
+      "h1": "Quote, simulate, then stop at an unsigned transaction.",
+      "lead": "One REST API, an MCP server and typed SDKs for cross-chain execution. Every venue that can serve the pair is quoted and the winner is named. Server-side signing is a separate endpoint you grant deliberately. People trade the same engine in Telegram or the Terminal.",
+      "ctaTerminal": "Open the Terminal",
       "ctaApi": "Get an API key",
       "ctaTelegram": "Trade in Telegram",
       "telegramNav": "Telegram",
       "ticketLabel": "Execution ticket · production quote",
       "ticketStatus": "Production data · freshness labeled",
       "ticketNote": "This ticket only displays a quote. Simulation and authorization are separate steps; unavailable live data is never replaced with demo pricing.",
-      "ctaAgents": "For agents"
+      "ctaAgents": "See the agent stack"
     },
     "quote": {
       "stateChecking": "Checking quote",
@@ -265,12 +265,12 @@
       "title": "The practical questions, answered plainly.",
       "coverageQuestion": "What does the platform actually cover?",
       "coverageAnswer": "The generated inventory lists {platformChains} platform chains and {routerCount} integrated routing venues. Routing is chain-gated, and the Agent API currently exposes {agentApiChains} chains.",
-      "venuesQuestion": "Do all {routerCount} venues compete for every quote?",
-      "venuesAnswer": "No. Venue support varies by chain and route. Suwappu evaluates the compatible subset and exposes the selected route.",
       "authorityQuestion": "Who authorizes execution?",
       "authorityAnswer": "Self-custody flows return unsigned transactions for the caller to sign. Managed REST execution can sign and broadcast through a managed wallet under server-side controls.",
       "interfacesQuestion": "Do REST, MCP, and A2A have the same authority?",
-      "interfacesAnswer": "No. REST includes managed and self-custody execution paths. MCP’s execute_swap prepares an unsigned transaction and does not broadcast it. A2A stops at discovery and quoting."
+      "interfacesAnswer": "No. REST includes managed and self-custody execution paths. MCP’s execute_swap prepares an unsigned transaction and does not broadcast it. A2A stops at discovery and quoting.",
+      "quoteQuestion": "How long does a quote last, and how do I retry safely?",
+      "quoteAnswer": "A quote_id is valid for about 60 seconds and is bound to the wallet that requested it. Re-quote instead of reusing an expired id. For managed execution, send the same Idempotency-Key after a timeout and read GET /swap/status/:swapId before retrying."
     },
     "close": {
       "eyebrow": "Choose the authority model",
@@ -285,8 +285,8 @@
     },
     "useCases": {
       "eyebrow": "What you can do",
-      "title": "Built for every trade, on every venue.",
-      "lead": "Eight ways to act on an idea, from a single swap to running Suwappu as an agent.",
+      "title": "The same engine, if you would rather click than call.",
+      "lead": "Swap, bridge, trade perps, automate and copy in the Terminal or Telegram. This is the routing and execution described above, reached through an interface instead of an API.",
       "ariaLabel": "Suwappu use cases",
       "item01Title": "Swap & route",
       "item01Body": "Best quote across Jupiter, OKX, 0x, Li.Fi, CoW, Socket, and Jito, raced on every request.",
@@ -343,7 +343,11 @@
       "cta": "See the protocol"
     },
     "schematic": "Schematic",
-    "rankCaption": "Schematic · order varies per request"
+    "rankCaption": "Schematic · order varies per request",
+    "more": {
+      "title": "Also from Suwappu",
+      "lead": "Two other things we run, with their own pages."
+    }
   },
   "cta": {
     "kicker": "Start free",

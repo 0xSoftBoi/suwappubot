@@ -1,0 +1,222 @@
+/* /ladder — only the level table is new. Everything else composes .sv-* from solve-v3.css. */
+
+/* The prose measure is 54rem; a five-column authority table needs the room.
+   Same left edge as the prose column, so the page still reads as one column. */
+.wideBody {
+  max-width: min(1180px, 100%);
+}
+
+.statsline {
+  margin: 1.1rem 0 0;
+  max-width: 60ch;
+  font-family: var(--v3-font-mono);
+  font-size: 0.78rem;
+  line-height: 1.6;
+  letter-spacing: 0.01em;
+  color: var(--v3-dim);
+}
+
+.levels {
+  list-style: none;
+  margin: clamp(1.25rem, 2.5vw, 2rem) 0 0;
+  padding: 0;
+  border-top: 1px solid var(--v3-line-strong);
+}
+
+.level {
+  display: grid;
+  grid-template-columns: 3.25rem minmax(0, 1fr) 11.5rem;
+  gap: clamp(0.9rem, 2.2vw, 2rem);
+  align-items: start;
+  padding: clamp(1.05rem, 2vw, 1.5rem) 0;
+  border-bottom: 1px solid var(--v3-line);
+}
+
+.n {
+  font-family: var(--type-display-font, var(--font-serif));
+  font-size: clamp(1.9rem, 1.4rem + 1.5vw, 2.5rem);
+  line-height: 1;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  color: var(--v3-accent);
+}
+
+.nMoving {
+  color: var(--sv-accent, #c9731d);
+}
+
+.body {
+  min-width: 0;
+}
+
+.name {
+  margin: 0;
+  font-family: var(--type-display-font, var(--font-serif));
+  font-size: 1.18rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+  color: var(--v3-ink);
+}
+
+.what {
+  margin: 0.4rem 0 0;
+  max-width: 72ch;
+  font-size: 0.95rem;
+  line-height: 1.6;
+  color: var(--v3-dim);
+}
+
+.surfaces {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  list-style: none;
+  margin: 0.7rem 0 0;
+  padding: 0;
+}
+
+.surfaces li {
+  padding: 0.2rem 0.5rem;
+  border-radius: 999px;
+  background: var(--v3-surface-hi, rgba(23, 50, 74, 0.06));
+  font-family: var(--v3-font-mono);
+  font-size: 0.66rem;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--v3-dim);
+}
+
+.auth {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.34rem 0.68rem;
+  border-radius: 999px;
+  font-family: var(--v3-font-mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.badgeNo {
+  background: rgba(94, 156, 111, 0.18);
+  color: #2f5b40;
+}
+
+/* "Nothing signed" is a different promise from "read-only": neutral, not green,
+   so the page never implies a transaction happened. */
+.badgeUnsigned {
+  background: rgba(23, 50, 74, 0.09);
+  color: #3d5670;
+}
+
+.badgeYes {
+  background: rgba(201, 115, 29, 0.2);
+  color: #7f3d0f;
+  box-shadow: inset 0 0 0 1px rgba(201, 115, 29, 0.45);
+}
+
+.note {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--v3-dim);
+}
+
+.footnote {
+  margin: 1.1rem 0 0;
+  font-size: 0.86rem;
+  line-height: 1.55;
+  color: var(--v3-dim);
+}
+
+.steps {
+  counter-reset: s;
+  list-style: none;
+  margin: 1.1rem 0 0;
+  padding: 0;
+  display: grid;
+  gap: 0.9rem;
+}
+
+.steps li {
+  counter-increment: s;
+  position: relative;
+  padding-left: 2.1rem;
+}
+
+.steps li::before {
+  content: counter(s);
+  position: absolute;
+  left: 0;
+  top: 0.1rem;
+  width: 1.45rem;
+  height: 1.45rem;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1px solid var(--v3-line-strong);
+  font-family: var(--v3-font-mono);
+  font-size: 0.7rem;
+  color: var(--v3-accent);
+}
+
+.steps strong {
+  display: block;
+  font-size: 0.96rem;
+  color: var(--v3-ink);
+}
+
+.steps span {
+  display: block;
+  margin-top: 0.15rem;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--v3-dim);
+}
+
+.code {
+  margin: 1.4rem 0 0;
+  padding: 1.15rem 1.25rem;
+  border-radius: 16px;
+  background: linear-gradient(160deg, #10263a, #0a1826);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  overflow-x: auto;
+  color: #dfe7ef;
+  font-family: var(--v3-font-mono);
+  font-size: 0.8rem;
+  line-height: 1.7;
+}
+
+@media (max-width: 860px) {
+  .level {
+    grid-template-columns: 2.6rem minmax(0, 1fr);
+  }
+
+  .auth {
+    grid-column: 2;
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem 0.75rem;
+  }
+
+  .note {
+    max-width: 44ch;
+  }
+
+  .code {
+    font-size: 0.74rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
