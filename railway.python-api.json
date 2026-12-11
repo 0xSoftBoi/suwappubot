@@ -7,6 +7,7 @@
       "/api/**",
       "/bot/**",
       "/database/**",
+      "/scripts/replay/**",
       "/requirements*.txt",
       "/pyproject.toml",
       "/uv.lock",
