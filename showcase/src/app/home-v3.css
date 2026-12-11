@@ -209,3 +209,13 @@
 .hd .hv3-proof__routes a:hover { color: #fff; }
 .hd .hv3-proof__links a { text-decoration: none; }
 @media (max-width: 640px) { .hv3-proof__links small { white-space: normal; } .hv3-proof__routes a { font-size: 0.875rem; } }
+
+/* Trust line under the hero CTAs: the credential a visitor can verify, not a badge. */
+.home-hero__byline {
+  margin: 1.1rem 0 0;
+  max-width: 46ch;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--v3-dim);
+}
+.home-hero__byline strong { color: var(--v3-ink); font-weight: 600; }

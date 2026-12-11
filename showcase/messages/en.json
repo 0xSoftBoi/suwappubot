@@ -343,7 +343,11 @@
       "cta": "See the protocol"
     },
     "schematic": "Schematic",
-    "rankCaption": "Schematic · order varies per request"
+    "rankCaption": "Schematic · order varies per request",
+    "more": {
+      "title": "Also from Suwappu",
+      "lead": "Two other things we run, with their own pages."
+    }
   },
   "cta": {
     "kicker": "Start free",

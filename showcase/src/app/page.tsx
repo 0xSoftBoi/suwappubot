@@ -8,7 +8,7 @@ import TrackedLink from '@/components/solve/TrackedLink';
 import ProofShot from '@/components/ProofShot';
 import {
   Reveal, CountUp, SpotlightCard, V3Section, SectionHead, Backdrop, RouteMap, PipelineFlow,
-  VenueRank, SparkCard, ToolOrbit, ProductFrame, ProblemStrip } from '@/components/v3';
+  VenueRank, ToolOrbit, ProductFrame, ProblemStrip } from '@/components/v3';
 import FaqAccordion from '@/components/FaqAccordion';
 import productStats from '@/data/stats.generated.json';
 import { entries as changelogEntries } from '@/data/changelog';
@@ -37,6 +37,7 @@ export const revalidate = 60;
 
 export default async function Home() {
   const h = await getTranslations('home');
+  const heroBase = await getTranslations('hero');
 
   const locale = await getLocale();
   const fmtDate = (iso: string) =>
@@ -77,22 +78,10 @@ export default async function Home() {
     { title: h('execution.benchTitle'), body: h('execution.benchBody') },
   ];
 
-  const researchFacts = [
-    { title: h('research.launchTitle'), body: h('research.launchBody') },
-    { title: h('research.hlTitle'), body: h('research.hlBody') },
-    { title: h('research.dataTitle'), body: h('research.dataBody') },
-  ];
-
   const portfolioFacts = [
     { title: h('portfolio.positionsTitle'), body: h('portfolio.positionsBody') },
     { title: h('portfolio.pnlTitle'), body: h('portfolio.pnlBody') },
     { title: h('portfolio.cardsTitle'), body: h('portfolio.cardsBody') },
-  ];
-
-  const governmentFacts = [
-    { title: h('government.pqTitle'), body: h('government.pqBody') },
-    { title: h('government.provenTitle'), body: h('government.provenBody') },
-    { title: h('government.fedrampTitle'), body: h('government.fedrampBody') },
   ];
 
   // Real routing venues (stats.routers) for the rank diagram, in a fixed order.
@@ -179,14 +168,20 @@ export default async function Home() {
                 <h1 id="home-hero-title">{h('hero.h1', { platformChains: productStats.platformChains })}</h1>
                 <p className="home-hero__lead">{h('hero.lead')}</p>
 
+                {/* One primary action. Telegram needs no wallet connection and works on a
+                    phone, so it is the lowest-friction way in; the Terminal stays as the
+                    second, and builders are one click away under /agents. */}
                 <div className="home-actions">
-                  <TrackedLink className="hd__btn hd__btn--primary" href={TERMINAL_URL} sameTab surface="home_hero" slug="home" kind="primary">
+                  <TrackedLink className="hd__btn hd__btn--primary" href={TELEGRAM_URL} surface="home_hero" slug="home" kind="primary">
+                    {h('hero.ctaTelegram')}
+                  </TrackedLink>
+                  <TrackedLink className="hd__btn hd__btn--ghost" href={TERMINAL_URL} sameTab surface="home_hero" slug="home" kind="secondary">
                     {h('hero.ctaTerminal')}
                   </TrackedLink>
-                  <TrackedLink className="hd__btn hd__btn--ghost" href="/agents" surface="home_hero" slug="home" kind="secondary">
-                    {h('hero.ctaAgents')} <span aria-hidden="true">→</span>
-                  </TrackedLink>
                 </div>
+                <p className="home-hero__byline">
+                  {heroBase('byline_pre')} <strong>{heroBase('byline_book')}</strong>
+                </p>
               </div>
             </section>
 
@@ -398,42 +393,18 @@ export default async function Home() {
             </Reveal>
           </V3Section>
 
-          {/* 7 For desks (and government): one quiet band. */}
-          <V3Section id="government" labelledBy="government-title" variant="band" backdrop={<Backdrop kind="grid" />}>
+          {/* 7 Two products that are not this page's job. Government (post-quantum,
+              FedRAMP) and research both have their own surfaces; as full sections they
+              sat at 58% and 65% depth competing with a trading pitch, so they are links. */}
+          <V3Section id="more" labelledBy="more-title" variant="band" backdrop={<Backdrop kind="grid" />}>
             <Reveal>
-              <SectionHead id="government-title" align="center" title={h('government.title')} lead={h('government.lead')} />
-            </Reveal>
-            <Reveal stagger className="hv3-quiet">
-              {governmentFacts.map((fact, i) => (
-                <article key={fact.title}>
-                  <span>{String(i + 1).padStart(2, '0')}</span>
-                  <h3>{fact.title}</h3>
-                  <p>{fact.body}</p>
-                </article>
-              ))}
+              <SectionHead id="more-title" align="center" title={h('more.title')} lead={h('more.lead')} />
             </Reveal>
             <Reveal className="home-actions hv3-center">
-              <a className="hd__btn hd__btn--ghost" href="/government">{h('government.cta')}</a>
+              <a className="hd__btn hd__btn--ghost" href="/government">{h('government.title')} <span aria-hidden="true">→</span></a>
+              <a className="hd__btn hd__btn--ghost" href="/research">{h('research.title')} <span aria-hidden="true">→</span></a>
               <a className="hd__btn hd__btn--ghost" href="/enterprise">{h('close.desks')} <span aria-hidden="true">→</span></a>
             </Reveal>
-          </V3Section>
-
-          {/* 8 Research and signals, in the open. */}
-          <V3Section id="research" labelledBy="research-title">
-            <div className="v3-split v3-split--wide-visual">
-              <Reveal>
-                <SectionHead id="research-title" title={h('research.title')} lead={h('research.lead')} />
-                <div className="home-actions">
-                  <a className="hd__btn hd__btn--ghost" href="/research">{h('research.ctaResearch')}</a>
-                  <a className="hd__btn hd__btn--ghost" href="/signals">{h('research.ctaSignals')}</a>
-                </div>
-              </Reveal>
-              <Reveal stagger className="hv3-sparks">
-                {researchFacts.map((fact, i) => (
-                  <SparkCard key={fact.title} title={fact.title} body={fact.body} kind={(['ticks', 'line', 'bars'] as const)[i]} seed={i * 2 + 1} tag={h('schematic')} />
-                ))}
-              </Reveal>
-            </div>
           </V3Section>
 
           {/* 9 FAQ + audience-split close. */}
