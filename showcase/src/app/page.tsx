@@ -8,7 +8,7 @@ import TrackedLink from '@/components/solve/TrackedLink';
 import ProofShot from '@/components/ProofShot';
 import {
   Reveal, CountUp, SpotlightCard, V3Section, SectionHead, Backdrop, RouteMap, PipelineFlow,
-  VenueRank, SparkCard, ToolOrbit, ProductFrame, ProblemStrip } from '@/components/v3';
+  VenueRank, ToolOrbit, ProductFrame, ProblemStrip } from '@/components/v3';
 import FaqAccordion from '@/components/FaqAccordion';
 import productStats from '@/data/stats.generated.json';
 import { entries as changelogEntries } from '@/data/changelog';
@@ -17,17 +17,27 @@ import './hero-d/hero-d.css';
 import './site.css';
 import './home-v3.css';
 
+// The title and description carry the two things that are actually ours: the route is
+// shown before signing, and execution stops at an unsigned transaction unless authority
+// is granted. "Full-stack cross-chain trading platform" described the category, not us.
+const HOME_TITLE = 'Suwappu | Cross-chain execution for agents';
+const HOME_DESC =
+  'Quote, simulate, then prepare an unsigned transaction over one REST API or MCP server. ' +
+  `${productStats.agentApiChains} chains, ${productStats.routerCount} routing venues, signing on a separate call.`;
+
 export const metadata: Metadata = {
-  title: 'Suwappu | The full-stack cross-chain trading platform',
-  description:
-    'Suwappu is the full-stack cross-chain trading platform: execution, routing, research, ' +
-    `and portfolio management across ${productStats.platformChains} chains, from one venue.`,
+  title: { absolute: HOME_TITLE },
+  description: HOME_DESC,
+  alternates: { canonical: '/' },
+  openGraph: { type: 'website', url: '/', title: HOME_TITLE, description: HOME_DESC, siteName: 'Suwappu' },
+  twitter: { card: 'summary_large_image', title: HOME_TITLE, description: HOME_DESC },
 };
 
 export const revalidate = 60;
 
 export default async function Home() {
   const h = await getTranslations('home');
+  const heroBase = await getTranslations('hero');
 
   const locale = await getLocale();
   const fmtDate = (iso: string) =>
@@ -68,22 +78,10 @@ export default async function Home() {
     { title: h('execution.benchTitle'), body: h('execution.benchBody') },
   ];
 
-  const researchFacts = [
-    { title: h('research.launchTitle'), body: h('research.launchBody') },
-    { title: h('research.hlTitle'), body: h('research.hlBody') },
-    { title: h('research.dataTitle'), body: h('research.dataBody') },
-  ];
-
   const portfolioFacts = [
     { title: h('portfolio.positionsTitle'), body: h('portfolio.positionsBody') },
     { title: h('portfolio.pnlTitle'), body: h('portfolio.pnlBody') },
     { title: h('portfolio.cardsTitle'), body: h('portfolio.cardsBody') },
-  ];
-
-  const governmentFacts = [
-    { title: h('government.pqTitle'), body: h('government.pqBody') },
-    { title: h('government.provenTitle'), body: h('government.provenBody') },
-    { title: h('government.fedrampTitle'), body: h('government.fedrampBody') },
   ];
 
   // Real routing venues (stats.routers) for the rank diagram, in a fixed order.
@@ -146,10 +144,7 @@ export default async function Home() {
         agentApiChains: productStats.agentApiChains,
       }),
     },
-    {
-      q: h('faq.venuesQuestion', { routerCount: productStats.routerCount }),
-      a: h('faq.venuesAnswer'),
-    },
+    { q: h('faq.quoteQuestion'), a: h('faq.quoteAnswer') },
     { q: h('faq.authorityQuestion'), a: h('faq.authorityAnswer') },
     { q: h('faq.interfacesQuestion'), a: h('faq.interfacesAnswer') },
   ];
@@ -170,14 +165,24 @@ export default async function Home() {
                 <h1 id="home-hero-title">{h('hero.h1', { platformChains: productStats.platformChains })}</h1>
                 <p className="home-hero__lead">{h('hero.lead')}</p>
 
+                {/* Agent-first: the primary action issues a key, because the product is an
+                    execution API before it is a trading bot. /start is a one-call registration,
+                    /agents explains the stack, and human surfaces stay available but quiet. */}
+                <p className="home-hero__byline">
+                  {heroBase('byline_pre')} <strong>{heroBase('byline_book')}</strong>
+                </p>
                 <div className="home-actions">
-                  <TrackedLink className="hd__btn hd__btn--primary" href={TERMINAL_URL} sameTab surface="home_hero" slug="home" kind="primary">
-                    {h('hero.ctaTerminal')}
+                  <TrackedLink className="hd__btn hd__btn--primary" href="/start" surface="home_hero" slug="home" kind="primary">
+                    {h('hero.ctaApi')}
                   </TrackedLink>
                   <TrackedLink className="hd__btn hd__btn--ghost" href="/agents" surface="home_hero" slug="home" kind="secondary">
                     {h('hero.ctaAgents')} <span aria-hidden="true">→</span>
                   </TrackedLink>
+                  <TrackedLink className="home-hero__alt" href={TELEGRAM_URL} surface="home_hero" slug="home" kind="link">
+                    {h('hero.ctaTelegram')}
+                  </TrackedLink>
                 </div>
+
               </div>
             </section>
 
@@ -274,11 +279,78 @@ export default async function Home() {
             </Reveal>
           </V3Section>
 
-          {/* 4 For traders: capability cards (anchors kept for redirects), the real
+          {/* 4 The surfaces: the surfaces and the MCP tool orbit. */}
+          <V3Section id="developers" labelledBy="interfaces-title" variant="bleed" backdrop={<Backdrop kind="mesh" />}>
+            <div className="v3-split v3-split--reverse">
+              <Reveal>
+                <SectionHead id="interfaces-title" title={h('interfaces.title')} lead={h('interfaces.lead')} />
+                <div className="hv3-register" role="group" aria-label={h('interfaces.ariaLabel')}>
+                  <a href={TERMINAL_URL}>
+                    <span>01</span><strong>{h('interfaces.terminal')}</strong><small>{h('interfaces.terminalMeta')}</small><b aria-hidden="true">→</b>
+                  </a>
+                  <a href={TELEGRAM_URL} target="_blank" rel="noopener noreferrer">
+                    <span>02</span><strong>Telegram</strong><small>{h('interfaces.telegramMeta')}</small><b aria-hidden="true">↗</b>
+                  </a>
+                  <a id="agents" href="/docs">
+                    <span>03</span><strong>{h('interfaces.programmatic')}</strong><small>{h('interfaces.programmaticMeta')}</small><b aria-hidden="true">→</b>
+                  </a>
+                </div>
+                <p className="hv3-note">{h('interfaces.boundary')}</p>
+                <p className="hv3-surfaces-label">{h('interfaces.surfacesLabel')}</p>
+                <ul className="hv3-surfaces">
+                  {surfaces.map((surface) =>
+                    surface.href ? (
+                      <li key={surface.label}>
+                        <a href={surface.href} target="_blank" rel="noopener noreferrer">{surface.label}</a>
+                      </li>
+                    ) : (
+                      <li key={surface.label}>{surface.label}</li>
+                    )
+                  )}
+                </ul>
+                <div className="home-actions">
+                  <a className="hd__btn hd__btn--primary" href="/start">{h('hero.ctaApi')}</a>
+                  <a className="hd__btn hd__btn--ghost" href="/agents">{h('hero.ctaAgents')} <span aria-hidden="true">→</span></a>
+                </div>
+              </Reveal>
+              <Reveal delay={100}>
+                <ToolOrbit count={productStats.mcpToolCount}>
+                  <span className="hv3-orbit-num"><CountUp value={productStats.mcpToolCount} /></span>
+                  <span className="hv3-orbit-label">MCP</span>
+                </ToolOrbit>
+              </Reveal>
+            </div>
+          </V3Section>
+
+          {/* 5 Control and authority. */}
+          <V3Section id="security" labelledBy="security-title">
+            <Reveal className="hv3-security v3-glass">
+              <div className="hv3-security__intro">
+                <p className="v3-kicker">{h('security.eyebrow')}</p>
+                <h2 id="security-title" className="v3-head__title">{h('security.title')}</h2>
+                <p className="v3-head__lead">{h('security.lead')}</p>
+                <a className="hd__btn hd__btn--ghost" href="/security">{h('security.cta')}</a>
+              </div>
+              <div className="hv3-security__facts">
+                {security.map((item) => (
+                  <article key={item.title}>
+                    <h3>{item.title}</h3>
+                    <p>{item.body}</p>
+                  </article>
+                ))}
+                <aside>
+                  <strong>{h('security.boundaryTitle')}</strong>
+                  <p>{h('security.boundaryBody')}</p>
+                </aside>
+              </div>
+            </Reveal>
+          </V3Section>
+
+          {/* 6 For people who trade:: capability cards (anchors kept for redirects), the real
               perps capture, portfolio (moved here from the cream band), CTAs. */}
           <V3Section id="terminal" labelledBy="usecases-title" backdrop={<Backdrop kind="mesh" />}>
             <Reveal>
-              <SectionHead id="usecases-title" title={h('useCases.title')} lead={h('close.tradersLead')} />
+              <SectionHead id="usecases-title" title={h('useCases.title')} lead={h('useCases.lead')} />
             </Reveal>
             <Reveal stagger className="v3-bento hv3-caps">
               {capabilities.map((capability) => (
@@ -322,109 +394,18 @@ export default async function Home() {
             </Reveal>
           </V3Section>
 
-          {/* 5 For agents and developers: the surfaces and the MCP tool orbit. */}
-          <V3Section id="developers" labelledBy="interfaces-title" variant="bleed" backdrop={<Backdrop kind="mesh" />}>
-            <div className="v3-split v3-split--reverse">
-              <Reveal>
-                <SectionHead id="interfaces-title" title={h('interfaces.title')} lead={h('interfaces.lead')} />
-                <div className="hv3-register" role="group" aria-label={h('interfaces.ariaLabel')}>
-                  <a href={TERMINAL_URL}>
-                    <span>01</span><strong>{h('interfaces.terminal')}</strong><small>{h('interfaces.terminalMeta')}</small><b aria-hidden="true">→</b>
-                  </a>
-                  <a href={TELEGRAM_URL} target="_blank" rel="noopener noreferrer">
-                    <span>02</span><strong>Telegram</strong><small>{h('interfaces.telegramMeta')}</small><b aria-hidden="true">↗</b>
-                  </a>
-                  <a id="agents" href="/docs">
-                    <span>03</span><strong>{h('interfaces.programmatic')}</strong><small>{h('interfaces.programmaticMeta')}</small><b aria-hidden="true">→</b>
-                  </a>
-                </div>
-                <p className="hv3-note">{h('interfaces.boundary')}</p>
-                <p className="hv3-surfaces-label">{h('interfaces.surfacesLabel')}</p>
-                <ul className="hv3-surfaces">
-                  {surfaces.map((surface) =>
-                    surface.href ? (
-                      <li key={surface.label}>
-                        <a href={surface.href} target="_blank" rel="noopener noreferrer">{surface.label}</a>
-                      </li>
-                    ) : (
-                      <li key={surface.label}>{surface.label}</li>
-                    )
-                  )}
-                </ul>
-                <div className="home-actions">
-                  <a className="hd__btn hd__btn--primary" href="/start">{h('hero.ctaApi')}</a>
-                  <a className="hd__btn hd__btn--ghost" href="/agents">{h('hero.ctaAgents')} <span aria-hidden="true">→</span></a>
-                </div>
-              </Reveal>
-              <Reveal delay={100}>
-                <ToolOrbit count={productStats.mcpToolCount}>
-                  <span className="hv3-orbit-num"><CountUp value={productStats.mcpToolCount} /></span>
-                  <span className="hv3-orbit-label">MCP</span>
-                </ToolOrbit>
-              </Reveal>
-            </div>
-          </V3Section>
-
-          {/* 6 Control and authority. */}
-          <V3Section id="security" labelledBy="security-title">
-            <Reveal className="hv3-security v3-glass">
-              <div className="hv3-security__intro">
-                <p className="v3-kicker">{h('security.eyebrow')}</p>
-                <h2 id="security-title" className="v3-head__title">{h('security.title')}</h2>
-                <p className="v3-head__lead">{h('security.lead')}</p>
-                <a className="hd__btn hd__btn--ghost" href="/security">{h('security.cta')}</a>
-              </div>
-              <div className="hv3-security__facts">
-                {security.map((item) => (
-                  <article key={item.title}>
-                    <h3>{item.title}</h3>
-                    <p>{item.body}</p>
-                  </article>
-                ))}
-                <aside>
-                  <strong>{h('security.boundaryTitle')}</strong>
-                  <p>{h('security.boundaryBody')}</p>
-                </aside>
-              </div>
-            </Reveal>
-          </V3Section>
-
-          {/* 7 For desks (and government): one quiet band. */}
-          <V3Section id="government" labelledBy="government-title" variant="band" backdrop={<Backdrop kind="grid" />}>
+          {/* 7 Two products that are not this page's job. Government (post-quantum,
+              FedRAMP) and research both have their own surfaces; as full sections they
+              sat at 58% and 65% depth competing with a trading pitch, so they are links. */}
+          <V3Section id="more" labelledBy="more-title" variant="band" backdrop={<Backdrop kind="grid" />}>
             <Reveal>
-              <SectionHead id="government-title" align="center" title={h('government.title')} lead={h('government.lead')} />
-            </Reveal>
-            <Reveal stagger className="hv3-quiet">
-              {governmentFacts.map((fact, i) => (
-                <article key={fact.title}>
-                  <span>{String(i + 1).padStart(2, '0')}</span>
-                  <h3>{fact.title}</h3>
-                  <p>{fact.body}</p>
-                </article>
-              ))}
+              <SectionHead id="more-title" align="center" title={h('more.title')} lead={h('more.lead')} />
             </Reveal>
             <Reveal className="home-actions hv3-center">
-              <a className="hd__btn hd__btn--ghost" href="/government">{h('government.cta')}</a>
+              <a className="hd__btn hd__btn--ghost" href="/government">{h('government.title')} <span aria-hidden="true">→</span></a>
+              <a className="hd__btn hd__btn--ghost" href="/research">{h('research.title')} <span aria-hidden="true">→</span></a>
               <a className="hd__btn hd__btn--ghost" href="/enterprise">{h('close.desks')} <span aria-hidden="true">→</span></a>
             </Reveal>
-          </V3Section>
-
-          {/* 8 Research and signals, in the open. */}
-          <V3Section id="research" labelledBy="research-title">
-            <div className="v3-split v3-split--wide-visual">
-              <Reveal>
-                <SectionHead id="research-title" title={h('research.title')} lead={h('research.lead')} />
-                <div className="home-actions">
-                  <a className="hd__btn hd__btn--ghost" href="/research">{h('research.ctaResearch')}</a>
-                  <a className="hd__btn hd__btn--ghost" href="/signals">{h('research.ctaSignals')}</a>
-                </div>
-              </Reveal>
-              <Reveal stagger className="hv3-sparks">
-                {researchFacts.map((fact, i) => (
-                  <SparkCard key={fact.title} title={fact.title} body={fact.body} kind={(['ticks', 'line', 'bars'] as const)[i]} seed={i * 2 + 1} tag={h('schematic')} />
-                ))}
-              </Reveal>
-            </div>
           </V3Section>
 
           {/* 9 FAQ + audience-split close. */}
