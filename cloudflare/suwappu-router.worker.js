@@ -12,7 +12,10 @@
  *   api.suwappu.bot            → path-routed across python-api + api-ts (the old ALB job)
  *   www.suwappu.bot / apex     → showcase (Next.js marketing site)
  *   terminal.suwappu.bot       → terminal (trading UI; 502 fixed in PR #349 = listen on $PORT)
- *   app.suwappu.bot            → webapp (Telegram Mini App)
+ *   app.suwappu.bot            → redirects: the webapp service is gone; the Telegram
+ *                                Mini App is the terminal (bot/config/settings.py
+ *                                webapp_url). Old links and Stripe return URLs still
+ *                                use this host, so it redirects instead of 404ing.
  *   devapi.suwappu.bot         → dev-environment python-api (see PYTHON_DEV note below)
  */
 
@@ -21,7 +24,6 @@ const ORIGINS = {
   API_TS: "https://api-ts-production.up.railway.app",
   SHOWCASE: "https://showcase-production-6f89.up.railway.app",
   TERMINAL: "https://terminal-production-7906.up.railway.app",
-  WEBAPP: "https://webapp-production-897e.up.railway.app",
   // Dev environment (Railway env `dev`, forked from production). Unlike prod there is
   // NO api-ts service in dev — the env contains only python-api, terminal and showcase.
   // So devapi does NOT mirror api.suwappu.bot's python/api-ts path split: every path
@@ -47,7 +49,41 @@ const PYTHON_PREFIXES = ["/auth", "/telegram", "/webhook", "/users", "/tools", "
 //   /webapp/tokens  → public token search/lookup/prices (tokens.ts; superset of python's)
 //   /webapp/p2p     → P2P marketplace (p2p.ts)
 //   /webapp/rewards → fee-cashback rewards read API (rewards.ts)
-const API_TS_WEBAPP_PREFIXES = ["/webapp/data", "/webapp/tokens", "/webapp/p2p", "/webapp/rewards"];
+//   /webapp/bank    → Suwappu Bank (routes/bank.ts; api-ts only, Telegram-authed). MONEY-PATH.
+//                      Added in #1151 (not covered by an earlier review of this worker file). Also reachable as /bank/app/* without this rule.
+const API_TS_WEBAPP_PREFIXES = ["/webapp/data", "/webapp/tokens", "/webapp/p2p", "/webapp/rewards", "/webapp/bank"];
+
+// app.suwappu.bot had its own Railway service (webapp/), which no longer exists:
+// every request 404'd, including Stripe checkout returns (api-ts billing builds
+// success/cancel URLs on the first ALLOWED_ORIGINS entry, `${base}/premium?…`)
+// and the /enterprise links in api-ts error guidance. Send each to the surface
+// that exists now. 302, not 301, so the mapping can change without stale caches.
+function appHostRedirect(url) {
+  if (url.hostname !== "app.suwappu.bot") return null;
+  const p = url.pathname.replace(/\/+$/, "") || "/";
+  // Exact pages only: any deeper path keeps its path on the terminal fallback.
+  if (p === "/enterprise") return "https://www.suwappu.bot/enterprise";
+  if (p === "/premium") return "https://www.suwappu.bot/pricing" + url.search;
+  return "https://terminal.suwappu.bot" + url.pathname + url.search;
+}
+
+// The old webapp served its TON Connect manifest at this URL; wallets fetch it
+// and expect JSON, so it is answered here rather than redirected to HTML.
+const TONCONNECT_MANIFEST = JSON.stringify({
+  url: "https://app.suwappu.bot",
+  name: "Suwappu",
+  iconUrl: "https://suwappu.bot/logo.svg",
+});
+function appHostStatic(url) {
+  if (url.hostname !== "app.suwappu.bot" || url.pathname !== "/tonconnect-manifest.json") return null;
+  return new Response(TONCONNECT_MANIFEST, {
+    headers: {
+      "content-type": "application/json",
+      "access-control-allow-origin": "*",
+      "cache-control": "public, max-age=3600",
+    },
+  });
+}
 
 function pickOrigin(hostname, pathname) {
   if (hostname === "www.suwappu.bot" || hostname === "suwappu.bot") {
@@ -56,10 +92,6 @@ function pickOrigin(hostname, pathname) {
   // terminal.suwappu.bot serves the trading UI.
   if (hostname === "terminal.suwappu.bot") {
     return ORIGINS.TERMINAL;
-  }
-  // app.suwappu.bot serves the Telegram Mini App (webapp/ Railway service).
-  if (hostname === "app.suwappu.bot") {
-    return ORIGINS.WEBAPP;
   }
   // devapi.suwappu.bot → dev python-api for ALL paths (no api-ts in the dev env).
   // Must be checked before the path-routing fallthrough below, which would otherwise
@@ -80,6 +112,10 @@ function pickOrigin(hostname, pathname) {
 export default {
   async fetch(request) {
     const url = new URL(request.url);
+    const fixed = appHostStatic(url);
+    if (fixed) return fixed;
+    const redirect = appHostRedirect(url);
+    if (redirect) return Response.redirect(redirect, 302);
     const origin = pickOrigin(url.hostname, url.pathname);
     const target = origin + url.pathname + url.search;
 

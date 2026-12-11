@@ -1,18 +1,22 @@
 import type { Metadata } from 'next';
-import { JetBrains_Mono } from 'next/font/google';
+import localFont from 'next/font/local';
 import { PhosphorRace } from './PhosphorRace';
 import { MarketTicker } from './MarketTicker';
 import styles from './next.module.css';
 
 export const metadata: Metadata = {
-  title: 'Suwappu | the cross-chain execution terminal',
+  // Absolute: the layout template appends '| Suwappu', which this title
+  // already ends with, so the rendered tab read '...terminal | Suwappu'.
+  title: { absolute: 'The cross-chain execution terminal | Suwappu' },
   description:
-    'Nine routers race for every swap. Non-custodial, sub-second, 42 chains. The best price wins, and you sign.',
+    'Routes across 21 venues, chain-gated. Non-custodial, 45 chains. You see the route, and you sign.',
+  // Unlinked CRT art-direction experiment. Reachable for the team, kept out of
+  // search so it cannot compete with the real homepage.
+  robots: { index: false, follow: false },
 };
 
-const jb = JetBrains_Mono({
-  subsets: ['latin'],
-  weight: ['400', '500', '700', '800'],
+const jb = localFont({
+  src: [{ path: '../../fonts/JetBrainsMono-normal.woff2', weight: '100 800', style: 'normal' }],
   variable: '--font-jb',
   display: 'swap',
 });
@@ -265,8 +269,8 @@ export default function KakisPage() {
                       │
              ┌────────▼────────┐
              │  suwappu engine │
-             │  42 chains · 9  │
-             │  routers · MPC  │
+             │  45 chains · 21 │
+             │  venues · MPC   │
              └────────┬────────┘
                       │
            ┌──────────┴────────────┐

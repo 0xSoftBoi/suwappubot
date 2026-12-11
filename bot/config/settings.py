@@ -60,6 +60,14 @@ class Settings(BaseSettings):
         default=3.0,
         description="RSS (GB) above which tracemalloc is armed and allocation reports are logged.",
     )
+    deposit_backfill: str = Field(
+        default="",
+        description=(
+            "One-off deposit backfill, 'chain:block,chain:block'. Re-reads each chain "
+            "from <block> up to the live deposit cursor and credits anything missed. "
+            "Idempotent and resumable; remove once the logs report it complete."
+        ),
+    )
     memory_guard_hard_gb: float = Field(
         default=6.0,
         description="RSS (GB) above which the process exits 137 (MEMORY_GUARD_HARD_ACTION=exit) or logs.",
@@ -123,6 +131,15 @@ class Settings(BaseSettings):
     )
     # Internal API (service-to-service between TS API and Python)
     internal_api_key: str = Field(default="", description="Shared secret for internal API calls")
+    # Master switch for session-key execution of agent swaps: when True,
+    # /internal/agent/execute-swap accepts a `session_execution` payload and the
+    # swap engine signs the DelegationManager redeem tx with the agent's SESSION
+    # key (the owner EOA executes the swap via an on-chain delegation). When
+    # False (default) any request carrying `session_execution` is rejected (400).
+    agent_session_execution_enabled: bool = Field(
+        default=False,
+        description="Enable session-key (EIP-7702 delegation) execution of agent swaps",
+    )
 
     turnkey_base_url: str = Field(
         default="https://api.turnkey.com", description="Turnkey API base URL"
@@ -886,7 +903,7 @@ class Settings(BaseSettings):
         """
         Get the Alchemy network identifier for a chain.
 
-        Returns None for chains not supported by Alchemy (e.g. BSC).
+        Returns None for chains not mapped here (e.g. Avalanche).
         """
         # Default Alchemy network mappings
         alchemy_networks = {
@@ -895,6 +912,8 @@ class Settings(BaseSettings):
             "arbitrum": "arb-mainnet",
             "optimism": "opt-mainnet",
             "base": "base-mainnet",
+            # Alchemy names BSC "bnb-mainnet" (bsc-mainnet does not resolve).
+            "bsc": "bnb-mainnet",
             "solana": "solana-mainnet",
             # Confirmed live on Alchemy (alchemy.com/rpc/robinhood, 2026-08-04) —
             # not a guess. Robinhood Chain's 2-validator set (Offchain Labs +
@@ -1103,7 +1122,10 @@ class Settings(BaseSettings):
 
     # Telegram Mini App
     webapp_url: str = Field(
-        default="https://app.suwappu.bot", description="URL for the Telegram Mini App dashboard"
+        # app.suwappu.bot has no deployment (404 as of 2026-11-20). The terminal
+        # signs in via Telegram initData, so it is the Mini App surface now.
+        default="https://terminal.suwappu.bot",
+        description="URL for the Telegram Mini App dashboard",
     )
 
     # Terminal (non-custodial trading web app, served on its own subdomain)
@@ -1288,6 +1310,13 @@ class Settings(BaseSettings):
             "Comma-separated ISO2 regions where Polymarket on-chain redemption is "
             "geo-blocked. Falls back to hyperunit_restricted_regions (default 'US') "
             "when unset."
+        ),
+    )
+    derivatives_restricted_regions: Optional[str] = Field(
+        default=None,
+        description=(
+            "Comma-separated ISO2 regions banned from futures/perps and prediction "
+            "market trading for regulatory reasons. Falls back to 'US' when unset."
         ),
     )
 

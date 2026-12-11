@@ -17,6 +17,8 @@
   },
   "dependencies": {
     "@ledgerhq/connect-kit-loader": "^1.1.8",
+    "@noble/curves": "^1.9.7",
+    "@phosphor-icons/react": "^2.1.10",
     "@rainbow-me/rainbowkit": "^2.2.3",
     "@solana/web3.js": "^1.98.4",
     "@suwappu/design-tokens": "file:../packages/design-tokens",
@@ -29,7 +31,7 @@
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-hot-toast": "^2.6.0",
-    "react-router-dom": "6.30.4",
+    "react-router-dom": "6.30.6",
     "viem": "2.55.10",
     "wagmi": "^2.14.11"
   },
@@ -47,7 +49,7 @@
     "mermaid": "^11.14.0",
     "postcss": "^8.4.47",
     "sharp": "^0.35.3",
-    "storybook": "8.6.18",
+    "storybook": "8.6.19",
     "tailwindcss": "^4.3.2",
     "typescript": "^5.6.3",
     "vite": "^6.3.5"
@@ -57,6 +59,7 @@
     "nanoid": "^3.3.17",
     "viem": "2.55.10",
     "ws": "^8.21.0",
-    "@remix-run/router": "^1.23.2"
+    "@remix-run/router": "^1.23.2",
+    "zod": "^4.6.6"
   }
 }

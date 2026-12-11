@@ -8,13 +8,15 @@
  * Auth: Bearer token (same agent API key as /v1/agent/*)
  */
 
+import { fromAtomic, resolveNearAsset, toAtomic } from '../services/near/assets'
 import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { and, desc, eq } from 'drizzle-orm'
 import { Effect, Either, Option } from 'effect'
 import { AgentService, AgentTrustService, TokenService, SwapService, BalanceService, JupiterService, TurnkeyService, CHAINS, COMMON_TOKENS, TEMPO_TOKEN_DECIMALS, SOLANA_TOKENS, type QuoteParams } from '../services'
 import { isStarknet } from '../config/chains'
-import { TOOLS, TOOL_ANNOTATIONS, TOOLS_WITH_ANNOTATIONS as ALL_TOOLS_WITH_ANNOTATIONS, TOOLS_WITH_OUTPUT_SCHEMA } from './mcpTools'
+import { BANK_TOOL_SPECS, TOOLS, TOOL_ANNOTATIONS, TOOLS_WITH_ANNOTATIONS as ALL_TOOLS_WITH_ANNOTATIONS, TOOLS_WITH_OUTPUT_SCHEMA } from './mcpTools'
+import { bankAgentRoutes } from './bank'
 import { PolymarketService } from '../services/PolymarketService'
 import { HyperliquidService } from '../services/HyperliquidService'
 import { MorphoService } from '../services/MorphoService'
@@ -26,6 +28,7 @@ import { type AgentErrorCode } from '../lib/agentError'
 import { checkEvmWalletOwnership, enforcePolicyGateForFreshQuote, agentIdentifierOf, quoteBoundToWallet } from './agent'
 import type { Context } from 'hono'
 import { chargeAgentForCall, costForTool, refundChargedCall, setX402Headers } from '../middleware/x402Payment'
+import { resolveRequestIp } from '../middleware/ipRateLimit'
 import { EnvService } from '../config/EnvService'
 import { cacheAgentQuote, getCachedQuote } from '../lib/quoteCache'
 import { buildEvmSimulationReport, buildSolanaSimulationReport } from '../lib/swapSimulation'
@@ -65,7 +68,21 @@ const PUBLIC_MCP_METHODS = new Set([
 // other tool — including cost-0 get_quote-adjacent reads like get_prices, which
 // still cache/scope data — keeps the Bearer requirement. Do NOT add a tool here
 // unless its handler takes no `agent` parameter and its MCP_TOOL_COSTS entry is 0.
-const PUBLIC_READ_TOOLS = new Set(['list_chains', 'list_tokens', 'get_tempo_tokens', 'browse_mpp_directory'])
+const PUBLIC_READ_TOOLS = new Set([
+	'list_chains',
+	'list_tokens',
+	'get_tempo_tokens',
+	'browse_mpp_directory',
+	'near_resolve_asset',
+	'near_convert_amount',
+	// Read-only market data. Anonymous callers get a price/route quote (and, with
+	// wallet_address, the unsigned self-custody tx — what public Li.Fi/Jupiter
+	// APIs return anyway). Anonymous quotes are NOT cached, so execute_swap can
+	// never redeem them; that still needs an authenticated agent. /mcp is behind
+	// ipRateLimit(60) in app.ts.
+	'get_quote',
+	'get_prices',
+])
 
 // ---------------------------------------------------------------
 // Protocol eras (MCP 2026-07-28 + legacy initialize compatibility)
@@ -107,6 +124,17 @@ const MPP_ENABLED = process.env.MPP_ENABLED === 'true'
 const MPP_DIRECTORY_URL = process.env.MPP_DIRECTORY_URL || 'https://directory.mpp.dev/v1'
 
 const ADVERTISED_TOOLS = TOOLS.filter((t) => MPP_ENABLED || t.name !== 'browse_mpp_directory')
+export { ADVERTISED_TOOLS as MCP_ADVERTISED_TOOLS }
+
+// Agent-facing server guidance, returned in `initialize` (legacy handshake) and
+// `server/discover` (modern). Discoverability metadata only — no behaviour.
+const MCP_INSTRUCTIONS =
+	'Suwappu is a cross-chain DEX and DeFi API for agents: swap quotes, swap simulation, unsigned transaction preparation, prices, portfolio, Hyperliquid perps, Polymarket and Morpho reads. ' +
+	'Safe swap order: list_chains / list_tokens (find chain keys) -> get_quote (pass wallet_address; quote_id lasts about 60s) -> simulate_swap (dry run, moves nothing) -> execute_swap. ' +
+	'execute_swap only BUILDS an unsigned transaction for you to sign and submit; it never signs or broadcasts, and it is gated by the organisation spend policy, so it can be blocked or require approval. ' +
+	'Amounts are human units (e.g. "0.5"), slippage is a decimal fraction (0.03 = 3%). Treat tool annotations as hints and enforce an application-owned allowlist. ' +
+	'Discovery tools (list_chains, list_tokens, get_tempo_tokens) are free without a key; other calls need a Bearer key from POST https://api.suwappu.bot/v1/agent/register. ' +
+	'Docs: https://suwappu.bot/docs . OpenAPI: https://api.suwappu.bot/v1/agent/openapi . LLM summary: https://suwappu.bot/llms.txt'
 
 const TOOLS_WITH_ANNOTATIONS = MPP_ENABLED
 	? ALL_TOOLS_WITH_ANNOTATIONS
@@ -505,7 +533,72 @@ export async function handleBrowseMppDirectory(args: Record<string, unknown>) {
 	}
 }
 
-async function handleGetQuote(args: Record<string, unknown>, agent: Agent) {
+// Human-in-the-loop hand-off. Every same-chain quote carries a terminal deep
+// link that PRE-FILLS the swap form; the user still reviews and signs in their
+// own wallet (terminal/src/routes/AlertSwap.tsx never auto-submits). This is
+// what lets any MCP client — Claude, ChatGPT, an agent — turn a quote into a
+// real, self-custodial trade with one tap. The terminal pairs every token with
+// USDC, so the side/amount are only prefilled when one leg is USDC.
+const NATIVE_PLACEHOLDERS = new Set([
+	'0x0000000000000000000000000000000000000000',
+	'0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+	'so11111111111111111111111111111111111111112',
+	'11111111111111111111111111111111',
+])
+function isNativePlaceholder(address: string): boolean {
+	return NATIVE_PLACEHOLDERS.has(address.trim().toLowerCase())
+}
+
+const ANON_QUOTE_LIMIT = 10
+const ANON_QUOTE_WINDOW_MS = 60_000
+const anonQuoteWindows = new Map<string, { count: number; resetAt: number }>()
+function allowAnonymousQuote(ip: string): boolean {
+	const now = Date.now()
+	if (anonQuoteWindows.size > 10_000) {
+		for (const [k, w] of anonQuoteWindows) if (w.resetAt <= now) anonQuoteWindows.delete(k)
+	}
+	const w = anonQuoteWindows.get(ip)
+	if (!w || w.resetAt <= now) {
+		anonQuoteWindows.set(ip, { count: 1, resetAt: now + ANON_QUOTE_WINDOW_MS })
+		return true
+	}
+	if (w.count >= ANON_QUOTE_LIMIT) return false
+	w.count++
+	return true
+}
+
+const TERMINAL_URL = (process.env.TERMINAL_URL || 'https://terminal.suwappu.bot').replace(/\/+$/, '')
+export function buildSignUrl(p: {
+	fromToken: string; toToken: string; amount: string; chain: string; toChain?: string
+	/** Resolved contract/mint of the from/to tokens, so the deep link pins the exact asset quoted. */
+	fromAddress?: string; toAddress?: string
+}): string | undefined {
+	if (p.toChain && p.toChain.toLowerCase() !== p.chain.toLowerCase()) return undefined
+	const from = p.fromToken.toUpperCase().trim()
+	const to = p.toToken.toUpperCase().trim()
+	const q = new URLSearchParams({ chain: p.chain.toLowerCase(), ref: 'mcp' })
+	// The terminal pairs every token with USDC, and its amount handoff always
+	// opens a BUY with the amount in USDC. So only a USDC -> X quote can carry an
+	// amount; X -> USDC carries side=sell with no amount (the user types it), and
+	// any other pair only selects the token. Never prefill an amount the form
+	// would read in a different unit or direction than the quote.
+	const set = (symbol: string, address?: string) => {
+		q.set('token', symbol)
+		// Native legs use aggregator placeholders (0x0, 0xEeee…, the wSOL mint)
+		// the terminal doesn't index; pinning them would only break the prefill.
+		if (address && !isNativePlaceholder(address)) q.set('token_address', address)
+	}
+	if (from === 'USDC' && to !== 'USDC') {
+		set(p.toToken, p.toAddress); q.set('side', 'buy'); q.set('amount', p.amount)
+	} else if (to === 'USDC' && from !== 'USDC') {
+		set(p.fromToken, p.fromAddress); q.set('side', 'sell')
+	} else {
+		set(p.toToken, p.toAddress)
+	}
+	return `${TERMINAL_URL}/alert-swap?${q.toString()}`
+}
+
+async function handleGetQuote(args: Record<string, unknown>, agent: Agent | undefined) {
 	const { from_token, to_token, amount, chain, from_chain, to_chain, wallet_address, slippage } = args as {
 		from_token: string; to_token: string; amount: string; chain?: string
 		from_chain?: string; to_chain?: string; wallet_address?: string; slippage?: number
@@ -538,7 +631,7 @@ async function handleGetQuote(args: Record<string, unknown>, agent: Agent) {
 				}).pipe(Effect.mapError((e) => new ValidationError({ message: e.message })))
 
 				const quoteId = `jupiter_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-				cacheAgentQuote(quoteId, quote, agent.id, true, {
+				if (agent) cacheAgentQuote(quoteId, quote, agent.id, true, {
 					fromDecimals: fromInfo.decimals,
 					toDecimals: toInfo.decimals,
 				})
@@ -551,6 +644,7 @@ async function handleGetQuote(args: Record<string, unknown>, agent: Agent) {
 					price_impact: `${quote.priceImpactPct}%`,
 					route: quote.routePlan.map((r: any) => r.swapInfo.label).join(' -> '),
 					expires_in_seconds: 60,
+					sign_url: buildSignUrl({ fromToken: from_token, toToken: to_token, amount, chain: 'solana', fromAddress: fromInfo.address, toAddress: toInfo.address }),
 				}
 			})
 		)
@@ -592,7 +686,7 @@ async function handleGetQuote(args: Record<string, unknown>, agent: Agent) {
 			// /internal/tempo/quote endpoint must exist (it currently does NOT) and
 			// /swap/execute needs a provider: 'tempo' quote_data branch; only then
 			// populate decimals here from TEMPO_TOKEN_DECIMALS.
-			cacheAgentQuote(quoteId, quote, agent.id, false)
+			if (agent) cacheAgentQuote(quoteId, quote, agent.id, false)
 			return {
 				content: [{
 					type: 'text',
@@ -638,7 +732,7 @@ async function handleGetQuote(args: Record<string, unknown>, agent: Agent) {
 				agent,
 			} as QuoteParams).pipe(Effect.mapError((e) => new ValidationError({ message: e.message })))
 
-			cacheAgentQuote(quote.quoteId, quote, agent.id, false, {
+			if (agent) cacheAgentQuote(quote.quoteId, quote, agent.id, false, {
 				fromDecimals: fromInfo.decimals,
 				toDecimals: toInfo.decimals,
 			})
@@ -651,6 +745,10 @@ async function handleGetQuote(args: Record<string, unknown>, agent: Agent) {
 				amount_in: amount, amount_out: outHuman.toFixed(6),
 				exchange_rate: quote.exchangeRate, gas_usd: quote.estimatedGasUsd,
 				route: quote.route, expires_in_seconds: 60,
+				// Use the RESOLVED chains: aliases/IDs (arb, 8453) map to the terminal's
+				// canonical key, and a defaulted bridge (from_chain only) never yields a
+				// same-chain link.
+				sign_url: buildSignUrl({ fromToken: from_token, toToken: to_token, amount, chain: srcInfo.key, toChain: dstInfo.key, fromAddress: fromInfo.address, toAddress: toInfo.address }),
 				...(wallet_address ? {
 					transaction: {
 						to: quote.transactionRequest.to, value: quote.transactionRequest.value,
@@ -1029,6 +1127,97 @@ async function handleGetSwapHistory(args: Record<string, unknown>, agent: Agent)
 }
 
 // Mirrors GET /v1/agent/wallet/policies (src/routes/agent.ts)
+// ---------------------------------------------------------------
+// Suwappu Bank tools (bank_*) — see BANK_TOOL_SPECS in mcpTools.ts.
+//
+// Dispatches IN-PROCESS through the same Hono app that serves /v1/agent/bank,
+// forwarding the caller's credentials. The route therefore resolves the same
+// owner for this API key and runs the identical validation, idempotency,
+// policy/mandate/limit/segment checks and BankError mapping. Nothing here
+// touches a bank service directly.
+// ---------------------------------------------------------------
+const BANK_IDEM_RE = /^[A-Za-z0-9_.:-]{8,128}$/
+const camel = (k: string) => k.replace(/_([a-z])/g, (_, ch: string) => ch.toUpperCase())
+// For routes with no server-side idempotency key (agents/pay): same (agent, key, args) returns the first
+// result; same key with different args is rejected. Process-local, 24h.
+const bankLocalDedupe = new Map<string, { hash: string; exp: number; result: Promise<{ isError?: boolean; content: Array<{ type: 'text'; text: string }> }> }>()
+
+function bankToolError(code: string, message: string, extra: Record<string, unknown> = {}) {
+	return { isError: true, content: [{ type: 'text' as const, text: JSON.stringify({ success: false, error_code: code, message, ...extra }) }] }
+}
+
+async function handleBankTool(name: string, args: Record<string, unknown>, c: Context, agent: Agent) {
+	const spec = BANK_TOOL_SPECS.find((t) => t.name === name)
+	if (!spec) return bankToolError('NOT_FOUND', `Unknown tool: ${name}`)
+	const key = spec.keyed ? args.idempotency_key : undefined
+	if (spec.keyed && (typeof key !== 'string' || !BANK_IDEM_RE.test(key))) {
+		return bankToolError('VALIDATION_ERROR', 'idempotency_key is required: 8-128 chars of A-Za-z0-9_.:-', { fields: { idempotency_key: 'required' } })
+	}
+	let path = spec.path
+	for (const p of spec.pathParams ?? []) {
+		const v = args[p]
+		if (typeof v !== 'string' || !v) return bankToolError('VALIDATION_ERROR', `Missing required argument: ${p}`)
+		path = path.replace(`{${p}}`, encodeURIComponent(v))
+	}
+	const inPath = new Set(spec.pathParams ?? [])
+	const qs = new URLSearchParams()
+	const body: Record<string, unknown> = {}
+	for (const [k, v] of Object.entries(args)) {
+		if (v === undefined || v === null || inPath.has(k)) continue
+		if (spec.query?.includes(k)) qs.set(camel(k), String(v))
+		else body[camel(k)] = v
+	}
+	const headers: Record<string, string> = { 'content-type': 'application/json' }
+	for (const h of ['authorization', 'x-api-key']) {
+		const v = c.req.header(h)
+		if (v) headers[h] = v
+	}
+	// In-process dispatch has no socket/proxy IP, so every MCP caller would share ipRateLimit's 'unknown' bucket. Key it per agent instead
+	// (header built here, never copied from the caller, so it cannot be spoofed).
+	headers['x-forwarded-for'] = `mcp-agent-${agent.id}`
+	if (typeof key === 'string') headers['idempotency-key'] = key
+	type BankToolResult = { isError?: boolean; content: Array<{ type: 'text'; text: string }> }
+	const send = async (): Promise<BankToolResult> => {
+		const res = await bankAgentRoutes.request(`${path}${qs.size ? `?${qs}` : ''}`, {
+			method: spec.method,
+			headers,
+			...(spec.method === 'POST' ? { body: JSON.stringify(body) } : {}),
+		})
+		const text = await res.text()
+		let json: Record<string, unknown> | undefined
+		try { json = JSON.parse(text) } catch { /* non-JSON body */ }
+		if (!res.ok || json?.success === false) {
+			const code = (json?.error_code ?? json?.error ?? `HTTP_${res.status}`) as string
+			const ra = res.headers.get('Retry-After')
+			return bankToolError(code, (json?.message as string | undefined) ?? (json?.error as string | undefined) ?? text.slice(0, 500), {
+				http_status: res.status,
+				...(json?.fields ? { fields: json.fields } : {}),
+				...(json?.missing ? { missing: json.missing } : {}),
+				// MONEY-PATH: bank_agent_pay 409 "in progress / outcome pending" for the SAME key is retryable with the SAME key (never a new key); a different-terms 409 is not.
+				retryable: res.status === 429 || (res.status === 503 && code === 'LOCK_BUSY') || (res.status === 409 && /in progress or its outcome is pending/.test(String(json?.message ?? ''))),
+				...(ra ? { retry_after_seconds: Number(ra) } : res.status === 409 && /in progress or its outcome is pending/.test(String(json?.message ?? '')) ? { retry_after_seconds: 5 } : {}),
+			})
+		}
+		return { content: [{ type: 'text' as const, text }] }
+	}
+	void agent // authenticated agent is required by the /mcp gate; the route re-resolves the same owner from the forwarded credentials
+	if (!spec.localDedupe) return send()
+	const now = Date.now()
+	for (const [k, v] of bankLocalDedupe) if (v.exp < now) bankLocalDedupe.delete(k)
+	const dk = `${agent.id}:${name}:${key as string}`
+	const hash = JSON.stringify(Object.entries(body).filter(([k]) => k !== 'idempotencyKey').sort())
+	const prior = bankLocalDedupe.get(dk)
+	if (prior) {
+		if (prior.hash !== hash) return bankToolError('CONFLICT', 'idempotency_key was already used with different arguments')
+		return prior.result
+	}
+	const result = send()
+	bankLocalDedupe.set(dk, { hash, exp: now + 86_400_000, result })
+	const r = await result
+	if (r.isError) bankLocalDedupe.delete(dk) // failed attempts may be retried with the same key
+	return r
+}
+
 async function handleListWalletPolicies(args: Record<string, unknown>, agent: Agent) {
 	void args // wallet_address is accepted for parity but the agent's managed wallet is always used (matches REST route behavior)
 	const metadata = (agent.metadata || {}) as Record<string, unknown>
@@ -1043,6 +1232,35 @@ async function handleListWalletPolicies(args: Record<string, unknown>, agent: Ag
 	)
 	if (Either.isLeft(result)) return { isError: true, content: [{ type: 'text', text: result.left.message }] }
 	return { content: [{ type: 'text', text: JSON.stringify({ policies: result.right }) }] }
+}
+
+// Mirrors GET /v1/near/assets/resolve (src/routes/near.ts). Pure, no agent state.
+function handleNearResolveAsset(args: Record<string, unknown>) {
+	const token = typeof args.token === 'string' ? args.token : ''
+	const chain = typeof args.chain === 'string' ? args.chain : undefined
+	const r = resolveNearAsset(token, chain)
+	return { content: [{ type: 'text', text: JSON.stringify(r) }], ...(r.status === 'ok' ? {} : { isError: r.status === 'not_found' }) }
+}
+
+// Mirrors GET /v1/near/amount (src/routes/near.ts). Pure, no agent state.
+function handleNearConvertAmount(args: Record<string, unknown>) {
+	const token = typeof args.token === 'string' ? args.token : ''
+	const chain = typeof args.chain === 'string' ? args.chain : undefined
+	const r = resolveNearAsset(token, chain)
+	const fail = (text: string) => ({ isError: true, content: [{ type: 'text', text }] })
+	if (r.status !== 'ok') return { content: [{ type: 'text', text: JSON.stringify(r) }], isError: r.status === 'not_found' }
+	const human = typeof args.human === 'string' ? args.human : undefined
+	const atomic = typeof args.atomic === 'string' ? args.atomic : undefined
+	if ((human === undefined) === (atomic === undefined)) return fail('Provide exactly one of human or atomic.')
+	try {
+		const out =
+			human !== undefined
+				? { asset: r.asset, human, atomic: toAtomic(human, r.asset.decimals) }
+				: { asset: r.asset, atomic: atomic as string, human: fromAtomic(atomic as string, r.asset.decimals) }
+		return { content: [{ type: 'text', text: JSON.stringify(out) }] }
+	} catch (e) {
+		return fail(e instanceof Error ? e.message : 'bad amount')
+	}
 }
 
 // Mirrors GET /v1/agent/predict/market/:id/book (src/routes/predict.ts)
@@ -1439,8 +1657,12 @@ mcpRoutes.post('/', async (c) => {
 	// tools must not require payment-capable auth (registry acceptance criteria).
 	const isPublicToolCall =
 		req.method === 'tools/call' && PUBLIC_READ_TOOLS.has(((req.params || {}).name as string) || '')
+	// A public read tool stays keyless for anonymous callers, but a caller that
+	// presents a key is still authenticated: its quotes must be cached for
+	// execute_swap, it is metered, and it keeps agent fee discounts.
+	const hasAuthHeader = Boolean(c.req.header('Authorization'))
 	let agent: Agent | undefined
-	if (!PUBLIC_MCP_METHODS.has(req.method) && !isPublicToolCall) {
+	if (!PUBLIC_MCP_METHODS.has(req.method) && (!isPublicToolCall || hasAuthHeader)) {
 		try {
 			await agentBearerAuth()(c, async () => {})
 		} catch (e) {
@@ -1460,14 +1682,24 @@ mcpRoutes.post('/', async (c) => {
 		}))
 	}
 
+	// Anonymous get_quote hits upstream aggregators on the shared Li.Fi/Jupiter
+	// keys, so it gets a tighter per-IP budget than the router-wide floor.
+	if (isPublicToolCall && !agent && ((req.params || {}).name as string) === 'get_quote') {
+		if (!allowAnonymousQuote(resolveRequestIp(c))) {
+			return c.json(
+				rpcErr(req.id, -32029, 'Anonymous quote rate limit reached. Register an agent at https://suwappu.bot/agents for a higher limit.', undefined, 'RATE_LIMITED'),
+				429,
+			)
+		}
+	}
+
 	switch (req.method) {
 		case 'server/discover':
 			if (!modern) return c.json(rpcErr(req.id, -32601, 'Unknown method: server/discover', undefined, 'NOT_FOUND'), 200)
 			return c.json(rpcOk(req.id, completeModernMcpResult({
 				supportedVersions: [...SUPPORTED_MCP_VERSIONS],
 				capabilities: { tools: {}, resources: {}, prompts: {} },
-				instructions:
-					'Suwappu provides market reads, quotes, simulation, and unsigned transaction preparation. execute_swap never signs or broadcasts. Treat tool annotations as hints and enforce an application-owned allowlist.',
+				instructions: MCP_INSTRUCTIONS,
 			}, { ttlMs: MCP_DISCOVERY_TTL_MS, cacheScope: 'public' })), 200)
 
 		case 'initialize':
@@ -1476,6 +1708,7 @@ mcpRoutes.post('/', async (c) => {
 				protocolVersion: negotiateProtocolVersion((req.params || {}).protocolVersion),
 				capabilities: { tools: {}, resources: {}, prompts: {} },
 				serverInfo: MCP_SERVER_INFO,
+				instructions: MCP_INSTRUCTIONS,
 			}), 200)
 
 		case 'tools/list':
@@ -1639,7 +1872,7 @@ mcpRoutes.post('/', async (c) => {
 			try {
 				switch (name) {
 					case 'get_quote':
-						result = await handleGetQuote(args || {}, callAgent)
+						result = await handleGetQuote(args || {}, agent)
 						break
 					case 'get_portfolio':
 						result = await handleGetPortfolio(args || {}, callAgent)
@@ -1705,6 +1938,39 @@ mcpRoutes.post('/', async (c) => {
 						break
 					case 'list_wallet_policies':
 						result = await handleListWalletPolicies(args || {}, callAgent)
+						break
+					case 'near_resolve_asset':
+						result = handleNearResolveAsset(args || {})
+						break
+					case 'near_convert_amount':
+						result = handleNearConvertAmount(args || {})
+						break
+					case 'bank_list_accounts':
+					case 'bank_open_account':
+					case 'bank_get_statement':
+					case 'bank_transfer':
+					case 'bank_get_transfer':
+					case 'bank_fx_quote':
+					case 'bank_fx_execute':
+					case 'bank_earn_vaults':
+					case 'bank_earn_deposit':
+					case 'bank_earn_withdraw':
+					case 'bank_credit_lines':
+					case 'bank_credit_draw':
+					case 'bank_credit_repay':
+					case 'bank_create_invoice':
+					case 'bank_pay_invoice':
+					case 'bank_remit_send':
+					case 'bank_agent_pay':
+					case 'bank_agent_register_resource':
+					case 'bank_fee_model':
+					case 'bank_ops_alerts':
+					case 'bank_summary':
+					case 'bank_inbox':
+					case 'bank_feed':
+					case 'bank_resolve_recipient':
+					case 'bank_recent_recipients':
+						result = await handleBankTool(name, args || {}, c, callAgent)
 						break
 					default:
 						// Unreachable while TOOL_NAMES gates above, but if a tool is added to

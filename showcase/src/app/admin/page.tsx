@@ -1,8 +1,13 @@
 'use client';
 
 import { useEffect, useRef, useState, useCallback } from 'react';
-import { API_BASE_URL } from '@/lib/links';
+import { API_BASE_URL, AUTH_BASE_URL } from '@/lib/links';
 import FinancePanel from './FinancePanel';
+import GrowthSection, { type GrowthReport, KpiTile, KpiGrid } from './GrowthSection';
+import { SectionError, SectionSkeleton } from './SectionState';
+import { CountUp } from '@/components/v3';
+import DailyChart from '@/components/charts/DailyChart';
+import { SESSION_AUTH, adminRequestInit } from './adminRequest';
 import './admin.css';
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -86,9 +91,11 @@ function fmtNum(n: number): string {
 }
 
 function fmtUSD(n: number): string {
-  if (n >= 1_000_000) return `$${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `$${(n / 1_000).toFixed(1)}k`;
-  return `$${n.toFixed(2)}`;
+  const sign = n < 0 ? '-' : '';
+  const a = Math.abs(n);
+  if (a >= 1_000_000) return `${sign}$${(a / 1_000_000).toFixed(2)}M`;
+  if (a >= 1_000) return `${sign}$${(a / 1_000).toFixed(1)}k`;
+  return `${sign}$${a.toFixed(2)}`;
 }
 
 function fmtTime(iso: string): string {
@@ -143,9 +150,7 @@ function DeltaBadge({ value }: { value: number }) {
 // ── Admin API fetch wrapper ──────────────────────────────────────────────────
 
 async function adminFetch<T>(path: string, key: string): Promise<T> {
-  const res = await fetch(`${API_BASE_URL}${path}`, {
-    headers: { 'X-Admin-Key': key },
-  });
+  const res = await fetch(`${API_BASE_URL}${path}`, adminRequestInit(key));
   if (res.status === 401) throw new Error('UNAUTHORIZED');
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json() as Promise<T>;
@@ -221,197 +226,6 @@ function DonutChart({ breakdown }: { breakdown: SubscriptionBreakdown }) {
   );
 }
 
-// ── Bar chart ─────────────────────────────────────────────────────────────────
-
-interface BarChartProps {
-  data: TimeseriesDay[];
-  color?: string;
-  valueKey?: 'count' | 'usd_volume';
-}
-
-function SvgBarChart({ data, color = '#38bdf8', valueKey = 'count' }: BarChartProps) {
-  const [hovered, setHovered] = useState<number | null>(null);
-  if (!data.length) return <div className="adm-chart-empty">No data yet</div>;
-
-  const vals = data.map(d => (valueKey === 'usd_volume' ? (d.usd_volume ?? 0) : d.count));
-  const maxVal = Math.max(...vals, 1);
-  const n = data.length;
-  const barW = CW / n;
-  const gap  = Math.max(1, barW * 0.18);
-  const bw   = barW - gap;
-
-  const yTicks = [0, 0.25, 0.5, 0.75, 1];
-
-  return (
-    <svg viewBox={`0 0 ${VW} ${VH}`} className="adm-chart-svg" onMouseLeave={() => setHovered(null)}>
-      {/* grid */}
-      {yTicks.map((f, i) => {
-        const y = CT + CH * (1 - f);
-        return <line key={i} x1={CL} x2={CL + CW} y1={y} y2={y} stroke="rgba(255,255,255,0.055)" strokeWidth={1} />;
-      })}
-
-      {/* y-axis labels */}
-      {yTicks.map((f, i) => {
-        const y   = CT + CH * (1 - f);
-        const val = Math.round(maxVal * f);
-        return (
-          <text key={i} x={CL - 5} y={y + 3.5} textAnchor="end" fontSize={9} fill="rgba(126,164,187,0.65)">
-            {valueKey === 'usd_volume' ? fmtUSD(val) : fmtNum(val)}
-          </text>
-        );
-      })}
-
-      {/* bars */}
-      {vals.map((v, i) => {
-        const x   = CL + i * barW + gap / 2;
-        const bh  = Math.max(2, (v / maxVal) * CH);
-        const y   = CT + CH - bh;
-        const hot = hovered === i;
-        return (
-          <rect
-            key={i} x={x} y={y} width={bw} height={bh}
-            fill={hot ? '#7de0ff' : color} opacity={hot ? 1 : 0.68} rx={2}
-            onMouseEnter={() => setHovered(i)}
-            style={{ cursor: 'default' }}
-          />
-        );
-      })}
-
-      {/* x-axis date labels every 7 days */}
-      {data.map((d, i) => {
-        if (i % 7 !== 0 && i !== data.length - 1) return null;
-        const x = CL + i * barW + barW / 2;
-        return (
-          <text key={i} x={x} y={VH - 5} textAnchor="middle" fontSize={8.5} fill="rgba(126,164,187,0.55)">
-            {fmtDateShort(d.date)}
-          </text>
-        );
-      })}
-
-      {/* tooltip */}
-      {hovered !== null && (() => {
-        const i    = hovered;
-        const v    = vals[i];
-        const x    = CL + i * barW + barW / 2;
-        const rawY = CT + CH * (1 - v / maxVal);
-        const ty   = Math.max(CT + 4, rawY - 30);
-        const txt  = valueKey === 'usd_volume' ? fmtUSD(v) : fmtNum(v);
-        const lbl  = fmtDateShort(data[i].date);
-        return (
-          <g>
-            <rect x={x - 30} y={ty} width={60} height={26} rx={4}
-              fill="rgba(11,17,26,0.94)" stroke="rgba(56,189,248,0.32)" strokeWidth={1} />
-            <text x={x} y={ty + 12} textAnchor="middle" fontSize={10} fill="#e2ecf4" fontWeight="700">{txt}</text>
-            <text x={x} y={ty + 22} textAnchor="middle" fontSize={8}  fill="rgba(126,164,187,0.75)">{lbl}</text>
-          </g>
-        );
-      })()}
-    </svg>
-  );
-}
-
-// ── Area chart ────────────────────────────────────────────────────────────────
-
-interface AreaChartProps {
-  data: TimeseriesDay[];
-  color?: string;
-}
-
-function SvgAreaChart({ data, color = '#22c55e' }: AreaChartProps) {
-  const [hovered, setHovered] = useState<number | null>(null);
-  if (!data.length) return <div className="adm-chart-empty">No data yet</div>;
-
-  const vals = data.map(d => d.count);
-  const maxVal = Math.max(...vals, 1);
-  const n = data.length;
-
-  const pts = vals.map((v, i) => ({
-    x: CL + (n === 1 ? CW / 2 : (i / (n - 1)) * CW),
-    y: CT + CH * (1 - v / maxVal),
-  }));
-
-  const linePts  = pts.map(p => `${p.x},${p.y}`).join(' ');
-  const areaPts  = [`${pts[0].x},${CT + CH}`, ...pts.map(p => `${p.x},${p.y}`), `${pts[n - 1].x},${CT + CH}`].join(' ');
-  const bandW    = n > 1 ? CW / (n - 1) : CW;
-  const yTicks   = [0, 0.25, 0.5, 0.75, 1];
-
-  return (
-    <svg viewBox={`0 0 ${VW} ${VH}`} className="adm-chart-svg" onMouseLeave={() => setHovered(null)}>
-      {/* grid */}
-      {yTicks.map((f, i) => {
-        const y = CT + CH * (1 - f);
-        return <line key={i} x1={CL} x2={CL + CW} y1={y} y2={y} stroke="rgba(255,255,255,0.055)" strokeWidth={1} />;
-      })}
-
-      {/* y-axis labels */}
-      {yTicks.map((f, i) => {
-        const y   = CT + CH * (1 - f);
-        const val = Math.round(maxVal * f);
-        return (
-          <text key={i} x={CL - 5} y={y + 3.5} textAnchor="end" fontSize={9} fill="rgba(126,164,187,0.65)">
-            {fmtNum(val)}
-          </text>
-        );
-      })}
-
-      {/* area fill */}
-      <defs>
-        <linearGradient id={`area-grad-${color.replace('#','')}`} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%"   stopColor={color} stopOpacity={0.22} />
-          <stop offset="100%" stopColor={color} stopOpacity={0.02} />
-        </linearGradient>
-      </defs>
-      <polygon points={areaPts} fill={`url(#area-grad-${color.replace('#','')})`} />
-
-      {/* line */}
-      <polyline points={linePts} fill="none" stroke={color} strokeWidth={1.6} strokeLinejoin="round" />
-
-      {/* dot on hovered point */}
-      {hovered !== null && (
-        <circle cx={pts[hovered].x} cy={pts[hovered].y} r={3.5} fill={color} />
-      )}
-
-      {/* invisible hover bands */}
-      {vals.map((_, i) => {
-        const x = CL + (n === 1 ? 0 : (i / (n - 1)) * CW) - bandW / 2;
-        return (
-          <rect key={i} x={x} y={CT} width={bandW} height={CH}
-            fill="transparent" onMouseEnter={() => setHovered(i)} style={{ cursor: 'default' }} />
-        );
-      })}
-
-      {/* x-axis labels */}
-      {data.map((d, i) => {
-        if (i % 7 !== 0 && i !== n - 1) return null;
-        const x = pts[i].x;
-        return (
-          <text key={i} x={x} y={VH - 5} textAnchor="middle" fontSize={8.5} fill="rgba(126,164,187,0.55)">
-            {fmtDateShort(d.date)}
-          </text>
-        );
-      })}
-
-      {/* tooltip */}
-      {hovered !== null && (() => {
-        const i   = hovered;
-        const v   = vals[i];
-        const p   = pts[i];
-        const ty  = Math.max(CT + 4, p.y - 32);
-        const txt = fmtNum(v);
-        const lbl = fmtDateShort(data[i].date);
-        return (
-          <g>
-            <rect x={p.x - 30} y={ty} width={60} height={26} rx={4}
-              fill="rgba(11,17,26,0.94)" stroke={`${color}55`} strokeWidth={1} />
-            <text x={p.x} y={ty + 12} textAnchor="middle" fontSize={10} fill="#e2ecf4" fontWeight="700">{txt}</text>
-            <text x={p.x} y={ty + 22} textAnchor="middle" fontSize={8}  fill="rgba(126,164,187,0.75)">{lbl}</text>
-          </g>
-        );
-      })()}
-    </svg>
-  );
-}
-
 // ── Activity charts section ───────────────────────────────────────────────────
 
 function ActivityCharts({ timeseries }: { timeseries: AdminTimeseries | null }) {
@@ -421,7 +235,7 @@ function ActivityCharts({ timeseries }: { timeseries: AdminTimeseries | null }) 
         <div className="adm-section__head">
           <h2 className="adm-section__title">Platform Activity</h2>
         </div>
-        <div className="adm-loading">Loading charts…</div>
+        <div className="adm-loading" role="status">Loading charts…</div>
       </div>
     );
   }
@@ -430,17 +244,17 @@ function ActivityCharts({ timeseries }: { timeseries: AdminTimeseries | null }) 
     {
       title: 'Swap Volume (30d)',
       sub: 'Daily swap count',
-      el: <SvgBarChart data={timeseries.swapVolume} color="#38bdf8" valueKey="count" />,
+      el: <DailyChart title="Swap volume" mode="bars" unit={['swap', 'swaps']} format={fmtNum} points={timeseries.swapVolume.map((d) => ({ label: d.date, value: d.count }))} />,
     },
     {
       title: 'New Agents (30d)',
       sub: 'Daily registrations',
-      el: <SvgAreaChart data={timeseries.newAgents} color="#22c55e" />,
+      el: <DailyChart title="New agents" unit={['agent', 'agents']} format={fmtNum} points={timeseries.newAgents.map((d) => ({ label: d.date, value: d.count }))} />,
     },
     {
       title: 'API Calls (30d)',
       sub: 'Enterprise API traffic',
-      el: <SvgBarChart data={timeseries.apiCalls} color="#818cf8" valueKey="count" />,
+      el: <DailyChart title="API calls" mode="bars" unit={['call', 'calls']} format={fmtNum} points={timeseries.apiCalls.map((d) => ({ label: d.date, value: d.count }))} />,
     },
   ];
 
@@ -476,95 +290,36 @@ function StatCards({ stats, timeseries }: { stats: AdminStats; timeseries: Admin
     return totalSwaps > 0 ? totalUSD / totalSwaps : null;
   })();
 
+  const signed = (n: number) => `${n >= 0 ? '+' : '\u2212'}${fmtNum(Math.abs(n))}`;
   return (
-    <div className="adm-stats">
-      {/* Row 1 */}
-      <div className="adm-stat">
-        <div className="adm-stat__label">Total agents</div>
-        <div className="adm-stat__value">{fmtNum(stats.agents_total)}</div>
-        <DeltaBadge value={stats.agents_24h} />
-      </div>
-
-      <div className="adm-stat">
-        <div className="adm-stat__label">Total swaps</div>
-        <div className="adm-stat__value">{fmtNum(stats.swaps_total)}</div>
-        <DeltaBadge value={stats.swaps_24h} />
-        {stats.swaps_volume_usd_24h !== undefined && (
-          <div className="adm-stat__sub">{fmtUSD(stats.swaps_volume_usd_24h)} vol today</div>
-        )}
-      </div>
-
-      <div className="adm-stat">
-        <div className="adm-stat__label">Active webhooks</div>
-        <div className="adm-stat__value">{fmtNum(stats.webhooks_active)}</div>
-        <span className="adm-stat__delta adm-stat__delta--flat">
-          {stats.webhooks_deliveries_24h} deliveries today
-        </span>
-        {stats.webhooks_failure_rate_24h !== undefined && (
-          <div className="adm-stat__sub" style={{ color: stats.webhooks_failure_rate_24h > 5 ? 'var(--adm-red)' : 'var(--adm-faint)' }}>
-            {stats.webhooks_failure_rate_24h.toFixed(1)}% failure rate
-          </div>
-        )}
-      </div>
-
-      <div className="adm-stat">
-        <div className="adm-stat__label">Revenue this month</div>
-        {stats.revenue_this_month !== undefined ? (
-          <>
-            <div className="adm-stat__value">{fmtUSD(stats.revenue_this_month)}</div>
-            <span className="adm-stat__delta adm-stat__delta--flat">MRR</span>
-          </>
-        ) : (
-          <>
-            <div className="adm-stat__value" style={{ fontSize: '1.05rem', paddingTop: 4, color: 'var(--adm-faint)' }}>
-              See billing
-            </div>
-            <div className="adm-billing-placeholder">
-              <a href="https://dashboard.stripe.com" target="_blank" rel="noopener noreferrer">
-                Open Stripe ↗
-              </a>
-            </div>
-          </>
-        )}
-      </div>
-
-      {/* Row 2 */}
-      <div className="adm-stat">
-        <div className="adm-stat__label">Enterprise orgs</div>
-        <div className="adm-stat__value">{fmtNum(stats.enterprise_orgs ?? 0)}</div>
-        {stats.active_enterprise_orgs !== undefined && (
-          <span className="adm-stat__delta adm-stat__delta--up">
-            ↑ {stats.active_enterprise_orgs} active 30d
-          </span>
-        )}
-      </div>
-
-      <div className="adm-stat">
-        <div className="adm-stat__label">API calls today</div>
-        <div className="adm-stat__value">{fmtNum(stats.api_calls_today ?? 0)}</div>
-        <span className="adm-stat__delta adm-stat__delta--flat">across all orgs</span>
-      </div>
-
-      <div className="adm-stat">
-        <div className="adm-stat__label">Avg swap size</div>
-        <div className="adm-stat__value">
-          {avgSwapUSD !== null ? fmtUSD(avgSwapUSD) : '-'}
-        </div>
-        <span className="adm-stat__delta adm-stat__delta--flat">30-day avg USD</span>
-      </div>
-
-      {/* Subscription breakdown: donut card */}
-      <div className="adm-stat adm-stat--donut">
-        <div className="adm-stat__label">Subscriptions</div>
+    <KpiGrid>
+      <KpiTile label="Total agents" value={fmtNum(stats.agents_total)} count={stats.agents_total}
+        hint={`${signed(stats.agents_24h)} in the last 24 hours`} />
+      <KpiTile label="Total swaps" value={fmtNum(stats.swaps_total)} count={stats.swaps_total}
+        hint={`${signed(stats.swaps_24h)} in the last 24 hours${stats.swaps_volume_usd_24h !== undefined ? ` \u00b7 ${fmtUSD(stats.swaps_volume_usd_24h)} volume today` : ''}`} />
+      <KpiTile label="Active webhooks" value={fmtNum(stats.webhooks_active)} count={stats.webhooks_active}
+        hint={`${fmtNum(stats.webhooks_deliveries_24h)} deliveries today${stats.webhooks_failure_rate_24h !== undefined ? ` \u00b7 ${stats.webhooks_failure_rate_24h.toFixed(1)}% failed` : ''}`} />
+      {stats.revenue_this_month !== undefined ? (
+        <KpiTile label="Subscription value (MRR)" value={fmtUSD(stats.revenue_this_month)}
+          hint="Monthly recurring value of paid plans. This is not the same as Money in above, which is cash actually collected." />
+      ) : (
+        <KpiTile label="Subscription value (MRR)" value="See billing"
+          hint={<>Not reported by the API. <a href="https://dashboard.stripe.com" target="_blank" rel="noopener noreferrer">Open Stripe &#8599;</a></>} />
+      )}
+      <KpiTile label="Enterprise organisations" value={fmtNum(stats.enterprise_orgs ?? 0)} count={stats.enterprise_orgs ?? 0}
+        hint={stats.active_enterprise_orgs !== undefined ? `${fmtNum(stats.active_enterprise_orgs)} active in the last 30 days` : 'Organisations on an enterprise plan'} />
+      <KpiTile label="API calls today" value={fmtNum(stats.api_calls_today ?? 0)} count={stats.api_calls_today ?? 0}
+        hint="Across all organisations" />
+      <KpiTile label="Average swap size" value={avgSwapUSD !== null ? fmtUSD(avgSwapUSD) : '\u2014'}
+        hint="30-day average, in USD" />
+      <KpiTile label="Subscriptions" value="" panel>
         {stats.subscription_breakdown ? (
           <DonutChart breakdown={stats.subscription_breakdown} />
         ) : (
-          <div style={{ color: 'var(--adm-faint)', fontSize: '0.8rem', marginTop: 8 }}>
-            No breakdown data
-          </div>
+          <p style={{ margin: '8px 0 0', color: 'var(--adm-muted)', fontSize: '0.8rem' }}>No breakdown yet.</p>
         )}
-      </div>
-    </div>
+      </KpiTile>
+    </KpiGrid>
   );
 }
 
@@ -595,13 +350,16 @@ function AgentsTable({ apiKey }: { apiKey: string }) {
   const [filter, setFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [expanded, setExpanded] = useState<string | null>(null);
 
-  useEffect(() => {
+  const load = useCallback(() => {
     setLoading(true);
+    setError('');
     adminFetch<AgentRow[]>('/admin/agents', apiKey)
       .then(setRows)
-      .catch((e) => setError(e.message))
+      .catch((e) => setError(e.message || 'error'))
       .finally(() => setLoading(false));
   }, [apiKey]);
+
+  useEffect(() => { load(); }, [load]);
 
   const filtered    = filter === 'all' ? rows : rows.filter((r) => r.status === filter);
   const totalPages  = Math.ceil(filtered.length / PAGE_SIZE);
@@ -612,7 +370,7 @@ function AgentsTable({ apiKey }: { apiKey: string }) {
     <div className="adm-section" id="agents">
       <div className="adm-section__head">
         <h2 className="adm-section__title">Agents</h2>
-        <span className="adm-section__meta">{filtered.length} total</span>
+        <span className="adm-section__meta">{error ? '—' : `${filtered.length} total`}</span>
       </div>
 
       <div className="adm-filters">
@@ -623,11 +381,11 @@ function AgentsTable({ apiKey }: { apiKey: string }) {
         ))}
       </div>
 
-      {error && <div className="adm-error">Failed to load agents: {error}</div>}
-
       <div className="adm-table-wrap">
         {loading ? (
-          <div className="adm-loading">Loading agents…</div>
+          <SectionSkeleton what="agents" />
+        ) : error ? (
+          <SectionError what="agents" onRetry={load} detail={error} />
         ) : slice.length === 0 ? (
           <div className="adm-empty">No agents found.</div>
         ) : (
@@ -724,13 +482,16 @@ function SwapsTable({ apiKey }: { apiKey: string }) {
   const [filter, setFilter]     = useState<'all' | 'success' | 'failed' | 'pending'>('all');
   const [dateRange, setDateRange] = useState<SwapDateRange>('all');
 
-  useEffect(() => {
+  const load = useCallback(() => {
     setLoading(true);
+    setError('');
     adminFetch<SwapRow[]>('/admin/swaps', apiKey)
       .then(setRows)
-      .catch((e) => setError(e.message))
+      .catch((e) => setError(e.message || 'error'))
       .finally(() => setLoading(false));
   }, [apiKey]);
+
+  useEffect(() => { load(); }, [load]);
 
   const byDate   = filterByRange(rows, dateRange);
   const filtered = filter === 'all' ? byDate : byDate.filter((r) => r.status === filter);
@@ -747,7 +508,7 @@ function SwapsTable({ apiKey }: { apiKey: string }) {
       <div className="adm-section__head">
         <h2 className="adm-section__title">Swaps</h2>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          <span className="adm-section__meta">{filtered.length} shown</span>
+          <span className="adm-section__meta">{error ? '—' : `${filtered.length} shown`}</span>
           <button
             className="adm-export-btn"
             onClick={() => exportSwapsCSV(filtered)}
@@ -775,11 +536,11 @@ function SwapsTable({ apiKey }: { apiKey: string }) {
         ))}
       </div>
 
-      {error && <div className="adm-error">Failed to load swaps: {error}</div>}
-
       <div className="adm-table-wrap">
         {loading ? (
-          <div className="adm-loading">Loading swaps…</div>
+          <SectionSkeleton what="swaps" />
+        ) : error ? (
+          <SectionError what="swaps" onRetry={load} detail={error} />
         ) : slice.length === 0 ? (
           <div className="adm-empty">No swaps found.</div>
         ) : (
@@ -833,13 +594,16 @@ function WebhooksTable({ apiKey }: { apiKey: string }) {
   const [error, setError]     = useState('');
   const [page, setPage]       = useState(0);
 
-  useEffect(() => {
+  const load = useCallback(() => {
     setLoading(true);
+    setError('');
     adminFetch<WebhookRow[]>('/admin/webhooks', apiKey)
       .then(setRows)
-      .catch((e) => setError(e.message))
+      .catch((e) => setError(e.message || 'error'))
       .finally(() => setLoading(false));
   }, [apiKey]);
+
+  useEffect(() => { load(); }, [load]);
 
   const totalPages = Math.ceil(rows.length / PAGE_SIZE);
   const slice      = rows.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
@@ -848,14 +612,14 @@ function WebhooksTable({ apiKey }: { apiKey: string }) {
     <div className="adm-section" id="webhooks">
       <div className="adm-section__head">
         <h2 className="adm-section__title">Webhooks</h2>
-        <span className="adm-section__meta">{rows.length} events</span>
+        <span className="adm-section__meta">{error ? '—' : `${rows.length} events`}</span>
       </div>
-
-      {error && <div className="adm-error">Failed to load webhooks: {error}</div>}
 
       <div className="adm-table-wrap">
         {loading ? (
-          <div className="adm-loading">Loading webhooks…</div>
+          <SectionSkeleton what="webhooks" />
+        ) : error ? (
+          <SectionError what="webhooks" onRetry={load} detail={error} />
         ) : slice.length === 0 ? (
           <div className="adm-empty">No webhook events found.</div>
         ) : (
@@ -905,10 +669,11 @@ function WebhooksTable({ apiKey }: { apiKey: string }) {
 
 // ── Auth Gate ─────────────────────────────────────────────────────────────────
 
-function AuthGate({ onAuth }: { onAuth: (key: string) => void }) {
+function AuthGate({ onAuth, notice }: { onAuth: (key: string) => void; notice?: string }) {
   const [value, setValue]     = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError]     = useState('');
+  const [showKey, setShowKey] = useState(false);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -916,43 +681,60 @@ function AuthGate({ onAuth }: { onAuth: (key: string) => void }) {
     setLoading(true);
     setError('');
     try {
-      await adminFetch('/admin/stats', value.trim());
+      await adminFetch('/admin/me', value.trim());
       localStorage.setItem(KEY_STORE, value.trim());
       onAuth(value.trim());
     } catch (err) {
       if (err instanceof Error && err.message === 'UNAUTHORIZED') {
-        setError('Invalid admin key: check your credentials.');
+        setError('That key was not accepted. Check it and try again.');
       } else {
-        setError('Could not reach the API. Check network connectivity.');
+        setError('Could not reach the server. Check your connection and try again.');
       }
     } finally {
       setLoading(false);
     }
   }
 
+  const returnTo = typeof window === 'undefined' ? 'https://suwappu.bot/admin' : `${window.location.origin}/admin`;
+
   return (
     <div className="adm-auth">
       <div className="adm-auth__card">
-        <div className="adm-auth__logo">S</div>
-        <h1 className="adm-auth__title">Admin access</h1>
-        <p className="adm-auth__sub">Enter your admin key to continue.</p>
-        <form onSubmit={handleSubmit}>
-          <label className="adm-auth__label" htmlFor="adm-key">Admin key</label>
-          <input
-            id="adm-key"
-            type="password"
-            autoComplete="current-password"
-            className="adm-auth__input"
-            placeholder="sk-adm-••••••••"
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-            disabled={loading}
-          />
-          {error && <p className="adm-auth__error">{error}</p>}
-          <button type="submit" className="adm-auth__btn" disabled={loading || !value.trim()}>
-            {loading ? 'Verifying…' : 'Sign in'}
-          </button>
-        </form>
+        <img className="adm-auth__logo" src="/logo.svg" alt="" width={44} height={44} aria-hidden="true" />
+        <h1 className="adm-auth__title">Suwappu admin</h1>
+        <p className="adm-auth__sub">See your visitors, sign-ups, sales leads and revenue.</p>
+
+        <a
+          className="adm-auth__btn adm-auth__btn--google"
+          href={`${AUTH_BASE_URL}/auth/oauth/google/authorize?redirect_url=${encodeURIComponent(returnTo)}`}
+        >
+          Continue with Google
+        </a>
+        {notice && <p className="adm-auth__error" role="alert">{notice}</p>}
+
+        <button type="button" className="adm-auth__toggle" aria-expanded={showKey} onClick={() => setShowKey((v) => !v)}>
+          {showKey ? 'Hide admin key sign-in' : 'Use an admin key instead'}
+        </button>
+        {showKey && (
+          <form onSubmit={handleSubmit}>
+            <label className="adm-auth__label" htmlFor="adm-key">Admin key</label>
+            <input
+              id="adm-key"
+              name="admin-key"
+              type="password"
+              autoComplete="current-password"
+              spellCheck={false}
+              className="adm-auth__input"
+              placeholder="Paste your admin key…"
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+            />
+            {error && <p className="adm-auth__error" role="alert">{error}</p>}
+            <button type="submit" className="adm-auth__btn" disabled={loading} aria-busy={loading}>
+              Sign in
+            </button>
+          </form>
+        )}
       </div>
     </div>
   );
@@ -960,29 +742,41 @@ function AuthGate({ onAuth }: { onAuth: (key: string) => void }) {
 
 // ── Dashboard ─────────────────────────────────────────────────────────────────
 
-type Section = 'overview' | 'finance' | 'activity' | 'agents' | 'swaps' | 'webhooks';
+type Section = 'growth' | 'overview' | 'finance' | 'activity' | 'agents' | 'swaps' | 'webhooks';
 
-function Dashboard({ apiKey, onSignOut }: { apiKey: string; onSignOut: () => void }) {
+function Dashboard({ apiKey, email, onSignOut }: { apiKey: string; email: string | null; onSignOut: () => void }) {
   const [stats, setStats]           = useState<AdminStats | null>(null);
   const [statsError, setStatsError] = useState('');
+  const [statsLoading, setStatsLoading] = useState(true);
   const [timeseries, setTimeseries] = useState<AdminTimeseries | null>(null);
-  const [activeSection, setActiveSection] = useState<Section>('overview');
+  const [activeSection, setActiveSection] = useState<Section>('growth');
 
-  useEffect(() => {
+  const loadStats = useCallback(() => {
+    setStatsError('');
+    setStatsLoading(true);
     adminFetch<AdminStats>('/admin/stats', apiKey)
       .then(setStats)
-      .catch((e) => setStatsError(e.message));
+      .catch((e) => setStatsError(e.message || 'error'))
+      .finally(() => setStatsLoading(false));
+  }, [apiKey]);
+
+  useEffect(() => {
+    loadStats();
 
     // Graceful: timeseries endpoint may not exist yet
     adminFetch<AdminTimeseries>('/admin/stats/timeseries?days=30', apiKey)
       .then(setTimeseries)
       .catch(() => { /* silent: charts just stay empty */ });
-  }, [apiKey]);
+  }, [apiKey, loadStats]);
 
-  const keyPreview = apiKey.length > 10 ? `${apiKey.slice(0, 6)}••••${apiKey.slice(-3)}` : '••••••';
+  const keyPreview = apiKey === SESSION_AUTH
+    ? (email ?? 'Signed in with Google')
+    : apiKey.length > 10 ? `${apiKey.slice(0, 6)}••••${apiKey.slice(-3)}` : '••••••';
+  const loadGrowth = useCallback((path: string) => adminFetch<GrowthReport>(path, apiKey), [apiKey]);
 
   const navItems: { id: Section; label: string; icon: string }[] = [
-    { id: 'overview',  label: 'Overview',  icon: '◈' },
+    { id: 'growth',    label: 'Growth',    icon: '↗' },
+    { id: 'overview',  label: 'Product',   icon: '◈' },
     { id: 'finance',   label: 'Finance',   icon: '◇' },
     { id: 'activity',  label: 'Activity',  icon: '⟁' },
     { id: 'agents',    label: 'Agents',    icon: '⬡' },
@@ -1001,7 +795,7 @@ function Dashboard({ apiKey, onSignOut }: { apiKey: string; onSignOut: () => voi
       {/* Sidebar */}
       <aside className="adm-sidebar">
         <a href="/" className="adm-sidebar__brand">
-          <span className="adm-sidebar__brand-dot">S</span>
+          <img className="adm-sidebar__brand-dot" src="/logo.svg" alt="" width={28} height={28} aria-hidden="true" />
           Suwappu Admin
         </a>
 
@@ -1019,7 +813,7 @@ function Dashboard({ apiKey, onSignOut }: { apiKey: string; onSignOut: () => voi
         </nav>
 
         <div className="adm-sidebar__footer">
-          <div style={{ marginBottom: 6 }}>Key: <span style={{ fontFamily: 'var(--font-mono, monospace)' }}>{keyPreview}</span></div>
+          <div style={{ marginBottom: 6, overflowWrap: 'anywhere' }}>{apiKey === SESSION_AUTH ? 'Signed in as ' : 'Key: '}<span style={{ fontFamily: 'var(--font-mono, monospace)' }}>{keyPreview}</span></div>
           <button className="adm-signout-btn" onClick={onSignOut}>Sign out</button>
         </div>
       </aside>
@@ -1041,16 +835,23 @@ function Dashboard({ apiKey, onSignOut }: { apiKey: string; onSignOut: () => voi
       <main className="adm-main">
         <div className="adm-topbar">
           <h1 className="adm-topbar__title">Dashboard</h1>
-          <span className="adm-topbar__key-badge">&#128273; {keyPreview}</span>
+          <span className="adm-topbar__key-badge">{keyPreview}</span>
         </div>
+
+        <GrowthSection load={loadGrowth} />
 
         {/* Overview: KPI cards */}
         <div id="overview" style={{ scrollMarginTop: 24 }}>
-          {statsError && <div className="adm-error">Stats unavailable: {statsError}</div>}
-          {stats ? (
+          <div className="adm-section__head">
+            <h2 className="adm-section__title">Product</h2>
+            <span className="adm-section__meta">Totals across the whole platform</span>
+          </div>
+          {statsError && !stats ? (
+            <SectionError what="the product numbers" onRetry={loadStats} detail={statsError} />
+          ) : stats ? (
             <StatCards stats={stats} timeseries={timeseries} />
-          ) : !statsError && (
-            <div className="adm-loading">Loading overview…</div>
+          ) : (
+            <SectionSkeleton what="the product numbers" rows={3} />
           )}
         </div>
 
@@ -1071,23 +872,49 @@ function Dashboard({ apiKey, onSignOut }: { apiKey: string; onSignOut: () => voi
 
 export default function AdminPage() {
   const [apiKey, setApiKey] = useState<string | null>(null);
+  const [email, setEmail]   = useState<string | null>(null);
+  const [notice, setNotice] = useState('');
   const [ready, setReady]   = useState(false);
 
   useEffect(() => {
-    // Hydrate from localStorage after mount (avoids SSR mismatch).
+    // Hydrate after mount (avoids SSR mismatch). A stored key wins; otherwise
+    // see whether the visitor already has a staff Google session.
+    const url = new URL(window.location.href);
+    const cameFromGoogle = url.searchParams.has('auth') || url.searchParams.has('auth_error');
+    const googleFailed = url.searchParams.has('auth_error');
+    if (cameFromGoogle) {
+      ['auth', 'provider', 'auth_error'].forEach((k) => url.searchParams.delete(k));
+      window.history.replaceState(null, '', url.toString());
+    }
+
     const stored = localStorage.getItem(KEY_STORE);
-    setApiKey(stored);
-    setReady(true);
+    if (stored) { setApiKey(stored); setReady(true); return; }
+
+    let cancelled = false;
+    adminFetch<{ email: string | null }>('/admin/me', SESSION_AUTH)
+      .then((me) => { if (!cancelled) { setEmail(me.email); setApiKey(SESSION_AUTH); } })
+      .catch(() => {
+        if (cancelled || !cameFromGoogle) return;
+        setNotice(googleFailed
+          ? 'Google sign-in did not complete. Please try again.'
+          : 'You are signed in, but this Google account does not have admin access. Ask the account owner to add your email.');
+      })
+      .finally(() => { if (!cancelled) setReady(true); });
+    return () => { cancelled = true; };
   }, []);
 
   function handleAuth(key: string) { setApiKey(key); }
 
   function handleSignOut() {
     localStorage.removeItem(KEY_STORE);
+    if (apiKey === SESSION_AUTH) {
+      fetch(`${AUTH_BASE_URL}/auth/logout`, { method: 'POST', credentials: 'include' }).catch(() => {});
+    }
     setApiKey(null);
+    setEmail(null);
   }
 
-  if (!ready) return null;
-  if (!apiKey) return <AuthGate onAuth={handleAuth} />;
-  return <Dashboard apiKey={apiKey} onSignOut={handleSignOut} />;
+  if (!ready) return <div className="adm-loading" role="status">Loading…</div>;
+  if (!apiKey) return <AuthGate onAuth={handleAuth} notice={notice} />;
+  return <Dashboard apiKey={apiKey} email={email} onSignOut={handleSignOut} />;
 }

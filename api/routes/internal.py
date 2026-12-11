@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import logging
 from fastapi import APIRouter, HTTPException, Header
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 
@@ -71,6 +72,12 @@ async def sign_transaction(
         wallet = session.query(Wallet).filter(Wallet.id == request.wallet_id).first()
         if not wallet:
             raise HTTPException(status_code=404, detail="Wallet not found")
+
+        # Session-key wallets (inactive, "session_*") are only ever used by the
+        # swap engine's session-execution path; never sign for them here.
+        if not wallet.is_active or (wallet.name or "").startswith("session_"):
+            logger.warning("Internal sign refused for session/inactive wallet %s", wallet.id)
+            raise HTTPException(status_code=403, detail="Wallet is not signable via this route")
 
         # Ownership enforcement: the caller must prove the wallet belongs to the
         # user it claims to act for. Without this, possession of the internal key
@@ -344,6 +351,91 @@ async def provision_agent_wallet(
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
+class AgentSessionWalletRequest(BaseModel):
+    user_id: int  # the agent's synthetic internal user id
+    agent_id: int
+
+
+@router.post("/agent/session-wallet")
+async def create_agent_session_wallet(
+    request: AgentSessionWalletRequest,
+    x_internal_key: str = Header(None, alias="X-Internal-Key"),
+):
+    """Create a NEW local EVM session-key wallet for an agent's internal user.
+
+    The key is encrypted by WalletService.save_wallet (default envelope scheme)
+    and is never returned or logged. The row is created is_active=False,
+    is_default=False, name "session_<agent_id>_<hex>": every selection path
+    (get_default_wallet, get_user_wallets, balance scans) filters is_active, and
+    execute-swap ownership binds on name == agent_<uuid8> + provider turnkey, so
+    this wallet can never become the agent's primary wallet. It is still loadable
+    BY ID for signing (the session-execution path does exactly that).
+    """
+    _verify_internal_key(x_internal_key)
+    import secrets
+
+    from bot.models.user import User
+
+    with get_session() as session:
+        user = session.get(User, request.user_id)
+        is_agent_user = (
+            user is not None
+            and user.telegram_id is not None
+            and user.telegram_id < 0
+            and (user.username or "").startswith("agent_")
+        )
+    if not is_agent_user:
+        raise HTTPException(status_code=403, detail="user is not an agent user")
+
+    # Idempotent per agent: a session wallet that no delegation row references
+    # (a setup attempt that failed before anything was signed for it) is reused,
+    # so retries do not pile up orphan keys. A wallet that any delegation row
+    # has ever referenced is never handed out again.
+    from bot.models.agent_session_delegation import AgentSessionDelegation
+
+    with get_session() as session:
+        used_ids = {
+            row[0]
+            for row in session.query(AgentSessionDelegation.session_wallet_id)
+            .filter(AgentSessionDelegation.agent_id == request.agent_id)
+            .all()
+        }
+        candidates = (
+            session.query(Wallet)
+            .filter(
+                Wallet.user_id == request.user_id,
+                Wallet.is_active.is_(False),
+                Wallet.wallet_provider == "local",
+                Wallet.name.startswith(f"session_{int(request.agent_id)}_", autoescape=True),
+            )
+            .order_by(Wallet.id.asc())
+            .all()
+        )
+        for w in candidates:
+            if w.id not in used_ids:
+                return {"wallet_id": w.id, "address": w.address}
+
+    try:
+        address, pk = wallet_service.create_evm_wallet()
+        created = wallet_service.save_wallet(
+            user_id=request.user_id,
+            address=address,
+            private_key=pk,
+            chain_type="evm",
+            name=f"session_{request.agent_id}_{secrets.token_hex(4)}",
+            is_default=False,
+            is_active=False,
+        )
+        wallet_id = created.id
+        pk = None  # noqa: F841
+    except Exception as e:
+        logger.error(f"Session wallet creation failed for agent {request.agent_id}: {type(e)}")
+        raise HTTPException(status_code=500, detail="session wallet creation failed") from e
+
+    logger.info(f"Created session wallet {wallet_id} for agent {request.agent_id}")
+    return {"wallet_id": wallet_id, "address": address}
+
+
 # ─── Agent Swap Execution ─────────────────────────────
 
 
@@ -356,6 +448,9 @@ class AgentSwapRequest(BaseModel):
     chain_type: str = "evm"
     idempotency_key: Optional[str] = None
     quote_data: Dict[str, Any]
+    # Session-key execution (see SwapEngine._load_session_context). Optional:
+    # absent => behaviour unchanged.
+    session_execution: Optional[Dict[str, Any]] = None
 
 
 def _normalize_chain(value) -> str:
@@ -416,6 +511,8 @@ async def execute_agent_swap(
     """Execute a swap using the full Python swap pipeline. Called by TS API."""
     _verify_internal_key(x_internal_key)
     _verify_agent_owns_wallet(request)
+    if request.session_execution is not None and not settings.agent_session_execution_enabled:
+        raise HTTPException(status_code=400, detail="session execution disabled")
 
     try:
         # There is no module-level swap_engine instance; importing one raised
@@ -466,6 +563,7 @@ async def execute_agent_swap(
             idempotency_key=request.idempotency_key,
             agent_id=request.agent_id,
             agent_uuid=request.agent_uuid,
+            session_execution=request.session_execution,
         )
 
         logger.info(
@@ -482,6 +580,24 @@ async def execute_agent_swap(
         raise
     except Exception as e:
         logger.error(f"Agent swap execution failed: {e}")
+        # Outcome-unknown broadcast (tx may be live): 502 so api-ts keeps the
+        # charge for reconciliation instead of refunding on a 4xx.
+        from bot.utils.exceptions import SwapBroadcastUnknown
+
+        seen: set[int] = set()
+        cur: Optional[BaseException] = e
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            if isinstance(cur, SwapBroadcastUnknown):
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "outcome": "unknown",
+                        "tx_hash": cur.tx_hash,
+                        "detail": "Swap broadcast outcome unknown; reconcile by tx_hash.",
+                    },
+                )
+            cur = cur.__cause__ or cur.__context__
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 

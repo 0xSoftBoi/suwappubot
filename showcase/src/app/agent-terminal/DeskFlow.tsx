@@ -57,7 +57,7 @@ const NODES: FlowNode[] = [
 
   { id: 'handoff', col: 4, label: 'Signing handoff', sub: 'Terminal or bot; no key here', tool: 'open_signing_handoff', gated: true },
   { id: 'amended', col: 4, label: 'Mandate, amended', sub: 'persists, governs the next check' },
-  { id: 'policy', col: 4, label: 'Turnkey wallet policy', sub: 'binds server-side' },
+  { id: 'policy', col: 4, label: 'Turnkey wallet policy', sub: 'native cap enforced; allowlist recorded' },
   { id: 'receipt', col: 4, label: 'The receipt', sub: 'every argument, on the record', tool: 'export_receipt' },
 ];
 
@@ -276,6 +276,28 @@ export default function DeskFlow({
           })}
         </svg>
       </div>
+      {/* Phone layout: the same nodes as a vertical spine, one labelled group per column. */}
+      <ol className={styles.stack} aria-label="Flow groups, in the order authority moves">
+        {COL_TITLES.map((t, ci) => (
+          <li key={t} className={styles.stackGroup} data-gate={ci === 3 || undefined}>
+            <span className={styles.stackTitle}>{t}</span>
+            <ul className={styles.stackList}>
+              {NODES.filter((n) => n.col === ci).map((n) => (
+                <li
+                  key={n.id}
+                  className={styles.stackNode}
+                  data-gated={n.gated || undefined}
+                  data-hot={hotNodes.has(n.id) || undefined}
+                  data-live={(n.tool && n.tool === lastTool) || undefined}
+                >
+                  <b>{n.label}</b>
+                  <span>{n.sub}</span>
+                </li>
+              ))}
+            </ul>
+          </li>
+        ))}
+      </ol>
       <p className={styles.readout}>
         <span
           data-state={

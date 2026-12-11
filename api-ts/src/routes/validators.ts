@@ -76,6 +76,9 @@ export const RESERVED_METADATA_KEYS = [
 	'internal_user_id',
 	'internal_wallet_id',
 	'intercepta',
+	// camelCase aliases that routes/predict.ts used to trust for signing.
+	'walletAddress',
+	'subOrgId',
 ] as const
 
 function rejectReservedMetadataKeys(metadata: Record<string, unknown> | undefined) {
@@ -185,6 +188,29 @@ export const CreatePolicySchema = z.object({
 			.optional(),
 	}),
 })
+
+/** POST /v1/agent/wallets body. Defaults to 'evm' so bodyless calls keep working. */
+export const CreateWalletSchema = z.object({
+	chain_type: z.enum(['evm', 'solana']).optional().default('evm'),
+})
+
+/** Upper bound is enforced at the service against AGENT_SESSION_MAX_DAILY_CAP_WEI (env-driven); only sanity here. */
+const sessionWeiString = z
+	.string()
+	.regex(/^[0-9]{1,30}$/, 'digits only (wei)')
+	.refine((v) => BigInt(v) > 0n, 'must be > 0')
+
+/** POST /v1/agent/wallet/session body. */
+export const CreateWalletSessionSchema = z
+	.object({
+		chain: z.literal('base'),
+		per_tx_cap_wei: sessionWeiString,
+		daily_cap_wei: sessionWeiString,
+	})
+	.refine((b) => BigInt(b.per_tx_cap_wei) <= BigInt(b.daily_cap_wei), {
+		message: 'per_tx_cap_wei must be <= daily_cap_wei',
+		path: ['per_tx_cap_wei'],
+	})
 
 /** Format Zod errors into a flat field map */
 export const ExecuteSwapSchema = z.object({

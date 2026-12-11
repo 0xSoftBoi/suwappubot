@@ -7,6 +7,7 @@
  */
 
 import type {
+  BankErrorCode,
   AgentProfile,
   AgentTopupArgs,
   AgentWallet,
@@ -26,6 +27,9 @@ import type {
   BillingInfo,
   BillingStatus,
   Chain,
+  NearAmount,
+  NearAsset,
+  NearResolveResult,
   CreatePolicyArgs,
   DataMetadata,
   DataStatus,
@@ -87,6 +91,7 @@ import type {
   WebhookEventsResult,
   WebhookTestResult,
 } from "./types.js";
+import { BankNamespace } from "./bank.js";
 
 export const DEFAULT_BASE_URL = "https://api.suwappu.bot";
 
@@ -111,13 +116,40 @@ export class SuwappuError extends Error {
   readonly status: number;
   readonly body: string;
   readonly code?: string;
+  /** Parsed `Retry-After` response header in seconds, when the server sent one. */
+  readonly retryAfter?: number;
 
-  constructor(status: number, body: string, code?: string) {
+  constructor(status: number, body: string, code?: string, retryAfter?: number) {
     super(`Suwappu API error ${status}: ${body}`);
     this.name = "SuwappuError";
     this.status = status;
     this.body = body;
     this.code = code;
+    this.retryAfter = retryAfter;
+  }
+}
+
+/**
+ * Typed error for `client.bank.*` calls. `code` is the Bank API error code
+ * (see `BankErrorCode`, e.g. `INSUFFICIENT_FUNDS`, `POLICY_BLOCKED`, `LOCK_BUSY`).
+ * `missing` names the exact external input when `code === "NOT_CONFIGURED"`.
+ */
+export class SuwappuBankError extends SuwappuError {
+  declare readonly code: BankErrorCode | (string & {}) | undefined;
+  /** Human-readable `message` field from the API body (falls back to the raw body). */
+  readonly detail: string;
+  readonly missing?: string;
+
+  constructor(base: SuwappuError, detail: string, missing?: string) {
+    super(base.status, base.body, base.code, base.retryAfter);
+    this.name = "SuwappuBankError";
+    this.detail = detail;
+    this.missing = missing;
+  }
+
+  /** True for failures that are safe to retry with the SAME idempotency key (429, or 503 LOCK_BUSY). */
+  get retryable(): boolean {
+    return this.status === 429 || (this.status === 503 && this.code === "LOCK_BUSY");
   }
 }
 
@@ -150,6 +182,8 @@ export class Suwappu {
   readonly audit: AuditNamespace;
   /** Org-wide kill switch. Requires an org API key. */
   readonly killswitch: KillSwitchNamespace;
+  /** Suwappu Bank (`/v1/agent/bank/*`): accounts, transfers, fx, earn, credit, cards, payments, ... */
+  readonly bank: BankNamespace;
 
   constructor(config: SuwappuConfig = {}) {
     this.apiKey =
@@ -166,6 +200,7 @@ export class Suwappu {
     this.approvals = new ApprovalsNamespace(this);
     this.audit = new AuditNamespace(this);
     this.killswitch = new KillSwitchNamespace(this);
+    this.bank = new BankNamespace(this);
   }
 
   /** @internal Low-level request helper used by the client and namespaces. */
@@ -203,7 +238,8 @@ export class Suwappu {
       } catch {
         // body wasn't JSON (or had no error_code) — leave code undefined
       }
-      throw new SuwappuError(res.status, text, code);
+      const ra = Number(res.headers?.get?.("Retry-After"));
+      throw new SuwappuError(res.status, text, code, Number.isFinite(ra) && ra >= 0 ? ra : undefined);
     }
 
     return (await res.json()) as T;
@@ -540,6 +576,63 @@ export class Suwappu {
     });
     if (Array.isArray(data)) return data;
     return data.tokens ?? [];
+  }
+
+  // --- NEAR (/v1/near/*) ---
+  // Reads only. Execution (swap/transfer/withdraw) is intentionally not proxied:
+  // call OutLayer directly with your own wk_ key (https://skills.outlayer.ai/agent-custody/SKILL.md).
+
+  async nearAssets(chain?: string): Promise<NearAsset[]> {
+    const data = await this._request<{ assets?: NearAsset[] }>("GET", "/v1/near/assets", {
+      params: { chain },
+    });
+    return data.assets ?? [];
+  }
+
+  /** Resolve a symbol/id to exactly one asset. Ambiguity is returned, not thrown. */
+  async nearResolveAsset(token: string, chain?: string): Promise<NearResolveResult> {
+    try {
+      return await this._request<NearResolveResult>("GET", "/v1/near/assets/resolve", {
+        params: { token, chain },
+      });
+    } catch (e) {
+      if (e instanceof SuwappuError && (e.status === 409 || e.status === 404)) {
+        return JSON.parse(e.body) as NearResolveResult;
+      }
+      throw e;
+    }
+  }
+
+  async nearAmount(
+    token: string,
+    amount: { human: string } | { atomic: string },
+    chain?: string,
+  ): Promise<NearAmount> {
+    return this._request<NearAmount>("GET", "/v1/near/amount", {
+      params: { token, chain, ...amount },
+    });
+  }
+
+  /** Wallet or intents balance on the caller's OutLayer wallet (`walletKey` = wk_…). */
+  async nearBalance(
+    walletKey: string,
+    opts: { token?: string; source?: "intents"; network?: "mainnet" | "testnet" } = {},
+  ): Promise<unknown> {
+    return this._request("GET", "/v1/near/balance", {
+      params: { token: opts.token, source: opts.source, network: opts.network },
+      headers: { Authorization: `Bearer ${walletKey}` },
+    });
+  }
+
+  /** NEAR Intents quote (mainnet). `amount_in` is atomic; tokens must resolve unambiguously. */
+  async nearSwapQuote(
+    walletKey: string,
+    body: { token_in: string; token_out: string; amount_in: string; chain_in?: string; chain_out?: string },
+  ): Promise<unknown> {
+    return this._request("POST", "/v1/near/swap/quote", {
+      json: body,
+      headers: { Authorization: `Bearer ${walletKey}` },
+    });
   }
 
   // --- Market data (/v1/data/*) ---

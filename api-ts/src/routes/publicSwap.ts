@@ -8,6 +8,7 @@ import { DEFAULT_SLIPPAGE } from '../config/constants'
 import { logger } from '../lib/logger'
 import { DrizzleService, requireDb, wallets } from '../db'
 import { mapErrorToResponse, NotFoundError, UnauthorizedError, ValidationError } from '../errors'
+import { assertQuoteReceiverMatchesWallet } from '../lib/quoteReceiver'
 import { fetchWithRetry } from '../lib/retry'
 import { withSigningFallback } from '../services/FallbackSigningService'
 import { type AuthUser, flexAuth } from '../middleware/flexAuth'
@@ -32,33 +33,34 @@ const publicSwapRoutes = new Hono()
 
 // Chain ID to RPC endpoint mapping (shared with swap.ts)
 const alchemyKey = process.env.ALCHEMY_API_KEY || ''
+// NOTE: duplicate of RPC_ENDPOINTS in config/chains.ts (keyed by chain id; also in swap.ts/publicSwap.ts). Keep defaults in sync.
 const CHAIN_RPC_ENDPOINTS: Record<number, string> = {
 	1:
 		process.env.ETH_RPC_URL ||
 		(alchemyKey
 			? `https://eth-mainnet.g.alchemy.com/v2/${alchemyKey}`
-			: 'https://eth.llamarpc.com'),
+			: 'https://ethereum-rpc.publicnode.com'),
 	10:
 		process.env.OPTIMISM_RPC_URL ||
 		(alchemyKey
 			? `https://opt-mainnet.g.alchemy.com/v2/${alchemyKey}`
-			: 'https://optimism.llamarpc.com'),
-	56: process.env.BSC_RPC_URL || 'https://bsc.llamarpc.com',
+			: 'https://mainnet.optimism.io'),
+	56: process.env.BSC_RPC_URL || 'https://bsc-dataseed.bnbchain.org',
 	137:
 		process.env.POLYGON_RPC_URL ||
 		(alchemyKey
 			? `https://polygon-mainnet.g.alchemy.com/v2/${alchemyKey}`
-			: 'https://polygon.llamarpc.com'),
+			: 'https://polygon-bor-rpc.publicnode.com'),
 	8453:
 		process.env.BASE_RPC_URL ||
 		(alchemyKey
 			? `https://base-mainnet.g.alchemy.com/v2/${alchemyKey}`
-			: 'https://base.llamarpc.com'),
+			: 'https://mainnet.base.org'),
 	42161:
 		process.env.ARBITRUM_RPC_URL ||
 		(alchemyKey
 			? `https://arb-mainnet.g.alchemy.com/v2/${alchemyKey}`
-			: 'https://arbitrum.llamarpc.com'),
+			: 'https://arb1.arbitrum.io/rpc'),
 	43114: process.env.AVALANCHE_RPC_URL || 'https://api.avax.network/ext/bc/C/rpc',
 	59144: process.env.LINEA_RPC_URL || 'https://rpc.linea.build',
 	324: process.env.ZKSYNC_RPC_URL || 'https://mainnet.era.zksync.io',
@@ -123,19 +125,7 @@ const deleteCachedQuote = (
  * without spinning up the Effect/DB/Turnkey stack (same pattern as
  * resolveSwapExecuteDecimals in routes/agent.ts).
  */
-export function assertQuoteReceiverMatchesWallet(
-	quote: { _rawQuote?: { action?: { toAddress?: string } } },
-	walletAddress: string,
-): { ok: true } | { ok: false; reason: string } {
-	const receiver = quote._rawQuote?.action?.toAddress
-	if (!receiver || !walletAddress || receiver.toLowerCase() !== walletAddress.toLowerCase()) {
-		return {
-			ok: false,
-			reason: 'Quote receiver does not match the executing wallet. Please request a new quote.',
-		}
-	}
-	return { ok: true }
-}
+export { assertQuoteReceiverMatchesWallet }
 
 /**
  * Human-readable amount -> base units, in integer math.
@@ -782,6 +772,16 @@ publicSwapRoutes.post('/execute', flexAuth(), async (c) => {
 				bridgeFee: parseFloat(quote.bridgeFeeUsd) || null,
 				idempotencyKey,
 			})
+
+			// Idempotency replay: this key already has a live (pending/completed)
+			// swap. Signing again would send a second transaction, so stop here.
+			if (swapRecord.replayed) {
+				return yield* Effect.fail(
+					new ValidationError({
+						message: `This swap was already submitted (status: ${swapRecord.status}${swapRecord.txHash ? `, tx ${swapRecord.txHash}` : ''}). Check its status instead of retrying, or use a new idempotency key for a new swap.`,
+					}),
+				)
+			}
 
 			if (
 				!env.TURNKEY_API_PUBLIC_KEY ||

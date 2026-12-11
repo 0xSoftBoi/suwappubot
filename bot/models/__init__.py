@@ -57,7 +57,9 @@ from .tracking import TrackedTwitterAccount, TrackedWallet
 from .btc_swap import BtcSwap
 from .tempo import TempoSponsorship
 from .tempo_access_key import TempoAccessKey
+from .agent_session_delegation import AgentSessionDelegation
 from .waitlist import WaitlistSignup
+from .web_event import WebEvent
 from .market_data import (
     MarketCandle,
     ApiUsageDaily,
@@ -138,8 +140,11 @@ __all__ = [
     # Tempo (chain 4217)
     "TempoSponsorship",
     "TempoAccessKey",
+    "AgentSessionDelegation",
     # Handle-reservation waitlist + referral leaderboard
     "WaitlistSignup",
+    # First-party marketing-site events (admin Growth dashboard)
+    "WebEvent",
     # Market data (Databento-parity Phase 1): OHLCV candles
     "MarketCandle",
     # API usage metering (per-caller/route/day request counts)

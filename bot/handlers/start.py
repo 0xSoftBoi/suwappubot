@@ -4,6 +4,7 @@ import asyncio
 import logging
 from telegram import Message, Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes, CommandHandler
+from sqlalchemy import func
 from datetime import datetime, timezone
 
 from bot import __version__
@@ -14,6 +15,7 @@ from bot.services.referral_service import referral_service
 from bot.services.wallet import WalletService
 from bot.utils.templates import HELP_MESSAGE, TOS_KEYBOARD
 from bot.i18n import get_text, get_user_lang
+from bot.handlers.bank import handle_bank_start_payload
 
 logger = logging.getLogger(__name__)
 wallet_service = WalletService()
@@ -48,6 +50,7 @@ def _build_main_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("💼 Positions", callback_data="positions_menu"),
             InlineKeyboardButton("📜 History", callback_data="history_menu"),
         ],
+        [InlineKeyboardButton("🏛️ Bank", callback_data="bank_menu")],
         [
             InlineKeyboardButton("📂 More...", callback_data="more_menu"),
             InlineKeyboardButton("⚙️ Settings", callback_data="settings_menu"),
@@ -218,6 +221,24 @@ async def _provision_wallets_and_update(
             logger.exception(f"Failed to edit welcome message for user {user_id}")
 
 
+async def _handle_upgrade_return(update: Update, payload: str) -> bool:
+    """Reply to a Stripe checkout return deep link. True if the payload was one."""
+    p = (payload or "").strip().lower()
+    if p == "upgrade_cancelled":
+        await update.message.reply_text(
+            "Checkout cancelled. Nothing was charged. Send /sub to choose a plan again."
+        )
+        return True
+    if p.startswith("upgrade_") and p[len("upgrade_") :].isalpha():
+        tier = p[len("upgrade_") :].upper()
+        await update.message.reply_text(
+            f"Thanks. If your {tier} payment went through, your plan switches on as soon "
+            "as Stripe confirms it, usually within a minute. Send /sub to check your plan."
+        )
+        return True
+    return False
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /start command.
 
@@ -225,6 +246,16 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     Auto-creates EVM and Solana wallets for new users.
     """
     user = update.effective_user
+
+    # Bank deep links (claim_<token>, pay_<slug>) open the Mini App directly
+    if context.args and await handle_bank_start_payload(update, context.args[0]):
+        return
+
+    # Stripe card checkouts started in the bot return here (api-ts builds
+    # t.me/<bot>?start=upgrade_<tier> / upgrade_cancelled). Answer them instead of
+    # treating the payload as a referral code.
+    if context.args and await _handle_upgrade_return(update, context.args[0]):
+        return
 
     # Check for referral code in deeplink arguments
     referral_code = None
@@ -241,6 +272,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             db_user = User(
                 telegram_id=user.id,
                 username=user.username,
+                username_verified_at=datetime.utcnow() if user.username else None,
                 first_name=user.first_name,
                 last_name=user.last_name,
             )
@@ -250,6 +282,20 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             db_user.last_active_at = datetime.now(timezone.utc)
             if user.username:
                 db_user.username = user.username
+                db_user.username_verified_at = datetime.utcnow()
+            else:
+                db_user.username = None
+                db_user.username_verified_at = None
+
+        if user.username:
+            # This account is the CURRENT holder of the username: release it from every other row (same transaction).
+            session.flush()
+            session.query(User).filter(
+                User.id != db_user.id,
+                func.lower(User.username) == user.username.lower(),
+            ).update(
+                {User.username: None, User.username_verified_at: None}, synchronize_session=False
+            )
 
         user_id = db_user.id
         tos_accepted = db_user.tos_accepted

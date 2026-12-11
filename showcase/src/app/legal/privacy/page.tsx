@@ -1,16 +1,18 @@
 import type { Metadata } from 'next';
 import SummerNav from '@/components/SummerNav';
 import SummerFooter from '@/components/SummerFooter';
+import '../../content-v3.css';
 
 export const metadata: Metadata = {
-  title: 'Privacy Policy | Suwappu',
+  title: 'Privacy Policy',
   description: 'What data Suwappu collects, how it is used, and how it is protected.',
 };
 
 export default function PrivacyPage() {
   return (
-    <main id="main-content" className="summer-page docs-shell institutional-page">
+    <div className="summer-page docs-shell institutional-page cv3-legal">
       <SummerNav />
+      <main id="main-content">
       <div className="summer-shell mkt-page">
         <nav className="doc-breadcrumb">
           <a href="/">Home</a>
@@ -57,7 +59,8 @@ export default function PrivacyPage() {
         </div>
         </article>
       </div>
+      </main>
       <SummerFooter />
-    </main>
+    </div>
   );
 }

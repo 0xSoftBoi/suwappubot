@@ -629,6 +629,8 @@ const GRANTABLE_SCOPES = [
 	'admin',
 	'swap:execute',
 	'trade:read',
+	'bank:platform:read',
+	'bank:platform:write',
 ] as const
 
 const CreateKeySchema = z.object({
@@ -757,8 +759,8 @@ enterpriseRoutes.get('/orgs/:orgId/usage', async (c) => {
 					try: () =>
 						db
 							.select({
-								callsToday: sql<number>`count(*) filter (where ${apiUsageEvents.createdAt} >= ${todayStart})`,
-								callsThisMonth: sql<number>`count(*) filter (where ${apiUsageEvents.createdAt} >= ${monthStart})`,
+								callsToday: sql<number>`count(*) filter (where ${apiUsageEvents.createdAt} >= ${todayStart.toISOString()}::timestamp)`,
+								callsThisMonth: sql<number>`count(*) filter (where ${apiUsageEvents.createdAt} >= ${monthStart.toISOString()}::timestamp)`,
 								rateLimitHits: sql<number>`count(*) filter (where ${apiUsageEvents.statusCode} = 429)`,
 								totalCalls: sql<number>`count(*)`,
 								errorCalls: sql<number>`count(*) filter (where ${apiUsageEvents.statusCode} >= 400)`,
