@@ -404,7 +404,7 @@ class DepositWatcher:
                 # serialization failure): an outage, not this deposit. Retry
                 # for as long as it takes; never count it toward quarantine,
                 # or a long write outage would quarantine deposit after deposit.
-                logger.error("Failed to credit deposit %s (database outage): %s", key, exc)
+                logger.error("Failed to credit deposit %s (database outage): %s", key, _scrub(exc))
                 raise
             failures = self._credit_failures.get(key, 0) + 1
             if failures < MAX_CREDIT_ATTEMPTS:
@@ -414,7 +414,7 @@ class DepositWatcher:
                     key,
                     failures,
                     MAX_CREDIT_ATTEMPTS,
-                    exc,
+                    _scrub(exc),
                 )
                 raise
             # The database answers but this one deposit will not book: a poison
@@ -437,7 +437,7 @@ class DepositWatcher:
                 from_address=from_address,
                 to_address=to_address,
                 key=key,
-                note=f"QUARANTINED block {block_number}, log {log_index}: {str(exc)[:200]}",
+                note=f"QUARANTINED block {block_number}, log {log_index}: {_scrub(exc)[:200]}",
             )
             logger.critical(
                 "DEPOSIT QUARANTINED, manual credit required: key=%s user_id=%s "
@@ -472,7 +472,7 @@ class DepositWatcher:
                 )
             return True
         except Exception as exc:
-            logger.error("Could not record quarantined deposit %s: %s", key, exc)
+            logger.error("Could not record quarantined deposit %s: %s", key, _scrub(exc))
             return False
 
     def _already_credited(self, user_id: int, key: str) -> Optional[bool]:
@@ -925,7 +925,7 @@ class DepositWatcher:
                     # Dropped/reset connections (requests' ConnectionError and
                     # aiohttp's ClientOSError are OSErrors) retry next poll from
                     # the stored cursor; no deposit is lost, so not an ERROR.
-                    logger.warning("Deposit scan transient failure for %s: %s", chain, exc)
+                    logger.warning("Deposit scan transient failure for %s: %s", chain, _scrub(exc))
                 except Exception as exc:  # one bad chain must not stop the rest
                     logger.error("Deposit scan failed for %s: %s", chain, _scrub(exc))
             await asyncio.sleep(self.poll_seconds)
@@ -941,7 +941,7 @@ class DepositWatcher:
 
             plan = _parse_backfill(getattr(settings, "deposit_backfill", ""))
         except Exception as exc:
-            logger.warning("Could not read DEPOSIT_BACKFILL: %s", exc)
+            logger.warning("Could not read DEPOSIT_BACKFILL: %s", _scrub(exc))
             plan = {}
         if plan:
             self._backfill_task = asyncio.create_task(self._backfill_loop(plan))
