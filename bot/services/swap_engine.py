@@ -74,6 +74,14 @@ from bot.utils.quote_validator import quote_validator
 from bot.utils.exceptions import SwapError, SwapBroadcastUnknown
 from bot.services.event_bus import event_bus
 from database.db import get_session, run_in_db
+from bot.services.swap_nonce import (
+    PREP_LEG,
+    SWAP_LEG,
+    enter_swap_nonce_scope,
+    exit_swap_nonce_scope,
+    record_intended_hash,
+    record_intended_nonce,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1258,7 +1266,15 @@ class SwapEngine:
             "nonce": nonce,
             "chainId": chain_id,
         }
+        # This helper receives its nonce as a parameter and consumes it before
+        # returning nonce + 1 to the caller, so the caller's own recording (at
+        # its get_transaction_count) describes a nonce this send is about to
+        # spend first. Record it here so a lost broadcast of the zeroing
+        # approval is resolvable too — the swap transaction after it was never
+        # built, and this is the nonce the chain would show.
+        await record_intended_nonce(nonce, sender)
         signed_reset = await self.wallet_service.sign_evm_transaction(wallet, reset_tx)
+        await record_intended_hash(signed_reset, leg=PREP_LEG)
         reset_hash = await asyncio.to_thread(
             lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_reset.replace("0x", "")))
         )
@@ -4521,6 +4537,16 @@ class SwapEngine:
             # failure — see _mark_failed in the except block below.
             broadcast_tx_hash: Optional[str] = None
 
+            # Everything the dispatch broadcasts belongs to THIS swap row, so
+            # the executors' pre-broadcast `record_intended_nonce` calls need
+            # to know which row that is. A ContextVar carries it instead of
+            # threading swap_id through ~19 executor signatures, and being
+            # per-task it cannot leak into a concurrent user's swap the way
+            # engine-instance state would (SwapEngine is shared across them).
+            # Released in the `finally` on this same try, so it does not
+            # outlive the dispatch on any exit path.
+            nonce_scope_token = enter_swap_nonce_scope(swap_id)
+
             try:
                 # Route to appropriate execution method based on provider
                 if session_ctx is not None:
@@ -4624,15 +4650,16 @@ class SwapEngine:
                             db_tx.tx_hash = tx_hash
                             db_tx.status = SwapStatus.SUBMITTED.value
                             if quote.provider == "0x_crosschain":
-                                # Merge into the existing route_data instead
-                                # of replacing it wholesale -- it may already
-                                # carry intended_nonce (and other keys) from
-                                # _persist_0x_crosschain_route_data, written
-                                # BEFORE broadcast so it survives even if the
-                                # process dies before this write runs. A
-                                # bare replace here would silently drop that.
-                                # TODO(recovery): reconcile FAILED 0x-crosschain
-                                # rows with intended_nonce and no tx_hash.
+                                # Merge into the existing route_data rather
+                                # than replacing it wholesale, so any other
+                                # key written before broadcast survives this
+                                # write. The intended nonce used to be one of
+                                # those keys; it now has its own indexed
+                                # column (see SwapTransaction.nonce), which is
+                                # what closed the recovery gap this comment
+                                # used to carry a TODO for: tx_poller's
+                                # _resolve_hashless_rows reconciles rows with
+                                # a nonce and no tx_hash on its own.
                                 try:
                                     existing = json.loads(db_tx.route_data or "{}")
                                 except (TypeError, ValueError, json.JSONDecodeError):
@@ -4736,8 +4763,34 @@ class SwapEngine:
 
                 # Outcome-unknown broadcast: the tx may be live. Treat it like a
                 # broadcast swap (UNKNOWN + hash, reconciled by tx_poller), never FAILED.
-                if isinstance(e, SwapBroadcastUnknown) and not broadcast_tx_hash:
-                    broadcast_tx_hash = e.tx_hash
+                # Walk the cause chain: executors wrap errors, and a wrapped
+                # SwapBroadcastUnknown is just as live as a bare one.
+                #
+                # Only a hash whose leg IS the swap may be adopted. An approval
+                # or permit leg carries its own label: stamping its hash here
+                # would have tx_poller watch the approval mine (status 0x1) and
+                # write the row COMPLETED for a swap that was never broadcast.
+                # Those legs leave the row FAILED + NULL (retryable), which is
+                # correct: the swap never sent, and approve()/permit set an
+                # absolute allowance, so re-running is safe.
+                if not broadcast_tx_hash:
+                    _seen: set[int] = set()
+                    _cur: BaseException | None = e
+                    while _cur is not None and id(_cur) not in _seen:
+                        _seen.add(id(_cur))
+                        if isinstance(_cur, SwapBroadcastUnknown) and _cur.tx_hash:
+                            if getattr(_cur, "leg", "swap") == "swap":
+                                broadcast_tx_hash = _cur.tx_hash
+                            else:
+                                logger.error(
+                                    "Swap %s failed ambiguously on its %s leg (tx %s); not "
+                                    "adopting that hash as the swap's own.",
+                                    swap_id,
+                                    _cur.leg,
+                                    _cur.tx_hash,
+                                )
+                            break
+                        _cur = _cur.__cause__ or _cur.__context__
 
                 # Mark as failed — but only if nothing was broadcast.
                 #
@@ -4804,6 +4857,13 @@ class SwapEngine:
                 wallet_encrypted_key = None  # noqa: F841
 
                 raise SwapError(f"Swap execution failed: {repr(e)}") from e
+
+            finally:
+                # The nonce scope covers the dispatch and nothing else. Any
+                # later `record_intended_nonce` in this task (a hot-wallet
+                # sweep, a relayer) must go back to being a no-op rather than
+                # stamping its nonce onto this swap's row.
+                exit_swap_nonce_scope(nonce_scope_token)
 
     # ── Session-key execution (EIP-7702 owner + DelegationManager redeem) ──────────
 
@@ -5095,7 +5155,11 @@ class SwapEngine:
             "chainId": chain.chain_id,
         }
         signed = await self.wallet_service.sign_evm_transaction(ctx["session_wallet"], tx)
-        return await self._broadcast_evm_tx(web3, signed, chain)
+        # The redeem IS the swap leg (session mode has no approval step), and it
+        # is sent from the session address, so that is the sender whose nonce
+        # identifies it.
+        await record_intended_nonce(nonce, session_addr)
+        return await self._broadcast_evm_tx(web3, signed, chain, leg=SWAP_LEG)
 
     async def _execute_lifi_swap(self, quote: SwapQuote, wallet_data: dict) -> str:
         """Execute a swap via Li.Fi."""
@@ -5175,6 +5239,7 @@ class SwapEngine:
         """Execute an EVM Li.Fi route with a selected Web3 provider."""
         sender = Web3.to_checksum_address(wallet_data["address"])
         nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+        await record_intended_nonce(nonce, sender)
 
         # ERC20 approval: if swapping a token (not native), approve the LiFi contract
         from_token_address = get_token_address(quote.from_token, quote.from_chain)
@@ -5242,6 +5307,7 @@ class SwapEngine:
                     nonce=nonce,
                     wallet=wallet,
                 )
+                await record_intended_nonce(nonce, sender)
                 max_approval = self._approval_amount(amount_needed)
                 # Pass gas explicitly to skip eth_estimateGas simulation
                 approve_data = token_contract.functions.approve(
@@ -5265,6 +5331,7 @@ class SwapEngine:
                     "chainId": chain.chain_id,
                 }
                 signed_approve = await self.wallet_service.sign_evm_transaction(wallet, approve_tx)
+                await record_intended_hash(signed_approve, leg=PREP_LEG)
                 approve_hash = await asyncio.to_thread(
                     lambda: web3.eth.send_raw_transaction(
                         bytes.fromhex(signed_approve.replace("0x", ""))
@@ -5275,9 +5342,11 @@ class SwapEngine:
                     lambda: web3.eth.wait_for_transaction_receipt(approve_hash, timeout=120)
                 )
                 nonce += 1
+                await record_intended_nonce(nonce, sender)
 
         # Re-fetch nonce to account for any approval tx or pending txs
         nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+        await record_intended_nonce(nonce, sender)
 
         # Build swap transaction - parse hex values from Li.Fi
         tx = {
@@ -5301,9 +5370,65 @@ class SwapEngine:
         # Sign and send (routes privately via Flashbots relay when configured;
         # falls back to public RPC on any relay error).
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
-        return await self._broadcast_evm_tx(web3, signed_tx_hex, chain)
+        return await self._broadcast_evm_tx(web3, signed_tx_hex, chain, leg=SWAP_LEG)
 
-    async def _broadcast_evm_tx(self, web3: Web3, signed_tx_hex: str, chain) -> str:
+    async def _send_raw_swap_tx(self, web3: Web3, signed_tx_hex: str):
+        """Broadcast the SWAP leg of a signed EVM transaction.
+
+        Use this for every swap-leg broadcast instead of calling
+        ``web3.eth.send_raw_transaction`` directly. A bare call leaves no hash
+        behind when it raises, so the row is written FAILED with ``tx_hash``
+        NULL — which ``execute_swap``'s idempotency guard reads as "safe to
+        retry", and the next request (user retry, DCA, limit order) broadcasts
+        a second swap while the first one mines.
+
+        The hash is keccak of the signed payload, so it is known before the
+        send. A node JSON-RPC rejection that cannot mean "this tx already
+        landed" is re-raised as-is (nothing was accepted; marked so the retry
+        loop never re-signs). Anything else — timeout, dropped reply, 5xx,
+        "nonce too low" — raises ``SwapBroadcastUnknown`` with ``leg="swap"``,
+        so the row becomes UNKNOWN + hash and is reconciled from the chain
+        rather than re-sent. "already known" is success: the node holds this
+        exact transaction.
+
+        Returns ``HexBytes`` like the node does, so callers keep calling
+        ``.hex()`` unchanged. Approval and permit legs must NOT use this — an
+        approval's hash stamped on the swap row is false-completed by
+        tx_poller (see ``SwapBroadcastUnknown.leg``).
+        """
+        from hexbytes import HexBytes
+
+        raw_bytes = bytes.fromhex(signed_tx_hex.replace("0x", ""))
+        local = HexBytes(Web3.keccak(raw_bytes))
+        try:
+            return await asyncio.to_thread(lambda: web3.eth.send_raw_transaction(raw_bytes))
+        except Exception as send_exc:
+            text = str(send_exc).lower()
+            if any(
+                m in text
+                for m in (
+                    "already known",
+                    "alreadyknown",
+                    "known transaction",
+                    "already_exists",
+                    "already in the pool",
+                )
+            ):
+                return local
+            ambiguous = any(
+                m in text for m in ("nonce too low", "replacement transaction underpriced")
+            )
+            if self._is_definitive_node_rejection(send_exc) and not ambiguous:
+                send_exc._broadcast_attempted = True  # type: ignore[attr-defined]
+                raise
+            logger.error("Swap broadcast outcome unknown: %s (%s)", local.hex(), send_exc)
+            raise SwapBroadcastUnknown(
+                local.hex(), f"Last error: {str(send_exc)[:200]}", leg="swap"
+            ) from send_exc
+
+    async def _broadcast_evm_tx(
+        self, web3: Web3, signed_tx_hex: str, chain, *, leg: str = PREP_LEG
+    ) -> str:
         """Broadcast a signed EVM tx, routing privately when configured.
 
         Compliant routing (UBS × Nethermind PoC, stage 2): when
@@ -5315,6 +5440,17 @@ class SwapEngine:
         Returns the 0x-prefixed transaction hash.
         """
         raw_bytes = bytes.fromhex(signed_tx_hex.replace("0x", ""))
+        # Recorded here rather than beside the send below, because this method
+        # has two sends: the private relay submission and the public fallback.
+        # The hash is keccak of the signed payload, so it is the same whichever
+        # route carries it — recording above the branch covers both, and the
+        # relay path can lose an outcome exactly like the public one.
+        #
+        # `leg` is the caller's to state and defaults to the conservative
+        # PREP_LEG: this helper cannot tell a swap from an approval by looking
+        # at a signed payload, and a wrong SWAP_LEG here is what would let an
+        # approval's receipt settle a swap.
+        await record_intended_hash(signed_tx_hex, leg=leg)
         chain_id = getattr(chain, "chain_id", None)
 
         relay_attempted = False
@@ -5371,8 +5507,10 @@ class SwapEngine:
             if await self._tx_visible_on_chain(web3, chain, local_hash):
                 return local_hash
             logger.error("Swap broadcast outcome unknown: %s (%s)", local_hash, send_exc)
+            # The leg travels with the hash so the dispatch error handler only
+            # adopts a swap-leg hash as the row's tx_hash.
             raise SwapBroadcastUnknown(
-                local_hash, f"Last error: {str(send_exc)[:200]}"
+                local_hash, f"Last error: {str(send_exc)[:200]}", leg=leg
             ) from send_exc
 
     @staticmethod
@@ -5631,6 +5769,7 @@ class SwapEngine:
                 nonce = await asyncio.to_thread(
                     lambda: web3.eth.get_transaction_count(wallet_data["address"])
                 )
+                await record_intended_nonce(nonce, wallet_data["address"])
                 approval_tx = {
                     "to": Web3.to_checksum_address(approval_tx_data.get("to", token_address)),
                     "data": approval_tx_data.get("data", ""),
@@ -5644,6 +5783,7 @@ class SwapEngine:
                 signed_approval_hex = await self.wallet_service.sign_evm_transaction(
                     wallet, approval_tx
                 )
+                await record_intended_hash(signed_approval_hex, leg=PREP_LEG)
                 approval_hash = await asyncio.to_thread(
                     lambda: web3.eth.send_raw_transaction(
                         bytes.fromhex(signed_approval_hex.replace("0x", ""))
@@ -5660,6 +5800,7 @@ class SwapEngine:
         nonce = await asyncio.to_thread(
             lambda: web3.eth.get_transaction_count(wallet_data["address"])
         )
+        await record_intended_nonce(nonce, wallet_data["address"])
         tx = {
             "to": Web3.to_checksum_address(socket_tx.to),
             "data": socket_tx.data,
@@ -5671,9 +5812,8 @@ class SwapEngine:
         }
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(f"Socket swap tx: {tx_hash.hex()}")
         return tx_hash.hex()
@@ -5799,6 +5939,7 @@ class SwapEngine:
             nonce = await asyncio.to_thread(
                 lambda: web3.eth.get_transaction_count(wallet_data["address"])
             )
+            await record_intended_nonce(nonce, wallet_data["address"])
             approval_tx["nonce"] = nonce
             approval_tx["chainId"] = chain.chain_id
             approval_tx["gasPrice"] = await asyncio.to_thread(lambda: web3.eth.gas_price)
@@ -5806,6 +5947,7 @@ class SwapEngine:
             signed_approval_hex = await self.wallet_service.sign_evm_transaction(
                 wallet, approval_tx
             )
+            await record_intended_hash(signed_approval_hex, leg=PREP_LEG)
             approval_hash = await asyncio.to_thread(
                 lambda: web3.eth.send_raw_transaction(
                     bytes.fromhex(signed_approval_hex.replace("0x", ""))
@@ -5822,6 +5964,7 @@ class SwapEngine:
         nonce = await asyncio.to_thread(
             lambda: web3.eth.get_transaction_count(wallet_data["address"])
         )
+        await record_intended_nonce(nonce, wallet_data["address"])
 
         tx = {
             "to": Web3.to_checksum_address(transfer_data.router_address),
@@ -5835,9 +5978,8 @@ class SwapEngine:
 
         # Sign and send
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(f"CCIP transfer tx: {tx_hash.hex()}")
         return tx_hash.hex()
@@ -5901,6 +6043,7 @@ class SwapEngine:
         nonce = await asyncio.to_thread(
             lambda: web3.eth.get_transaction_count(Web3.to_checksum_address(sender))
         )
+        await record_intended_nonce(nonce, Web3.to_checksum_address(sender))
         gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
 
         # Step 1: exact-amount ERC20 approval (skipped for native BTC input)
@@ -5915,6 +6058,7 @@ class SwapEngine:
                 }
             )
             signed_approve = await self.wallet_service.sign_evm_transaction(wallet, approve_tx)
+            await record_intended_hash(signed_approve, leg=PREP_LEG)
             approve_hash = await asyncio.to_thread(
                 lambda: web3.eth.send_raw_transaction(
                     bytes.fromhex(signed_approve.replace("0x", ""))
@@ -5929,6 +6073,7 @@ class SwapEngine:
                     f"{venue.display_name} ERC20 approval failed (tx: {approve_hash.hex()})"
                 )
             nonce += 1
+            await record_intended_nonce(nonce, Web3.to_checksum_address(sender))
 
         # Step 2: swap via the venue router (style-specific calldata)
         swap_tx = venue_api.build_swap_tx(
@@ -5966,9 +6111,8 @@ class SwapEngine:
         )
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, swap_tx)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(
             f"{venue.display_name} exactInputSingle: {tx_hash.hex()} "
@@ -6044,8 +6188,23 @@ class SwapEngine:
                         access_key=access_key,
                     )
                     # Tempo gas is sub-$0.001; record against the daily budget.
-                    tempo_fee_sponsor.record_sponsored_tx(user_id, fee_usd=0.001)
+                    # Guarded on its own: the sponsored tx is already
+                    # broadcast, so a bookkeeping error here must not reach the
+                    # except below and fall back to a second, user-paid swap.
+                    try:
+                        tempo_fee_sponsor.record_sponsored_tx(user_id, fee_usd=0.001)
+                    except Exception as budget_exc:
+                        logger.error(
+                            "Tempo sponsored swap %s sent, but recording it against the "
+                            "sponsor budget failed: %s",
+                            tx_hash,
+                            budget_exc,
+                        )
                     return tx_hash
+                except SwapBroadcastUnknown:
+                    # The sponsored tx may be live. Falling back to the
+                    # user-paid path below would broadcast a second swap.
+                    raise
                 except Exception as e:
                     logger.warning(
                         f"Tempo sponsored (gasless) swap failed; "
@@ -6065,6 +6224,7 @@ class SwapEngine:
         nonce = await asyncio.to_thread(
             lambda: web3.eth.get_transaction_count(Web3.to_checksum_address(sender))
         )
+        await record_intended_nonce(nonce, Web3.to_checksum_address(sender))
         gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
 
         async def _send_and_wait(tx: dict, gas: int, label: str) -> None:
@@ -6081,7 +6241,14 @@ class SwapEngine:
                     "chainId": chain.chain_id,
                 }
             )
+            # This closure advances `nonce` via `nonlocal` on every send, so
+            # the one recording at the outer fetch only ever covered the first
+            # transaction. Re-record here so the column tracks the nonce
+            # actually in flight — which is the one resolution needs if THIS
+            # send is the broadcast whose outcome is lost.
+            await record_intended_nonce(nonce, Web3.to_checksum_address(sender))
             signed = await self.wallet_service.sign_evm_transaction(wallet, tx)
+            await record_intended_hash(signed, leg=PREP_LEG)
             sent = await asyncio.to_thread(
                 lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed.replace("0x", "")))
             )
@@ -6092,6 +6259,7 @@ class SwapEngine:
             if rcpt["status"] != 1:
                 raise SwapError(f"Tempo {label} failed (tx: {sent.hex()})")
             nonce += 1
+            await record_intended_nonce(nonce, Web3.to_checksum_address(sender))
 
         # Step 1: approval — gasless EIP-2612 permit (TIP-1004) when enabled and the
         # wallet can sign locally; otherwise a standard approve() tx. A permit folds
@@ -6164,9 +6332,8 @@ class SwapEngine:
         )
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, swap_tx)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
         logger.info(
             f"Tempo DEX swapExactAmountIn: {tx_hash.hex()} "
             f"({quote.from_token}→{quote.to_token}) — fire-and-monitor: swap receipt "
@@ -6266,6 +6433,7 @@ class SwapEngine:
         nonce = await asyncio.to_thread(
             lambda: web3.eth.get_transaction_count(Web3.to_checksum_address(sender))
         )
+        await record_intended_nonce(nonce, Web3.to_checksum_address(sender))
         gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price) or 2_000_000_000
 
         calls = (
@@ -6317,7 +6485,54 @@ class SwapEngine:
         tx = attrs.evolve(tx, fee_payer_signature=fee_payer_sig)
 
         raw = tx.encode()
-        tx_hash = await asyncio.to_thread(lambda: web3.eth.send_raw_transaction(raw).hex())
+        await record_intended_hash(raw, leg=SWAP_LEG)
+
+        # Recover the tx hash LOCALLY, before broadcasting, so an ambiguous
+        # failure below still carries an identifier the tx poller can resolve
+        # against real chain state.
+        #
+        # Use pytempo's own hash() rather than hand-rolling keccak(raw), for the
+        # same reason this function uses the SDK for the RLP layout and the
+        # domain-separated signatures: if Tempo changes the derivation, the SDK
+        # carries it. It is keccak256 of the full 0x76 || rlp([...]) envelope
+        # with the REAL fee_token and BOTH signatures present, which matches the
+        # node (tt_signed.rs compute_hash).
+        #
+        # ORDER MATTERS: this must stay below the fee-payer signing above. The
+        # fee_payer_signature is part of the hashed envelope, so hashing before
+        # the sponsor counter-signs yields an identifier that never exists on
+        # chain. The sender's signing digest (get_signing_hash) is a DIFFERENT
+        # preimage and is not the identifier.
+        # Spelled exactly as the node's own reply below (HexBytes.hex()), so
+        # the column never holds two spellings of one transaction.
+        from hexbytes import HexBytes
+
+        precomputed_hash = HexBytes(tx.hash()).hex()
+
+        # Everything above this point is pre-broadcast and safe to fall back on.
+        # Everything from here is not: an exception from send_raw_transaction
+        # does NOT mean the tx failed to propagate — a client-side read timeout
+        # raises after the raw tx already reached the node. Re-sending, or
+        # falling back to the user-paid approve+swap, would move the user's
+        # funds twice, so this is reported as outcome-unknown.
+        try:
+            tx_hash = await asyncio.to_thread(lambda: web3.eth.send_raw_transaction(raw).hex())
+        except Exception as send_exc:
+            text = str(send_exc).lower()
+            if "already known" in text or "already in the pool" in text:
+                tx_hash = precomputed_hash
+            elif self._is_definitive_node_rejection(send_exc) and not any(
+                m in text for m in ("nonce too low", "replacement transaction underpriced")
+            ):
+                # The node answered and refused it: nothing was accepted, so the
+                # caller's user-paid fallback is safe.
+                raise
+            else:
+                raise SwapBroadcastUnknown(
+                    precomputed_hash,
+                    f"Tempo gasless swap broadcast failed ambiguously: {str(send_exc)[:200]}",
+                    leg="swap",
+                ) from send_exc
         logger.info(
             f"Tempo gasless swap (type-0x76, fee payer {sponsor_address[:10]}…): "
             f"{tx_hash} ({token_in}→{token_out}) — fire-and-monitor: receipt NOT "
@@ -6384,6 +6599,7 @@ class SwapEngine:
         nonce = await asyncio.to_thread(
             lambda: web3.eth.get_transaction_count(Web3.to_checksum_address(sender))
         )
+        await record_intended_nonce(nonce, Web3.to_checksum_address(sender))
         gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
 
         # Step 1: approve, ONLY when the quote says this chain needs one.
@@ -6399,6 +6615,7 @@ class SwapEngine:
                 "chainId": chain.chain_id,
             }
             signed_approve = await self.wallet_service.sign_evm_transaction(wallet, approve_tx)
+            await record_intended_hash(signed_approve, leg=PREP_LEG)
             approve_hash = await asyncio.to_thread(
                 lambda: web3.eth.send_raw_transaction(
                     bytes.fromhex(signed_approve.replace("0x", ""))
@@ -6414,6 +6631,7 @@ class SwapEngine:
                 # would revert on-chain and waste the gas already spent here.
                 raise SwapError(f"USDT0 ERC20 approval failed (tx: {approve_hash.hex()})")
             nonce += 1
+            await record_intended_nonce(nonce, Web3.to_checksum_address(sender))
 
         # Step 2: send() on the OFT. `value` is the buffered LayerZero
         # messaging fee; surplus is refunded to the sender by LayerZero
@@ -6445,9 +6663,8 @@ class SwapEngine:
         }
 
         signed_send = await self.wallet_service.sign_evm_transaction(wallet, send_tx)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_send.replace("0x", "")))
-        )
+        await record_intended_hash(signed_send, leg=SWAP_LEG)
+        tx_hash = await self._send_raw_swap_tx(web3, signed_send)
 
         logger.info(
             f"USDT0 send: {tx_hash.hex()} "
@@ -6499,6 +6716,7 @@ class SwapEngine:
         nonce = await asyncio.to_thread(
             lambda: web3.eth.get_transaction_count(Web3.to_checksum_address(sender))
         )
+        await record_intended_nonce(nonce, Web3.to_checksum_address(sender))
         gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
 
         # Step 1: ERC20 approval (wait for confirmation before sendToken)
@@ -6513,6 +6731,7 @@ class SwapEngine:
                 "chainId": chain.chain_id,
             }
             signed_approve = await self.wallet_service.sign_evm_transaction(wallet, approve_tx)
+            await record_intended_hash(signed_approve, leg=PREP_LEG)
             approve_hash = await asyncio.to_thread(
                 lambda: web3.eth.send_raw_transaction(
                     bytes.fromhex(signed_approve.replace("0x", ""))
@@ -6528,6 +6747,7 @@ class SwapEngine:
                 raise SwapError(f"ERC20 approval failed (tx: {approve_hash.hex()})")
             logger.info(f"Stargate approval confirmed in block {receipt['blockNumber']}")
             nonce += 1
+            await record_intended_nonce(nonce, Web3.to_checksum_address(sender))
 
         # Step 2: sendToken on Stargate pool
         send_tx_data = tx_bundle["send_tx"]
@@ -6560,9 +6780,8 @@ class SwapEngine:
         }
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, send_tx)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(
             f"Stargate V2 sendToken: {tx_hash.hex()} "
@@ -6612,12 +6831,14 @@ class SwapEngine:
         nonce = await asyncio.to_thread(
             lambda: web3.eth.get_transaction_count(wallet_data["address"])
         )
+        await record_intended_nonce(nonce, wallet_data["address"])
         approve_tx["gas"] = 60000
         approve_tx["gasPrice"] = await asyncio.to_thread(lambda: web3.eth.gas_price)
         approve_tx["nonce"] = nonce
         approve_tx["chainId"] = chain.chain_id
 
         signed_approve_hex = await self.wallet_service.sign_evm_transaction(wallet, approve_tx)
+        await record_intended_hash(signed_approve_hex, leg=PREP_LEG)
         approve_hash = await asyncio.to_thread(
             lambda: web3.eth.send_raw_transaction(
                 bytes.fromhex(signed_approve_hex.replace("0x", ""))
@@ -6645,6 +6866,7 @@ class SwapEngine:
         nonce = await asyncio.to_thread(
             lambda: web3.eth.get_transaction_count(wallet_data["address"])
         )
+        await record_intended_nonce(nonce, wallet_data["address"])
         # V2 depositForBurn (7 args: adds destinationCaller/maxFee/minFinality
         # vs V1) does strictly more work than V1's 4-arg call, so a v1-sized
         # gas limit can be too low. Estimate live, with 200k kept only as the
@@ -6713,6 +6935,7 @@ class SwapEngine:
             ) from e
 
         try:
+            await record_intended_hash(signed_raw_bytes, leg=SWAP_LEG)
             burn_hash = await asyncio.to_thread(
                 lambda: web3.eth.send_raw_transaction(signed_raw_bytes)
             )
@@ -6733,10 +6956,31 @@ class SwapEngine:
                 burn_hex,
                 e,
             )
-            raise SwapError(
-                f"CCTP burn broadcast failed ({e}). If it actually landed on-chain (tx "
-                f"{burn_hex}), it will still be detected and relayed automatically -- do "
-                "NOT retry without checking that hash first."
+            _send_text = str(e).lower()
+            if self._is_definitive_node_rejection(e) and not any(
+                m in _send_text
+                for m in (
+                    "already known",
+                    "nonce too low",
+                    "replacement transaction underpriced",
+                )
+            ):
+                # The node answered and refused it: nothing was burned. Marked
+                # so the retry loop never re-signs after a send attempt.
+                e._broadcast_attempted = True  # type: ignore[attr-defined]
+                raise SwapError(
+                    f"CCTP burn broadcast failed ({e}). If it actually landed on-chain (tx "
+                    f"{burn_hex}), it will still be detected and relayed automatically -- do "
+                    "NOT retry without checking that hash first."
+                ) from e
+            # Outcome unknown. A plain SwapError here left the row FAILED with
+            # tx_hash NULL, which the idempotency guard reads as safe to retry:
+            # the message said "do NOT retry", but DCA and limit orders do not
+            # read messages, and a retry signs a second depositForBurn under a
+            # new nonce while the first is mining. Carrying the hash makes the
+            # row UNKNOWN + hash, reconciled from the chain instead.
+            raise SwapBroadcastUnknown(
+                burn_hex, f"CCTP burn broadcast failed ambiguously: {str(e)[:200]}", leg="swap"
             ) from e
 
         broadcast_hex = burn_hash.hex()
@@ -6831,6 +7075,7 @@ class SwapEngine:
             nonce = await asyncio.to_thread(
                 lambda: web3.eth.get_transaction_count(wallet_data["address"])
             )
+            await record_intended_nonce(nonce, wallet_data["address"])
             approve_tx = {
                 "to": Web3.to_checksum_address(token_address),
                 "data": approve_data,
@@ -6842,6 +7087,7 @@ class SwapEngine:
             }
 
             signed_approve_hex = await self.wallet_service.sign_evm_transaction(wallet, approve_tx)
+            await record_intended_hash(signed_approve_hex, leg=PREP_LEG)
             approve_hash = await asyncio.to_thread(
                 lambda: web3.eth.send_raw_transaction(
                     bytes.fromhex(signed_approve_hex.replace("0x", ""))
@@ -6864,17 +7110,15 @@ class SwapEngine:
         nonce = await asyncio.to_thread(
             lambda: web3.eth.get_transaction_count(wallet_data["address"])
         )
+        await record_intended_nonce(nonce, wallet_data["address"])
         deposit_tx["gas"] = 300000
         deposit_tx["gasPrice"] = await asyncio.to_thread(lambda: web3.eth.gas_price)
         deposit_tx["nonce"] = nonce
         deposit_tx["chainId"] = chain.chain_id
 
         signed_deposit_hex = await self.wallet_service.sign_evm_transaction(wallet, deposit_tx)
-        deposit_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(
-                bytes.fromhex(signed_deposit_hex.replace("0x", ""))
-            )
-        )
+        await record_intended_hash(signed_deposit_hex, leg=SWAP_LEG)
+        deposit_hash = await self._send_raw_swap_tx(web3, signed_deposit_hex)
 
         logger.info(f"Across deposit tx: {deposit_hash.hex()}")
         return deposit_hash.hex()
@@ -6934,6 +7178,7 @@ class SwapEngine:
         nonce = await asyncio.to_thread(
             lambda: web3.eth.get_transaction_count(wallet_data["address"])
         )
+        await record_intended_nonce(nonce, wallet_data["address"])
         approve_tx = {
             "to": Web3.to_checksum_address(token_address),
             "data": approve_data,
@@ -6945,6 +7190,7 @@ class SwapEngine:
         }
 
         signed_approve_hex = await self.wallet_service.sign_evm_transaction(wallet, approve_tx)
+        await record_intended_hash(signed_approve_hex, leg=PREP_LEG)
         approve_hash = await asyncio.to_thread(
             lambda: web3.eth.send_raw_transaction(
                 bytes.fromhex(signed_approve_hex.replace("0x", ""))
@@ -6966,17 +7212,15 @@ class SwapEngine:
         nonce = await asyncio.to_thread(
             lambda: web3.eth.get_transaction_count(wallet_data["address"])
         )
+        await record_intended_nonce(nonce, wallet_data["address"])
         transfer_tx["gas"] = 300000
         transfer_tx["gasPrice"] = await asyncio.to_thread(lambda: web3.eth.gas_price)
         transfer_tx["nonce"] = nonce
         transfer_tx["chainId"] = chain.chain_id
 
         signed_transfer_hex = await self.wallet_service.sign_evm_transaction(wallet, transfer_tx)
-        transfer_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(
-                bytes.fromhex(signed_transfer_hex.replace("0x", ""))
-            )
-        )
+        await record_intended_hash(signed_transfer_hex, leg=SWAP_LEG)
+        transfer_hash = await self._send_raw_swap_tx(web3, signed_transfer_hex)
 
         logger.info(f"Wormhole transfer tx: {transfer_hash.hex()}")
         return transfer_hash.hex()
@@ -7359,6 +7603,7 @@ class SwapEngine:
 
                 if current_allowance < amount_needed:
                     nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+                    await record_intended_nonce(nonce, sender)
                     gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
                     # 'exact' mode on a reset-required token (USDT mainnet): zero the
                     # allowance first, since approve() reverts non-zero -> non-zero.
@@ -7374,6 +7619,7 @@ class SwapEngine:
                         nonce=nonce,
                         wallet=wallet,
                     )
+                    await record_intended_nonce(nonce, sender)
                     max_approval = self._approval_amount(amount_needed)
                     approve_data = token_contract.functions.approve(
                         spender, max_approval
@@ -7397,6 +7643,7 @@ class SwapEngine:
                     signed_approve = await self.wallet_service.sign_evm_transaction(
                         wallet, approve_tx
                     )
+                    await record_intended_hash(signed_approve, leg=PREP_LEG)
                     approve_hash = await asyncio.to_thread(
                         lambda: web3.eth.send_raw_transaction(
                             bytes.fromhex(signed_approve.replace("0x", ""))
@@ -7408,6 +7655,7 @@ class SwapEngine:
                     )
 
             nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+            await record_intended_nonce(nonce, sender)
             tx = {
                 "to": spender,
                 "data": tx_data.get("data", ""),
@@ -7421,11 +7669,8 @@ class SwapEngine:
             }
 
             signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
-            tx_hash = await asyncio.to_thread(
-                lambda: web3.eth.send_raw_transaction(
-                    bytes.fromhex(signed_tx_hex.replace("0x", ""))
-                )
-            )
+            await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
+            tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
             logger.info(f"OKX DEX swap tx: {tx_hash.hex()}")
             return tx_hash.hex()
@@ -7504,6 +7749,7 @@ class SwapEngine:
 
             if current_allowance < amount_needed:
                 nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+                await record_intended_nonce(nonce, sender)
                 gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
                 # 'exact' mode on a reset-required token (USDT mainnet): zero the
                 # allowance first, since approve() reverts non-zero -> non-zero.
@@ -7519,6 +7765,7 @@ class SwapEngine:
                     nonce=nonce,
                     wallet=wallet,
                 )
+                await record_intended_nonce(nonce, sender)
                 max_approval = self._approval_amount(amount_needed)
                 approve_data = token_contract.functions.approve(
                     spender, max_approval
@@ -7540,6 +7787,7 @@ class SwapEngine:
                     "chainId": chain.chain_id,
                 }
                 signed_approve = await self.wallet_service.sign_evm_transaction(wallet, approve_tx)
+                await record_intended_hash(signed_approve, leg=PREP_LEG)
                 approve_hash = await asyncio.to_thread(
                     lambda: web3.eth.send_raw_transaction(
                         bytes.fromhex(signed_approve.replace("0x", ""))
@@ -7551,6 +7799,7 @@ class SwapEngine:
                 )
 
         nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+        await record_intended_nonce(nonce, sender)
         tx = {
             "to": spender,
             "data": tx_data.get("data", ""),
@@ -7564,9 +7813,8 @@ class SwapEngine:
         }
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(f"1inch swap tx: {tx_hash.hex()}")
         return tx_hash.hex()
@@ -7662,6 +7910,7 @@ class SwapEngine:
 
                 if current_allowance < amount_needed:
                     nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+                    await record_intended_nonce(nonce, sender)
                     gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
                     # 'exact' mode on a reset-required token (USDT mainnet): zero the
                     # allowance first, since approve() reverts non-zero -> non-zero.
@@ -7677,6 +7926,7 @@ class SwapEngine:
                         nonce=nonce,
                         wallet=wallet,
                     )
+                    await record_intended_nonce(nonce, sender)
                     max_approval = self._approval_amount(amount_needed)
                     approve_data = token_contract.functions.approve(
                         spender, max_approval
@@ -7700,6 +7950,7 @@ class SwapEngine:
                     signed_approve = await self.wallet_service.sign_evm_transaction(
                         wallet, approve_tx
                     )
+                    await record_intended_hash(signed_approve, leg=PREP_LEG)
                     approve_hash = await asyncio.to_thread(
                         lambda: web3.eth.send_raw_transaction(
                             bytes.fromhex(signed_approve.replace("0x", ""))
@@ -7711,6 +7962,7 @@ class SwapEngine:
                     )
 
         nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+        await record_intended_nonce(nonce, sender)
         tx = {
             "to": tx_to,
             "data": tx_data.get("data", ""),
@@ -7724,18 +7976,27 @@ class SwapEngine:
         }
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(f"0x swap tx: {tx_hash.hex()}")
         return tx_hash.hex()
 
     async def _persist_0x_crosschain_route_data(
-        self, swap_id: Optional[int], quote_id: str, nonce: Optional[int] = None
+        self, swap_id: Optional[int], quote_id: str
     ) -> None:
-        """Persist the freshly re-quoted quote_id (and intended nonce, if
-        known) to the swap record BEFORE the transaction is broadcast.
+        """Persist the freshly re-quoted quote_id to the swap record BEFORE
+        the transaction is broadcast.
+
+        This used to also stash the intended nonce here as
+        ``route_data["intended_nonce"]`` — a JSON blob no query could filter
+        on, which made the one nonce the codebase recorded unusable by the
+        poller that needed it. The nonce now lives in the indexed
+        ``SwapTransaction.nonce`` column, written for every EVM path by
+        ``record_intended_nonce`` (see ``bot/services/swap_nonce.py``), so
+        ``route_data`` is back to carrying route data only. Historical rows
+        are backfilled out of the JSON by
+        ``database/db.py::_add_swap_nonce_columns``.
 
         Writing this only after send_raw_transaction (the previous
         behavior) leaves a window where the broadcast succeeds on-chain but
@@ -7756,10 +8017,7 @@ class SwapEngine:
                 db_tx = session.query(SwapTransaction).filter(SwapTransaction.id == swap_id).first()
                 if not db_tx:
                     return
-                data = {"quote_id": quote_id}
-                if nonce is not None:
-                    data["intended_nonce"] = nonce
-                db_tx.route_data = json.dumps(data)
+                db_tx.route_data = json.dumps({"quote_id": quote_id})
 
         await run_in_db(_work)
 
@@ -7993,6 +8251,7 @@ class SwapEngine:
 
         if needs_approval:
             nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+            await record_intended_nonce(nonce, sender)
             gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
             nonce = await self._send_reset_approval_if_needed(
                 web3=web3,
@@ -8006,6 +8265,7 @@ class SwapEngine:
                 nonce=nonce,
                 wallet=wallet,
             )
+            await record_intended_nonce(nonce, sender)
             approve_data = token_contract.functions.approve(
                 spender, self._approval_amount(amount_needed)
             ).build_transaction(
@@ -8026,6 +8286,7 @@ class SwapEngine:
                 "chainId": chain.chain_id,
             }
             signed_approve = await self.wallet_service.sign_evm_transaction(wallet, approve_tx)
+            await record_intended_hash(signed_approve, leg=PREP_LEG)
             approve_hash = await asyncio.to_thread(
                 lambda: web3.eth.send_raw_transaction(
                     bytes.fromhex(signed_approve.replace("0x", ""))
@@ -8041,6 +8302,7 @@ class SwapEngine:
             )
 
         nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+        await record_intended_nonce(nonce, sender)
         tx = {
             "to": tx_to,
             "data": tx_data.get("data", ""),
@@ -8051,15 +8313,15 @@ class SwapEngine:
             "chainId": chain.chain_id,
         }
 
-        # Persist the fresh quote_id + intended nonce BEFORE broadcasting.
-        # See _persist_0x_crosschain_route_data docstring for why this must
-        # not wait until after send_raw_transaction.
-        await self._persist_0x_crosschain_route_data(swap_id, swap_result.quote_id, nonce)
+        # Persist the fresh quote_id BEFORE broadcasting. See
+        # _persist_0x_crosschain_route_data docstring for why this must not
+        # wait until after send_raw_transaction. The nonce is already on the
+        # row by now — record_intended_nonce wrote it at the fetch above.
+        await self._persist_0x_crosschain_route_data(swap_id, swap_result.quote_id)
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info("0x Cross-Chain swap tx: %s", tx_hash.hex())
         return tx_hash.hex()
@@ -8140,6 +8402,7 @@ class SwapEngine:
 
             if current_allowance < amount_needed:
                 nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+                await record_intended_nonce(nonce, sender)
                 gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
                 # 'exact' mode on a reset-required token (USDT mainnet): zero the
                 # allowance first, since approve() reverts non-zero -> non-zero.
@@ -8156,6 +8419,7 @@ class SwapEngine:
                     nonce=nonce,
                     wallet=wallet,
                 )
+                await record_intended_nonce(nonce, sender)
                 max_approval = self._approval_amount(amount_needed)
                 approve_data = token_contract.functions.approve(
                     router, max_approval
@@ -8177,6 +8441,7 @@ class SwapEngine:
                     "chainId": chain.chain_id,
                 }
                 signed_approve = await self.wallet_service.sign_evm_transaction(wallet, approve_tx)
+                await record_intended_hash(signed_approve, leg=PREP_LEG)
                 approve_hash = await asyncio.to_thread(
                     lambda: web3.eth.send_raw_transaction(
                         bytes.fromhex(signed_approve.replace("0x", ""))
@@ -8188,6 +8453,7 @@ class SwapEngine:
                 )
 
         nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+        await record_intended_nonce(nonce, sender)
         tx = {
             "to": router,
             "data": tx_data.get("data", ""),
@@ -8201,9 +8467,8 @@ class SwapEngine:
         }
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(f"KyberSwap swap tx: {tx_hash.hex()}")
         return tx_hash.hex()
@@ -8327,6 +8592,7 @@ class SwapEngine:
 
             if current_allowance < amount_in:
                 nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+                await record_intended_nonce(nonce, sender)
                 gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
                 # 'exact' mode on a reset-required token (USDT mainnet): zero
                 # the allowance first, since approve() reverts non-zero ->
@@ -8343,6 +8609,7 @@ class SwapEngine:
                     nonce=nonce,
                     wallet=wallet,
                 )
+                await record_intended_nonce(nonce, sender)
                 max_approval = self._approval_amount(amount_in)
                 approve_data = token_contract.functions.approve(
                     router, max_approval
@@ -8364,6 +8631,7 @@ class SwapEngine:
                     "chainId": chain.chain_id,
                 }
                 signed_approve = await self.wallet_service.sign_evm_transaction(wallet, approve_tx)
+                await record_intended_hash(signed_approve, leg=PREP_LEG)
                 approve_hash = await asyncio.to_thread(
                     lambda: web3.eth.send_raw_transaction(
                         bytes.fromhex(signed_approve.replace("0x", ""))
@@ -8420,6 +8688,7 @@ class SwapEngine:
             )
 
         nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+        await record_intended_nonce(nonce, sender)
         gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
         value = amount_in if is_native else 0
 
@@ -8452,9 +8721,8 @@ class SwapEngine:
         tx = build_fn.build_transaction({**tx_params, "gas": gas_limit})
 
         signed_tx_hex = await self.wallet_service.sign_evm_transaction(wallet, tx)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_tx_hex.replace("0x", "")))
-        )
+        await record_intended_hash(signed_tx_hex, leg=SWAP_LEG)
+        tx_hash = await self._send_raw_swap_tx(web3, signed_tx_hex)
 
         logger.info(f"PropAMM (Titan) swap tx: {tx_hash.hex()}")
         return tx_hash.hex()

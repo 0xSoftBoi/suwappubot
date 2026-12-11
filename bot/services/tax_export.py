@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import List
 from decimal import Decimal
 
-from bot.models.swap import SwapTransaction
+from bot.models.swap import SwapStatus, SwapTransaction
 from database.db import get_session
 
 logger = logging.getLogger(__name__)
@@ -27,7 +27,9 @@ class TaxExportService:
         with get_session() as session:
             query = session.query(SwapTransaction).filter(
                 SwapTransaction.user_id == user_id,
-                SwapTransaction.status == "completed",
+                # UNKNOWN swaps may have really disposed of tokens; include them so a
+                # disposal is never silently omitted. They are flagged "unverified" in output.
+                SwapTransaction.status.in_(["completed", SwapStatus.UNKNOWN.value]),
             )
 
             if year:
@@ -44,6 +46,30 @@ class TaxExportService:
                 )
 
             return query.order_by(SwapTransaction.created_at).all()
+
+    @staticmethod
+    def _is_unverified(tx: SwapTransaction) -> bool:
+        """Whether this swap's outcome is unverified (it may have broadcast)."""
+        return tx.status == SwapStatus.UNKNOWN.value
+
+    @classmethod
+    def _unverified_flag(cls, tx: SwapTransaction) -> str:
+        """'yes'/'no' for our own standard format, which has a column for it."""
+        return "yes" if cls._is_unverified(tx) else "no"
+
+    @classmethod
+    def _describe(cls, tx: SwapTransaction, description: str) -> str:
+        """Fold the unverified marker into a free-text description field.
+
+        Koinly and CoinTracker match columns by header name and their
+        importers are schema-sensitive, so an UNKNOWN row is flagged inside a
+        field they already expect rather than by widening the row. The row is
+        still present either way — omitting a disposal that really happened is
+        the failure mode that matters for tax.
+        """
+        if not cls._is_unverified(tx):
+            return description
+        return f"{description} (UNVERIFIED: outcome unconfirmed, verify on-chain)"
 
     def generate_csv(
         self,
@@ -89,7 +115,7 @@ class TaxExportService:
                         "",
                         "",
                         "swap",
-                        f"{tx.from_chain} to {tx.to_chain}",
+                        self._describe(tx, f"{tx.from_chain} to {tx.to_chain}"),
                         tx.tx_hash or "",
                     ]
                 )
@@ -124,7 +150,12 @@ class TaxExportService:
                         tx.gas_cost or "",
                         "USD",
                         f"Suwappu ({tx.from_chain})",
-                        "",
+                        # CoinTracker's own Tag field, rather than an extra
+                        # column: its importer is the stricter of the two and
+                        # these headers already deviate from its documented
+                        # 8-column shape, so widening the row is a real import
+                        # risk for no gain.
+                        "unverified" if self._is_unverified(tx) else "",
                     ]
                 )
 
@@ -146,6 +177,7 @@ class TaxExportService:
                     "Fee (USD)",
                     "TX Hash",
                     "Status",
+                    "Unverified",
                 ]
             )
 
@@ -165,6 +197,7 @@ class TaxExportService:
                         "",
                         tx.tx_hash or "",
                         tx.status,
+                        self._unverified_flag(tx),
                     ]
                 )
 
@@ -189,6 +222,7 @@ class TaxExportService:
                 "tokens_traded": [],
                 "first_trade": None,
                 "last_trade": None,
+                "unverified_transactions": 0,
                 "year": year or datetime.now().year,
             }
 
@@ -226,6 +260,9 @@ class TaxExportService:
             "tokens_traded": list(tokens),
             "first_trade": transactions[0].created_at if transactions else None,
             "last_trade": transactions[-1].created_at if transactions else None,
+            "unverified_transactions": sum(
+                1 for tx in transactions if tx.status == SwapStatus.UNKNOWN.value
+            ),
             "year": year or datetime.now().year,
         }
 

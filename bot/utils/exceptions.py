@@ -65,17 +65,27 @@ class SwapError(Exception):
 class SwapBroadcastUnknown(SwapError):
     """A signed swap tx was sent but the node's answer was lost (timeout, 5xx, ...).
 
-    The tx may or may not be live. Callers must NOT re-sign or retry; the
-    locally computed ``tx_hash`` lets reconciliation find the outcome.
+    The tx may or may not be live. Callers must NOT re-sign or retry, and must
+    NOT fall back to another execution path that broadcasts its own
+    transaction; the locally computed ``tx_hash`` lets reconciliation find the
+    outcome.
+
+    ``leg`` says WHICH transaction that hash belongs to. Only ``leg == "swap"``
+    may be adopted as a swap row's ``tx_hash``. An approval or permit leg gets
+    its own label, because stamping an approval's hash onto the swap row would
+    be read by tx_poller as the swap itself: the approval mines with status
+    0x1 and the row is written COMPLETED for a swap that was never broadcast.
+    Same vocabulary as the ``intended_tx_leg`` marker.
     """
 
-    def __init__(self, tx_hash: str, reason: str = "") -> None:
+    def __init__(self, tx_hash: str, reason: str = "", leg: str = "swap") -> None:
         super().__init__(
             f"Swap broadcast outcome unknown (tx_hash={tx_hash}): the transaction may "
             f"already be on-chain; do not retry. {reason}".strip()
         )
         self.tx_hash = tx_hash
         self.outcome = "unknown"
+        self.leg = leg
 
 
 class ValidationError(Exception):
