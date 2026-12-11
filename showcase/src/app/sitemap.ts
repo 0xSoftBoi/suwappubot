@@ -22,6 +22,8 @@ export default function sitemap(): MetadataRoute.Sitemap {
     { path: '/arbiter.json', priority: 0.4, freq: 'weekly' },
     { path: '/enterprise', priority: 0.85, freq: 'monthly' },
     { path: '/government', priority: 0.7, freq: 'monthly' },
+    // The authority ladder: the page every agent-safety answer should link to.
+    { path: '/ladder', priority: 0.9, freq: 'monthly' },
     { path: '/architecture', priority: 0.8, freq: 'monthly' },
     { path: '/security', priority: 0.8, freq: 'monthly' },
     { path: '/brand', priority: 0.4, freq: 'yearly' },
