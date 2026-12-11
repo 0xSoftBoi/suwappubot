@@ -21,6 +21,7 @@ import { webEventRoutes } from './routes/webEvents'
 import { agentSessionRoutes } from './routes/agentSession'
 import { bankAgentRoutes, bankWebappRoutes } from './routes/bank'
 import { bankWebLoginRoutes } from './routes/bankWebLogin'
+import { bankWalletLoginRoutes } from './routes/bankWalletLogin'
 import { bankX402PublicRoutes } from './routes/bank/agents'
 import { bankCardWebhookRoutes } from './routes/bank/cardWebhooks'
 import { bankPublicRoutes } from './routes/bank/payments'
@@ -253,9 +254,11 @@ export function createApp(config: AppConfig) {
 	app.use('/bank/app/*', bodyLimit({ maxSize: 2 * 1024 * 1024 }))
 	app.route('/bank/app', bankWebappRoutes)
 	// Browser sign-in approved in Telegram (public; the approval is the credential). IP limited, tiny bodies.
-	app.use('/bank/web-login/*', bodyLimit({ maxSize: 4 * 1024 }))
+	// Wallet verify carries a SIWE message + a signature (ERC-6492 wrappers can be a few KB): 16 KB there, 4 KB elsewhere.
+	app.use('/bank/web-login/*', (c, next) => bodyLimit({ maxSize: c.req.path.startsWith('/bank/web-login/wallet/') ? 16 * 1024 : 4 * 1024 })(c, next))
 	// Real limits live in routes/bankWebLogin.ts (start / poll / complete are separate buckets; start has a global ceiling). This is only a coarse flood backstop.
 	app.use('/bank/web-login/*', ipRateLimit(600))
+	app.route('/bank/web-login/wallet', bankWalletLoginRoutes)
 	app.route('/bank/web-login', bankWebLoginRoutes)
 	// Bank provider webhooks (raw-body signature verified, no user auth).
 	app.use('/bank/webhooks/*', ipRateLimit(600)) // signature-authenticated ramp provider callbacks

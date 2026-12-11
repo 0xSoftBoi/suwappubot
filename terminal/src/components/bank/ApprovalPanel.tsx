@@ -3,6 +3,7 @@ import { approvalStore, useActiveApproval, useApprovalClaimed, type ActiveApprov
 import { TELEGRAM_BOT_URL } from '../../lib/botLink'
 import { formatMinor } from '../../lib/bankApi'
 import { Button, ReviewRow, Sheet, chainName } from './ui'
+import { WalletApprovalActions, WalletApprovalBody } from './wallet/WalletApproval'
 
 /** Seconds left until an ISO time (0 when past). Re-renders each second. */
 export function useCountdown(iso: string | undefined): number {
@@ -66,17 +67,20 @@ export function ApprovalBody({ ap }: { ap: ActiveApproval }) {
       <div className="mt-1"><SummaryHero s={ap.summary} /></div>
       <SummaryParties s={ap.summary} />
       <SummaryLines s={ap.summary} />
+      {ap.method === 'wallet' ? <WalletApprovalBody ap={ap} left={left} /> : (<>
       <div className="mt-3 flex items-center gap-2.5 rounded-[var(--bk-r-control)] bg-[var(--bk-pending-wash)] px-3 py-2.5 text-[var(--bk-pending)]" role="status" aria-live="polite">
         <span aria-hidden className="w-4 h-4 shrink-0 rounded-full border-2 border-current border-r-transparent animate-spin" />
         <p className="text-[14px] leading-5 font-medium">{text}</p>
         {ap.phase === 'waiting' && <p className="ml-auto text-[13px] leading-[18px] tabular-nums shrink-0">{left > 0 ? `Expires in ${mmss(left)}` : 'Expired'}</p>}
       </div>
       <p className="mt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Open Telegram, check this matches, and approve. Nothing is sent until you do.</p>
+      </>)}
     </div>
   )
 }
 
 export function ApprovalActions({ ap }: { ap: ActiveApproval }) {
+  if (ap.method === 'wallet') return <WalletApprovalActions ap={ap} />
   const busy = ap.phase !== 'waiting'
   return (
     <div className="flex flex-col gap-1">
@@ -91,5 +95,5 @@ export function ApprovalHost() {
   const ap = useActiveApproval()
   const claimed = useApprovalClaimed()
   if (!ap || claimed) return null
-  return <Sheet title="Approve in Telegram" dismissible={false} stickyFooter onClose={() => {}} footer={<ApprovalActions ap={ap} />}><ApprovalBody ap={ap} /></Sheet>
+  return <Sheet title={ap.method === 'wallet' ? 'Approve in your wallet' : 'Approve in Telegram'} dismissible={false} stickyFooter onClose={() => {}} footer={<ApprovalActions ap={ap} />}><ApprovalBody ap={ap} /></Sheet>
 }

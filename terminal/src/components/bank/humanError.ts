@@ -49,6 +49,7 @@ export function humanError(e: unknown): string {
     if (e.code === 'LOGIN_CODE_INVALID') return typeof e.attemptsLeft === 'number' ? `That code doesn't match. ${e.attemptsLeft} ${e.attemptsLeft === 1 ? 'try' : 'tries'} left. Check your browser and type it again.` : APPROVAL_TEXT.LOGIN_CODE_INVALID
     const ap = APPROVAL_TEXT[e.code]
     if (ap) return ap
+    if (e.code === 'ACCOUNT_OPENING_IN_PROGRESS') return 'Your account is already being opened — give it a few seconds, then check again.'
     if (e.code === 'CLAIM_USERNAME_REQUIRED') return 'Set a Telegram username that matches this link in Telegram settings, then open the link again.'
     if (e.code === 'CLAIM_USERNAME_MISMATCH' || e.code === 'CLAIM_NOT_BOUND_TO_YOU' || e.code === 'USERNAME_MISMATCH') return 'This link is for a different Telegram username. Nothing was claimed.'
     if (e.fields && Object.keys(e.fields).length) {
