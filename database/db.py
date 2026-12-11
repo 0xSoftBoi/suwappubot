@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from typing import Generator, TypeVar, Callable
 from concurrent.futures import ThreadPoolExecutor
 import asyncio
+import importlib.util
 import json
 import logging
 import time
@@ -18,20 +19,27 @@ class Base(DeclarativeBase):
 
 
 def normalize_database_url(database_url: str) -> str:
-    """Pin PostgreSQL URLs to the psycopg2 driver.
+    """Name an installed PostgreSQL driver in the URL.
 
     SQLAlchemy 2.1 changed the default driver for a bare ``postgresql://`` URL
-    from psycopg2 to psycopg (v3). Only ``psycopg2-binary`` is installed, so the
-    first production build on SQLAlchemy 2.1 failed every connection with
+    from psycopg2 to psycopg (v3). Production installs only ``psycopg2-binary``,
+    so the first production build on SQLAlchemy 2.1 failed every connection with
     "No module named 'psycopg'" and both Python services failed their health
-    checks. Naming the driver keeps the URL meaning the same on 2.0 and 2.1.
-    A URL that already names a driver (``postgresql+...``) is left alone.
+    checks. This picks psycopg2 when it is installed (production), otherwise
+    psycopg (v3, used by the CI schema-drift job), so the URL works on
+    SQLAlchemy 2.0 and 2.1 alike. A URL that already names a driver
+    (``postgresql+...``) is left alone.
     """
     if not database_url:
         return database_url
     for prefix in ("postgresql://", "postgres://"):
         if database_url.startswith(prefix):
-            return "postgresql+psycopg2://" + database_url[len(prefix) :]
+            rest = database_url[len(prefix) :]
+            if importlib.util.find_spec("psycopg2") is not None:
+                return "postgresql+psycopg2://" + rest
+            if importlib.util.find_spec("psycopg") is not None:
+                return "postgresql+psycopg://" + rest
+            return "postgresql://" + rest
     return database_url
 
 
