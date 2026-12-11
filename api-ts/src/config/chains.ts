@@ -439,7 +439,12 @@ export async function broadcastRawTx(
 				if (NONCE_CONFLICT_RE.test(message) && attempts > 1) {
 					const found = await findTxUrl(urls, localHash)
 					if (found) return { hash: localHash, url: found }
-					throw Object.assign(new Error(`RPC broadcast error: ${message} (code ${code})`), { final: true })
+					// After an uncertain prior attempt, a nonce conflict most likely means OUR tx
+					// landed: stay non-final so the result is ambiguous, never a definitive reject.
+					throw Object.assign(
+						new Error(`RPC broadcast error: ${message} (code ${code})`),
+						uncertain ? {} : { final: true },
+					)
 				}
 				if (FAILOVER_RPC_CODES.has(code)) throw new Error(`rpc error ${code}: ${message}`)
 				// Request-level rejection (revert, funds, nonce on first attempt): don't retry
