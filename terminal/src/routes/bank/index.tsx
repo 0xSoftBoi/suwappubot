@@ -12,6 +12,7 @@ import { ApproveAction, ApproveLogin } from './Approve'
 import { bankMode } from '../../lib/bankAuth'
 import { OpenInTelegramClaim } from '../../components/bank/WebAuth'
 import { Skeleton } from '../../components/bank/ui'
+import { BankWalletProvider } from '../../components/bank/wallet/BankWalletProvider'
 import { WebGate } from '../../components/bank/TelegramOnly'
 import { TELEGRAM_ONLY_AREAS } from '../../lib/bankWebCapabilities'
 
@@ -26,6 +27,7 @@ const Business = lz(() => import('./Business'), 'Business')
 const Agents = lz(() => import('./Agents'), 'Agents')
 const Privacy = lz(() => import('./Privacy'), 'Privacy')
 const Developers = lz(() => import('./Developers'), 'Developers')
+const WalletRoutes = lazy(() => import('../../components/bank/wallet/WalletRoutes'))
 const BankSettings = lz(() => import('./BankSettings'), 'BankSettings')
 
 /**
@@ -48,6 +50,7 @@ function ClaimGate() {
 
 export function BankRoutes() {
   return (
+    <BankWalletProvider>
     <Suspense fallback={<div className="bk min-h-[100dvh] p-4 space-y-3" role="status" aria-label="Loading"><Skeleton className="h-6 w-1/3" /><Skeleton className="h-28 w-full !rounded-[20px]" /><Skeleton className="h-4 w-1/2" /></div>}>
       <Routes>
         <Route index element={<BankHome />} />
@@ -73,9 +76,11 @@ export function BankRoutes() {
         <Route path="agents" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/agents']}><Agents /></WebGate>} />
         <Route path="privacy" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/privacy']}><Privacy /></WebGate>} />
         <Route path="developers" element={<WebGate {...TELEGRAM_ONLY_AREAS['/bank/developers']}><Developers /></WebGate>} />
+        {bankMode() === 'web' && <Route path="wallet/*" element={<WalletRoutes />} />}
         <Route path="settings" element={<BankSettings />} />
         <Route path="*" element={<Navigate to="/bank" replace />} />
       </Routes>
     </Suspense>
+    </BankWalletProvider>
   )
 }

@@ -24,6 +24,11 @@ export interface ActiveApproval {
   deepLink?: string
   notified: boolean
   phase: ApprovalPhase
+  /** Who approves: Telegram (Mini App) or the session's wallet (EIP-712 signature). */
+  method: 'telegram' | 'wallet'
+  /** Wallet method only: where the signing step is. 'rejected' stays on the request (retry or cancel). */
+  walletPhase?: 'idle' | 'signing' | 'submitting' | 'rejected' | 'error'
+  walletNote?: string
   /** Set by the Cancel button; the transport sees it, calls POST /approvals/:id/cancel and rejects the pending request. */
   cancelRequested: boolean
 }
@@ -37,7 +42,7 @@ const subscribe = (f: () => void) => { subs.add(f); return () => { subs.delete(f
 export const approvalStore = {
   get: () => active,
   begin(a: Omit<ActiveApproval, 'phase' | 'cancelRequested'>) { active = { ...a, phase: 'waiting', cancelRequested: false }; emit() },
-  patch(p: Partial<Pick<ActiveApproval, 'phase' | 'cancelRequested'>>) { if (active) { active = { ...active, ...p }; emit() } },
+  patch(p: Partial<Pick<ActiveApproval, 'phase' | 'cancelRequested' | 'walletPhase' | 'walletNote'>>) { if (active) { active = { ...active, ...p }; emit() } },
   end() { active = null; emit() },
   /** A mounted MoneyAction renders the approval inside its own review dialog; the global host stays quiet while claims > 0. */
   claim() { claims++; emit(); return () => { claims = Math.max(0, claims - 1); emit() } },

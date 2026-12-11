@@ -32,6 +32,12 @@ export const wallets = pgTable('wallets', {
 	isActive: boolean('is_active').default(true),
 	isDefault: boolean('is_default').default(false),
 
+	// Ownership proof: set ONLY when the owner proved control of `address` by a signature (wallet sign-in / bind). Sign-in links to a row ONLY if this is
+	// non-null and wallet_provider is external ('watch' / custody / imported-key rows never authenticate). Mirrors Python Wallet model + database/db.py.
+	ownershipProof: varchar('ownership_proof', { length: 24 }).$type<'siwe_eoa' | 'siwe_contract' | 'signin_legacy' | 'bind_signature'>(),
+	proofChainId: integer('proof_chain_id'),
+	provedAt: timestamp('proved_at', { withTimezone: true }),
+
 	// Timestamps
 	createdAt: timestamp('created_at').defaultNow(),
 })

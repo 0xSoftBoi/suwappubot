@@ -8,18 +8,22 @@
 import { eq, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import type { DbClient } from '../../db'
-import { bankAccounts, bankInvoices, bankOrgs, users } from '../../db/schema'
-import { findAsset, fromMinor, toMinor } from './assets'
+import { getAddress, isAddress } from 'viem'
+import { bankAccounts, bankInvoices, bankOrgs, users, wallets } from '../../db/schema'
+import { BANK_ASSETS, findAsset, fromMinor, toMinor } from './assets'
 import { type ApprovalSummary, shortAddress } from './approvalSummary'
 import { gasPreflightForTransfer, type GasPreflight } from './gasPreflight'
 import { isSystemKind } from './systemDebit'
+import { isBankEvmChain } from './walletAuth'
 
+/** Who is asking (from the verified session): wallet sessions may create wallet-bound claim links. */
+export interface SessionCtx { authMethod: 'telegram' | 'wallet'; wallet?: string | null; chainId?: number | null; proof?: 'eoa' | 'contract' | null }
 export interface Owner { ownerType: string; ownerId: string }
 export interface Refusal { refuse: { status: 400 | 403 | 404 | 409; code: string; message: string } }
 export type Built = Omit<ApprovalSummary, 'requestedFrom'>
 export interface Approvable {
 	schema: z.ZodType
-	build: (db: DbClient, owner: Owner, parsed: any) => Promise<Built | Refusal>
+	build: (db: DbClient, owner: Owner, parsed: any, sess?: SessionCtx) => Promise<Built | Refusal>
 	/** Cheap re-resolution of whatever the handler resolves again at execution (recipient user, invoice terms). null = nothing to bind. */
 	bind?: (db: DbClient, owner: Owner, parsed: any) => Promise<string | null>
 }
@@ -68,6 +72,7 @@ const SendStrict = z
 			z.strictObject({ kind: z.literal('user'), telegramId: z.number().int().positive().optional(), username: z.string().min(1).max(64).optional() }),
 			z.strictObject({ kind: z.literal('address'), address: z.string().min(20).max(128) }),
 			z.strictObject({ kind: z.literal('claim'), label: z.string().max(80).optional(), telegramId: z.number().int().positive().optional(), username: z.string().min(1).max(64).optional() }),
+			z.strictObject({ kind: z.literal('wallet'), address: z.string().min(42).max(42), chainId: z.number().int().positive().optional() }),
 			z.strictObject({ kind: z.literal('payout'), rail: z.string().min(1).max(32), externalAccountId: id }),
 		]),
 	})
@@ -143,6 +148,22 @@ function gasNote(g: GasPreflight): string {
 	return g.sufficient === false ? `${base}. Your ${g.nativeAsset} balance is currently too low for this send` : g.sufficient === true ? `${base}. Balance checked: enough` : `${base}. Balance could not be checked right now`
 }
 
+/** Whose wallet is this address? Display-only labels in summaries / typed data: own connected wallet, own Suwappu wallet, another Suwappu user, or unknown. */
+async function labelAddress(db: DbClient, o: Owner, sess: SessionCtx | undefined, address: string, destChain: string): Promise<string> {
+	const a = address.toLowerCase()
+	const short = isAddress(address) ? getAddress(address) : address
+	// R2: a contract (Safe/smart) wallet address is only "yours" on the chain it was proven on; same address elsewhere is an ordinary external address.
+	const destChainId = BANK_ASSETS.find((x) => x.chain === destChain)?.chainId ?? null
+	const sessChainOk = sess?.proof === 'eoa' || (destChainId != null && sess?.chainId === destChainId)
+	if (sess?.wallet && sess.wallet.toLowerCase() === a && sessChainOk) return `your connected wallet ${short}`
+	const rows = await db.select({ userId: wallets.userId, provider: wallets.walletProvider, proof: wallets.ownershipProof, pc: wallets.proofChainId }).from(wallets).where(sql`lower(${wallets.address}) = ${a}`).limit(5)
+	const rowChainOk = (r: { proof: string | null; pc: number | null }) => r.proof === 'siwe_eoa' || (r.proof === 'siwe_contract' && destChainId != null && r.pc === destChainId) || (r.proof !== 'siwe_contract' && r.proof !== 'siwe_eoa' && sessChainOk)
+	if (rows.some((r) => o.ownerType === 'user' && String(r.userId) === o.ownerId && r.provider === 'external' && r.proof != null && rowChainOk(r))) return `your connected wallet ${short}`
+	if (rows.some((r) => o.ownerType === 'user' && String(r.userId) === o.ownerId)) return `your Suwappu wallet ${short}`
+	if (rows.length) return `Suwappu user ${short}`
+	return address
+}
+
 type UserHit = { id: number; name: string; handle: string }
 /** Same lookup the remittance service performs (telegramId wins; else case-insensitive username). */
 async function lookupUser(db: DbClient, rec: { telegramId?: number | undefined; username?: string | undefined }): Promise<UserHit | Refusal> {
@@ -159,7 +180,7 @@ const userLines = (u: UserHit) => [{ label: 'To', value: `${u.name} (${u.handle}
 // ---- POST /transfers
 const transfers: Approvable = {
 	schema: TransferStrict,
-	async build(db, o, b: z.infer<typeof TransferStrict>) {
+	async build(db, o, b: z.infer<typeof TransferStrict>, sess) {
 		const from = await payingAccount(db, o, b.fromAccountId)
 		if (isRefusal(from)) return from
 		const amt = amountOf(b, from.asset.decimals)
@@ -186,8 +207,9 @@ const transfers: Approvable = {
 		const address = b.toExternal!.address
 		if (!addrOk(from.acct.chain, address)) return refuse(400, 'INVALID_ADDRESS', `Not a valid ${from.acct.chain} address`)
 		const gas = await gasPreflightForTransfer({ chain: from.acct.chain, assetSymbol: from.acct.asset, from: from.acct.address, amountMinor: amt.minor })
-		lines.push({ label: 'To address', value: address }, { label: 'Network fee', value: gasNote(gas) }, ...memoL)
-		return { ...base, title: 'Send to an address', lines, to: { kind: 'address', display: address, telegram: shortAddress(address), chain: from.acct.chain } }
+		const lbl = await labelAddress(db, o, sess, address, from.acct.chain)
+		lines.push({ label: 'To address', value: lbl }, { label: 'Network fee', value: gasNote(gas) }, ...memoL)
+		return { ...base, title: 'Send to an address', lines, to: { kind: 'address', display: lbl, telegram: lbl === address ? shortAddress(address) : lbl.replace(address, shortAddress(address)), chain: from.acct.chain } }
 	},
 }
 
@@ -199,9 +221,11 @@ const send: Approvable = {
 		const u = await lookupUser(db, b.recipient)
 		return isRefusal(u) ? 'unresolvable' : `user:${u.id}`
 	},
-	async build(db, o, b: z.infer<typeof SendStrict>) {
+	async build(db, o, b: z.infer<typeof SendStrict>, sess) {
 		const rec = b.recipient
-		if (rec.kind === 'claim' || rec.kind === 'payout') return MINIAPP_ONLY_REFUSAL // a claim token would be handed to the browser; cash-out is Telegram-only
+		if (rec.kind === 'claim' || rec.kind === 'payout') return MINIAPP_ONLY_REFUSAL
+		// Wallet-bound claim link: only a WALLET session (the token returns to that browser; the link is useless without the bound wallet). Telegram web sessions stay Telegram-only.
+		if (rec.kind === 'wallet' && sess?.authMethod !== 'wallet') return MINIAPP_ONLY_REFUSAL // a claim token would be handed to the browser; cash-out is Telegram-only
 		const from = await payingAccount(db, o, b.fromAccountId)
 		if (isRefusal(from)) return from
 		const amt = amountOf(b, from.asset.decimals)
@@ -219,10 +243,22 @@ const send: Approvable = {
 			lines.push(...memoL)
 			return { ...base, title: 'Send to a Suwappu user', lines, to: { kind: 'user', display: `${u.name} (${u.handle})`, telegram: `${u.name} (${u.handle})` }, binding: `user:${u.id}` }
 		}
+		if (rec.kind === 'wallet') {
+			if (from.acct.chain === 'solana' || !isAddress(rec.address, { strict: true })) return refuse(400, 'INVALID_ADDRESS', 'Not a valid EVM wallet address (bad checksum or length)')
+			const ca = getAddress(rec.address)
+			if (rec.chainId != null && !isBankEvmChain(rec.chainId)) return refuse(400, 'VALIDATION', 'Unsupported network for a wallet-bound claim link')
+			if (sess?.wallet && sess.wallet.toLowerCase() === ca.toLowerCase()) return refuse(400, 'VALIDATION', 'A claim link cannot be addressed to your own wallet')
+			const own = await labelAddress(db, o, sess, ca, from.acct.chain)
+			if (own.startsWith('your ')) return refuse(400, 'VALIDATION', 'A claim link cannot be addressed to your own wallet')
+			const who = own.startsWith('Suwappu user') ? `Claim link for wallet ${ca} (a Suwappu user's wallet)` : `Claim link for wallet ${ca}`
+			lines.push({ label: 'Claim link for wallet', value: ca }, { label: 'Wallet network (chain id)', value: String(rec.chainId ?? 8453) }, { label: 'Who can claim', value: 'Only a Suwappu Bank session signed in with that wallet. Anyone else with the link is refused' }, { label: 'If unclaimed', value: 'Refunded to you when the link expires' }, { label: 'Network fee', value: 'None (held inside Suwappu until claimed)' }, ...memoL)
+			return { ...base, title: 'Create a claim link for a wallet', lines, to: { kind: 'address', display: who, telegram: `claim link for wallet ${shortAddress(ca)}`, chain: from.acct.chain } }
+		}
 		if (!addrOk(from.acct.chain, rec.address)) return refuse(400, 'INVALID_ADDRESS', `Not a valid ${from.acct.chain} address`)
 		const gas = await gasPreflightForTransfer({ chain: from.acct.chain, assetSymbol: from.acct.asset, from: from.acct.address, amountMinor: amt.minor })
-		lines.push({ label: 'To address', value: rec.address }, { label: 'Network fee', value: gasNote(gas) }, ...memoL)
-		return { ...base, title: 'Send to an address', lines, to: { kind: 'address', display: rec.address, telegram: shortAddress(rec.address), chain: from.acct.chain } }
+		const lbl = await labelAddress(db, o, sess, rec.address, from.acct.chain)
+		lines.push({ label: 'To address', value: lbl }, { label: 'Network fee', value: gasNote(gas) }, ...memoL)
+		return { ...base, title: 'Send to an address', lines, to: { kind: 'address', display: lbl, telegram: lbl === rec.address ? shortAddress(rec.address) : lbl.replace(rec.address, shortAddress(rec.address)), chain: from.acct.chain } }
 	},
 }
 
@@ -326,7 +362,37 @@ const invoicePay: Approvable = {
 	},
 }
 
+// ---- POST /accounts (wallet custody opt-in). MONEY-PATH: creates a Suwappu-controlled custody wallet for the user; moves nothing.
+const OpenAccountStrict = z.strictObject({
+	kind: z.enum(['checking', 'savings']).default('checking'),
+	asset: z.string().min(2).max(16),
+	chain: z.string().min(2).max(32),
+	label: z.string().max(80).refine((v) => !/^\s*(remit|escrow|earn):/i.test(v) && !BAD_TEXT.test(v), { message: 'label has reserved prefix or control characters' }).optional(),
+})
+const openAccount: Approvable = {
+	schema: OpenAccountStrict,
+	async build(db, o, b: z.infer<typeof OpenAccountStrict>) {
+		const a = findAsset(b.asset, b.chain)
+		if (!a || a.family !== 'evm') return refuse(400, 'ASSET_UNSUPPORTED', `Unsupported asset ${b.asset} on ${b.chain}`)
+		const ext = await db.execute(sql`select address from wallets where user_id = ${Number(o.ownerId)} and chain_type = 'evm' and coalesce(wallet_provider, 'local') <> 'turnkey' and is_active order by is_default desc, id limit 1`) as unknown as Array<{ address: string }>
+		const mine = ext[0]?.address ? shortAddress(ext[0].address) : null
+		const where = `${a.symbol} on ${a.chain}`
+		const display = `Open a Suwappu account - ${where} - held by Suwappu${mine ? `, withdrawable to your wallet ${ext[0]!.address}` : ''}`
+		const lines = [
+			{ label: 'Action', value: 'Open a Suwappu account (custodial)' },
+			{ label: 'Held by', value: 'Suwappu. Suwappu controls the signing key of this account; your own wallet keeps its keys.' },
+			{ label: 'Asset and network', value: where },
+			{ label: 'Account type', value: b.kind },
+			...(b.label ? [{ label: 'Label', value: b.label }] : []),
+			{ label: 'Withdraw to', value: mine ? `your wallet ${ext[0]!.address}` : 'no connected wallet on file' },
+			{ label: 'Moves money', value: 'No. You deposit separately.' },
+		]
+		return { title: 'Open a Suwappu account (held by Suwappu)', lines, risk: 'config', to: { kind: 'account', display, telegram: `Suwappu account ${where}`, chain: a.chain }, fromAccount: 'none (no funds move)' }
+	},
+}
+
 export const WEB_APPROVABLE: Record<string, Approvable> = {
+	'POST /accounts': openAccount,
 	'POST /transfers': transfers,
 	'POST /remittance/send': send,
 	'POST /fx/execute': fx,
