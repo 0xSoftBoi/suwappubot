@@ -26,6 +26,7 @@ non-zero if any check fails, so it can be wired into CI.
 Usage:  python3 verify_supply_decomposition.py
 """
 import csv
+import json
 import datetime
 from datetime import date
 import os
@@ -520,6 +521,72 @@ def main():
     check_eq('observations where chains_live is below deployed legs', under, 0)
     check_eq('maximum chains_live minus deployed gap',
              max(int(r['chains_live']) - sum(1 for c in cols if v(r, c) > 0) for r in rows), 2)
+
+    # ------------------------------- N. reconciliation and generated data
+    print('\nN. supply reconciliation, generated artefacts, metrics.json')
+    esc2 = ['escrow_Arbitrum_L1Gateway', 'escrow_Optimism_L1Bridge',
+            'escrow_Polygon_ERC20Pred']
+    n0 = sum(v(first, c) for c in cols)
+    n1 = sum(v(last, c) for c in cols)
+    e0 = sum(v(first, c) for c in esc2)
+    e1 = sum(v(last, c) for c in esc2)
+    check('native legs at start (m)', n0 / M, 2642.5, 0.05)
+    check('native legs at end (m)', n1 / M, 3378.3, 0.05)
+    check('legs plus escrows at start (m)', (n0 + e0) / M, 2885.8, 0.05)
+    check('legs plus escrows at end (m)', (n1 + e1) / M, 3593.4, 0.05)
+    check('combined change over the year (%)', 100 * ((n1 + e1) - (n0 + e0)) / (n0 + e0),
+          24.5, 0.05)
+    check('legs share of combined total at start (%)', 100 * n0 / (n0 + e0), 91.6, 0.05)
+    check('legs share of combined total at end (%)', 100 * n1 / (n1 + e1), 94.0, 0.05)
+    pk_c = max(rows, key=lambda r: sum(v(r, c) for c in cols) + sum(v(r, c) for c in esc2))
+    check('combined peak (m)', (tot(pk_c) + sum(v(pk_c, c) for c in esc2)) / M, 7905.5, 0.05)
+    check_eq('combined peak date', pk_c['date'], '2025-10-18')
+
+    # generated artefacts must agree with the analysis, not merely exist
+    rep = os.path.join(HERE, '..', 'data')
+    long_p = os.path.join(rep, 'supply_long.csv')
+    if os.path.exists(long_p):
+        with open(long_p) as fh:
+            lrows = list(csv.DictReader(fh))
+        check_eq('supply_long.csv row count', len(lrows), len(rows) * len(cols))
+        check_eq('supply_long.csv distinct legs', len({r['leg'] for r in lrows}), len(cols))
+        check_eq('supply_long.csv distinct dates', len({r['date'] for r in lrows}), len(rows))
+        check_eq('supply_long.csv cohort values',
+                 sorted({r['cohort'] for r in lrows}), ['later', 'original'])
+        check_eq('supply_long.csv original cohort size',
+                 sum(1 for r in lrows if r['cohort'] == 'original') // len(rows), 8)
+        # totals must reconstruct the panel exactly
+        by_date = {}
+        for r in lrows:
+            by_date[r['date']] = by_date.get(r['date'], 0.0) + float(r['supply_units'])
+        check('supply_long.csv reconstructs the aggregate at end (m)',
+              by_date[last['date']] / M, 3378.3, 0.05)
+    else:
+        print('SKIP  supply_long.csv absent (run with --write-data)')
+
+    met_p = os.path.join(rep, 'metrics.json')
+    if os.path.exists(met_p):
+        with open(met_p) as fh:
+            met = json.load(fh)
+        check_eq('metrics.json observations', met['observations'], len(rows))
+        check_eq('metrics.json legs', met['legs'], len(cols))
+        check('metrics.json aggregate start', met['aggregate']['start'], 2642.5, 0.05)
+        check('metrics.json aggregate peak', met['aggregate']['peak'], 7687.4, 0.05)
+        check_eq('metrics.json peak date', met['aggregate']['peak_date'], '2025-10-18')
+        check('metrics.json aggregate end', met['aggregate']['end'], 3378.3, 0.05)
+        check('metrics.json net pct', met['aggregate']['net_pct'], 27.8, 0.05)
+        check('metrics.json path gross', met['churn']['path_gross_all'], 32285.2, 0.05)
+        check('metrics.json own-variance share', met['variance']['own_share_pct'], 104.0, 0.05)
+        check('metrics.json covariance share', met['variance']['covariance_share_pct'], -4.0, 0.05)
+        check('metrics.json plasma variance share', met['variance']['plasma_share_pct'], 100.0, 0.05)
+        check('metrics.json hhi max', met['concentration']['hhi_max'], 0.517, 0.0005)
+        check('metrics.json legacy escrows end',
+              met['reconciliation']['legacy_escrows_end'], 215.0, 0.05)
+        # the definitions block is part of the contract, not decoration
+        for k in ('aggregate', 'path_gross', 'hhi', 'effective_legs', 'variance'):
+            check_eq(f'metrics.json defines {k}', k in met['definitions'], True)
+    else:
+        print('SKIP  metrics.json absent (run with --write-data)')
 
     # ------------------------------------------------------------------ verdict
     print()

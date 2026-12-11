@@ -256,6 +256,37 @@ Three measurement bounds are checkable and are therefore checked. Across 3,094 l
 
 These bounds do not resolve the zero-fill caveat in §4, under which an archive-unreadable leg and an undeployed leg remain indistinguishable. They do bound the frozen-read and RPC channels at a level too small to move any figure in this paper.
 
+### 2.16 Reconciliation: which boundary this figure draws
+
+"Stablecoin supply" is not a single measurement, and the providers that publish it disagree in ways large enough to change a headline. Artemis subtracts bridged supply from chain totals. usdc.cool reports `TokenSupply − Treasury − Banned` as native supply and `Native + BridgedIn − BridgedOut` as net supply. Allium publishes total, circulating and adjusted-circulating supply with a per-deployment `is_native` flag. DefiLlama reports `Minted` and `Bridged In` as separate columns on the same row. None of these is wrong; each states a boundary, and a figure is comparable only once its boundary is known.
+
+This panel is one issuer's omnichain representation. Its seventeen legs are native issuance for that instrument. Three legacy bridge escrows are captured alongside and are not part of the legs:
+
+| Line | 26 Jul 2025 | 25 Jul 2026 |
+|---|---|---|
+| Sum of 17 native chain legs — the aggregate used throughout | 2,642.5m | 3,378.3m |
+| Legacy bridge escrows — recorded, excluded | 243.3m | 215.0m |
+| Sum of both | 2,885.8m | 3,593.4m |
+
+The legs are 91.6% of the combined opening total and 94.0% of the closing one, and the combined series peaks at 7,905.5m on 18 October 2025. All shares in this paper use the seventeen-leg denominator. A reader who adds the legacy layer is comparing against a system 8.4 points larger at the start; the largest effect is on the entrant's share, and it does not change any conclusion.
+
+The same information, in the form on-chain metric research generally expects:
+
+| Field | This study |
+|---|---|
+| Metric | Supply by chain deployment and its aggregate, in token units |
+| Unit | Token units, not USD. No price, peg or mark applied. |
+| Address set | 17 chain deployments of one omnichain stablecoin; no wallet-level data |
+| Entity model | None — no clustering, holder classes or labels |
+| Time boundary | UTC timestamp, 48-hour cadence, 183 observations, 26 Jul 2025 – 25 Jul 2026 |
+| Price source | None |
+| Transformation | Cross-leg summation; shares, HHI, Gini, half-lives and gross movement from the leg series. No smoothing on any published figure. |
+| Revision policy | Panel fixed; a changed figure is a defect in the replication code, not a data revision |
+
+Two rows carry most of the weight. "No smoothing" is deliberate: the results are path properties — interior maxima, path-versus-endpoint churn, a variance decomposition — and each would be attenuated or destroyed by a moving average. "Token units, not USD" is the other: at a stable peg the two coincide, so applying a price would add a dependency and change nothing.
+
+The generated artefacts in `data/` implement this record mechanically. `supply_long.csv` is the panel in tidy long form (3,111 rows: 183 observations × 17 legs) with cohort and age annotations; `metrics.json` carries the headline figures together with their definitions and the reconciliation above. Both are produced by `supply_decomposition.py --write-data`, so neither can drift from the analysis, and the verifier reconstructs the aggregate from `supply_long.csv` rather than trusting the file.
+
 ## 3. Interpretation
 
 Five implications, stated narrowly.
@@ -266,8 +297,9 @@ Five implications, stated narrowly.
 4. **Report paths, not endpoints, for concentration.** A one-year HHI delta of −0.177 is true and misleads; the maximum of the path (0.517) occurred mid-year.
 5. **Coupling has to be measured separately from level.** The legs' 48-hour changes average a correlation of −0.005 and the covariance terms are −4.0% of aggregate variance, so the pools are independent; but Plasma's own variance is 100.0% of the aggregate's. Diversification of flow and concentration of the reported number coexist, and a variance model built on the index conflates them.
 6. **No single concentration measure is adequate, and two can contradict.** HHI falls 47.2% while Gini rises 6.4% over the same year on the same legs. That is not a defect in either statistic but a statement about what each one weights, and it is the strongest available argument against headline concentration reporting.
-7. **A flat aggregate is not a static one, and the frame has edges.** The eight original legs net to −24.5% while Arbitrum overtakes Polygon inside them, so composition can change under a stable total. Separately, 215.0m units — 6.4% of the aggregate — sit in legacy bridge escrows outside the seventeen-leg series, so a completeness claim must state what it excludes.
-8. **Concentration must be measured with and without the largest member.** The two readings disagree about direction, not just magnitude: on the full panel the path peaks mid-year, while excluding the largest deployment it is monotone. A single HHI cannot tell a system that concentrated from a system that gained a very large member, and reporting one without the other invites the wrong conclusion in either direction.
+7. **State the boundary before quoting a number.** The same stablecoin shows different totals across providers because they draw different boundaries around bridged supply and issuer treasuries. This paper's aggregate is 17 native legs; it excludes 215.0m units of legacy escrow, 6.4% of the closing combined total, and states so.
+8. **A flat aggregate is not a static one, and the frame has edges.** The eight original legs net to −24.5% while Arbitrum overtakes Polygon inside them, so composition can change under a stable total. Separately, 215.0m units — 6.4% of the aggregate — sit in legacy bridge escrows outside the seventeen-leg series, so a completeness claim must state what it excludes.
+9. **Concentration must be measured with and without the largest member.** The two readings disagree about direction, not just magnitude: on the full panel the path peaks mid-year, while excluding the largest deployment it is monotone. A single HHI cannot tell a system that concentrated from a system that gained a very large member, and reporting one without the other invites the wrong conclusion in either direction.
 
 ## 4. Limits
 
@@ -278,13 +310,13 @@ Five implications, stated narrowly.
 
 ## 5. Replication
 
-`code/supply_decomposition.py` reads `data/usdt0_timeseries.csv` and prints every figure in this paper — the four-series decomposition, the round-trip gross-to-net ratio, per-leg half-lives with the censored legs separated from the slow-decaying ones, the ramp-window routing test, the entry batches, drawdown and step size, top-leg persistence, concentration excluding the largest leg, the tail share and legs-to-threshold counts, the path-versus-endpoint churn with its variance decomposition, the pairwise co-movement matrix, the HHI-against-Gini comparison, within-cohort share shifts, the legacy escrow layer, and the measurement-coverage bounds — with no network access. `--write-svg` regenerates all four exhibits: `social/supply-decomposition.svg`, `social/supply-concentration-path.svg`, `social/supply-decay.svg` and `social/supply-index-disagreement.svg`.
+`code/supply_decomposition.py` reads `data/usdt0_timeseries.csv` and prints every figure in this paper — the four-series decomposition, the round-trip gross-to-net ratio, per-leg half-lives with the censored legs separated from the slow-decaying ones, the ramp-window routing test, the entry batches, drawdown and step size, top-leg persistence, concentration excluding the largest leg, the tail share and legs-to-threshold counts, the path-versus-endpoint churn with its variance decomposition, the pairwise co-movement matrix, the HHI-against-Gini comparison, within-cohort share shifts, the legacy escrow layer, and the measurement-coverage bounds — with no network access. `--write-data` regenerates `data/supply_long.csv` and `data/metrics.json`. `--write-svg` regenerates all four exhibits: `social/supply-decomposition.svg`, `social/supply-concentration-path.svg`, `social/supply-decay.svg` and `social/supply-index-disagreement.svg`.
 
 ```
 python3 code/supply_decomposition.py --write-svg
 ```
 
-`code/verify_supply_decomposition.py` is the guard on the published numbers. It re-derives all 222 figures quoted in this paper and in the article by an independent route and exits non-zero on any disagreement, so a number cannot drift from the data it cites without failing. It is the reason four published figures were corrected on revision: a 27.9% net change that is 27.8%; a claim that all nine non-halving legs were right-censored when three had ample time and genuinely held; an HHI maximum of 0.513 placed on the supply-peak date when the true panel maximum is 0.517 eight days earlier; and a Gini peak read off a sampled path (0.769 on 14 October) when the panel maximum is 0.774 on 20 October.
+`code/verify_supply_decomposition.py` is the guard on the published numbers. It re-derives all 255 figures quoted in this paper and in the article by an independent route and exits non-zero on any disagreement, so a number cannot drift from the data it cites without failing. It is the reason four published figures were corrected on revision: a 27.9% net change that is 27.8%; a claim that all nine non-halving legs were right-censored when three had ample time and genuinely held; an HHI maximum of 0.513 placed on the supply-peak date when the true panel maximum is 0.517 eight days earlier; and a Gini peak read off a sampled path (0.769 on 14 October) when the panel maximum is 0.774 on 20 October.
 
 ```
 python3 code/verify_supply_decomposition.py
