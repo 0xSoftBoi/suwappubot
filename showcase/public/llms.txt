@@ -32,11 +32,11 @@ Read tools answer freely; anything that costs money is a proposal a human must a
 
 ## Execution ladder (what an agent is allowed to do)
 
-- Level 00 Discover: cannot move funds (Read-only). Chains, tokens, prices, portfolio and market metadata. Enough for an agent to be useful while holding no authority at all.
-- Level 01 Quote: cannot move funds (Read-only). Price an intent and compare the venues that can serve that exact pair on those exact chains. Venues are chain-gated, so a quote never lists a provider that cannot deliver.
-- Level 02 Simulate: cannot move funds (Nothing signed). Dry-run the swap: balances, allowances, gas and revert checks. This is the first call that can tell an agent no, and it is the safest place to discover a mistake.
-- Level 03 Prepare: cannot move funds (Nothing signed). Return an unsigned self-custody transaction for the caller to sign and broadcast. Our MCP tool is named execute_swap and lives at this level: it prepares, it does not sign.
-- Level 04 Managed execute: CAN move funds (Can move funds). Server-side execution under a spend policy, with approvals and an audit record. A separate endpoint with separate authorisation, because it is a separate decision.
+- Level 00 Discover: cannot move funds (Read-only). Lists chains, tokens, prices, balances and market metadata. Four discovery tools answer without an API key.
+- Level 01 Quote: cannot move funds (Read-only). Prices a route and returns the venues that can serve that pair on those chains. The response carries a quote_id that expires after about 60 seconds.
+- Level 02 Simulate: cannot move funds (Nothing signed). Runs the swap as a dry run: balances, allowances, gas and revert checks. Returns the reason a swap would fail, before any transaction exists.
+- Level 03 Prepare: cannot move funds (Nothing signed). Returns an unsigned self-custody transaction. Your wallet signs and broadcasts it. The MCP tool for this level is named execute_swap.
+- Level 04 Managed execute: CAN move funds (Can move funds). POST /swap/execute signs and broadcasts with a managed wallet, inside the spend policy. It writes a record you can poll at GET /swap/status/:swapId.
 
 Only the last level moves funds. `execute_swap` over MCP is a prepare step and returns an unsigned transaction. Full page: https://suwappu.bot/ladder
 

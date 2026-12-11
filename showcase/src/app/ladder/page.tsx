@@ -112,8 +112,8 @@ export default function LadderPage() {
             <section className="sv-sec" aria-labelledby="ladder-h">
               <h2 id="ladder-h">The five levels</h2>
               <p className="sv-lede">
-                Read down the right-hand column, not across. It is the only column that answers the
-                question an operator actually asks: what can this call do if it goes wrong?
+                The right-hand column says whether a call at that level can move money. The surfaces
+                listed in each row are the ones that support it today.
               </p>
               <ol className={styles.levels}>
                 {d.levels.map((l) => (
@@ -149,8 +149,8 @@ export default function LadderPage() {
                 ))}
               </ol>
               <p className={styles.footnote}>
-                Level {MOVING_LEVEL.n} is the only level that can move funds. Every other row is
-                read-only or returns something unsigned for you to sign.
+                One row can move funds: level {MOVING_LEVEL.n}. Levels 00 to 03 return data or an
+                unsigned transaction, and never hold a key.
               </p>
             </section>
           </div>
@@ -200,7 +200,7 @@ export default function LadderPage() {
             </section>
 
             <section className="sv-sec" aria-labelledby="faq-h">
-              <h2 id="faq-h">Before you wire it in</h2>
+              <h2 id="faq-h">Questions from integration</h2>
               <dl className="sv-faqlist">
                 {d.faq.map((f) => (
                   <div key={f.q}>
