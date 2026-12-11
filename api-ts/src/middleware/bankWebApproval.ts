@@ -2,7 +2,7 @@ import type { Context } from 'hono'
 import { eq } from 'drizzle-orm'
 import { bankAccounts, bankInvoices } from '../db/schema'
 import { formatZodErrors } from '../routes/validators'
-import { INVOICE_PUBLISH_RE } from './bankWebPolicy'
+import { CLAIM_RE, INVOICE_PUBLISH_RE, SYNC_DEPOSIT_RE } from './bankWebPolicy'
 import { resolveRequestIp } from './ipRateLimit'
 import { deepLinkFor, notifyApproval } from '../services/bank/approvalNotify'
 import { buildSummaryFor } from '../services/bank/webApprovalSummary'
@@ -27,7 +27,7 @@ import { WEB_SAFE } from './bankWebPolicy'
  *  - GET /:loginId: status only, and only to the browser holding the binding cookie (others get 404).
  *  - POST /complete: needs the binding cookie AND an approved, unexpired, unconsumed row (one atomic UPDATE); mints a 12h session.
  */
-export const PUBLIC_UNAUTHENTICATED: readonly string[] = ['POST /bank/web-login/start', 'GET /bank/web-login/:loginId', 'POST /bank/web-login/complete']
+export const PUBLIC_UNAUTHENTICATED: readonly string[] = ['POST /bank/web-login/start', 'GET /bank/web-login/:loginId', 'POST /bank/web-login/complete', 'POST /bank/web-login/wallet/challenge', 'POST /bank/web-login/wallet/verify']
 
 const MOUNTS = ['/webapp/bank', '/bank/app'] as const
 
@@ -51,6 +51,7 @@ const MAX_ROUTE = 200
 const MAX_KEY = 160
 
 const DECIDE_RE = /^\/approvals\/(?:login\/)?[^/]+\/(?:approve|decline)$/
+const WALLET_DECIDE_RE = /^\/approvals\/[^/]+\/(?:approve-wallet|decline)$/
 const CANCEL_RE = /^\/approvals\/[^/]+\/cancel$/
 
 /** Segments that look like ids (contain a digit or are long) become `:id`. */
@@ -99,6 +100,18 @@ export async function requireWebApproval(c: Context): Promise<Response | null> {
 		return null
 	}
 	if (WEB_SAFE.has(`${method} ${relC}`)) return null
+	if (method === 'POST' && SYNC_DEPOSIT_RE.test(relC)) return null // owner-checked + rate-limited in the handler; moves nothing out
+	if (method === 'POST' && CLAIM_RE.test(relC)) {
+		// Credits the caller's OWN account. Only a wallet session can redeem (and only a link bound to its wallet: BankRemittanceService.claimEligibility); Telegram web stays Mini App only.
+		const miniOnly = () => c.json({ success: false, error: 'MINIAPP_ONLY', error_code: 'MINIAPP_ONLY', message: 'Open this in Telegram' }, 403)
+		if (c.get('bankAuth')?.authMethod !== 'wallet') return miniOnly()
+		// Allowlist: a web session may only redeem with choice 'keep' (absent = the route's default, keep). Anything else (cashout, unknown, non-JSON) is denied.
+		let cb: { choice?: unknown } | null = null
+		try { const t = await c.req.text(); cb = t.trim() ? JSON.parse(t) : {} } catch { return miniOnly() }
+		if (cb === null || typeof cb !== 'object' || Array.isArray(cb)) return miniOnly()
+		if (cb.choice !== undefined && cb.choice !== 'keep') return miniOnly()
+		return null
+	}
 	const pub = method === 'POST' ? INVOICE_PUBLISH_RE.exec(relC) : null
 	if (pub) {
 		// Publish own DRAFT invoice only (moves no money; pays into the owner's own account). Ownership is also enforced by the service (ownedAsPayee).
@@ -110,7 +123,11 @@ export async function requireWebApproval(c: Context): Promise<Response | null> {
 		if (inv.s !== 'draft' && inv.s !== 'open') return fail(c, 409, 'INVOICE_STATE', `Invoice is ${inv.s}`)
 		return null
 	}
-	// Decisions are Mini App only: a browser session can never approve anything (and cannot create an approval for it).
+	// Decisions: Mini App, or (WP-W2) a WALLET session via approve-wallet (EIP-712 signature) / decline. The handlers re-check owner, wallet and state.
+	if (method === 'POST' && WALLET_DECIDE_RE.test(rel)) {
+		if (c.get('bankAuth')?.authMethod === 'wallet') return null
+		return fail(c, 403, 'APPROVAL_WALLET_ONLY', 'Only a wallet sign-in can approve with a wallet signature')
+	}
 	if (method === 'POST' && DECIDE_RE.test(rel)) return fail(c, 403, 'APPROVAL_MINIAPP_ONLY', 'Approvals can only be decided inside Telegram')
 	if (method === 'POST' && CANCEL_RE.test(rel)) return null // handler: owner-scoped cancel of the session's own pending approval
 	const entry = WEB_APPROVABLE[`${method} ${relC}`]
@@ -179,16 +196,20 @@ export async function requireWebApproval(c: Context): Promise<Response | null> {
 
 	const ip = resolveRequestIp(c)
 	const ua = c.req.header('User-Agent') ?? null
-	const built = await buildSummaryFor(db, entry, owner, parsed, { ip, ua })
+	const ba0 = c.get('bankAuth')
+	const built = await buildSummaryFor(db, entry, owner, parsed, { ip, ua }, { authMethod: ba0?.authMethod === 'wallet' ? 'wallet' : 'telegram', wallet: ba0?.walletAddress ?? null, chainId: ba0?.walletChainId ?? null, proof: ba0?.walletProof ?? null })
 	if (isRefusal(built)) return c.json({ success: false, error: built.refuse.code, error_code: built.refuse.code, message: built.refuse.message }, built.refuse.status)
 	let created
 	try {
-		created = await createOrReuseApproval(db, { owner, method, route, path, bodyHash, idempotencyKey, summary: built, ip, ua })
+		const ba = c.get('bankAuth')
+		const requester = ba?.authMethod === 'wallet' && ba.walletAddress ? { authMethod: 'wallet' as const, wallet: ba.walletAddress, chainId: ba.walletChainId ?? null } : { authMethod: 'telegram' as const, wallet: null }
+		created = await createOrReuseApproval(db, { owner, method, route, path, bodyHash, idempotencyKey, summary: built, ip, ua, requester })
 	} catch (e) {
 		if (e instanceof ApprovalLimitError) return fail(c, 429, e.code, e.message)
 		throw e
 	}
 	const { row, reused } = created
+	// notifyApproval is a no-op (false) for a user without a Telegram id: wallet-only users decide in the web UI with their wallet.
 	const notified = reused ? false : await notifyApproval(userId, row.id, built)
 	return c.json(
 		{ approvalRequired: true, approvalId: row.id, expiresAt: row.expiresAt.toISOString(), summary: row.summary, telegramDeepLink: await deepLinkFor('approve', row.id), notified, reused },
