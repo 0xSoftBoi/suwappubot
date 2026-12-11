@@ -91,6 +91,7 @@ webappRoutes.post('/telegram/auth', async (c) => {
 				username: telegramUser.username,
 				firstName: telegramUser.first_name,
 				lastName: telegramUser.last_name,
+				usernameVerified: true, // telegramUser comes from validateInitData (HMAC-verified)
 			})
 
 			// 3. Check if user has a wallet, create one if not

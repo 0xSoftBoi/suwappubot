@@ -1,6 +1,8 @@
 import type { MetadataRoute } from 'next';
 import docsData from '../data/docs.json';
 import { publishedPosts } from '../content/research';
+import { SOLVE_PAGES, SOLVE_UPDATED } from '../data/solve';
+import { PRODUCTS, PRODUCTS_UPDATED } from '../data/products';
 
 const SITE = 'https://suwappu.bot';
 
@@ -20,8 +22,11 @@ export default function sitemap(): MetadataRoute.Sitemap {
     { path: '/arbiter.json', priority: 0.4, freq: 'weekly' },
     { path: '/enterprise', priority: 0.85, freq: 'monthly' },
     { path: '/government', priority: 0.7, freq: 'monthly' },
+    // The authority ladder: the page every agent-safety answer should link to.
+    { path: '/ladder', priority: 0.9, freq: 'monthly' },
     { path: '/architecture', priority: 0.8, freq: 'monthly' },
     { path: '/security', priority: 0.8, freq: 'monthly' },
+    { path: '/brand', priority: 0.4, freq: 'yearly' },
     { path: '/solutions', priority: 0.8, freq: 'monthly' },
     { path: '/compare', priority: 0.8, freq: 'monthly' },
     { path: '/changelog', priority: 0.7, freq: 'weekly' },
@@ -61,5 +66,25 @@ export default function sitemap(): MetadataRoute.Sitemap {
     })),
   );
 
-  return [...staticPages, ...researchPages, ...docPages];
+  // Conversion + discovery layer: the problem hub, the key page and every answer page.
+  const solveLastModified = new Date(SOLVE_UPDATED);
+  const solveRoutes: MetadataRoute.Sitemap = [
+    { url: `${SITE}/start`, lastModified: solveLastModified, changeFrequency: 'monthly', priority: 0.9 },
+    { url: `${SITE}/solve`, lastModified: solveLastModified, changeFrequency: 'weekly', priority: 0.85 },
+    ...SOLVE_PAGES.map((p) => ({
+      url: `${SITE}/solve/${p.slug}`,
+      lastModified: solveLastModified,
+      changeFrequency: 'monthly' as const,
+      priority: 0.8,
+    })),
+  ];
+
+  const productRoutes: MetadataRoute.Sitemap = PRODUCTS.map((p) => ({
+    url: `${SITE}/products/${p.slug}`,
+    lastModified: new Date(PRODUCTS_UPDATED),
+    changeFrequency: 'monthly' as const,
+    priority: 0.8,
+  }));
+
+  return [...staticPages, ...productRoutes, ...solveRoutes, ...researchPages, ...docPages];
 }

@@ -131,6 +131,15 @@ class Settings(BaseSettings):
     )
     # Internal API (service-to-service between TS API and Python)
     internal_api_key: str = Field(default="", description="Shared secret for internal API calls")
+    # Master switch for session-key execution of agent swaps: when True,
+    # /internal/agent/execute-swap accepts a `session_execution` payload and the
+    # swap engine signs the DelegationManager redeem tx with the agent's SESSION
+    # key (the owner EOA executes the swap via an on-chain delegation). When
+    # False (default) any request carrying `session_execution` is rejected (400).
+    agent_session_execution_enabled: bool = Field(
+        default=False,
+        description="Enable session-key (EIP-7702 delegation) execution of agent swaps",
+    )
 
     turnkey_base_url: str = Field(
         default="https://api.turnkey.com", description="Turnkey API base URL"
@@ -1113,7 +1122,10 @@ class Settings(BaseSettings):
 
     # Telegram Mini App
     webapp_url: str = Field(
-        default="https://app.suwappu.bot", description="URL for the Telegram Mini App dashboard"
+        # app.suwappu.bot has no deployment (404 as of 2026-11-20). The terminal
+        # signs in via Telegram initData, so it is the Mini App surface now.
+        default="https://terminal.suwappu.bot",
+        description="URL for the Telegram Mini App dashboard",
     )
 
     # Terminal (non-custodial trading web app, served on its own subdomain)

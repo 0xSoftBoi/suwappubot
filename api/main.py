@@ -43,6 +43,7 @@ try:
     from api.webapp import router as webapp_router
 except ImportError:
     webapp_router = None
+from sqlalchemy import func  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 from pydantic import BaseModel, ConfigDict  # noqa: E402
 import secrets  # noqa: E402
@@ -1744,6 +1745,7 @@ async def _complete_telegram_login(tg_user: Dict[str, Any], response: Response, 
         user = User(
             telegram_id=telegram_id,
             username=tg_user.get("username"),
+            username_verified_at=datetime.utcnow() if tg_user.get("username") else None,
             first_name=tg_user.get("first_name"),
             last_name=tg_user.get("last_name"),
             created_at=datetime.utcnow(),
@@ -1753,6 +1755,17 @@ async def _complete_telegram_login(tg_user: Dict[str, Any], response: Response, 
         user.last_active_at = datetime.now(timezone.utc)
         if tg_user.get("username"):
             user.username = tg_user.get("username")
+            user.username_verified_at = datetime.utcnow()
+        else:
+            user.username = None
+            user.username_verified_at = None
+    if tg_user.get("username"):
+        # Verified login: this account is the CURRENT holder of the username; release it from every other row (same transaction).
+        db.flush()
+        db.query(User).filter(
+            User.id != user.id,
+            func.lower(User.username) == str(tg_user["username"]).lower(),
+        ).update({User.username: None, User.username_verified_at: None}, synchronize_session=False)
     # Commit so the user (and its id) is visible to the WalletService session below.
     db.commit()
     db.refresh(user)

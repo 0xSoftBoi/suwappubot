@@ -5,6 +5,7 @@ import { isStarknet } from '../config/chains'
 import { EnvService } from '../config/EnvService'
 import { logger } from '../lib/logger'
 import { DatabaseError, mapErrorToResponse, NotFoundError, ValidationError } from '../errors'
+import { assertQuoteReceiverMatchesWallet, assertRequoteWithinSlippage } from '../lib/quoteReceiver'
 import { fetchWithRetry } from '../lib/retry'
 import { telegramAuth } from '../middleware'
 import { ipRateLimit } from '../middleware/ipRateLimit'
@@ -26,6 +27,9 @@ import type { TelegramUser } from '../services/TelegramAuthService'
 import { withSigningFallback } from '../services/FallbackSigningService'
 import { APPROVAL_MODE, DEFAULT_SLIPPAGE } from '../config/constants'
 
+/** Max downward move of a rebuilt quote's estimate vs the accepted quote (fraction). */
+const MAX_REQUOTE_DRIFT = 0.005
+
 const swapRoutes = new Hono()
 
 // Note: Public routes (tokens, chains) are defined first, before auth middleware
@@ -33,33 +37,34 @@ const swapRoutes = new Hono()
 
 // Chain ID to RPC endpoint mapping for broadcasting transactions
 const alchemyKey = process.env.ALCHEMY_API_KEY || ''
+// NOTE: duplicate of RPC_ENDPOINTS in config/chains.ts (keyed by chain id; also in swap.ts/publicSwap.ts). Keep defaults in sync.
 const CHAIN_RPC_ENDPOINTS: Record<number, string> = {
 	1:
 		process.env.ETH_RPC_URL ||
 		(alchemyKey
 			? `https://eth-mainnet.g.alchemy.com/v2/${alchemyKey}`
-			: 'https://eth.llamarpc.com'),
+			: 'https://ethereum-rpc.publicnode.com'),
 	10:
 		process.env.OPTIMISM_RPC_URL ||
 		(alchemyKey
 			? `https://opt-mainnet.g.alchemy.com/v2/${alchemyKey}`
-			: 'https://optimism.llamarpc.com'),
-	56: process.env.BSC_RPC_URL || 'https://bsc.llamarpc.com',
+			: 'https://mainnet.optimism.io'),
+	56: process.env.BSC_RPC_URL || 'https://bsc-dataseed.bnbchain.org',
 	137:
 		process.env.POLYGON_RPC_URL ||
 		(alchemyKey
 			? `https://polygon-mainnet.g.alchemy.com/v2/${alchemyKey}`
-			: 'https://polygon.llamarpc.com'),
+			: 'https://polygon-bor-rpc.publicnode.com'),
 	8453:
 		process.env.BASE_RPC_URL ||
 		(alchemyKey
 			? `https://base-mainnet.g.alchemy.com/v2/${alchemyKey}`
-			: 'https://base.llamarpc.com'),
+			: 'https://mainnet.base.org'),
 	42161:
 		process.env.ARBITRUM_RPC_URL ||
 		(alchemyKey
 			? `https://arb-mainnet.g.alchemy.com/v2/${alchemyKey}`
-			: 'https://arbitrum.llamarpc.com'),
+			: 'https://arb1.arbitrum.io/rpc'),
 	43114: process.env.AVALANCHE_RPC_URL || 'https://api.avax.network/ext/bc/C/rpc',
 	59144: process.env.LINEA_RPC_URL || 'https://rpc.linea.build',
 	324: process.env.ZKSYNC_RPC_URL || 'https://mainnet.era.zksync.io',
@@ -307,7 +312,11 @@ swapRoutes.post('/execute', ipRateLimit(10), telegramAuth(), async (c) => {
 
 			// Get user's wallet
 			const wallets = yield* walletService.getActiveWallets(user.id)
-			const wallet = wallets[0]
+			// MONEY-PATH: this handler only signs EVM txs, so pick an EVM wallet
+			// explicitly rather than blindly taking wallets[0] (may be Solana).
+			const wallet = wallets.find(
+				(w) => w.chainType === 'evm' && /^0x[0-9a-fA-F]{40}$/.test(w.address),
+			)
 			if (!wallet) {
 				return yield* Effect.fail(
 					new NotFoundError({ message: 'No wallet found', resource: 'wallet' }),
@@ -325,8 +334,8 @@ swapRoutes.post('/execute', ipRateLimit(10), telegramAuth(), async (c) => {
 			}
 
 			// Get cached quote
-			const quote = yield* getCachedQuote(redis, quoteId)
-			if (!quote) {
+			const cachedQuote = yield* getCachedQuote(redis, quoteId)
+			if (!cachedQuote) {
 				return yield* Effect.fail(
 					new ValidationError({
 						message: 'Quote expired or not found. Please request a new quote.',
@@ -334,8 +343,83 @@ swapRoutes.post('/execute', ipRateLimit(10), telegramAuth(), async (c) => {
 				)
 			}
 
-			// Note: No address mismatch check — quotes are fetched with a placeholder
-			// address, and Li.Fi rebuilds the tx for the actual wallet anyway.
+			// MONEY-PATH: /quote prices against a placeholder address, so the cached
+			// transactionRequest pays out to that placeholder. NEVER sign it. Take
+			// only the economic parameters from the cache and rebuild the quote for
+			// the signing wallet (from = to = wallet.address). Because the rebuilt tx
+			// is bound to the executor's own wallet, another user's quote id cannot
+			// redirect funds.
+			const cachedChainId = Number(cachedQuote.fromChain)
+			if (
+				!Number.isInteger(cachedChainId) ||
+				!CHAIN_RPC_ENDPOINTS[cachedChainId] ||
+				cachedQuote.toChain !== String(Number(cachedQuote.toChain)) ||
+				isStarknet(cachedQuote.fromChain) ||
+				isStarknet(cachedQuote.toChain)
+			) {
+				return yield* Effect.fail(
+					new ValidationError({
+						message: 'Server-side signing is only supported for EVM source chains.',
+					}),
+				)
+			}
+
+			const quote = yield* swapService
+				.getQuote({
+					fromChain: cachedQuote.fromChain,
+					toChain: cachedQuote.toChain,
+					fromToken: cachedQuote.fromToken.address,
+					toToken: cachedQuote.toToken.address,
+					fromAmount: cachedQuote.fromAmount,
+					fromAddress: wallet.address,
+					toAddress: wallet.address,
+					slippage: cachedQuote.slippage,
+					userId: user.id,
+				})
+				.pipe(
+					Effect.mapError((e) =>
+						e instanceof ValidationError ? e : new ValidationError({ message: e.message }),
+					),
+				)
+
+			// Fail closed: receiver must be the signing wallet, tx must exist, and
+			// the rebuilt quote must match the cached economic params.
+			const receiverCheck = assertQuoteReceiverMatchesWallet(quote, wallet.address)
+			if (!receiverCheck.ok) {
+				return yield* Effect.fail(new ValidationError({ message: receiverCheck.reason }))
+			}
+			const freshTx = quote.transactionRequest
+			if (
+				!freshTx ||
+				!freshTx.to ||
+				!freshTx.data ||
+				freshTx.chainId !== cachedChainId ||
+				quote.fromChain !== cachedQuote.fromChain ||
+				quote.toChain !== cachedQuote.toChain ||
+				quote.fromAmount !== cachedQuote.fromAmount ||
+				quote.fromToken.address.toLowerCase() !== cachedQuote.fromToken.address.toLowerCase() ||
+				quote.toToken.address.toLowerCase() !== cachedQuote.toToken.address.toLowerCase()
+			) {
+				return yield* Effect.fail(
+					new ValidationError({
+						message: 'Rebuilt quote is invalid or does not match the original. Please request a new quote.',
+					}),
+				)
+			}
+
+			const priceCheck = assertRequoteWithinSlippage(
+				cachedQuote.toAmount,
+				quote.toAmount,
+				// Re-quote drift allowance, separate from on-chain slippage: the fresh
+				// estimate may sit at most 0.5% (or the user's own tolerance, if
+				// tighter) below the quote they accepted. The fresh tx then enforces
+				// its own minimum-out, so the worst case is the accepted quote less
+				// this drift and one slippage tolerance — not two full tolerances.
+				Math.min(cachedQuote.slippage, MAX_REQUOTE_DRIFT),
+			)
+			if (!priceCheck.ok) {
+				return yield* Effect.fail(new ValidationError({ message: priceCheck.reason }))
+			}
 
 			// Create swap record first (pending status)
 			const swapRecord = yield* swapService.createSwapRecord({
@@ -356,6 +440,16 @@ swapRoutes.post('/execute', ipRateLimit(10), telegramAuth(), async (c) => {
 				bridgeFee: parseFloat(quote.bridgeFeeUsd) || null,
 				idempotencyKey,
 			})
+
+			// Idempotency replay: this key already has a live (pending/completed)
+			// swap. Signing again would send a second transaction, so stop here.
+			if (swapRecord.replayed) {
+				return yield* Effect.fail(
+					new ValidationError({
+						message: `This swap was already submitted (status: ${swapRecord.status}${swapRecord.txHash ? `, tx ${swapRecord.txHash}` : ''}). Check its status instead of retrying, or use a new idempotency key for a new swap.`,
+					}),
+				)
+			}
 
 			// Check Turnkey credentials
 			if (

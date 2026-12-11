@@ -611,6 +611,7 @@ class WalletService:
         chain_type: str,
         name: str = "Default Wallet",
         is_default: bool = False,
+        is_active: bool = True,
     ) -> Wallet:
         """
         Save a wallet to the database with encrypted private key.
@@ -628,6 +629,10 @@ class WalletService:
         Returns:
             Created Wallet object
         """
+        if is_default and not is_active:
+            # A hidden wallet must never become (or displace) the default.
+            raise ValueError("an inactive wallet cannot be the default wallet")
+
         # Determine encryption scheme based on settings
         use_v2 = settings.wallet_encryption_scheme == SCHEME_KMS_AESGCM_V2
 
@@ -667,6 +672,7 @@ class WalletService:
                 chain_type=chain_type,
                 name=name,
                 is_default=is_default,
+                is_active=is_active,
             )
             session.add(wallet)
             session.flush()
@@ -1156,7 +1162,7 @@ class WalletService:
         """
         endpoints = settings.starknet_rpc_endpoints()
         now = time.monotonic()
-        live = [(l, u) for l, u in endpoints if _STARKNET_COOLDOWN.get(l, 0.0) <= now]
+        live = [(label, u) for label, u in endpoints if _STARKNET_COOLDOWN.get(label, 0.0) <= now]
         if not live:
             raise ConnectionError(
                 f"All Starknet RPCs cooling down after failures ({method} not attempted)"

@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm'
+import { and, eq, ne, sql } from 'drizzle-orm'
 import { Context, Effect, Layer, Option } from 'effect'
 import { type DrizzleService, requireDb, requireRow, type User, users } from '../db'
 import { DatabaseError } from '../errors'
@@ -8,6 +8,8 @@ export interface CreateUserParams {
 	username?: string | undefined
 	firstName?: string | undefined
 	lastName?: string | undefined
+	/** true ONLY when `username` came from signature-verified Telegram initData; stamps username_verified_at. Never set from client-supplied fields. */
+	usernameVerified?: boolean | undefined
 }
 
 export interface UpdateUserPreferencesParams {
@@ -111,21 +113,43 @@ export const UserServiceLive = Layer.succeed(UserService, {
 
 			const existingRow = existing[0]
 			if (existingRow) {
+				// Verified login (init data HMAC-checked): the caller is the CURRENT holder of params.username, so release it from every other row (one transaction);
+				// a verified login with no username clears the caller's own cached username + stamp. The cache can then never name a previous holder.
+				if (params.usernameVerified) {
+					const uname = params.username ? params.username.replace(/^@/, '').trim() : ''
+					const refreshed = yield* Effect.tryPromise({
+						try: () =>
+							db.transaction(async (tx) => {
+								if (uname) {
+									await tx.update(users).set({ username: null, usernameVerifiedAt: null }).where(and(ne(users.id, existingRow.id), sql`lower(${users.username}) = ${uname.toLowerCase()}`))
+									return tx.update(users).set({ username: uname, usernameVerifiedAt: new Date() }).where(eq(users.id, existingRow.id)).returning()
+								}
+								return tx.update(users).set({ username: null, usernameVerifiedAt: null }).where(eq(users.id, existingRow.id)).returning()
+							}),
+						catch: (e) => new DatabaseError({ message: `Failed to refresh username: ${e}`, cause: e }),
+					})
+					return { user: refreshed[0] ?? existingRow, isNew: false }
+				}
 				return { user: existingRow, isNew: false }
 			}
 
-			// Create new user
+			// Create new user (a verified username is released from any other row in the same transaction)
 			const created = yield* Effect.tryPromise({
 				try: () =>
-					db
-						.insert(users)
-						.values({
-							telegramId: params.telegramId,
-							username: params.username || null,
-							firstName: params.firstName || null,
-							lastName: params.lastName || null,
-						})
-						.returning(),
+					db.transaction(async (tx) => {
+						const uname = params.usernameVerified && params.username ? params.username.replace(/^@/, '').trim() : ''
+						if (uname) await tx.update(users).set({ username: null, usernameVerifiedAt: null }).where(sql`lower(${users.username}) = ${uname.toLowerCase()}`)
+						return tx
+							.insert(users)
+							.values({
+								telegramId: params.telegramId,
+								username: params.username || null,
+								usernameVerifiedAt: params.usernameVerified && params.username ? new Date() : null,
+								firstName: params.firstName || null,
+								lastName: params.lastName || null,
+							})
+							.returning()
+					}),
 				catch: (e) => new DatabaseError({ message: `Failed to create user: ${e}`, cause: e }),
 			})
 

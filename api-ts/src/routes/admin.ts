@@ -21,8 +21,12 @@ import { mapErrorToResponse } from '../errors'
 import { buildCfoExceptions, buildCfoScenarios, providerConcentration } from '../lib/cfoOperatingSystem'
 import { buildFinanceForecast } from '../lib/financeForecast'
 import { runEffectEither } from '../runtime'
+import { opsIntegrity } from '../services/bank/integrity'
 
 const adminRoutes = new Hono()
+
+// Global bank truth-check totals. Mounted under /admin/* so it gets adminAuth (brute-force lockout + admin audit), not owner auth.
+adminRoutes.get('/bank/integrity', async (c) => c.json({ success: true, ...(await opsIntegrity()) }))
 
 function parseOptionalUsd(raw: string | undefined): number | null | 'invalid' {
 	if (raw === undefined || raw === '') return null

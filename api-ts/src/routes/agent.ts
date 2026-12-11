@@ -4,8 +4,9 @@ import { and, desc, eq, gte, isNull, or, sql } from 'drizzle-orm'
 import { Effect, Either, Option } from 'effect'
 import { Hono, type Context } from 'hono'
 import { z } from 'zod'
+import { createPublicClient, getAddress, http, isAddress } from 'viem'
 import openApiSpec from '../../openapi-agent.json'
-import { isStarknet } from '../config/chains'
+import { getRpcFallbackUrl, getRpcUrl, isStarknet } from '../config/chains'
 import { EnvService } from '../config/EnvService'
 import type { Agent } from '../db'
 import type { DbClient } from '../db/client'
@@ -27,6 +28,14 @@ import { DatabaseError, ForbiddenError, mapErrorToResponse, NotFoundError, Valid
 import { describeError } from '../lib/errors'
 import { STEP_UP_REJECTED_PREFIX } from '../services/ApprovalService'
 import { agentError } from '../lib/agentError'
+import { lookupAgentNativeCap } from '../lib/agentWalletCapLookup'
+import {
+	checkNativeValue,
+	evmNativeValue,
+	invalidateCachedCap,
+	MAX_WEI_DIGITS,
+	weiFitsTurnkey,
+} from '../lib/agentWalletCap'
 import { agentBearerAuth, agentBearerAuthAllowInactive, scanForThreatsObserveOnly } from '../middleware'
 import { agentFlexAuth } from '../middleware/agentFlexAuth'
 // flexAuth is still used by the owner-facing audit reads that landed on main
@@ -41,6 +50,9 @@ import { ipRateLimit, resolveRequestIp } from '../middleware/ipRateLimit'
 import { rateLimit } from '../middleware/rateLimit'
 import { BYPASS_TIERS, type ChargeResult, COST_WEIGHTS, CREDIT_USD_VALUE, meteredPayment, refundChargedCall } from '../middleware/x402Payment'
 import { logger } from '../lib/logger'
+import { findActiveSessionDelegation, parseSignedDelegation } from '../lib/agentSessionLookup'
+import { buildRedeemSwapTx, delegationExpiry, SessionDelegationError } from '../lib/sessionDelegation'
+import type { AgentSessionDelegation } from '../db/schema/agentSessionDelegations'
 import { cacheAgentQuote, getCachedQuote } from '../lib/quoteCache'
 import { fetchTokenPrices, SUPPORTED_PRICE_SYMBOLS } from '../lib/prices'
 import { buildEvmSimulationReport, buildSolanaSimulationReport } from '../lib/swapSimulation'
@@ -118,6 +130,10 @@ export function stopAgentCleanup() {}
 // otherwise any agent can claim ownership of an arbitrary address and bypass
 // checkEvmWalletOwnership. See sanitizeUserMetadata below.
 const RESERVED_METADATA_KEYS = new Set([
+	// Legacy camelCase aliases once read by routes/predict.ts for signing. Never
+	// user-settable, so a stale value can't be planted or trusted again.
+	'walletAddress',
+	'subOrgId',
 	'wallet_address',
 	'wallet_sub_org_id',
 	'wallet_id',
@@ -166,6 +182,25 @@ export function quoteBoundToWallet(quote: SwapQuote, wallet: string): boolean {
 	const txFrom = (quote.transactionRequest?.from || action?.fromAddress || '').toLowerCase()
 	const txTo = (action?.toAddress || action?.fromAddress || '').toLowerCase()
 	return txFrom === want && txTo === want
+}
+
+/**
+ * MONEY-PATH. For SERVER-SIGNED (managed) EVM execution: the Li.Fi quote's
+ * recipient must be the agent's own managed wallet (EVM wallet_address, or its
+ * wallet_address_solana for an EVM->Solana bridge) and the sender must be the
+ * managed EVM wallet. POST /quote lets the caller set `to_wallet_address`, and
+ * the recipient is baked into the calldata python signs, so without this a
+ * caller could execute a swap that pays out to any address.
+ */
+export function managedQuoteRecipientOk(quote: SwapQuote, metadata: Record<string, unknown>): boolean {
+	const evm = typeof metadata.wallet_address === 'string' ? metadata.wallet_address : ''
+	const sol = typeof metadata.wallet_address_solana === 'string' ? metadata.wallet_address_solana : ''
+	const action = quote._rawQuote?.action
+	const to = action?.toAddress
+	const from = action?.fromAddress
+	if (!evm || typeof to !== 'string' || !to || typeof from !== 'string' || !from) return false
+	if (from.toLowerCase() !== evm.toLowerCase()) return false
+	return to.toLowerCase() === evm.toLowerCase() || (!!sol && to === sol)
 }
 
 export function checkEvmWalletOwnership(agent: Agent, addr: unknown): boolean {
@@ -1311,6 +1346,71 @@ function policyUnavailableResponse(
 		},
 		503,
 	)
+}
+
+/**
+ * MONEY-PATH. Per-transaction NATIVE-VALUE cap from the agent's own wallet
+ * policies (see lib/agentWalletCap.ts for why this is enforced here and not by
+ * Turnkey). Runs before anything is handed to the signer on POST /swap/execute
+ * (the route that signs managed-wallet SWAPS; signing itself happens in
+ * python-api). The value check covers managed SWAP execution only.
+ * routes/predict.ts signs Polymarket EIP-712 orders via signRawPayload, which
+ * move USDC and cannot be valued against a native cap, so that route refuses
+ * orders outright while any cap exists (same lookup, fail closed). Scope: caps the native token value
+ * (wei) of each swap transaction only — NOT ERC-20 amounts, not a time-window
+ * limit, and the same agent key can delete the policy, so it guards runaway
+ * logic, not a compromised key. Policies live on the EVM sub-org; if the agent
+ * HAS a cap and the quote's native amount is not an EVM-style `value` (Solana,
+ * Tron `call_value`, any non-EVM transactionRequest) the cap cannot be evaluated
+ * and the request is refused (fail closed). With no cap, behaviour is unchanged.
+ * Chains reaching managed execution: EVM (LI.FI quotes) and Solana (Jupiter);
+ * Starknet is rejected at quote time.
+ *
+ * Returns a Response to send (403 POLICY_VIOLATION / 503 POLICY_CHECK_UNAVAILABLE)
+ * or null to proceed. Runs on every call, including idempotent replays.
+ */
+async function enforceAgentNativeCap(
+	c: Context,
+	agent: Agent,
+	agentIdentifier: string,
+	orgId: string | null,
+	quote: any,
+	isSolana: boolean,
+): Promise<Response | null> {
+	const subOrgId = ((agent.metadata || {}) as Record<string, unknown>).wallet_sub_org_id as string | undefined
+	if (!subOrgId) return null
+
+	const looked = await lookupAgentNativeCap(subOrgId)
+	if (Either.isLeft(looked)) {
+		return policyUnavailableResponse(c, { orgId, agentId: agentIdentifier, stage: 'wallet_native_cap', error: looked.left })
+	}
+	const cap = looked.right
+
+	if (cap.kind === 'none') return null
+
+	let verdict: ReturnType<typeof checkNativeValue>
+	const nv = isSolana ? ({ evm: false } as const) : evmNativeValue(quote?.transactionRequest)
+	if (cap.kind === 'cap' && !nv.evm) {
+		verdict = {
+			ok: false,
+			reason: 'unparseable_value',
+			message:
+				'The wallet native-value spending limit cannot be evaluated for this chain/transaction shape (non-EVM or no EVM value field), so the swap was blocked.',
+		}
+	} else {
+		verdict = checkNativeValue(cap, nv.evm ? nv.value : undefined)
+	}
+	if (verdict.ok) return null
+	writeAuditLog({
+		userId: 0,
+		orgId,
+		agentId: agentIdentifier,
+		eventType: 'policy.wallet_native_cap_blocked',
+		details: { reason: verdict.reason },
+	})
+	return agentError(c, 403, 'POLICY_VIOLATION', verdict.message, {
+		hint: 'Lower the swap amount. Applies to native-token value per transaction only.',
+	})
 }
 
 /**
@@ -2917,6 +3017,223 @@ async function refundSwapExecuteCharge(c: Context<AgentContext>, agent: Agent, r
 	}
 }
 
+// MONEY-PATH: STRICT session-key execution (flag AGENT_SESSION_EXECUTION_ENABLED).
+// Once a wallet has an ACTIVE session on the swap's SOURCE chain, the API never signs
+// that wallet's swaps from that chain with the custody signer: the swap either rides the
+// chain-enforced delegation or is refused. Flag off / Solana / no active row => `none`
+// (the unchanged custody path). Never throws; every failure inside is a fail-closed refuse.
+type SessionExecutionPayload = {
+	delegation_id: number
+	session_wallet_id: number
+	tx: { to: string; data: string; value: '0'; chain_id: number }
+}
+type SessionRefusal = {
+	kind: 'refuse'
+	status: 403 | 503
+	code: 'POLICY_VIOLATION' | 'POLICY_CHECK_UNAVAILABLE'
+	message: string
+	hint: string
+	retryAfter?: number
+	audit: Record<string, unknown>
+}
+type SessionOutcome = { kind: 'none' } | { kind: 'session'; session_execution: SessionExecutionPayload } | SessionRefusal
+
+const ENFORCER_REFUSALS: Record<string, string> = {
+	NativeTokenPeriodTransferEnforcer: "This wallet's daily session limit has been reached (it resets every 24h from the session start).",
+	ValueLteEnforcer: "This swap is over the wallet's per-transaction session limit.",
+	TimestampEnforcer: "This wallet's session has expired. Revoke it and create a new session.",
+	CannotUseADisabledDelegation: "This wallet's session was revoked on-chain.",
+}
+
+// Revert text from the on-chain pre-flight -> enforcer name, if any.
+function enforcerNameFromError(e: unknown): string | null {
+	const err = e as { message?: string; shortMessage?: string; details?: string; metaMessages?: string[] }
+	const text = [err?.shortMessage, err?.details, err?.message, ...(err?.metaMessages ?? [])].filter(Boolean).join(' ')
+	if (/CannotUseADisabledDelegation/.test(text)) return 'CannotUseADisabledDelegation'
+	return /\b([A-Za-z0-9]+Enforcer)\b/.exec(text)?.[1] ?? null
+}
+
+// One eth_call of the redeem tx FROM the session key TO the DelegationManager. Returns the
+// enforcer name when the chain's policy would reject it; null for success, transport
+// failure, or a revert that does not name an enforcer (Python re-checks and the swap itself
+// may simply be reverting / underfunded — not a policy matter).
+async function preflightEnforcer(chainId: number, from: string, tx: { to: string; data: string }): Promise<string | null> {
+	const urls = [getRpcUrl(chainId), getRpcFallbackUrl(chainId)].filter((u): u is string => !!u)
+	for (const url of urls) {
+		try {
+			const client = createPublicClient({ transport: http(url, { timeout: 4_000, retryCount: 0 }) })
+			await client.call({ account: from as `0x${string}`, to: tx.to as `0x${string}`, data: tx.data as `0x${string}`, value: 0n })
+			return null
+		} catch (e) {
+			const name = enforcerNameFromError(e)
+			if (name) return name
+			// Revert without an enforcer name: the call reached the node; do not retry or refuse.
+			if (/revert/i.test(String((e as Error)?.message ?? e))) return null
+			// else transport failure: try the fallback RPC, then give up (Python pre-flights too).
+		}
+	}
+	return null
+}
+
+async function maybeSessionExecution(a: {
+	agentId: number
+	walletAddress: string
+	isSolana: boolean
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	quote: any
+	fromChainId: unknown
+	toChainId: unknown
+}): Promise<SessionOutcome> {
+	const none: SessionOutcome = { kind: 'none' }
+	if (a.isSolana) return none
+	let chainId = Number(a.fromChainId)
+	let delegationId: number | undefined
+	const unavailable = (reason: string, extra: Record<string, unknown> = {}): SessionRefusal => ({
+		kind: 'refuse',
+		status: 503,
+		code: 'POLICY_CHECK_UNAVAILABLE',
+		message: "This wallet has an active session whose on-chain limits could not be verified, so the swap was not executed.",
+		hint: 'Retry shortly. If it persists, revoke the session or contact support.',
+		retryAfter: 5,
+		audit: { reason, chainId, delegationId, ...extra },
+	})
+	try {
+		const envResult = await runEffectEither(
+			Effect.gen(function* () {
+				return yield* EnvService
+			}),
+		)
+		if (Either.isLeft(envResult) || String(envResult.right.AGENT_SESSION_EXECUTION_ENABLED).toLowerCase() !== 'true') return none
+
+		if (!Number.isInteger(chainId) || chainId <= 0) return none
+
+		let row: AgentSessionDelegation | null
+		try {
+			row = await findActiveSessionDelegation(a.agentId, chainId)
+		} catch (e) {
+			// Strict mode: a DB hiccup must not bypass the wallet's limits.
+			logger.error(
+				{ event: 'session_execution_lookup_failed', agentId: a.agentId, chainId, error: String(e).slice(0, 200) },
+				'[swap/execute] session delegation lookup failed; refusing (fail closed)',
+			)
+			return unavailable('LOOKUP_FAILED')
+		}
+		if (!row) return none
+		delegationId = row.id
+
+		if (row.ownerAddress.toLowerCase() !== a.walletAddress.toLowerCase()) {
+			logger.error(
+				{ event: 'session_owner_mismatch', agentId: a.agentId, chainId, delegationId },
+				'[swap/execute] active session owner != managed wallet; refusing (data inconsistency)',
+			)
+			return unavailable('OWNER_MISMATCH')
+		}
+
+		if (Number(a.toChainId) !== chainId) {
+			return {
+				kind: 'refuse',
+				status: 403,
+				code: 'POLICY_VIOLATION',
+				message: `This wallet has chain-enforced session limits on chain ${chainId}; bridges are not available while the session is active.`,
+				hint: 'Swap within the same chain, or revoke the session to bridge.',
+				audit: { reason: 'CROSS_CHAIN_WITH_ACTIVE_SESSION', chainId, delegationId, toChainId: Number(a.toChainId) },
+			}
+		}
+
+		const txReq = a.quote?.transactionRequest
+		if (!txReq || typeof txReq.to !== 'string' || typeof txReq.data !== 'string') return unavailable('NO_TX_REQUEST')
+
+		let value: bigint
+		try {
+			value = txReq.value === undefined || txReq.value === null || txReq.value === '' ? 0n : BigInt(txReq.value)
+		} catch {
+			return unavailable('INVALID_VALUE')
+		}
+
+		let delegation
+		try {
+			delegation = parseSignedDelegation(row.swapDelegation)
+		} catch (e) {
+			logger.error({ event: 'session_delegation_parse_failed', agentId: a.agentId, chainId, delegationId, error: String(e).slice(0, 200) }, '[swap/execute] stored delegation unparseable; refusing')
+			return unavailable('DELEGATION_PARSE_ERROR')
+		}
+
+		const expiry = delegationExpiry(delegation)
+		if (expiry !== null && expiry <= Math.floor(Date.now() / 1000)) {
+			return {
+				kind: 'refuse',
+				status: 403,
+				code: 'POLICY_VIOLATION',
+				message: "This wallet's session expired; revoke it and create a new session.",
+				hint: 'Revoke the expired session and create a new one.',
+				audit: { reason: 'SESSION_EXPIRED', chainId, delegationId, expiry },
+			}
+		}
+
+		// Over the chain-enforced cap: REFUSED, never handed to the custody signer.
+		if (value > BigInt(row.perTxCapWei)) {
+			return {
+				kind: 'refuse',
+				status: 403,
+				code: 'POLICY_VIOLATION',
+				message: `Native value ${value.toString()} wei exceeds this wallet's chain-enforced per-transaction limit of ${String(row.perTxCapWei)} wei.`,
+				hint: 'Lower the swap amount. This limit is enforced on-chain for the wallet session.',
+				audit: { reason: 'session_cap_exceeded', chainId, delegationId, valueWei: value.toString(), capWei: String(row.perTxCapWei) },
+			}
+		}
+
+		let built
+		try {
+			built = buildRedeemSwapTx({
+				chainId,
+				signedDelegation: delegation,
+				lifiTx: { to: txReq.to as `0x${string}`, data: txReq.data as `0x${string}`, value },
+			})
+		} catch (e) {
+			if (e instanceof SessionDelegationError) {
+				return {
+					kind: 'refuse',
+					status: 403,
+					code: 'POLICY_VIOLATION',
+					message:
+						'This swap cannot be executed while the wallet session is active: token-in swaps are not available, only native-ETH-in swaps through the supported router functions are (' +
+						`reason: ${e.code}).`,
+					hint: 'Swap native ETH through a supported route, or revoke the session to use other swaps.',
+					audit: { reason: 'NOT_SESSION_ELIGIBLE', chainId, delegationId, errorCode: e.code },
+				}
+			}
+			logger.error({ event: 'session_build_failed', agentId: a.agentId, chainId, delegationId, error: String(e).slice(0, 200) }, '[swap/execute] redeem build errored; refusing')
+			return unavailable('BUILD_ERROR')
+		}
+
+		// Pre-flight against the chain's enforcers (see preflightEnforcer for what is NOT refused).
+		const enforcer = await preflightEnforcer(chainId, row.sessionAddress, built)
+		if (enforcer) {
+			return {
+				kind: 'refuse',
+				status: 403,
+				code: 'POLICY_VIOLATION',
+				message: ENFORCER_REFUSALS[enforcer] ?? `Refused by the wallet's on-chain policy (${enforcer}).`,
+				hint: 'This limit is enforced on-chain for the wallet session.',
+				audit: { reason: 'ENFORCER_PREFLIGHT', chainId, delegationId, enforcer },
+			}
+		}
+
+		logger.info({ event: 'session_execution_used', agentId: a.agentId, chainId, delegationId }, '[swap/execute] session execution selected')
+		return {
+			kind: 'session',
+			session_execution: {
+				delegation_id: delegationId,
+				session_wallet_id: row.sessionWalletId,
+				tx: { to: built.to, data: built.data, value: '0', chain_id: chainId },
+			},
+		}
+	} catch (e) {
+		logger.error({ event: 'session_execution_error', agentId: a.agentId, chainId, delegationId, error: String(e).slice(0, 200) }, '[swap/execute] session execution check errored; refusing (fail closed)')
+		return unavailable('UNEXPECTED_ERROR')
+	}
+}
+
 // POST /v1/agent/swap/execute - Managed swap execution via Python pipeline
 agentRoutes.post('/swap/execute', async (c) => {
 	const agent = c.get('agent')
@@ -3000,6 +3317,24 @@ agentRoutes.post('/swap/execute', async (c) => {
 			return outcome.response
 		}
 
+		// Recipient pin, also before consume so a refusal does not burn the approval.
+		if (!outcome.isSolana && !managedQuoteRecipientOk(outcome.freshQuote as SwapQuote, metadata)) {
+			await releaseApprovalReserve(outcome.reserve)
+			await refundSwapExecuteCharge(c, agent, 'quote recipient is not the managed wallet')
+			return agentError(c, 403, 'POLICY_VIOLATION', "Managed execution only pays out to the agent's own managed wallet.", {
+				hint: 'Request a new approval using your managed wallet as wallet_address.',
+			})
+		}
+
+		// Wallet native-value cap: checked BEFORE the approval is consumed so a
+		// blocked swap does not burn the single-use approval.
+		const capBlock = await enforceAgentNativeCap(c, agent, agentIdentifier, orgId, outcome.freshQuote, outcome.isSolana)
+		if (capBlock) {
+			await releaseApprovalReserve(outcome.reserve)
+			await refundSwapExecuteCharge(c, agent, 'wallet native-value cap')
+			return capBlock
+		}
+
 		// Unlike POST /swap (which only returns an UNSIGNED tx from "build" — no
 		// funds move, so it's safe to consume the approval after build), this
 		// route's "build" step immediately signs AND broadcasts through the
@@ -3050,6 +3385,13 @@ agentRoutes.post('/swap/execute', async (c) => {
 			})
 		}
 
+		if (!cached.isSolana && !managedQuoteRecipientOk(cached.quote as SwapQuote, metadata)) {
+			await refundSwapExecuteCharge(c, agent, 'quote recipient is not the managed wallet')
+			return agentError(c, 403, 'POLICY_VIOLATION', "Managed execution only pays out to the agent's own managed wallet; this quote's recipient or sender is a different address.", {
+				hint: 'Request a new quote without to_wallet_address, with wallet_address set to your managed wallet.',
+			})
+		}
+
 		// --- Institutional policy gate ---
 		// This is the SAME gate POST /swap enforces on its quote_id path — this
 		// custodial route signs + broadcasts via the internal pipeline with no
@@ -3068,9 +3410,29 @@ agentRoutes.post('/swap/execute', async (c) => {
 			return gateResponse
 		}
 
+		const capBlock = await enforceAgentNativeCap(c, agent, agentIdentifier, orgId, cached.quote, !!cached.isSolana)
+		if (capBlock) {
+			await refundSwapExecuteCharge(c, agent, 'wallet native-value cap')
+			return capBlock
+		}
+
 		quote = cached.quote
 		isSolana = !!cached.isSolana
 		;({ fromDecimals, toDecimals } = resolveSwapExecuteDecimals(cached))
+	}
+
+	// Recipient pin (managed execution): the payout address inside the quote must
+	// be this agent's own managed wallet, never a caller-supplied to_wallet_address.
+	if (!isSolana && !managedQuoteRecipientOk(quote as SwapQuote, metadata)) {
+		await refundSwapExecuteCharge(c, agent, 'quote recipient is not the managed wallet')
+		if (approvalToFinalize) await releaseApprovalReserve(approvalToFinalize.reserve)
+		return agentError(
+			c,
+			403,
+			'POLICY_VIOLATION',
+			"Managed execution only pays out to the agent's own managed wallet; this quote's recipient or sender is a different address.",
+			{ hint: 'Request a new quote without to_wallet_address (or set it to your managed wallet) and wallet_address set to your managed wallet.' },
+		)
 	}
 
 	// Resolve decimals used to build the human-readable amounts that the Python
@@ -3174,6 +3536,42 @@ agentRoutes.post('/swap/execute', async (c) => {
 		? `agent_${agent.id}_${clientIdempotencyKey}_${requestFingerprint}`
 		: `agent_${agent.id}_${quote_id ?? approval_id}`
 
+	// All guards (recipient pin, policy gate, native cap) have passed on both entry paths
+	// (the approval path's fresh re-quote is what `quote` holds). Optional session-key path.
+	const sessionOutcome = await maybeSessionExecution({
+		agentId: agent.id,
+		walletAddress,
+		isSolana,
+		quote,
+		fromChainId: evmFromChainId,
+		toChainId: evmToChainId,
+	})
+	if (sessionOutcome.kind === 'refuse') {
+		// Provably pre-submit: nothing was signed. Same accounting as any other
+		// pre-submit rejection (refund the charge exactly once, free the approval reservation).
+		// KNOWN LIMITATION: on the approval path the approval was already consumed (flipped
+		// before this point to prevent a concurrent-broadcast race), so a session refusal
+		// burns it; the agent must request a fresh approval.
+		await refundSwapExecuteCharge(c, agent, `session policy refusal: ${String(sessionOutcome.audit.reason)}`)
+		if (approvalToFinalize) await releaseApprovalReserve(approvalToFinalize.reserve)
+		writeAuditLog({
+			userId: 0,
+			orgId,
+			agentId: agentIdentifier,
+			eventType: 'policy.session_refused',
+			details: { ...sessionOutcome.audit, code: sessionOutcome.code },
+		})
+		if (sessionOutcome.retryAfter) c.header('Retry-After', String(sessionOutcome.retryAfter))
+		if (sessionOutcome.code === 'POLICY_CHECK_UNAVAILABLE') {
+			return c.json(
+				{ success: false, status: 'error', code: 'POLICY_CHECK_UNAVAILABLE', retryable: true, error: sessionOutcome.message, hint: sessionOutcome.hint },
+				503,
+			)
+		}
+		return agentError(c, 403, 'POLICY_VIOLATION', sessionOutcome.message, { hint: sessionOutcome.hint })
+	}
+	const sessionExecution = sessionOutcome.kind === 'session' ? sessionOutcome.session_execution : undefined
+
 	// Set when a failure leaves the swap's on-chain outcome UNKNOWN (the request may
 	// have been received and broadcast). Such failures must NOT be refunded.
 	let internalOutcomeUnknown = false
@@ -3207,6 +3605,7 @@ agentRoutes.post('/swap/execute', async (c) => {
 							chain_type: isSolana ? 'solana' : 'evm',
 							idempotency_key: idempotencyKey,
 							quote_data: quoteData,
+							...(sessionExecution ? { session_execution: sessionExecution } : {}),
 						}),
 						signal: AbortSignal.timeout(30_000),
 					})
@@ -3288,6 +3687,44 @@ agentRoutes.post('/swap/execute', async (c) => {
 				})
 			}
 		}
+		// The signer (Turnkey / backup key) could not sign the swap, so no swap was
+		// executed (a token approval may already have been sent) and the charge was
+		// refunded above. Say so plainly as a 503; never relay the
+		// signer's own message (plan/quota details, internal wallet ids).
+		if (!internalOutcomeUnknown && /turnkey|backup key|signing is disabled/i.test(result.left.message ?? '')) {
+			logger.error(
+				{ event: 'managed_signing_unavailable', agentId: agentIdentifier, error: String(result.left.message).slice(0, 300) },
+				'[swap/execute] managed signing unavailable',
+			)
+			c.header('Retry-After', '60')
+			return agentError(
+				c,
+				503,
+				'UPSTREAM_ERROR',
+				'Managed wallet signing is temporarily unavailable. No swap was executed, and the charge was refunded.',
+				{ hint: 'Retry later. If it persists, contact support.' },
+			)
+		}
+		// Python's own session pre-flight: `SESSION_LIMIT:<EnforcerName>:...` (400, pre-submit;
+		// charge and reservation were already released above).
+		const sessionLimit = !internalOutcomeUnknown ? /SESSION_LIMIT:([A-Za-z0-9]+)/.exec(result.left.message ?? '') : null
+		if (sessionLimit) {
+			const enforcer = sessionLimit[1]
+			writeAuditLog({
+				userId: 0,
+				orgId,
+				agentId: agentIdentifier,
+				eventType: 'policy.session_refused',
+				details: { reason: 'ENFORCER_PREFLIGHT_PYTHON', enforcer, code: 'POLICY_VIOLATION' },
+			})
+			return agentError(
+				c,
+				403,
+				'POLICY_VIOLATION',
+				ENFORCER_REFUSALS[enforcer] ?? `Refused by the wallet's on-chain policy (${enforcer}).`,
+				{ hint: 'This limit is enforced on-chain for the wallet session.' },
+			)
+		}
 		const { status, body } = mapErrorToResponse(result.left)
 		return c.json(body, status)
 	}
@@ -3309,6 +3746,10 @@ agentRoutes.post('/swap/execute', async (c) => {
 		swap_id: swapResult.swap_id,
 		status: swapResult.status,
 		tx_hash: swapResult.tx_hash,
+		// No replay marker is returned by /internal/agent/execute-swap today, so an idempotent
+		// replay of an earlier custody swap with a session_execution payload would still say
+		// 'session_key'. TODO: gate on a replay marker once Python returns one.
+		execution: sessionExecution ? 'session_key' : 'custody_signer',
 		tracking: {
 			poll_url: `/v1/agent/swap/status/${swapResult.swap_id}`,
 			webhook_note: agent.callbackUrl
@@ -3642,6 +4083,21 @@ agentRoutes.get('/wallets', async (c) => {
 // them from admin/guardrail policies (spending caps, whitelists) that an agent must
 // not be able to remove.
 const AGENT_POLICY_PREFIX = 'agent-'
+const MAX_AGENT_POLICIES = 20
+const MAX_POLICY_ADDRESSES = 50
+
+const POLICY_LIMITS_NOTE =
+	'Limits: caps only the native-token value (wei) of each transaction; does not cap ERC-20 amounts, is not a time-window limit, and the same agent key can delete it, so it guards against runaway logic, not a compromised key.'
+
+/** Truthful enforcement metadata attached to created/listed policies. */
+function policyTruth(kind: 'spending_limit' | 'whitelist') {
+	return kind === 'spending_limit'
+		? { enforced: true, scope: 'native_value_per_transaction', note: POLICY_LIMITS_NOTE }
+		: {
+				enforced: false,
+				note: 'Recorded only: address whitelists are stored but not enforced yet (tx.to is the router/approval target, not the bought token).',
+			}
+}
 
 // POST /v1/agent/wallet/policy - Create a Turnkey policy for agent wallet
 agentRoutes.post('/wallet/policy', async (c) => {
@@ -3660,35 +4116,113 @@ agentRoutes.post('/wallet/policy', async (c) => {
 
 	const { type, params } = parsed.data
 
+	// MONEY-PATH: the Turnkey condition below is a PER-TRANSACTION cap
+	// (eth.value <= N). Nothing sums spend across a window, so accepting
+	// timeWindowSeconds would give a false sense of safety. Reject it.
+	if (params.timeWindowSeconds !== undefined) {
+		return agentError(
+			c,
+			400,
+			'VALIDATION_ERROR',
+			'timeWindowSeconds is not supported: spending_limit is a per-transaction cap only (native value in wei). Aggregate per-window limits are not enforced.',
+			{ hint: 'Omit timeWindowSeconds and set maxAmountWei as the per-transaction maximum.' },
+		)
+	}
+	if (type === 'spending_limit' && !params.maxAmountWei) {
+		return agentError(c, 400, 'VALIDATION_ERROR', 'maxAmountWei is required for spending_limit')
+	}
+	// Turnkey ints are i128 (~1.7e38): reject anything that cannot be stored.
+	if (type === 'spending_limit' && !weiFitsTurnkey(params.maxAmountWei!)) {
+		return agentError(
+			c,
+			400,
+			'VALIDATION_ERROR',
+			`maxAmountWei must be a decimal integer of 1-${MAX_WEI_DIGITS} digits and at most 2^127-1`,
+		)
+	}
+	if (type === 'whitelist' && (!params.allowedAddresses || params.allowedAddresses.length === 0)) {
+		return agentError(c, 400, 'VALIDATION_ERROR', 'allowedAddresses is required for whitelist')
+	}
+	if (type === 'whitelist' && params.allowedAddresses!.length > MAX_POLICY_ADDRESSES) {
+		return agentError(c, 400, 'VALIDATION_ERROR', `allowedAddresses accepts at most ${MAX_POLICY_ADDRESSES} entries`)
+	}
+	// Stored EIP-55 checksummed (Turnkey compares addresses case-sensitively).
+	// isAddress(strict:false) validates 20-byte hex regardless of input casing.
+	let checksummed: string[] = []
+	if (type === 'whitelist') {
+		if (!params.allowedAddresses!.every((a) => isAddress(a, { strict: false }))) {
+			return agentError(c, 400, 'VALIDATION_ERROR', 'allowedAddresses must be valid 20-byte hex EVM addresses')
+		}
+		checksummed = [...new Set(params.allowedAddresses!.map((a) => getAddress(a)))]
+	}
+
+	// Turnkey policy names are labels that must be unique within the sub-org, so
+	// every created policy gets a unique, readable name. Both the list and delete
+	// endpoints match on AGENT_POLICY_PREFIX only, so this stays compatible.
+	// Semantics: each call ADDS a policy. spending_limit policies are EFFECT_DENY
+	// conditions, so all of them are enforced and the strictest cap wins.
+	// whitelist policies are EFFECT_ALLOW, so multiple whitelists union.
+	const uniq = randomBytes(3).toString('hex')
+	// Type/name collision guard: only spending_limit may carry the spending-limit
+	// name prefix (the cap is derived from it + stored condition); a whitelist can
+	// never be named so it is read as a cap.
+	const generatedName =
+		type === 'spending_limit'
+			? `${AGENT_POLICY_PREFIX}spending-limit-${params.maxAmountWei}-${uniq}`
+			: `${AGENT_POLICY_PREFIX}whitelist-${checksummed.length}-${uniq}`
+	if ((type === 'spending_limit') !== generatedName.startsWith(`${AGENT_POLICY_PREFIX}spending-limit`)) {
+		return agentError(c, 500, 'INTERNAL', 'Policy name collision; request rejected')
+	}
+
 	const result = await runEffectEither(
 		Effect.gen(function* () {
 			const turnkeyService = yield* TurnkeyService
 
+			const existing = yield* turnkeyService.listPolicies(subOrgId)
+			if (existing.filter((p) => p.policyName.startsWith(AGENT_POLICY_PREFIX)).length >= MAX_AGENT_POLICIES) {
+				return { limitReached: true as const }
+			}
+
 			if (type === 'spending_limit') {
-				const condition = `eth.value <= ${params.maxAmountWei}`
+				// DENY when value exceeds N (the correct polarity for a cap). NOTE:
+				// Turnkey does not evaluate this today (root quorum); the API enforces
+				// the cap itself — see enforceAgentNativeCap.
+				const condition = `eth.tx.value > ${params.maxAmountWei}`
 				const policyId = yield* turnkeyService.createPolicy(
 					subOrgId,
-					`${AGENT_POLICY_PREFIX}spending-limit-${params.timeWindowSeconds}s`,
+					`${AGENT_POLICY_PREFIX}spending-limit-${params.maxAmountWei}-${uniq}`,
 					'EFFECT_DENY',
 					condition,
 				)
-				return { policyId, type, condition }
+				return { policyId, type, condition, ...policyTruth('spending_limit') }
 			} else {
-				const addresses = params.allowedAddresses!.map(a => `"${a.toLowerCase()}"`).join(', ')
+				const addresses = checksummed.map((a) => `'${a}'`).join(', ') // Turnkey strings are single-quoted only
 				const condition = `eth.tx.to in [${addresses}]`
 				const policyId = yield* turnkeyService.createPolicy(
 					subOrgId,
-					`${AGENT_POLICY_PREFIX}whitelist-${params.allowedAddresses!.length}`,
+					`${AGENT_POLICY_PREFIX}whitelist-${checksummed.length}-${uniq}`,
 					'EFFECT_ALLOW',
 					condition,
 				)
-				return { policyId, type, condition }
+				return { policyId, type, condition, ...policyTruth('whitelist') }
 			}
 		})
 	)
 
+	invalidateCachedCap(subOrgId)
+
 	if (Either.isLeft(result)) {
-		return agentError(c, 500, 'INTERNAL', result.left.message)
+		// Log upstream detail server-side only; never echo it to the caller.
+		logger.error({ event: 'wallet_policy_create_failed', agentId: agentIdentifierOf(agent), error: result.left.message }, '[policy] create failed')
+		const code = (result.left.cause as { code?: unknown } | undefined)?.code
+		// Turnkey exposes a gRPC status code (TurnkeyRequestError.code): 6 = ALREADY_EXISTS.
+		if (code === 6) {
+			return agentError(c, 409, 'VALIDATION_ERROR', 'A policy with this name already exists. Retry the request.')
+		}
+		return agentError(c, 503, 'UPSTREAM_ERROR', 'Wallet policy service error. Please retry later.') // 503 not 502: the edge replaces 502 bodies with its own HTML page
+	}
+	if ('limitReached' in result.right) {
+		return agentError(c, 400, 'VALIDATION_ERROR', `At most ${MAX_AGENT_POLICIES} policies per wallet. Delete one first.`)
 	}
 
 	return c.json({ success: true, policy: result.right })
@@ -3711,10 +4245,16 @@ agentRoutes.get('/wallet/policies', async (c) => {
 	)
 
 	if (Either.isLeft(result)) {
-		return agentError(c, 500, 'INTERNAL', result.left.message)
+		logger.error({ event: 'wallet_policy_list_failed', agentId: agentIdentifierOf(agent), error: result.left.message }, '[policy] list failed')
+		return agentError(c, 503, 'UPSTREAM_ERROR', 'Wallet policy service error. Please retry later.') // 503 not 502: the edge replaces 502 bodies with its own HTML page
 	}
 
-	return c.json({ success: true, policies: result.right })
+	const policies = result.right.map((p) => {
+		const isCap = p.policyName.startsWith(`${AGENT_POLICY_PREFIX}spending-limit`)
+		const isWl = p.policyName.startsWith(`${AGENT_POLICY_PREFIX}whitelist`)
+		return isCap ? { ...p, ...policyTruth('spending_limit') } : isWl ? { ...p, ...policyTruth('whitelist') } : p
+	})
+	return c.json({ success: true, policies })
 })
 
 // DELETE /v1/agent/wallet/policy/:policyId - Delete a policy
@@ -3746,6 +4286,9 @@ agentRoutes.delete('/wallet/policy/:policyId', async (c) => {
 			return yield* turnkeyService.deletePolicy(subOrgId, policyId)
 		})
 	)
+
+	// Drop the cached cap whether or not the delete succeeded (cheap, safe).
+	invalidateCachedCap(subOrgId)
 
 	if (Either.isLeft(result)) {
 		const { status, body } = mapErrorToResponse(result.left)

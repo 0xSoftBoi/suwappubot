@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Suwappu Agent API",
-    "description": "Cross-chain DEX API for AI agents. Swap tokens across 7+ chains via structured endpoints.\n\n## Errors\nErrors come in two envelope shapes:\n\n1. **Handler / validation errors** — `{ \"success\": false, \"error\": \"...\", \"message\": \"...\", \"fields\": {...} }`. Returned for validation failures (400), forbidden wallet ownership (403), and not-found resources (404) raised inside route handlers.\n2. **Gateway errors** — `{ \"error\": \"...\", \"requestId\": \"...\", \"timestamp\": \"...\" }`. Returned by the global error handler for auth failures (401), rate limiting (429), and unhandled errors (500).\n\nThe `Error` component schema is permissive and covers both shapes; the per-operation examples show the exact body for that case.\n\n## Rate limits\nAuthenticated endpoints are rate-limited per agent by tier (sliding 60s window): `free` = 30 req/min, `agent` = 100 req/min, `pro` = 500 req/min. Public endpoints are rate-limited per client IP. On 429 the response includes `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers.",
+    "description": "Cross-chain DEX API for AI agents. Swap tokens across 18 chains via structured endpoints.\n\n## Errors\nErrors come in two envelope shapes:\n\n1. **Handler / validation errors** — `{ \"success\": false, \"error\": \"...\", \"message\": \"...\", \"fields\": {...} }`. Returned for validation failures (400), forbidden wallet ownership (403), and not-found resources (404) raised inside route handlers.\n2. **Gateway errors** — `{ \"error\": \"...\", \"requestId\": \"...\", \"timestamp\": \"...\" }`. Returned by the global error handler for auth failures (401), rate limiting (429), and unhandled errors (500).\n\nThe `Error` component schema is permissive and covers both shapes; the per-operation examples show the exact body for that case.\n\n## Rate limits\nAuthenticated endpoints are rate-limited per agent by tier (sliding 60s window): `free` = 30 req/min, `agent` = 100 req/min, `pro` = 500 req/min. Public endpoints are rate-limited per client IP. On 429 the response includes `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers.",
     "version": "0.5.0",
     "contact": {
       "name": "Suwappu",
@@ -788,6 +788,16 @@
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "description": "UPSTREAM_ERROR: managed wallet signing is temporarily unavailable. No swap was executed and the charge was refunded. Retry later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -1398,7 +1408,7 @@
       "post": {
         "summary": "Create wallet policy",
         "operationId": "createWalletPolicy",
-        "description": "Create a Turnkey policy (spending limit or address whitelist) on the agent's managed wallet sub-org. Requires a wallet created via POST /wallets. Rate-limited by tier.",
+        "description": "Create a wallet policy (per-transaction spending limit or address whitelist), stored in the agent's managed wallet sub-org. Scope: spending_limit is ENFORCED by the API before any managed-wallet SWAP is signed (POST /swap/execute only; prediction-market orders are BLOCKED outright while a spending_limit exists), as a per-transaction cap on the NATIVE token value (wei of the chain's gas token). It does NOT cap ERC-20 amounts (value 0), is not a time-window or aggregate limit, and because the same agent key can delete the policy it guards against runaway logic, not a compromised key. whitelist policies are recorded only (enforced: false). Max 20 policies per wallet; maxAmountWei 1-39 digits; allowedAddresses max 50. timeWindowSeconds is rejected with 400. Requires a wallet created via POST /wallets. Rate-limited by tier.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1409,8 +1419,7 @@
               "example": {
                 "type": "spending_limit",
                 "params": {
-                  "maxAmountWei": "1000000000000000000",
-                  "timeWindowSeconds": 86400
+                  "maxAmountWei": "1000000000000000000"
                 }
               }
             }
@@ -1437,7 +1446,9 @@
                   "policy": {
                     "policyId": "a1b2c3d4-5678-90ab-cdef-1234567890ab",
                     "type": "spending_limit",
-                    "condition": "eth.value <= 1000000000000000000"
+                    "condition": "eth.tx.value > 1000000000000000000",
+                    "enforced": true,
+                    "scope": "native_value_per_transaction"
                   }
                 }
               }
@@ -1465,6 +1476,16 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "description": "The wallet policy service is temporarily unavailable. The body is the standard JSON error with error_code UPSTREAM_ERROR; retry later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -1473,7 +1494,7 @@
       "get": {
         "summary": "List wallet policies",
         "operationId": "listWalletPolicies",
-        "description": "List the Turnkey policies on the agent's managed wallet sub-org. Requires a wallet created via POST /wallets. Rate-limited by tier.",
+        "description": "List the policies on the agent's managed wallet sub-org. Each spending_limit entry reports enforced: true and scope native_value_per_transaction (native wei per transaction only; not ERC-20, not a time window); each whitelist entry reports enforced: false (recorded only). Requires a wallet created via POST /wallets. Rate-limited by tier.",
         "responses": {
           "200": {
             "description": "Wallet policies",
@@ -1498,7 +1519,7 @@
                   "policies": [
                     {
                       "policyId": "a1b2c3d4-5678-90ab-cdef-1234567890ab",
-                      "policyName": "agent-spending-limit-86400s"
+                      "policyName": "agent-spending-limit-1000000000000000000-a1b2c3"
                     }
                   ]
                 }
@@ -1527,6 +1548,16 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "description": "The wallet policy service is temporarily unavailable. The body is the standard JSON error with error_code UPSTREAM_ERROR; retry later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -2604,7 +2635,7 @@
       "post": {
         "summary": "Place a prediction market order",
         "operationId": "placePredictionOrder",
-        "description": "Place a limit order on the Polymarket CLOB. Requires the agent to have a managed wallet address and Turnkey sub-org configured in its metadata; CLOB API credentials are lazily created (signed via Turnkey) on first use. Authenticated and rate-limited by tier.",
+        "description": "Place a limit order on the Polymarket CLOB. Requires the agent to have a managed wallet address and Turnkey sub-org configured in its metadata; CLOB API credentials are lazily created (signed via Turnkey) on first use. Blocked with 403 POLICY_VIOLATION while the agent's wallet has a spending_limit policy (a native-value cap cannot be evaluated for prediction orders); 503 POLICY_CHECK_UNAVAILABLE if the policy lookup fails (fail closed). Authenticated and rate-limited by tier.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2669,11 +2700,31 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "description": "POLICY_VIOLATION: the wallet has a spending_limit policy. A native-value cap cannot be evaluated for prediction orders, so they are refused while one is set.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "429": {
             "$ref": "#/components/responses/RateLimited"
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "description": "POLICY_CHECK_UNAVAILABLE: the wallet policy lookup failed, so the order was not processed. Nothing was signed or sent. Retry shortly.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -2739,7 +2790,7 @@
       "get": {
         "summary": "List prediction market positions",
         "operationId": "listPredictionPositions",
-        "description": "List the agent's Polymarket positions, enriched with the current midpoint price and unrealized PnL. Requires existing CLOB credentials (place an order first to initialize them). Authenticated and rate-limited by tier.",
+        "description": "List the agent's Polymarket positions, enriched with the current midpoint price and unrealized PnL. Returns an empty list when the agent has no Polymarket account yet. Authenticated and rate-limited by tier.",
         "responses": {
           "200": {
             "description": "Positions with current price and unrealized PnL (empty array if none)",
@@ -2771,25 +2822,21 @@
               }
             }
           },
-          "400": {
-            "description": "No Polymarket credentials found (place an order first to initialize)",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                },
-                "example": {
-                  "error": "Validation Error",
-                  "message": "No Polymarket credentials found. Place an order first to initialize."
-                }
-              }
-            }
-          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
+          },
+          "502": {
+            "description": "Polymarket credential lookup failed (generic message; detail is logged server-side)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -3165,6 +3212,255 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
+    },
+    "/wallet/session": {
+      "post": {
+        "summary": "Create chain-enforced session (beta)",
+        "operationId": "createWalletSession",
+        "description": "Beta, Base only, ETH-in swaps only. Disabled (404) unless the deployment enables AGENT_SESSION_EXECUTION_ENABLED. One-time setup: the wallet's custody signer signs two delegations and an EIP-7702 setup transaction (sent by the owner to itself, also seeding the session address with a small gas amount). Returns 202 with status pending; poll GET until active. The chain enforces: Li.Fi diamond only, native-in swap selectors only, swap receiver pinned to the owner, per-tx and per-day native value caps, and an expiry (TimestampEnforcer; response field expires_at). NOT enforced: ERC-20 amounts, slippage or minimum output, number of calls, other chains. Who is bounded: a holder of the session key is bounded by the chain. The agent API key is NOT: it can create a session, choose caps up to the platform ceiling (AGENT_SESSION_MAX_DAILY_CAP_WEI, default 1 ETH) and revoke it, so these limits do NOT protect against a stolen agent API key, and the platform custody signer remains able to sign for the wallet. No minimum output is pinned: a stolen session key could still lose up to the daily cap per day through bad swaps until expiry. While a session is active the API refuses swaps the session cannot express on that chain (token-in swaps and bridges from Base are unavailable for that wallet). Every session expires on-chain (default 30 days, max 90); to renew, DELETE then POST. Needs the owner to hold the gas seed plus fees (else 400, reason INSUFFICIENT_BALANCE). 409 if an active or pending session exists.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "chain",
+                  "per_tx_cap_wei",
+                  "daily_cap_wei"
+                ],
+                "properties": {
+                  "chain": {
+                    "type": "string",
+                    "enum": [
+                      "base"
+                    ]
+                  },
+                  "per_tx_cap_wei": {
+                    "type": "string",
+                    "description": "Digits only, >0, <= daily_cap_wei. daily_cap_wei must be <= the platform ceiling (default 1e18 wei); 400 states the ceiling."
+                  },
+                  "daily_cap_wei": {
+                    "type": "string"
+                  }
+                }
+              },
+              "example": {
+                "chain": "base",
+                "per_tx_cap_wei": "1000000000000000",
+                "daily_cap_wei": "3000000000000000"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Setup transaction submitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {
+                  "success": true,
+                  "status": "pending",
+                  "setup_tx_hash": "0x...",
+                  "session_address": "0x...",
+                  "policy": {
+                    "chainId": 8453
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error or INSUFFICIENT_BALANCE (reason field)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Feature not enabled, no managed wallet, or no session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A session is already active or being set up for this chain (SESSION_EXISTS)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "502": {
+            "description": "Signer, session-wallet service or RPC failure; the row is marked failed and nothing is active",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "summary": "Get chain-enforced session status (beta)",
+        "operationId": "getWalletSession",
+        "description": "Beta, Base only, ETH-in swaps only. Disabled (404) unless the deployment enables AGENT_SESSION_EXECUTION_ENABLED. Returns caps, addresses, status (pending, active, expired, revoked, failed), expires_at, tx hashes and policy (never signatures or key material). An active row past expires_at is reported as expired. A pending session is resolved against the setup receipt and on-chain account code; a failed setup never coexists with a live delegation. For a revoked session, onchain.revoke is confirmed, pending, failed, not_submitted or unverified, and when confirmed onchain.swap_delegation_disabled reports the DelegationManager's disabledDelegations value.  `onchain` is read live; values are 'unverified' on RPC failure.",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "base"
+              ],
+              "default": "base"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {
+                  "success": true,
+                  "session": {
+                    "status": "active",
+                    "onchain": {
+                      "delegated": true,
+                      "session_gas_wei": "50000000000000"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error or INSUFFICIENT_BALANCE (reason field)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Feature not enabled, no managed wallet, or no session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      },
+      "delete": {
+        "summary": "Revoke chain-enforced session (beta)",
+        "operationId": "revokeWalletSession",
+        "description": "Beta, Base only, ETH-in swaps only. Disabled (404) unless the deployment enables AGENT_SESSION_EXECUTION_ENABLED. Marks the session revoked in the API immediately (the API stops using the session key), then submits an owner-signed on-chain disableDelegation. If the on-chain step is not submitted (response onchain.submitted=false with a fixed onchain.reason code), the delegation REMAINS VALID ON-CHAIN for anyone holding the session key until it is disabled or expires. 409 SETUP_PENDING while setup is still pending. A failed row that has signed delegations can be revoked on-chain too. The agent API key can revoke and re-create a session, so revoking is not an owner-only control.",
+        "parameters": [
+          {
+            "name": "chain",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "base"
+              ],
+              "default": "base"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Revoked in API; see onchain for the chain step",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {
+                  "success": true,
+                  "revoked_in_api": true,
+                  "onchain": {
+                    "submitted": true,
+                    "tx_hash": "0x..."
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Validation error or INSUFFICIENT_BALANCE (reason field)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Feature not enabled, no managed wallet, or no session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "SETUP_PENDING (setup transaction still unconfirmed) or REVOKE_PENDING (previous revoke transaction still pending); retry after it settles",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
@@ -4164,6 +4460,14 @@
             "type": "string",
             "nullable": true
           },
+          "execution": {
+            "type": "string",
+            "enum": [
+              "session_key",
+              "custody_signer"
+            ],
+            "description": "Which signer broadcast the swap: the wallet's chain-limited session key, or the custody signer."
+          },
           "tracking": {
             "type": "object",
             "properties": {
@@ -4499,11 +4803,7 @@
               "maxAmountWei": {
                 "type": "string",
                 "pattern": "^\\d+$",
-                "description": "Required for spending_limit. Max value in wei."
-              },
-              "timeWindowSeconds": {
-                "type": "number",
-                "description": "Time window for spending_limit."
+                "description": "Required for spending_limit. Per-transaction max NATIVE value in wei, 1-39 digits (not ERC-20, not an aggregate)."
               },
               "allowedAddresses": {
                 "type": "array",
@@ -4511,7 +4811,7 @@
                   "type": "string",
                   "pattern": "^0x[0-9a-fA-F]{40}$"
                 },
-                "description": "Required for whitelist."
+                "description": "Required for whitelist. Max 50 addresses. Recorded only; not enforced."
               }
             }
           }
@@ -4539,6 +4839,17 @@
             ]
           },
           "condition": {
+            "type": "string"
+          },
+          "enforced": {
+            "type": "boolean",
+            "description": "true for spending_limit (enforced by the API); false for whitelist (recorded only)."
+          },
+          "scope": {
+            "type": "string",
+            "example": "native_value_per_transaction"
+          },
+          "note": {
             "type": "string"
           }
         }

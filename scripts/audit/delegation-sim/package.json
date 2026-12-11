@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "@metamask/smart-accounts-kit": "^2.0.0",
+    "viem": "^2.58.8"
+  }
+}
