@@ -21,7 +21,7 @@ Decomposing the panel by cohort — eight legs live at the first observation, ni
 | Entrants (9) | 0.0m | 5,375.4m (8 Oct 25) | 1,382.0m | — | −74.3% |
 | All legs except Plasma | 2,642.5m | 3,059.6m (9 Mar 26) | 2,643.4m | +0.035% | −13.6% |
 
-Three further results follow from the same panel. (i) The gross movement across the sixteen non-Plasma legs is 1,393m against a net of +0.9m, a ratio near 1,500:1. (ii) During Plasma's 26-day ramp the eight incumbent legs fell 470m while total supply rose 4,884m, so migration accounts for 8.8% of the increase and new issuance for the rest; measured along the path rather than between endpoints, the sixteen non-Plasma legs churn 11,945.6m for a net of +0.928m. (iii) Concentration is non-monotone: HHI runs 0.376 → 0.517 → 0.199, and the maximum is interior. Plasma's first difference explains 96.7% of the variance of the aggregate's first difference, so the index's dispersion is also a property of one deployment.
+Three further results follow from the same panel. (i) The gross movement across the sixteen non-Plasma legs is 1,393m against a net of +0.9m, a ratio near 1,500:1. (ii) During Plasma's 26-day ramp the eight incumbent legs fell 470m while total supply rose 4,884m, so migration accounts for 8.8% of the increase and new issuance for the rest; measured along the path rather than between endpoints, the sixteen non-Plasma legs churn 11,945.6m for a net of +0.928m. (iii) Concentration is non-monotone: HHI runs 0.376 → 0.517 → 0.199, and the maximum is interior. Plasma's first difference explains 96.7% of the variance of the aggregate's first difference and its own variance equals the aggregate's, so the index's dispersion is also a property of one deployment. The legs themselves are close to uncorrelated (mean pairwise 48-hour correlation −0.005) with covariance terms of −4.0% of aggregate variance, so the chains are independent pools while the index is not. Over the same window HHI falls 47.2% while Gini rises 6.4%.
 
 Backing was not the binding constraint: at the peak the lockbox held 7,722m against 7,687m of measured supply (ratio 1.0045), and no post-migration observation is below par.
 
@@ -188,6 +188,40 @@ A second route reaches the same conclusion about the aggregate's dynamics rather
 
 One leg explains 96.7% of the variance of the aggregate's first difference; no other leg exceeds 2.5%. Bounded VIX-style or value-at-risk constructions fitted to total supply on this panel would in effect be estimating Plasma's variance and reporting it as a system property. That is a stronger statement than the net-change decomposition in §2.1, because it holds for the *dispersion* of the series and not only for its drift.
 
+### 2.12 Seventeen pools, not one system
+
+Sections 2.1–2.11 concern levels. The panel also constrains *coupling*, and on that question it points the opposite way to the level results.
+
+Restricting to the eight legs present from the first observation removes both zero-fill and censoring, so pairwise correlation of their 48-hour changes is interpretable. Across all 28 pairs the mean is **−0.005**; the most negative pair is Flare/Polygon at −0.311 and the most positive is Berachain/Rootstock at +0.260. No pair co-moves strongly and the average is zero.
+
+The variance decomposition says the same thing formally:
+
+| Component | Value | Share of aggregate variance |
+|---|---|---|
+| Aggregate 48h variance | 9.967e16 | 100% |
+| Sum of the 17 legs' own variances | 1.037e17 | 104.0% |
+| All covariance terms | −4.035e15 | −4.0% |
+| Plasma's own variance | 9.971e16 | 100.0% |
+| Polygon's own variance | — | 1.8% |
+| Arbitrum's own variance | — | 1.1% |
+
+Positive common flow would make the covariance terms large and positive, so that the aggregate was more volatile than the sum of its parts. They are −4.0%, which is the signature of approximately independent processes. Meanwhile Plasma's own variance equals the aggregate's to the stated precision: the index's dispersion is one deployment's dispersion plus components that net out.
+
+The joint reading is the paper's thesis in a second dimension. The chains are not coupled — there is no common funding flow visible at 48-hour resolution — but the reported index is coupled to whichever deployment is currently largest. Flow diversification and headline concentration are therefore not in tension; they are separate facts about the same panel, and a risk construction that assumes the aggregate is one object will misstate both.
+
+### 2.13 HHI and Gini disagree about the direction of the year
+
+§2.5 shows HHI is non-monotone. A second standard measure, Gini across live legs, is not merely differently shaped — it moves the opposite way over the full window.
+
+| Measure | 26 Jul 2025 | Panel peak | 25 Jul 2026 | Change |
+|---|---|---|---|---|
+| HHI, 17 legs | 0.376 | 0.517 (8 Oct 2025) | 0.199 | −47.2% |
+| Gini, live legs | 0.662 | 0.774 (20 Oct 2025) | 0.704 | +6.4% |
+
+HHI is size-weighted and is dominated by the largest leg, which shrank; Gini is rank-weighted and rises when the tail splits into many small legs, which it did. Both describe the panel correctly. Two readers given one measure each would reach opposite conclusions about whether the system concentrated, and neither would have made a computational error.
+
+The two maxima are eight days apart (8 and 20 October) and bracket the supply peak on 18 October, which is worth recording as a caution against dating "the concentration event" from a single index.
+
 ## 3. Interpretation
 
 Five implications, stated narrowly.
@@ -196,7 +230,9 @@ Five implications, stated narrowly.
 2. **Gross and net are different questions, and endpoint gross is a floor.** A net change near zero is compatible with 1,393m units of endpoint reallocation and 11,945.6m along the path. Reporting the net alone hides the churn; reporting endpoint gross alone understates it by an order of magnitude; reporting gross without the net hides that nothing accumulated. All three belong in the same table.
 3. **Composition belongs in the control set.** The backing ratio stayed above par across the whole episode, so a control limited to "is it backed" would not have registered the event the data record.
 4. **Report paths, not endpoints, for concentration.** A one-year HHI delta of −0.177 is true and misleads; the maximum of the path (0.517) occurred mid-year.
-5. **Concentration must be measured with and without the largest member.** The two readings disagree about direction, not just magnitude: on the full panel the path peaks mid-year, while excluding the largest deployment it is monotone. A single HHI cannot tell a system that concentrated from a system that gained a very large member, and reporting one without the other invites the wrong conclusion in either direction.
+5. **Coupling has to be measured separately from level.** The legs' 48-hour changes average a correlation of −0.005 and the covariance terms are −4.0% of aggregate variance, so the pools are independent; but Plasma's own variance is 100.0% of the aggregate's. Diversification of flow and concentration of the reported number coexist, and a variance model built on the index conflates them.
+6. **No single concentration measure is adequate, and two can contradict.** HHI falls 47.2% while Gini rises 6.4% over the same year on the same legs. That is not a defect in either statistic but a statement about what each one weights, and it is the strongest available argument against headline concentration reporting.
+7. **Concentration must be measured with and without the largest member.** The two readings disagree about direction, not just magnitude: on the full panel the path peaks mid-year, while excluding the largest deployment it is monotone. A single HHI cannot tell a system that concentrated from a system that gained a very large member, and reporting one without the other invites the wrong conclusion in either direction.
 
 ## 4. Limits
 
@@ -207,13 +243,13 @@ Five implications, stated narrowly.
 
 ## 5. Replication
 
-`code/supply_decomposition.py` reads `data/usdt0_timeseries.csv` and prints every figure in this paper — the four-series decomposition, the round-trip gross-to-net ratio, per-leg half-lives with the censored legs separated from the slow-decaying ones, the ramp-window routing test, the entry batches, drawdown and step size, top-leg persistence, concentration excluding the largest leg, the tail share and legs-to-threshold counts, and the path-versus-endpoint churn with its variance decomposition — with no network access. `--write-svg` regenerates all three exhibits: `social/supply-decomposition.svg`, `social/supply-concentration-path.svg` and `social/supply-decay.svg`.
+`code/supply_decomposition.py` reads `data/usdt0_timeseries.csv` and prints every figure in this paper — the four-series decomposition, the round-trip gross-to-net ratio, per-leg half-lives with the censored legs separated from the slow-decaying ones, the ramp-window routing test, the entry batches, drawdown and step size, top-leg persistence, concentration excluding the largest leg, the tail share and legs-to-threshold counts, the path-versus-endpoint churn with its variance decomposition, the pairwise co-movement matrix and the HHI-against-Gini comparison — with no network access. `--write-svg` regenerates all four exhibits: `social/supply-decomposition.svg`, `social/supply-concentration-path.svg`, `social/supply-decay.svg` and `social/supply-index-disagreement.svg`.
 
 ```
 python3 code/supply_decomposition.py --write-svg
 ```
 
-`code/verify_supply_decomposition.py` is the guard on the published numbers. It re-derives all 158 figures quoted in this paper and in the article by an independent route and exits non-zero on any disagreement, so a number cannot drift from the data it cites without failing. It is the reason three published figures were corrected on revision: a 27.9% net change that is 27.8%; a claim that all nine non-halving legs were right-censored when three had ample time and genuinely held; and an HHI maximum of 0.513 placed on the supply-peak date when the true panel maximum is 0.517 eight days earlier.
+`code/verify_supply_decomposition.py` is the guard on the published numbers. It re-derives all 176 figures quoted in this paper and in the article by an independent route and exits non-zero on any disagreement, so a number cannot drift from the data it cites without failing. It is the reason four published figures were corrected on revision: a 27.9% net change that is 27.8%; a claim that all nine non-halving legs were right-censored when three had ample time and genuinely held; an HHI maximum of 0.513 placed on the supply-peak date when the true panel maximum is 0.517 eight days earlier; and a Gini peak read off a sampled path (0.769 on 14 October) when the panel maximum is 0.774 on 20 October.
 
 ```
 python3 code/verify_supply_decomposition.py

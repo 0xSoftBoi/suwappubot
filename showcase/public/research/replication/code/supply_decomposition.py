@@ -34,6 +34,7 @@ DATA = os.path.join(HERE, '..', 'data', 'usdt0_timeseries.csv')
 SVG = os.path.join(HERE, '..', '..', 'social', 'supply-decomposition.svg')
 SVG_CONC = os.path.join(HERE, '..', '..', 'social', 'supply-concentration-path.svg')
 SVG_DECAY = os.path.join(HERE, '..', '..', 'social', 'supply-decay.svg')
+SVG_GINI = os.path.join(HERE, '..', '..', 'social', 'supply-index-disagreement.svg')
 
 M = 1e6
 
@@ -121,12 +122,17 @@ def main():
     legs_to_share(rows, cols, v)
     print()
     churn(rows, cols, v)
+    print()
+    co_movement(rows, cols, v)
+    print()
+    gini_path(rows, cols, v)
 
     if '--write-svg' in sys.argv:
         write_svg(rows, cols, v)
         write_concentration_svg(rows, cols, v)
         write_decay_svg(rows, cols, v)
-        print(f'\nwrote {SVG}\n      {SVG_CONC}\n      {SVG_DECAY}')
+        write_gini_svg(rows, cols, v)
+        print(f'\nwrote {SVG}\n      {SVG_CONC}\n      {SVG_DECAY}\n      {SVG_GINI}')
 
 
 def roundtrip(rows, cols, v):
@@ -401,6 +407,96 @@ def legs_to_share(rows, cols, v):
                     break
             out.append(f'{int(th*100)}%={n}')
         print(f'  {d}  {len(shares):2d} live legs   ' + '   '.join(out))
+
+
+def _corr(a, b):
+    n = len(a)
+    ma, mb = sum(a) / n, sum(b) / n
+    va = sum((x - ma) ** 2 for x in a)
+    vb = sum((x - mb) ** 2 for x in b)
+    if va <= 0 or vb <= 0:
+        return None
+    return sum((x - ma) * (y - mb) for x, y in zip(a, b)) / (va * vb) ** 0.5
+
+
+def _var(x):
+    m = sum(x) / len(x)
+    return sum((v - m) ** 2 for v in x) / len(x)
+
+
+def co_movement(rows, cols, v):
+    """Do the legs move together, or are they separate pools?
+
+    A common-flow story predicts positive pairwise correlation between the legs'
+    48-hour changes. If the correlations are centred on zero, the aggregate is a
+    sum of independent processes and its variance is the sum of theirs - which
+    makes the concentration story about levels only, not about coupling.
+    """
+    orig = ['Arbitrum', 'Berachain', 'Flare', 'HyperEVM', 'Ink', 'Polygon',
+            'Rootstock', 'Unichain']
+    d = {c: [v(rows[i], 'supply_' + c) - v(rows[i - 1], 'supply_' + c)
+             for i in range(1, len(rows))] for c in orig}
+    rs = []
+    for i, a in enumerate(orig):
+        for b in orig[i + 1:]:
+            r = _corr(d[a], d[b])
+            if r is not None:
+                rs.append((a, b, r))
+    vals = [r for _, _, r in rs]
+    print(f'pairwise correlation of 48h changes, {len(orig)} original legs '
+          f'({len(vals)} pairs):')
+    print(f'  mean {sum(vals)/len(vals):+.3f}   range {min(vals):+.2f} to {max(vals):+.2f}')
+    a, b, r = min(rs, key=lambda t: t[2])
+    print(f'  most negative {a}/{b} {r:+.3f}')
+    a, b, r = max(rs, key=lambda t: t[2])
+    print(f'  most positive {a}/{b} {r:+.3f}')
+
+    agg = [sum(v(rows[i], c) - v(rows[i - 1], c) for c in cols)
+           for i in range(1, len(rows))]
+    va = _var(agg)
+    own = {c: _var([v(rows[i], c) - v(rows[i - 1], c) for i in range(1, len(rows))])
+           for c in cols}
+    print(f'variance of the aggregate 48h change      {va:.6g}')
+    print(f'  sum of the legs\' own variances        {sum(own.values()):.6g}'
+          f'  ({100*sum(own.values())/va:5.1f}% of the aggregate)')
+    print(f'  all covariance terms                  {va-sum(own.values()):.6g}'
+          f'  ({100*(va-sum(own.values()))/va:5.1f}%)')
+    print('  own-variance share of the aggregate variance:')
+    for c in sorted(cols, key=lambda c: -own[c])[:4]:
+        print(f'    {c.replace("supply_", ""):<12}{100*own[c]/va:6.1f}%')
+
+
+def _gini(xs):
+    xs = sorted(xs)
+    n = len(xs)
+    if n == 0 or sum(xs) == 0:
+        return 0.0
+    return (2 * sum((i + 1) * x for i, x in enumerate(xs))) / (n * sum(xs)) - (n + 1) / n
+
+
+def gini_path(rows, cols, v):
+    """Gini across live legs, beside HHI on the same dates.
+
+    HHI weights by size and is driven by the largest leg; Gini weights by rank
+    and rises as the tail splits into many small legs. Over a year in which the
+    top leg shrinks and the leg count doubles, they can point opposite ways.
+    """
+    def hhi(r):
+        t = sum(v(r, c) for c in cols)
+        return sum((v(r, c) / t) ** 2 for c in cols if v(r, c) > 0)
+
+    print('concentration by two measures on the same panel:')
+    for r in rows[::20] + [rows[-1]]:
+        s = [v(r, c) for c in cols if v(r, c) > 0]
+        print(f'  {r["date"]}  legs {len(s):2d}   HHI {hhi(r):.3f}   Gini {_gini(s):.3f}')
+
+    g0 = _gini([v(rows[0], c) for c in cols if v(rows[0], c) > 0])
+    g1 = _gini([v(rows[-1], c) for c in cols if v(rows[-1], c) > 0])
+    h0, h1 = hhi(rows[0]), hhi(rows[-1])
+    print(f'  HHI  {h0:.3f} -> {h1:.3f}  ({100*(h1-h0)/h0:+.1f}%)')
+    print(f'  Gini {g0:.3f} -> {g1:.3f}  ({100*(g1-g0)/g0:+.1f}%)')
+    print(f'  the two measures disagree on the direction of the year: '
+          f'{"yes" if (h1-h0)*(g1-g0) < 0 else "no"}')
 
 
 def write_svg(rows, cols, v):
@@ -713,6 +809,102 @@ def write_decay_svg(rows, cols, v):
 
     os.makedirs(os.path.dirname(SVG_DECAY), exist_ok=True)
     with open(SVG_DECAY, 'w') as f:
+        f.write('\n'.join(svg))
+
+
+def write_gini_svg(rows, cols, v):
+    """HHI and Gini, each indexed to 100 at the panel start.
+
+    Two standard concentration measures on one panel, one axis, opposite
+    directions. HHI is size-weighted and follows the largest leg down; Gini is
+    rank-weighted and rises as the tail splits into many small legs.
+    """
+    W, H = 960, 620
+    left, right, top, bottom = 96, 872, 168, 452
+    n = len(rows)
+    step = (right - left) / (n - 1)
+
+    def hhi(r):
+        t = sum(v(r, c) for c in cols)
+        return sum((v(r, c) / t) ** 2 for c in cols if v(r, c) > 0)
+
+    h = [hhi(r) for r in rows]
+    g = [_gini([v(r, c) for c in cols if v(r, c) > 0]) for r in rows]
+    h0, g0 = h[0], g[0]
+    hi = [100 * x / h0 for x in h]
+    gi = [100 * x / g0 for x in g]
+    ymin, ymax = 45.0, 145.0
+
+    def y(x):
+        return bottom - (x - ymin) / (ymax - ymin) * (bottom - top)
+
+    def poly(series):
+        return ' '.join(f'{left + i*step:.1f},{y(x):.1f}' for i, x in enumerate(series))
+
+    svg = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" role="img" '
+        f'aria-labelledby="t d">',
+        '<title id="t">Two concentration measures, indexed, moving in opposite directions</title>',
+        '<desc id="d">HHI across all seventeen legs loses 47% over the year and Gini across the '
+        'same legs gains 6%. Both are computed on the same observations.</desc>',
+        f'<rect width="{W}" height="{H}" fill="#fbfaf5"/>',
+    ]
+    for val in (50, 75, 100, 125):
+        yy = y(val)
+        stroke = '#c9c3b4' if val == 100 else '#e6e2d6'
+        dash = ' stroke-dasharray="4 3"' if val == 100 else ''
+        svg.append(f'<line x1="{left}" x2="{right}" y1="{yy:.1f}" y2="{yy:.1f}" '
+                   f'stroke="{stroke}" stroke-width="1"{dash}/>')
+        svg.append(f'<text x="{left-10}" y="{yy+4:.1f}" text-anchor="end" fill="#8a8578" '
+                   f'font-family="Arial, sans-serif" font-size="10.5">{val}</text>')
+
+    svg += [
+        f'<text x="{left}" y="52" fill="#b75e12" font-family="Arial, sans-serif" '
+        f'font-size="11" letter-spacing="1.6" font-weight="700">TWO MEASURES / OPPOSITE DIRECTIONS</text>',
+        f'<text x="{left}" y="92" fill="#17324a" font-family="Georgia, serif" font-size="25">'
+        f'HHI says the year diversified. Gini says it did not.</text>',
+        f'<text x="{left}" y="120" fill="#6b6a60" font-family="Arial, sans-serif" font-size="12.5">'
+        f'Both computed on the same seventeen legs, both indexed to 100 on 26 July 2025.</text>',
+    ]
+    svg.append(f'<polyline points="{poly(hi)}" fill="none" stroke="#17324a" stroke-width="2.2"/>')
+    svg.append(f'<polyline points="{poly(gi)}" fill="none" stroke="#b75e12" stroke-width="2.2"/>')
+
+    # direct end labels
+    # HHI ends near the floor and Gini near the ceiling, so the lower label goes
+    # below its line and the upper one above it; both would otherwise sit on the
+    # stroke of the other series.
+    for series, col, name, dy in ((hi, '#17324a', 'HHI', 20), (gi, '#8f4510', 'Gini', -12)):
+        yy = y(series[-1])
+        svg.append(f'<circle cx="{right}" cy="{yy:.1f}" r="3.4" fill="{col}"/>')
+        svg.append(f'<text x="{right-6}" y="{yy+dy:.1f}" text-anchor="end" fill="{col}" '
+                   f'font-family="Arial, sans-serif" font-size="12" font-weight="700">'
+                   f'{name} {series[-1]:.0f}</text>')
+
+    svg.append(f'<line x1="{left}" x2="{right}" y1="{bottom}" y2="{bottom}" stroke="#c9c3b4"/>')
+    for k in range(6):
+        i = round(k * (n - 1) / 5)
+        svg.append(f'<text x="{left+i*step:.1f}" y="{bottom+20}" text-anchor="middle" '
+                   f'fill="#8a8578" font-family="Arial, sans-serif" font-size="10.5">'
+                   f'{rows[i]["date"][:7]}</text>')
+
+    svg += [
+        f'<rect x="{left}" y="{bottom+48}" width="{right-left}" height="72" rx="6" fill="#f1eee2"/>',
+        f'<text x="{left+18}" y="{bottom+72}" fill="#b75e12" font-family="Arial, sans-serif" '
+        f'font-size="10.5" letter-spacing="1.4" font-weight="700">WHY THEY DIVERGE</text>',
+        f'<text x="{left+18}" y="{bottom+95}" fill="#17324a" font-family="Arial, sans-serif" '
+        f'font-size="12.5">HHI weights by size, so it follows the largest leg down 47%. '
+        f'Gini weights by rank, so it rises 6% as the</text>',
+        f'<text x="{left+18}" y="{bottom+112}" fill="#17324a" font-family="Arial, sans-serif" '
+        f'font-size="12.5">tail splits into many small legs. Neither number is wrong; '
+        f'neither is the whole year.</text>',
+        f'<text x="{right}" y="{H-18}" text-anchor="end" fill="#8a8578" '
+        f'font-family="Arial, sans-serif" font-size="10.5">'
+        f'Source: Suwappu Research \u00b7 generated by supply_decomposition.py</text>',
+        '</svg>',
+    ]
+
+    os.makedirs(os.path.dirname(SVG_GINI), exist_ok=True)
+    with open(SVG_GINI, 'w') as f:
         f.write('\n'.join(svg))
 
 

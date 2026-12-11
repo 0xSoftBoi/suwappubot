@@ -1067,7 +1067,7 @@ Each ships as its own change with its own review; this memo will be updated with
 
 const SUPPLY_BODY = `# The aggregate is not the portfolio: twelve months of a multichain stablecoin
 
-*Empirical note. First published 10 December 2026; revised 11 December 2026 with the round-trip, half-life, entry-batch and churn analyses below. This study decomposes the released 17-leg USDT0 supply panel. It does not measure holders, velocity, redemption, or any USD mark, and it draws no inference about Tether's reserve portfolio. Not investment advice, not an audit, not an opinion on any issuer's solvency. The working paper in the replication bundle carries the detail; this is the read-out.*
+*Empirical note. First published 10 December 2026; revised 11 December 2026 with the round-trip, half-life, entry-batch, churn, co-movement and multi-measure concentration analyses below. This study decomposes the released 17-leg USDT0 supply panel. It does not measure holders, velocity, redemption, or any USD mark, and it draws no inference about Tether's reserve portfolio. Not investment advice, not an audit, not an opinion on any issuer's solvency. The working paper in the replication bundle carries the detail; this is the read-out.*
 
 The headline on a multichain stablecoin is usually one number. Over the twelve months to 25 July 2026, measured USDT0 supply rose 27.8%, from 2,642.5m to 3,378.3m token units, after peaking at 7,687.4m. Both figures are correct. Both describe one deployment.
 
@@ -1078,13 +1078,15 @@ Read the same series with the largest leg removed. It starts at 2,642.5m and end
 1. **One leg is 99.9% of the net change.** Plasma rose 734.9m units; the whole 17-leg system rose 735.8m. Every other leg, added together, is +0.9m.
 2. **The other sixteen legs moved 1,393m gross and returned to their starting value.** Excluding Plasma, supply goes 2,642.5m to 2,643.4m over 365 days: +0.035%, a gross-to-net ratio of roughly 1,500:1. The system is churning, not compounding.
 3. **The year moved 15x more than its endpoints suggest.** Summing every 48-hour step gives 32,285.2m of path movement against 2,127.4m of endpoint movement. Across the sixteen non-Plasma legs the path is 11,945.6m for a net of +0.9m — a churn ratio near 12,900:1, not the 1,500:1 the endpoint table reports.
-4. **The aggregate's dynamics are one leg.** Plasma's 48-hour changes explain 96.7% of the variance of the aggregate's 48-hour changes (correlation 0.983). Arbitrum and Polygon explain 2.5% each. The second moment of the index is a property of one deployment, not of seventeen.
+4. **The aggregate's dynamics are one leg.** Plasma's 48-hour changes explain 96.7% of the variance of the aggregate's 48-hour changes (correlation 0.983). Arbitrum and Polygon explain 2.5% each. Plasma's own variance is 100.0% of the aggregate's. The second moment of the index is a property of one deployment, not of seventeen.
 5. **The peak was one deployment.** On 18 October 2025 the aggregate was 7,687.4m; Plasma alone was 5,337.3m of it, or 69.4%. The next-largest leg that day was Arbitrum at 12.7%. Before Plasma existed the same structural point held with a different name: Polygon was 52.9% of the aggregate on 10 September 2025.
 6. **The new supply did not come out of the old chains.** In Plasma's 26-day ramp, incumbents fell 470m against a 5,349m increase, or 8.8%. The rise was new issuance, not migration, as far as this panel can see.
 7. **New deployments decay quickly.** Eight of seventeen legs halved from their own peak; the median was 56 days. Plasma took 26 days.
 8. **Concentration is not monotone.** HHI falls from 0.376 to 0.199 across the year (effective legs 2.66 to 5.03) but rises first to a maximum of **0.517 on 8 October 2025** — 1.93 effective legs, the least diversified observation in the panel — falling back to 0.513 by the supply peak ten days later. End-point reporting shows diversification; the path shows a squeeze.
 9. **The squeeze was one deployment, not the system.** Excluding the largest leg, concentration is *monotone*: 0.376 → 0.326 → 0.247, effective legs 2.66 → 3.07 → 4.05. The October maximum only exists when the arriving deployment is counted inside the total it is dominating.
-10. **Seventeen chains is a count, not a balance.** Eight of the seventeen legs sit below 1% of aggregate supply at the end of the panel and hold 3.0% between them. The count of live deployments rose from 8 to 17, but it takes six legs to carry 90% of supply at the end against three at the start; the tail's economic weight stayed in low single digits.
+10. **The legs do not co-move.** Across the 28 pairs of the eight original legs the mean 48-hour correlation is −0.005, and the covariance terms in the aggregate's variance sum to −4.0% rather than a positive number. There is no common flow visible here: the pools are independent. What is coupled is the index, not the chains.
+11. **Two standard concentration measures disagree about the year.** HHI falls 47.2% (0.376 to 0.199) while Gini rises 6.4% (0.662 to 0.704), on the same legs, because HHI follows the largest leg down and Gini follows the tail splitting up. Both are right.
+12. **Seventeen chains is a count, not a balance.** Eight of the seventeen legs sit below 1% of aggregate supply at the end of the panel and hold 3.0% between them. The count of live deployments rose from 8 to 17, but it takes six legs to carry 90% of supply at the end against three at the start; the tail's economic weight stayed in low single digits.
 
 ## The round trip
 
@@ -1227,6 +1229,42 @@ The path differs in an important way. On the full panel the peak is 0.517 on 8 O
 
 That is the cleanest version of the paper's argument, and it needs the leg-level panel to see. A headline HHI computed on the aggregate cannot distinguish a system that concentrated from a system that gained a very large member.
 
+## Seventeen pools, not one system
+
+Everything so far has been about levels. The panel also says something about *coupling*, and it says the opposite of what the level story suggests.
+
+Take the eight legs that exist from the first observation, so there is no zero-fill and no censoring, and correlate their 48-hour changes pairwise. Across all 28 pairs the mean correlation is **−0.005**. The most negative pair is Flare and Polygon at −0.31; the most positive is Berachain and Rootstock at +0.26. Nothing co-moves strongly, and on average nothing co-moves at all.
+
+That resolves in the variance. Decomposing the variance of the aggregate's 48-hour change into the legs' own variances plus every covariance term:
+
+| Component | Value | Share of aggregate variance |
+|---|---|---|
+| Aggregate 48h variance | 9.967e16 | 100% |
+| Sum of the 17 legs' own variances | 1.037e17 | **104.0%** |
+| All covariance terms | −4.035e15 | **−4.0%** |
+| Plasma's own variance | 9.971e16 | **100.0%** |
+
+If the legs shared a common flow, the covariance terms would be large and positive and the aggregate would be more volatile than the sum of its parts. They are −4.0%: the aggregate's variance is *very slightly less* than the sum of the individual variances, which is what independent processes do. The aggregate is a sum of seventeen nearly independent pools.
+
+And then one of them is the whole thing. Plasma's own variance is **100.0% of the aggregate's** — the other sixteen legs' variances add up to 104% in total, but their covariances with each other and with Plasma cancel 4% of it. The aggregate's dispersion is one leg's dispersion plus noise that nets out.
+
+This is the same finding as finding 4, from the other direction, and it sharpens the paper's claim. The chains are not coupled: there is no common flow to manage, no shared funding market visible at 48-hour resolution. What is coupled is the *index* — its level and its variance are both dominated by whichever deployment is largest at the time. Diversification of flow is real here. Diversification of the reported number is not.
+
+## Two measures, opposite directions
+
+The paper has argued that no single number describes this year. It can be put more sharply: two entirely standard numbers, computed on the same seventeen legs, disagree about whether the year was diversifying.
+
+![Two indexed concentration series on one axis. The navy HHI line rises to 138 mid-year and falls to 53 by the end. The orange Gini line rises to 117 and ends at 106, above where it began.](/research/social/supply-index-disagreement.svg "HHI and Gini across the same legs, each indexed to 100 on 26 July 2025. HHI loses 47% over the year while Gini gains 6%.")
+
+| Measure | 26 Jul 25 | Peak | 25 Jul 26 | Change |
+|---|---|---|---|---|
+| HHI, 17 legs | 0.376 | 0.517 (8 Oct 25) | 0.199 | **−47.2%** |
+| Gini, live legs | 0.662 | 0.774 (20 Oct 25) | 0.704 | **+6.4%** |
+
+Both are correct. HHI weights by size, so it follows the largest leg down when that leg shrinks; Gini weights by rank, so it rises when the tail splits into many small legs even though the top has fallen away. The panel did exactly both things at once. A reader given either number alone would draw the opposite conclusion about whether the system had become more or less concentrated, and neither reader would be making an error.
+
+Note also that the two peaks are eight days apart — 8 October for HHI, 20 October for Gini — and both sit in the same window as the supply peak on 18 October. Three measures of concentration, three slightly different maxima, one event.
+
 ## The tail is a count, not a balance
 
 "Seventeen chains" is a deployment count. As a description of where the money sits it is misleading at every date in the panel.
@@ -1254,7 +1292,9 @@ Live deployments more than doubled, from 8 to 17, and the number of legs needed 
 3. **Treat an interior concentration maximum as the headline, not the endpoint delta.** This panel's most concentrated observation is 8 October 2025 and 2.6x the end-point value.
 4. **Do not extrapolate a launch ramp.** Eight of seventeen legs halved from their own peak, at a median of 56 days, and the two fastest lost half their balance inside six weeks. A ramp reading is a moment, not a level.
 5. **Report concentration with and without the largest member.** The two readings disagree on direction, not just size. The full-panel path peaks mid-year; the ex-largest path is monotone. One number cannot tell a system that concentrated from a system that gained a very large member.
-6. **Do not report chain count as distribution.** Eight of the seventeen legs hold 3.0% of supply between them at the end of the panel. "Live deployments" measures coverage of administrative reach; the tail share measures where the balance is.
+6. **Report at least two concentration measures, and say which one you mean.** HHI and Gini move in opposite directions on this panel over the same year: −47.2% against +6.4%. HHI answers "how big is the largest", Gini answers "how unequal is the spread", and a system can pass one test while failing the other.
+7. **Test for co-movement before treating the aggregate as one risk object.** On this panel the legs' 48-hour correlations average −0.005 and the covariance terms are −4.0% of the aggregate's variance. Risk that does not co-move does not add; an aggregate variance figure that assumes otherwise overstates it, and one computed on the index attributes the largest leg's variance to the system.
+8. **Do not report chain count as distribution.** Eight of the seventeen legs hold 3.0% of supply between them at the end of the panel. "Live deployments" measures coverage of administrative reach; the tail share measures where the balance is.
 
 ## Limits
 
@@ -1271,9 +1311,9 @@ Suwappu builds cross-chain execution infrastructure on several chains in this pa
 
 ## Replication
 
-replication/code/supply_decomposition.py reads replication/data/usdt0_timeseries.csv and prints every figure above: the three-series decomposition, the round-trip gross-to-net ratio, per-leg half-lives with the censored legs separated from the ones that genuinely held, the ramp-window migration test, the entry batches, drawdown and 48-hour step size, top-leg persistence, concentration excluding the largest leg, the tail share and legs-to-threshold counts, and the path-versus-endpoint churn with its variance decomposition. Passing --write-svg regenerates all three exhibits. Offline, no credentials.
+replication/code/supply_decomposition.py reads replication/data/usdt0_timeseries.csv and prints every figure above: the three-series decomposition, the round-trip gross-to-net ratio, per-leg half-lives with the censored legs separated from the ones that genuinely held, the ramp-window migration test, the entry batches, drawdown and 48-hour step size, top-leg persistence, concentration excluding the largest leg, the tail share and legs-to-threshold counts, the path-versus-endpoint churn with its variance decomposition, the pairwise co-movement matrix, and HHI against Gini. Passing --write-svg regenerates all four exhibits. Offline, no credentials.
 
-replication/code/verify_supply_decomposition.py re-derives all 158 published figures by an independent route and exits non-zero on any disagreement, so no number can drift from the data it cites. Two figures were corrected with it before publication: the net change is 27.8%, not 27.9%, and three of the nine non-halving legs had ample time after their peak and genuinely held rather than being right-censored.`;
+replication/code/verify_supply_decomposition.py re-derives all 176 published figures by an independent route and exits non-zero on any disagreement, so no number can drift from the data it cites. Two figures were corrected with it before publication: the net change is 27.8%, not 27.9%, and three of the nine non-halving legs had ample time after their peak and genuinely held rather than being right-censored.`;
 
 export const researchPosts: ResearchPost[] = [
     {

@@ -371,6 +371,77 @@ def main():
         check_eq(f'legs to 90% {d}', counts[1], n90)
         check_eq(f'live legs {d}', len(shares), live)
 
+    # ------------------------------------------- L. co-movement and Gini
+    print('\nL. pairwise co-movement, variance decomposition, HHI vs Gini')
+
+    def _corr(a, b):
+        m = len(a)
+        ma, mb = sum(a) / m, sum(b) / m
+        va = sum((x - ma) ** 2 for x in a)
+        vb = sum((x - mb) ** 2 for x in b)
+        return sum((x - ma) * (y - mb) for x, y in zip(a, b)) / (va * vb) ** 0.5
+
+    def _var(x):
+        m = sum(x) / len(x)
+        return sum((v0 - m) ** 2 for v0 in x) / len(x)
+
+    orig = ['Arbitrum', 'Berachain', 'Flare', 'HyperEVM', 'Ink', 'Polygon',
+            'Rootstock', 'Unichain']
+    dd = {c: [v(rows[i], 'supply_' + c) - v(rows[i - 1], 'supply_' + c)
+              for i in range(1, len(rows))] for c in orig}
+    pairs = [((a, b), _corr(dd[a], dd[b]))
+             for i, a in enumerate(orig) for b in orig[i + 1:]]
+    mean_r = sum(r for _, r in pairs) / len(pairs)
+    check('mean pairwise correlation of 48h changes', mean_r, -0.005, 0.0005)
+    check_eq('number of original-leg pairs', len(pairs), 28)
+    lo = min(pairs, key=lambda t: t[1])
+    hi_ = max(pairs, key=lambda t: t[1])
+    check('most negative pair (Flare/Polygon)', lo[1], -0.311, 0.0005)
+    check_eq('most negative pair identity', set(lo[0]), {'Flare', 'Polygon'})
+    check('most positive pair (Berachain/Rootstock)', hi_[1], 0.260, 0.0005)
+    check_eq('most positive pair identity', set(hi_[0]), {'Berachain', 'Rootstock'})
+
+    aggc = [sum(v(rows[i], c) - v(rows[i - 1], c) for c in cols) for i in range(1, len(rows))]
+    vac = _var(aggc)
+    ownc = {c: _var([v(rows[i], c) - v(rows[i - 1], c) for c in cols and [c]]
+                    if False else [v(rows[i], c) - v(rows[i - 1], c) for i in range(1, len(rows))])
+            for c in cols}
+    check('summed own variances as % of aggregate variance',
+          100 * sum(ownc.values()) / vac, 104.0, 0.05)
+    check('covariance terms as % of aggregate variance',
+          100 * (vac - sum(ownc.values())) / vac, -4.0, 0.05)
+    check('Plasma own variance as % of aggregate variance',
+          100 * ownc['supply_Plasma'] / vac, 100.0, 0.05)
+    check('Polygon own variance as % of aggregate variance',
+          100 * ownc['supply_Polygon'] / vac, 1.8, 0.05)
+    check('Arbitrum own variance as % of aggregate variance',
+          100 * ownc['supply_Arbitrum'] / vac, 1.1, 0.05)
+
+    def _gini(xs):
+        xs = sorted(xs)
+        m = len(xs)
+        return (2 * sum((i + 1) * x for i, x in enumerate(xs))) / (m * sum(xs)) - (m + 1) / m
+
+    def _hhi(r):
+        t = sum(v(r, c) for c in cols)
+        return sum((v(r, c) / t) ** 2 for c in cols if v(r, c) > 0)
+
+    gpath = [(_gini([v(r, c) for c in cols if v(r, c) > 0]), r['date']) for r in rows]
+    g0, g1 = gpath[0][0], gpath[-1][0]
+    gmax, gmax_d = max(gpath)
+    check('Gini at panel start', g0, 0.662, 0.0005)
+    check('Gini at panel end', g1, 0.704, 0.0005)
+    # the sampled every-20th path shows 0.769 on 14 Oct; the true panel
+    # maximum is 0.774 on 20 Oct, six days after the HHI maximum
+    check('Gini peak', gmax, 0.774, 0.0005)
+    check_eq('date of Gini peak', gmax_d, '2025-10-20')
+    h0, h1 = _hhi(first), _hhi(last)
+    check('HHI change over the year (%)', 100 * (h1 - h0) / h0, -47.2, 0.05)
+    check('Gini change over the year (%)', 100 * (g1 - g0) / g0, 6.4, 0.05)
+    # the paper's central claim about these two numbers
+    check_eq('HHI and Gini disagree on the direction of the year',
+             (h1 - h0) * (g1 - g0) < 0, True)
+
     # ------------------------------------------------------------------ verdict
     print()
     if FAILURES:
