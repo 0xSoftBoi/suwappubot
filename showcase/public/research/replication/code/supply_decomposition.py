@@ -126,6 +126,12 @@ def main():
     co_movement(rows, cols, v)
     print()
     gini_path(rows, cols, v)
+    print()
+    within_cohort(rows, cols, v)
+    print()
+    legacy_layer(rows, cols, v)
+    print()
+    data_quality(rows, cols, v)
 
     if '--write-svg' in sys.argv:
         write_svg(rows, cols, v)
@@ -497,6 +503,111 @@ def gini_path(rows, cols, v):
     print(f'  Gini {g0:.3f} -> {g1:.3f}  ({100*(g1-g0)/g0:+.1f}%)')
     print(f'  the two measures disagree on the direction of the year: '
           f'{"yes" if (h1-h0)*(g1-g0) < 0 else "no"}')
+
+
+def data_quality(rows, cols, v):
+    """How much of the panel is unobserved, stale, or failing.
+
+    The limits section claims the zero-fill and rpc-error channels are small. That
+    is checkable, so it should be checked rather than asserted: count frozen reads,
+    find the rpc-error episode, and compare the recorded live-chain count against
+    the number of legs that actually print a balance.
+    """
+    print('measurement coverage:')
+    frozen = {}
+    for c in cols:
+        n = sum(1 for i in range(1, len(rows))
+                if v(rows[i], c) > 0 and v(rows[i], c) == v(rows[i - 1], c))
+        if n:
+            frozen[c.replace('supply_', '')] = n
+    total_frozen = sum(frozen.values())
+    print(f'  frozen reads (identical nonzero on consecutive obs): {total_frozen}'
+          f' of {len(cols)*(len(rows)-1)} leg-intervals'
+          f'  ({100*total_frozen/(len(cols)*(len(rows)-1)):.2f}%)')
+    for k, n in sorted(frozen.items(), key=lambda t: -t[1]):
+        print(f'    {k:<12}{n:>3}')
+
+    err = [r['date'] for r in rows if r['chains_rpc_error'] == '1']
+    if err:
+        print(f'  chains_rpc_error=1 on {len(err)} observations: {err[0]} .. {err[-1]}')
+        contiguous = all(
+            (datetime.date.fromisoformat(err[i]) - datetime.date.fromisoformat(err[i-1])).days == 2
+            for i in range(1, len(err)))
+        print(f'    contiguous 48h block: {contiguous}'
+              f'  span {(datetime.date.fromisoformat(err[-1])-datetime.date.fromisoformat(err[0])).days} days')
+        # did the series move normally through it? compare mean |delta| inside vs outside
+        idx = {r['date']: i for i, r in enumerate(rows)}
+        a, b = idx[err[0]], idx[err[-1]]
+        inside = [abs(sum(v(rows[i], c) for c in cols) - sum(v(rows[i-1], c) for c in cols)) / M
+                  for i in range(a, b + 1)]
+        outside = [abs(sum(v(rows[i], c) for c in cols) - sum(v(rows[i-1], c) for c in cols)) / M
+                   for i in range(1, len(rows)) if not (a < i <= b)]
+        print(f'    mean |48h change| inside {sum(inside)/len(inside):,.1f}m'
+              f' vs outside {sum(outside)/len(outside):,.1f}m')
+
+    over = [(r['date'], int(r['chains_live']),
+             sum(1 for c in cols if v(r, c) > 0)) for r in rows]
+    n_over = sum(1 for _, lv, nz in over if lv > nz)
+    n_under = sum(1 for _, lv, nz in over if lv < nz)
+    gap = max(lv - nz for _, lv, nz in over)
+    print(f'  chains_live exceeds nonzero-supply legs on {n_over}/{len(rows)} observations'
+          f' (max gap {gap}); below on {n_under}.')
+
+
+def legacy_layer(rows, cols, v):
+    """The bridge escrows the seventeen-leg series does not include.
+
+    Three legacy escrow balances are recorded alongside supply. They are a
+    separate measurement layer: if the new omnichain representation were drawing
+    balances out of the old bridges, these should drain. They do not.
+    """
+    esc = ['escrow_Arbitrum_L1Gateway', 'escrow_Optimism_L1Bridge',
+           'escrow_Polygon_ERC20Pred']
+    e = [sum(v(r, c) for c in esc) for r in rows]
+    t = [sum(v(r, c) for c in cols) for r in rows]
+    print('legacy bridge escrows (outside the 17-leg series):')
+    for c in esc:
+        print(f'  {c:<32}{v(rows[0], c)/M:>9,.3f}m -> {v(rows[-1], c)/M:>9,.3f}m')
+    print(f'  total  {e[0]/M:,.1f}m -> {e[-1]/M:,.1f}m  ({100*(e[-1]-e[0])/e[0]:+.1f}%)')
+    print(f'  as share of the 17-leg aggregate: start {100*e[0]/t[0]:.1f}%'
+          f'  end {100*e[-1]/t[-1]:.1f}%')
+    lo = min(range(len(rows)), key=lambda i: e[i])
+    hi = max(range(len(rows)), key=lambda i: e[i])
+    print(f'  low {e[lo]/M:,.1f}m on {rows[lo]["date"]}, high {e[hi]/M:,.1f}m on {rows[hi]["date"]}')
+    print(f'  intervals in which it fell: '
+          f'{sum(1 for i in range(1,len(e)) if e[i] < e[i-1])} of {len(e)-1}')
+
+    idx = {r['date']: i for i, r in enumerate(rows)}
+    a, b = idx['2025-09-12'], idx['2025-10-08']
+    print(f'  across the Plasma ramp 2025-09-12 -> 2025-10-08:')
+    print(f'    escrow {e[a]/M:,.1f}m -> {e[b]/M:,.1f}m  ({100*(e[b]-e[a])/e[a]:+.1f}%)'
+          '  <- grew, did not drain')
+    print(f'    Plasma {v(rows[a],"supply_Plasma")/M:,.1f}m -> {v(rows[b],"supply_Plasma")/M:,.1f}m')
+
+
+def within_cohort(rows, cols, v):
+    """Did the leader change inside the original eight?
+
+    The ex-Plasma result says the sixteen other legs netted to zero. That is
+    compatible with a static split; it is not what happened.
+    """
+    orig = ['Arbitrum', 'Berachain', 'Flare', 'HyperEVM', 'Ink', 'Polygon',
+            'Rootstock', 'Unichain']
+    f, l = rows[0], rows[-1]
+    s0 = sum(v(f, 'supply_' + c) for c in orig)
+    s1 = sum(v(l, 'supply_' + c) for c in orig)
+    print(f'original eight: {s0/M:,.1f}m -> {s1/M:,.1f}m  ({100*(s1-s0)/s0:+.1f}%)')
+    print(f'  {"leg":<12}{"start share":>12}{"end share":>11}{"delta pp":>10}')
+    ds = []
+    for c in orig:
+        a, b = v(f, 'supply_' + c), v(l, 'supply_' + c)
+        da, db = 100 * a / s0, 100 * b / s1
+        ds.append((c, da, db))
+        print(f'  {c:<12}{da:>11.1f}%{db:>10.1f}%{db-da:>+9.1f}')
+    gain = max(ds, key=lambda t: t[2] - t[1])
+    loss = min(ds, key=lambda t: t[2] - t[1])
+    print(f'  largest share gain {gain[0]} {gain[2]-gain[1]:+.1f}pp;'
+          f' largest loss {loss[0]} {loss[2]-loss[1]:+.1f}pp')
 
 
 def write_svg(rows, cols, v):

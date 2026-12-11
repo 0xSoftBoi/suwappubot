@@ -27,6 +27,7 @@ Usage:  python3 verify_supply_decomposition.py
 """
 import csv
 import datetime
+from datetime import date
 import os
 import statistics
 import sys
@@ -441,6 +442,84 @@ def main():
     # the paper's central claim about these two numbers
     check_eq('HHI and Gini disagree on the direction of the year',
              (h1 - h0) * (g1 - g0) < 0, True)
+
+    # ------------------------- M. within-cohort, legacy escrows, data quality
+    print('\nM. within-cohort shares, legacy escrow layer, measurement coverage')
+
+    orig8 = ['Arbitrum', 'Berachain', 'Flare', 'HyperEVM', 'Ink', 'Polygon',
+             'Rootstock', 'Unichain']
+    s0 = sum(v(first, 'supply_' + c) for c in orig8)
+    s1 = sum(v(last, 'supply_' + c) for c in orig8)
+    check('original eight total at start (m)', s0 / M, 2642.5, 0.05)
+    check('original eight total at end (m)', s1 / M, 1996.4, 0.05)
+    check('original eight change (%)', 100 * (s1 - s0) / s0, -24.5, 0.05)
+    for leg, da, db in (('Arbitrum', 38.6, 44.3), ('Polygon', 47.1, 43.4),
+                        ('Unichain', 5.0, 0.3), ('Berachain', 0.1, 1.9),
+                        ('HyperEVM', 3.6, 5.4), ('Flare', 2.7, 1.2),
+                        ('Ink', 2.8, 3.4), ('Rootstock', 0.1, 0.1)):
+        check(f'orig share start {leg} (%)', 100 * v(first, 'supply_' + leg) / s0, da, 0.05)
+        check(f'orig share end {leg} (%)', 100 * v(last, 'supply_' + leg) / s1, db, 0.05)
+    # the published claim: Arbitrum overtakes Polygon inside the original cohort
+    check_eq('Arbitrum overtakes Polygon within the original eight',
+             (v(last, 'supply_Arbitrum') / s1) > (v(last, 'supply_Polygon') / s1), True)
+    check_eq('Polygon led the original eight at the start',
+             (v(first, 'supply_Polygon') / s0) > (v(first, 'supply_Arbitrum') / s0), True)
+
+    esc = ['escrow_Arbitrum_L1Gateway', 'escrow_Optimism_L1Bridge', 'escrow_Polygon_ERC20Pred']
+    e = [sum(v(r, c) for c in esc) for r in rows]
+    # the legacy_escrows column must equal the three escrow columns exactly
+    check('legacy_escrows column identity (max abs diff)',
+          max(abs(float(r['legacy_escrows']) - sum(v(r, c) for c in esc)) for r in rows),
+          0.0, 1e-6)
+    check('legacy escrow total at start (m)', e[0] / M, 243.3, 0.05)
+    check('legacy escrow total at end (m)', e[-1] / M, 215.0, 0.05)
+    check('legacy escrow change (%)', 100 * (e[-1] - e[0]) / e[0], -11.6, 0.05)
+    check('legacy escrow share of aggregate at start (%)',
+          100 * e[0] / tot(first), 9.2, 0.05)
+    check('legacy escrow share of aggregate at end (%)',
+          100 * e[-1] / tot(last), 6.4, 0.05)
+    lo_i = min(range(len(rows)), key=lambda i: e[i])
+    hi_i = max(range(len(rows)), key=lambda i: e[i])
+    check('legacy escrow low (m)', e[lo_i] / M, 144.2, 0.05)
+    check_eq('date of legacy escrow low', rows[lo_i]['date'], '2026-02-21')
+    check('legacy escrow high (m)', e[hi_i] / M, 258.7, 0.05)
+    check_eq('date of legacy escrow high', rows[hi_i]['date'], '2025-08-05')
+    check_eq('intervals in which the escrow fell',
+             sum(1 for i in range(1, len(e)) if e[i] < e[i - 1]), 35)
+    # the migration test: the escrow GREW across the ramp
+    ia = next(i for i, r in enumerate(rows) if r['date'] == '2025-09-12')
+    ib = next(i for i, r in enumerate(rows) if r['date'] == '2025-10-08')
+    check('legacy escrow across the ramp (%)', 100 * (e[ib] - e[ia]) / e[ia], 15.4, 0.05)
+    check_eq('legacy escrow grew rather than drained', e[ib] > e[ia], True)
+
+    frozen = sum(1 for c in cols for i in range(1, len(rows))
+                 if v(rows[i], c) > 0 and v(rows[i], c) == v(rows[i - 1], c))
+    check_eq('frozen leg-intervals', frozen, 17)
+    check('frozen share of leg-intervals (%)', 100 * frozen / (len(cols) * (len(rows) - 1)),
+          0.55, 0.005)
+    check_eq('frozen reads, Morph', sum(1 for i in range(1, len(rows))
+             if v(rows[i], 'supply_Morph') > 0
+             and v(rows[i], 'supply_Morph') == v(rows[i - 1], 'supply_Morph')), 11)
+    err = [r['date'] for r in rows if r['chains_rpc_error'] == '1']
+    check_eq('observations flagged chains_rpc_error', len(err), 15)
+    check_eq('rpc-error episode start', err[0], '2026-01-18')
+    check_eq('rpc-error episode end', err[-1], '2026-02-15')
+    check_eq('rpc-error episode is a contiguous 48h block',
+             all((date.fromisoformat(err[i]) - date.fromisoformat(err[i - 1])).days == 2
+                 for i in range(1, len(err))), True)
+    ia = next(i for i, r in enumerate(rows) if r['date'] == err[0])
+    ib = next(i for i, r in enumerate(rows) if r['date'] == err[-1])
+    inside = [abs(tot(rows[i]) - tot(rows[i - 1])) / M for i in range(ia, ib + 1)]
+    outside = [abs(tot(rows[i]) - tot(rows[i - 1])) / M for i in range(1, len(rows))
+               if not (ia < i <= ib)]
+    check('mean |48h change| inside the rpc episode (m)', sum(inside) / len(inside), 59.7, 0.05)
+    check('mean |48h change| outside the rpc episode (m)', sum(outside) / len(outside), 129.5, 0.05)
+    over = sum(1 for r in rows if int(r['chains_live']) > sum(1 for c in cols if v(r, c) > 0))
+    under = sum(1 for r in rows if int(r['chains_live']) < sum(1 for c in cols if v(r, c) > 0))
+    check_eq('observations where chains_live exceeds deployed legs', over, 33)
+    check_eq('observations where chains_live is below deployed legs', under, 0)
+    check_eq('maximum chains_live minus deployed gap',
+             max(int(r['chains_live']) - sum(1 for c in cols if v(r, c) > 0) for r in rows), 2)
 
     # ------------------------------------------------------------------ verdict
     print()

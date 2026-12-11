@@ -21,7 +21,7 @@ Decomposing the panel by cohort — eight legs live at the first observation, ni
 | Entrants (9) | 0.0m | 5,375.4m (8 Oct 25) | 1,382.0m | — | −74.3% |
 | All legs except Plasma | 2,642.5m | 3,059.6m (9 Mar 26) | 2,643.4m | +0.035% | −13.6% |
 
-Three further results follow from the same panel. (i) The gross movement across the sixteen non-Plasma legs is 1,393m against a net of +0.9m, a ratio near 1,500:1. (ii) During Plasma's 26-day ramp the eight incumbent legs fell 470m while total supply rose 4,884m, so migration accounts for 8.8% of the increase and new issuance for the rest; measured along the path rather than between endpoints, the sixteen non-Plasma legs churn 11,945.6m for a net of +0.928m. (iii) Concentration is non-monotone: HHI runs 0.376 → 0.517 → 0.199, and the maximum is interior. Plasma's first difference explains 96.7% of the variance of the aggregate's first difference and its own variance equals the aggregate's, so the index's dispersion is also a property of one deployment. The legs themselves are close to uncorrelated (mean pairwise 48-hour correlation −0.005) with covariance terms of −4.0% of aggregate variance, so the chains are independent pools while the index is not. Over the same window HHI falls 47.2% while Gini rises 6.4%.
+Three further results follow from the same panel. (i) The gross movement across the sixteen non-Plasma legs is 1,393m against a net of +0.9m, a ratio near 1,500:1. (ii) During Plasma's 26-day ramp the eight incumbent legs fell 470m while total supply rose 4,884m, so migration accounts for 8.8% of the increase and new issuance for the rest; measured along the path rather than between endpoints, the sixteen non-Plasma legs churn 11,945.6m for a net of +0.928m. (iii) Concentration is non-monotone: HHI runs 0.376 → 0.517 → 0.199, and the maximum is interior. Plasma's first difference explains 96.7% of the variance of the aggregate's first difference and its own variance equals the aggregate's, so the index's dispersion is also a property of one deployment. The legs themselves are close to uncorrelated (mean pairwise 48-hour correlation −0.005) with covariance terms of −4.0% of aggregate variance, so the chains are independent pools while the index is not. Over the same window HHI falls 47.2% while Gini rises 6.4%. Leadership changes inside the flat incumbent cohort (Arbitrum 38.6% to 44.3% of it, overtaking Polygon), and a legacy bridge-escrow layer outside the seventeen legs — 215.0m units, 6.4% of the aggregate, up 15.4% across the ramp — provides a third independent series showing no migration.
 
 Backing was not the binding constraint: at the peak the lockbox held 7,722m against 7,687m of measured supply (ratio 1.0045), and no post-migration observation is below par.
 
@@ -222,6 +222,40 @@ HHI is size-weighted and is dominated by the largest leg, which shrank; Gini is 
 
 The two maxima are eight days apart (8 and 20 October) and bracket the supply peak on 18 October, which is worth recording as a caution against dating "the concentration event" from a single index.
 
+### 2.14 The leader changed inside the incumbents
+
+The ex-Plasma result in §2.2 — sixteen legs, 1,393m endpoint gross, +0.9m net — is compatible with a static internal split. Shares inside the original eight moved enough to change the leader.
+
+| Original leg | Start share | End share | Change |
+|---|---|---|---|
+| Arbitrum | 38.6% | 44.3% | +5.7pp |
+| Polygon | 47.1% | 43.4% | −3.7pp |
+| Unichain | 5.0% | 0.3% | −4.7pp |
+| HyperEVM | 3.6% | 5.4% | +1.8pp |
+| Berachain | 0.1% | 1.9% | +1.9pp |
+| Flare | 2.7% | 1.2% | −1.6pp |
+| Ink | 2.8% | 3.4% | +0.5pp |
+| Rootstock | 0.1% | 0.1% | +0.0pp |
+
+The cohort total falls 24.5% while Arbitrum overtakes Polygon inside it. This is the leadership change counted in §2.8's persistence statistic, and it occurs within the cohort whose aggregate nets to zero. A flat aggregate is therefore compatible with a change of leader, which is a further reason not to read an aggregate level as a statement about composition.
+
+### 2.15 A legacy layer outside the panel, and the measurement bounds
+
+Three bridge escrow balances are recorded alongside the supply legs and are not part of them. They total 243.3m units at the start and 215.0m at the end:
+
+| Escrow | Start | End |
+|---|---|---|
+| Optimism L1Bridge | 243.196m | 214.897m |
+| Arbitrum L1Gateway | 0.140m | 0.139m |
+| Polygon ERC20Pred | 0.000m | 0.000m |
+| Total | 243.3m | 215.0m (−11.6%) |
+
+This is the third independent series bearing on the migration question of §2.4, and the third to show no drain. It falls 11.6% over the year while the aggregate rises 27.8%; across the Plasma ramp it **rises 15.4%** (198.0m to 228.5m); it falls in only 35 of 182 intervals; its low (144.2m) is on 21 February 2026 and its high (258.7m) on 5 August 2025, before the ramp. The layer is 9.2% of the aggregate at the start and 6.4% at the end, so any completeness claim about the seventeen-leg series should state the residual.
+
+Three measurement bounds are checkable and are therefore checked. Across 3,094 leg-intervals (17 legs × 182 transitions) **17 readings (0.55%)** repeat a nonzero value from the prior observation, 11 of them on Morph (mean supply 2.5m). The `chains_rpc_error` flag is set on exactly **15 consecutive observations, 18 January to 15 February 2026**, a contiguous 28-day block; through it the count of legs with a nonzero balance is unchanged, no leg freezes or zeros, and the mean absolute 48-hour change is 59.7m against 129.5m outside — the episode coincided with a quiet stretch rather than a broken one. Finally the recorded `chains_live` count exceeds the number of legs with a nonzero balance on 33 of 183 observations, by at most two, and is never below it, so the metadata never asserts a deployment the balance column contradicts.
+
+These bounds do not resolve the zero-fill caveat in §4, under which an archive-unreadable leg and an undeployed leg remain indistinguishable. They do bound the frozen-read and RPC channels at a level too small to move any figure in this paper.
+
 ## 3. Interpretation
 
 Five implications, stated narrowly.
@@ -232,7 +266,8 @@ Five implications, stated narrowly.
 4. **Report paths, not endpoints, for concentration.** A one-year HHI delta of −0.177 is true and misleads; the maximum of the path (0.517) occurred mid-year.
 5. **Coupling has to be measured separately from level.** The legs' 48-hour changes average a correlation of −0.005 and the covariance terms are −4.0% of aggregate variance, so the pools are independent; but Plasma's own variance is 100.0% of the aggregate's. Diversification of flow and concentration of the reported number coexist, and a variance model built on the index conflates them.
 6. **No single concentration measure is adequate, and two can contradict.** HHI falls 47.2% while Gini rises 6.4% over the same year on the same legs. That is not a defect in either statistic but a statement about what each one weights, and it is the strongest available argument against headline concentration reporting.
-7. **Concentration must be measured with and without the largest member.** The two readings disagree about direction, not just magnitude: on the full panel the path peaks mid-year, while excluding the largest deployment it is monotone. A single HHI cannot tell a system that concentrated from a system that gained a very large member, and reporting one without the other invites the wrong conclusion in either direction.
+7. **A flat aggregate is not a static one, and the frame has edges.** The eight original legs net to −24.5% while Arbitrum overtakes Polygon inside them, so composition can change under a stable total. Separately, 215.0m units — 6.4% of the aggregate — sit in legacy bridge escrows outside the seventeen-leg series, so a completeness claim must state what it excludes.
+8. **Concentration must be measured with and without the largest member.** The two readings disagree about direction, not just magnitude: on the full panel the path peaks mid-year, while excluding the largest deployment it is monotone. A single HHI cannot tell a system that concentrated from a system that gained a very large member, and reporting one without the other invites the wrong conclusion in either direction.
 
 ## 4. Limits
 
@@ -243,13 +278,13 @@ Five implications, stated narrowly.
 
 ## 5. Replication
 
-`code/supply_decomposition.py` reads `data/usdt0_timeseries.csv` and prints every figure in this paper — the four-series decomposition, the round-trip gross-to-net ratio, per-leg half-lives with the censored legs separated from the slow-decaying ones, the ramp-window routing test, the entry batches, drawdown and step size, top-leg persistence, concentration excluding the largest leg, the tail share and legs-to-threshold counts, the path-versus-endpoint churn with its variance decomposition, the pairwise co-movement matrix and the HHI-against-Gini comparison — with no network access. `--write-svg` regenerates all four exhibits: `social/supply-decomposition.svg`, `social/supply-concentration-path.svg`, `social/supply-decay.svg` and `social/supply-index-disagreement.svg`.
+`code/supply_decomposition.py` reads `data/usdt0_timeseries.csv` and prints every figure in this paper — the four-series decomposition, the round-trip gross-to-net ratio, per-leg half-lives with the censored legs separated from the slow-decaying ones, the ramp-window routing test, the entry batches, drawdown and step size, top-leg persistence, concentration excluding the largest leg, the tail share and legs-to-threshold counts, the path-versus-endpoint churn with its variance decomposition, the pairwise co-movement matrix, the HHI-against-Gini comparison, within-cohort share shifts, the legacy escrow layer, and the measurement-coverage bounds — with no network access. `--write-svg` regenerates all four exhibits: `social/supply-decomposition.svg`, `social/supply-concentration-path.svg`, `social/supply-decay.svg` and `social/supply-index-disagreement.svg`.
 
 ```
 python3 code/supply_decomposition.py --write-svg
 ```
 
-`code/verify_supply_decomposition.py` is the guard on the published numbers. It re-derives all 176 figures quoted in this paper and in the article by an independent route and exits non-zero on any disagreement, so a number cannot drift from the data it cites without failing. It is the reason four published figures were corrected on revision: a 27.9% net change that is 27.8%; a claim that all nine non-halving legs were right-censored when three had ample time and genuinely held; an HHI maximum of 0.513 placed on the supply-peak date when the true panel maximum is 0.517 eight days earlier; and a Gini peak read off a sampled path (0.769 on 14 October) when the panel maximum is 0.774 on 20 October.
+`code/verify_supply_decomposition.py` is the guard on the published numbers. It re-derives all 222 figures quoted in this paper and in the article by an independent route and exits non-zero on any disagreement, so a number cannot drift from the data it cites without failing. It is the reason four published figures were corrected on revision: a 27.9% net change that is 27.8%; a claim that all nine non-halving legs were right-censored when three had ample time and genuinely held; an HHI maximum of 0.513 placed on the supply-peak date when the true panel maximum is 0.517 eight days earlier; and a Gini peak read off a sampled path (0.769 on 14 October) when the panel maximum is 0.774 on 20 October.
 
 ```
 python3 code/verify_supply_decomposition.py
