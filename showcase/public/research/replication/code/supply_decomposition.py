@@ -117,6 +117,10 @@ def main():
     concentration_ex_largest(rows, cols, v)
     print()
     tail_share(rows, cols, v)
+    print()
+    legs_to_share(rows, cols, v)
+    print()
+    churn(rows, cols, v)
 
     if '--write-svg' in sys.argv:
         write_svg(rows, cols, v)
@@ -330,6 +334,73 @@ def tail_share(rows, cols, v):
         small = sum(v(r, c) for c in cols if 0 < v(r, c) < 0.01 * t)
         n_small = sum(1 for c in cols if 0 < v(r, c) < 0.01 * t)
         print(f'  {d}  {n_small:2d} legs  {100*small/t:.1f}% of supply')
+
+
+def churn(rows, cols, v):
+    """Movement through the year, not between two dates.
+
+    The endpoint gross figure (|end - start| summed over legs) is a floor on how
+    much actually moved: a leg that rises and falls back to its starting value
+    contributes zero to it. Summing |48h delta| instead measures the path. The
+    ratio between the two is how much of the year a start/end table cannot see.
+    """
+    M = 1e6
+    path = {c: sum(abs(v(rows[i], c) - v(rows[i - 1], c)) for i in range(1, len(rows)))
+            for c in cols}
+    total_path = sum(path.values())
+    endpoint = sum(abs(v(rows[-1], c) - v(rows[0], c)) for c in cols)
+    print(f'endpoint gross |end-start|, all legs   {endpoint/M:12,.1f}m')
+    print(f'path gross     sum|48h delta|, all legs {total_path/M:11,.1f}m'
+          f'   ({total_path/endpoint:.1f}x the endpoint figure)')
+
+    print('  share of total path movement:')
+    for c in sorted(cols, key=lambda c: -path[c])[:5]:
+        print(f'    {c.replace("supply_", ""):<12}{path[c]/M:12,.1f}m  {100*path[c]/total_path:5.1f}%')
+
+    nx = [c for c in cols if c != 'supply_Plasma']
+    ex_path = sum(path[c] for c in nx)
+    ex_net = sum(v(rows[-1], c) for c in nx) - sum(v(rows[0], c) for c in nx)
+    print(f'  ex-Plasma path gross {ex_path/M:,.1f}m against {ex_net/M:+,.3f}m net'
+          f'  = {ex_path/abs(ex_net):,.0f}:1 churned per unit of net')
+
+    # How much of the aggregate's 48h variance is one leg's variance?
+    agg = [sum(v(rows[i], c) - v(rows[i - 1], c) for c in cols)
+           for i in range(1, len(rows))]
+    ma = sum(agg) / len(agg)
+    va = sum((a - ma) ** 2 for a in agg)
+    print('  share of the variance of aggregate 48h changes explained (R^2):')
+    for c in sorted(cols, key=lambda c: -path[c])[:4]:
+        d = [v(rows[i], c) - v(rows[i - 1], c) for i in range(1, len(rows))]
+        md = sum(d) / len(d)
+        cv = sum((a - ma) * (b - md) for a, b in zip(agg, d))
+        vd = sum((b - md) ** 2 for b in d)
+        r2 = (cv ** 2) / (va * vd) if va and vd else 0.0
+        print(f'    {c.replace("supply_", ""):<12}{r2:6.3f}')
+
+
+def legs_to_share(rows, cols, v):
+    """How many legs it takes to reach 50% and 90% of aggregate supply.
+
+    HHI summarises the same information but cannot be read off the panel
+    directly; this is the count a reader can check by eye.
+    """
+    print('legs needed to reach a share of aggregate supply:')
+    for d in (rows[0]['date'],
+              max(rows, key=lambda r: sum(v(r, c) for c in cols))['date'],
+              rows[-1]['date']):
+        r = next(x for x in rows if x['date'] == d)
+        shares = sorted((v(r, c) for c in cols if v(r, c) > 0), reverse=True)
+        tot = sum(shares)
+        out = []
+        for th in (0.5, 0.9):
+            acc, n = 0.0, 0
+            for x in shares:
+                acc += x / tot
+                n += 1
+                if acc >= th:
+                    break
+            out.append(f'{int(th*100)}%={n}')
+        print(f'  {d}  {len(shares):2d} live legs   ' + '   '.join(out))
 
 
 def write_svg(rows, cols, v):

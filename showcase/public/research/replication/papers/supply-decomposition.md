@@ -21,7 +21,7 @@ Decomposing the panel by cohort — eight legs live at the first observation, ni
 | Entrants (9) | 0.0m | 5,375.4m (8 Oct 25) | 1,382.0m | — | −74.3% |
 | All legs except Plasma | 2,642.5m | 3,059.6m (9 Mar 26) | 2,643.4m | +0.035% | −13.6% |
 
-Three further results follow from the same panel. (i) The gross movement across the sixteen non-Plasma legs is 1,393m against a net of +0.9m, a ratio near 1,500:1. (ii) During Plasma's 26-day ramp the eight incumbent legs fell 470m while total supply rose 4,884m, so migration accounts for 8.8% of the increase and new issuance for the rest. (iii) Concentration is non-monotone: HHI runs 0.376 → 0.517 → 0.199, and the maximum is interior.
+Three further results follow from the same panel. (i) The gross movement across the sixteen non-Plasma legs is 1,393m against a net of +0.9m, a ratio near 1,500:1. (ii) During Plasma's 26-day ramp the eight incumbent legs fell 470m while total supply rose 4,884m, so migration accounts for 8.8% of the increase and new issuance for the rest; measured along the path rather than between endpoints, the sixteen non-Plasma legs churn 11,945.6m for a net of +0.928m. (iii) Concentration is non-monotone: HHI runs 0.376 → 0.517 → 0.199, and the maximum is interior. Plasma's first difference explains 96.7% of the variance of the aggregate's first difference, so the index's dispersion is also a property of one deployment.
 
 Backing was not the binding constraint: at the peak the lockbox held 7,722m against 7,687m of measured supply (ratio 1.0045), and no post-migration observation is below par.
 
@@ -154,12 +154,46 @@ On the full panel the maximum is interior (0.517 on 8 October 2025). Excluding P
 
 Eight of seventeen legs sit below 1% of aggregate supply at the end of the panel and hold 3.0% between them. The live-deployment count rose from 8 to 17 across the year while the tail's economic weight stayed in low single digits. A claim resting on "chains supported" describes administrative reach, not the distribution of balances.
 
+The same fact in integer counts, which need no interpretation:
+
+| Date | Live legs | Legs carrying 50% | Legs carrying 90% |
+|---|---|---|---|
+| 26 Jul 2025 | 8 | 2 | 3 |
+| 18 Oct 2025 | 10 | 1 | 3 |
+| 25 Jul 2026 | 17 | 2 | 6 |
+
+Live deployments more than doubled and the count needed to carry 90% of supply went from three to six. That increment is the whole of the measured diversification, and it is located in the tail rather than at the top.
+
+### 2.11 Churn through the year, not between two dates
+
+§2.2 reports 1,393m of gross movement across the sixteen non-Plasma legs. That statistic is endpoint gross — the sum of each leg's |end − start| — and it is a floor, not a measurement of activity. A leg that rises and falls back to its starting value contributes zero to it while possibly carrying billions through the year. Summing |Δ| at every 48-hour step measures the path.
+
+| Measure | All 17 legs | Excluding Plasma |
+|---|---|---|
+| Endpoint gross, \|end − start\| | 2,127.4m | 1,393m |
+| Path gross, Σ\|48h Δ\| | 32,285.2m | 11,945.6m |
+| Net change over the window | +735.8m | +0.928m |
+| Path gross per unit of net | 43.9:1 | 12,866:1 |
+
+The path is 15.2× the endpoint figure for the full panel. Plasma accounts for 20,339.6m of it, 63.0%; the ranking of the next four legs is Arbitrum 3,157.5m (9.8%), Polygon 2,281.2m (7.1%), Mantle 1,875.2m (5.8%) and HyperEVM 1,137.6m (3.5%). Excluding Plasma, the remaining legs churn 11,945.6m to net +0.928m, a ratio of 12,866:1 — an order of magnitude above the 1,500:1 implied by the endpoint calculation in §2.2. The endpoint statistic is therefore correct but strongly conservative, and the direction of its error is the flattering one for a coverage claim.
+
+A second route reaches the same conclusion about the aggregate's dynamics rather than its levels. Regressing the 48-hour change in total supply on each leg's 48-hour change:
+
+| Leg | R² | Correlation | Slope |
+|---|---|---|---|
+| Plasma | 0.967 | 0.983 | 0.984 |
+| Arbitrum | 0.025 | −0.158 | −0.017 |
+| Polygon | 0.025 | 0.160 | 0.021 |
+| Mantle | 0.003 | — | — |
+
+One leg explains 96.7% of the variance of the aggregate's first difference; no other leg exceeds 2.5%. Bounded VIX-style or value-at-risk constructions fitted to total supply on this panel would in effect be estimating Plasma's variance and reporting it as a system property. That is a stronger statement than the net-change decomposition in §2.1, because it holds for the *dispersion* of the series and not only for its drift.
+
 ## 3. Interpretation
 
 Five implications, stated narrowly.
 
 1. **Aggregate supply is a lifetime-weighted sum.** Any coverage or size metric computed on it inherits the largest deployment's launch and unwind. Cohort splits are cheap to compute and change the interpretation materially.
-2. **Gross and net are different questions.** A net change near zero is compatible with 1,393m units of reallocation. Reporting the net alone hides the churn; reporting gross alone hides that nothing accumulated.
+2. **Gross and net are different questions, and endpoint gross is a floor.** A net change near zero is compatible with 1,393m units of endpoint reallocation and 11,945.6m along the path. Reporting the net alone hides the churn; reporting endpoint gross alone understates it by an order of magnitude; reporting gross without the net hides that nothing accumulated. All three belong in the same table.
 3. **Composition belongs in the control set.** The backing ratio stayed above par across the whole episode, so a control limited to "is it backed" would not have registered the event the data record.
 4. **Report paths, not endpoints, for concentration.** A one-year HHI delta of −0.177 is true and misleads; the maximum of the path (0.517) occurred mid-year.
 5. **Concentration must be measured with and without the largest member.** The two readings disagree about direction, not just magnitude: on the full panel the path peaks mid-year, while excluding the largest deployment it is monotone. A single HHI cannot tell a system that concentrated from a system that gained a very large member, and reporting one without the other invites the wrong conclusion in either direction.
@@ -173,13 +207,13 @@ Five implications, stated narrowly.
 
 ## 5. Replication
 
-`code/supply_decomposition.py` reads `data/usdt0_timeseries.csv` and prints every figure in this paper — the four-series decomposition, the round-trip gross-to-net ratio, per-leg half-lives with the censored legs separated from the slow-decaying ones, the ramp-window routing test, the entry batches, drawdown and step size, top-leg persistence, concentration excluding the largest leg, and the tail share — with no network access. `--write-svg` regenerates `social/supply-decomposition.svg`.
+`code/supply_decomposition.py` reads `data/usdt0_timeseries.csv` and prints every figure in this paper — the four-series decomposition, the round-trip gross-to-net ratio, per-leg half-lives with the censored legs separated from the slow-decaying ones, the ramp-window routing test, the entry batches, drawdown and step size, top-leg persistence, concentration excluding the largest leg, the tail share and legs-to-threshold counts, and the path-versus-endpoint churn with its variance decomposition — with no network access. `--write-svg` regenerates all three exhibits: `social/supply-decomposition.svg`, `social/supply-concentration-path.svg` and `social/supply-decay.svg`.
 
 ```
 python3 code/supply_decomposition.py --write-svg
 ```
 
-`code/verify_supply_decomposition.py` is the guard on the published numbers. It re-derives all 118 figures quoted in this paper and in the article by an independent route and exits non-zero on any disagreement, so a number cannot drift from the data it cites without failing. It is the reason two published figures were corrected on revision (a 27.9% net change that is 27.8%, and a claim that all nine non-halving legs were right-censored when three had ample time and genuinely held).
+`code/verify_supply_decomposition.py` is the guard on the published numbers. It re-derives all 158 figures quoted in this paper and in the article by an independent route and exits non-zero on any disagreement, so a number cannot drift from the data it cites without failing. It is the reason three published figures were corrected on revision: a 27.9% net change that is 27.8%; a claim that all nine non-halving legs were right-censored when three had ample time and genuinely held; and an HHI maximum of 0.513 placed on the supply-peak date when the true panel maximum is 0.517 eight days earlier.
 
 ```
 python3 code/verify_supply_decomposition.py

@@ -272,7 +272,7 @@ of the net change; the other sixteen legs move 1,393m units gross and end +0.9m.
 | File | What it does |
 |---|---|
 | `code/supply_decomposition.py` | Full analysis and all three published figures. Cohort decomposition, round-trip gross-to-net, per-leg half-lives with censored legs separated from slow-decaying ones, ramp-window migration test, entry batches, drawdown and 48-hour step size, top-leg persistence, concentration excluding the largest leg, and the sub-1% tail share. Standard library only. |
-| `code/verify_supply_decomposition.py` | Independent re-derivation of all 126 figures quoted in the paper and the article. Exits non-zero on any disagreement, so a published number cannot drift from the data it cites. |
+| `code/verify_supply_decomposition.py` | Independent re-derivation of all 158 figures quoted in the paper and the article. Exits non-zero on any disagreement, so a published number cannot drift from the data it cites. |
 
 ```bash
 python3 code/supply_decomposition.py --write-svg

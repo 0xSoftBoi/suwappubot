@@ -1067,7 +1067,7 @@ Each ships as its own change with its own review; this memo will be updated with
 
 const SUPPLY_BODY = `# The aggregate is not the portfolio: twelve months of a multichain stablecoin
 
-*Empirical note. First published 10 December 2026; revised 11 December 2026 with the round-trip, half-life and entry-batch analyses below. This study decomposes the released 17-leg USDT0 supply panel. It does not measure holders, velocity, redemption, or any USD mark, and it draws no inference about Tether's reserve portfolio. Not investment advice, not an audit, not an opinion on any issuer's solvency. The working paper in the replication bundle carries the detail; this is the read-out.*
+*Empirical note. First published 10 December 2026; revised 11 December 2026 with the round-trip, half-life, entry-batch and churn analyses below. This study decomposes the released 17-leg USDT0 supply panel. It does not measure holders, velocity, redemption, or any USD mark, and it draws no inference about Tether's reserve portfolio. Not investment advice, not an audit, not an opinion on any issuer's solvency. The working paper in the replication bundle carries the detail; this is the read-out.*
 
 The headline on a multichain stablecoin is usually one number. Over the twelve months to 25 July 2026, measured USDT0 supply rose 27.8%, from 2,642.5m to 3,378.3m token units, after peaking at 7,687.4m. Both figures are correct. Both describe one deployment.
 
@@ -1077,12 +1077,14 @@ Read the same series with the largest leg removed. It starts at 2,642.5m and end
 
 1. **One leg is 99.9% of the net change.** Plasma rose 734.9m units; the whole 17-leg system rose 735.8m. Every other leg, added together, is +0.9m.
 2. **The other sixteen legs moved 1,393m gross and returned to their starting value.** Excluding Plasma, supply goes 2,642.5m to 2,643.4m over 365 days: +0.035%, a gross-to-net ratio of roughly 1,500:1. The system is churning, not compounding.
-3. **The peak was one deployment.** On 18 October 2025 the aggregate was 7,687.4m; Plasma alone was 5,337.3m of it, or 69.4%. The next-largest leg that day was Arbitrum at 12.7%. Before Plasma existed the same structural point held with a different name: Polygon was 52.9% of the aggregate on 10 September 2025.
-4. **The new supply did not come out of the old chains.** In Plasma's 26-day ramp, incumbents fell 470m against a 5,349m increase, or 8.8%. The rise was new issuance, not migration, as far as this panel can see.
-5. **New deployments decay quickly.** Eight of seventeen legs halved from their own peak; the median was 56 days. Plasma took 26 days.
-6. **Concentration is not monotone.** HHI falls from 0.376 to 0.199 across the year (effective legs 2.66 to 5.03) but rises first to a maximum of **0.517 on 8 October 2025** — 1.93 effective legs, the least diversified observation in the panel — falling back to 0.513 by the supply peak ten days later. End-point reporting shows diversification; the path shows a squeeze.
-7. **The squeeze was one deployment, not the system.** Excluding the largest leg, concentration is *monotone*: 0.376 → 0.326 → 0.247, effective legs 2.66 → 3.07 → 4.05. The October maximum only exists when the arriving deployment is counted inside the total it is dominating.
-8. **Seventeen chains is a count, not a balance.** Eight of the seventeen legs sit below 1% of aggregate supply at the end of the panel and hold 3.0% between them. The count of live deployments rose from 8 to 17; the tail's economic weight stayed in low single digits.
+3. **The year moved 15x more than its endpoints suggest.** Summing every 48-hour step gives 32,285.2m of path movement against 2,127.4m of endpoint movement. Across the sixteen non-Plasma legs the path is 11,945.6m for a net of +0.9m — a churn ratio near 12,900:1, not the 1,500:1 the endpoint table reports.
+4. **The aggregate's dynamics are one leg.** Plasma's 48-hour changes explain 96.7% of the variance of the aggregate's 48-hour changes (correlation 0.983). Arbitrum and Polygon explain 2.5% each. The second moment of the index is a property of one deployment, not of seventeen.
+5. **The peak was one deployment.** On 18 October 2025 the aggregate was 7,687.4m; Plasma alone was 5,337.3m of it, or 69.4%. The next-largest leg that day was Arbitrum at 12.7%. Before Plasma existed the same structural point held with a different name: Polygon was 52.9% of the aggregate on 10 September 2025.
+6. **The new supply did not come out of the old chains.** In Plasma's 26-day ramp, incumbents fell 470m against a 5,349m increase, or 8.8%. The rise was new issuance, not migration, as far as this panel can see.
+7. **New deployments decay quickly.** Eight of seventeen legs halved from their own peak; the median was 56 days. Plasma took 26 days.
+8. **Concentration is not monotone.** HHI falls from 0.376 to 0.199 across the year (effective legs 2.66 to 5.03) but rises first to a maximum of **0.517 on 8 October 2025** — 1.93 effective legs, the least diversified observation in the panel — falling back to 0.513 by the supply peak ten days later. End-point reporting shows diversification; the path shows a squeeze.
+9. **The squeeze was one deployment, not the system.** Excluding the largest leg, concentration is *monotone*: 0.376 → 0.326 → 0.247, effective legs 2.66 → 3.07 → 4.05. The October maximum only exists when the arriving deployment is counted inside the total it is dominating.
+10. **Seventeen chains is a count, not a balance.** Eight of the seventeen legs sit below 1% of aggregate supply at the end of the panel and hold 3.0% between them. The count of live deployments rose from 8 to 17, but it takes six legs to carry 90% of supply at the end against three at the start; the tail's economic weight stayed in low single digits.
 
 ## The round trip
 
@@ -1182,6 +1184,33 @@ Peak-to-end is one pair of observations. Three path statistics say more about wh
 
 **Persistence of the top slot.** The largest leg changed hands three times. Plasma held the top position in **101 of 183 observations** (55.2%), Arbitrum in 51 (27.9%) and Polygon in 31 (16.9%). A series whose leading term is a different entity at different dates is not describing one system across time.
 
+## The churn between two dates
+
+Table 1 reports 1,393m of gross movement across the sixteen non-Plasma legs. That is *endpoint* gross: the sum of each leg's |end − start|. It is a floor on what moved, because a leg that rises and falls back to its starting value contributes nothing to it and yet may have carried a billion units.
+
+Summing the absolute change of every leg on every 48-hour step measures the path instead.
+
+Table 6 — path movement against endpoint movement.
+
+| Measure | All 17 legs | Excluding Plasma |
+|---|---|---|
+| Endpoint gross, \|end − start\| | 2,127.4m | 1,393m |
+| Path gross, sum of \|48h change\| | 32,285.2m | 11,945.6m |
+| Net change over the year | +735.8m | +0.9m |
+| Path gross per unit of net | 43.9:1 | **12,866:1** |
+
+The panel moved **32,285.2m units through the year** to finish 735.8m higher, so the path is 15.2x the endpoint figure. Plasma alone is 20,339.6m of it, or **63.0%**. Remove Plasma and the remaining sixteen legs churn **11,945.6m to net +0.928m** — a ratio of roughly **12,900:1**, an order of magnitude above the 1,500:1 the endpoint table reports. The endpoint number is not wrong; it is the minimum. A monitor comparing churn to a liquidity buffer needs the path.
+
+| Leg | Path movement | Share of total |
+|---|---|---|
+| Plasma | 20,339.6m | 63.0% |
+| Arbitrum | 3,157.5m | 9.8% |
+| Polygon | 2,281.2m | 7.1% |
+| Mantle | 1,875.2m | 5.8% |
+| HyperEVM | 1,137.6m | 3.5% |
+
+The same conclusion appears in the aggregate's dynamics. Regressing the 48-hour change in total supply on the 48-hour change in each leg, Plasma explains **96.7%** of the variance of the aggregate's changes (r = 0.983, slope 0.984). Arbitrum and Polygon explain **2.5%** each, Mantle 0.3%. The aggregate does not have seventeen degrees of freedom; on this panel it has about one. A covariance-based risk model fitted to total supply would be estimating Plasma's variance and calling it the system's.
+
 ## Concentration without the largest leg
 
 HHI on the full panel is dominated by whichever deployment is biggest. Removing Plasma entirely asks a cleaner question: is the *rest* of the system diversifying?
@@ -1208,12 +1237,20 @@ That is the cleanest version of the paper's argument, and it needs the leg-level
 | 18 Oct 25 | 4 | 1.5% |
 | 25 Jul 26 | 8 | 3.0% |
 
-By the end of the panel, eight of seventeen legs sit below 1% of aggregate supply and hold **3.0%** between them. The count of live deployments nearly doubled across the year while the tail's economic weight stayed in low single digits. Any claim that rests on "number of chains supported" is a statement about coverage of administrative reach, not about the distribution of balances.
+A second cut gives the same answer in units a reader can count.
+
+| Date | Live legs | Legs carrying 50% | Legs carrying 90% |
+|---|---|---|---|
+| 26 Jul 25 | 8 | 2 | 3 |
+| 18 Oct 25 | 10 | 1 | 3 |
+| 25 Jul 26 | 17 | 2 | 6 |
+
+Live deployments more than doubled, from 8 to 17, and the number of legs needed to carry 90% of supply went from three to six. That is the entire diversification, and it is bought in the tail. By the end of the panel, eight of seventeen legs sit below 1% of aggregate supply and hold **3.0%** between them. The count of live deployments nearly doubled across the year while the tail's economic weight stayed in low single digits. Any claim that rests on "number of chains supported" is a statement about coverage of administrative reach, not about the distribution of balances.
 
 ## What a monitor should read
 
 1. **Report the cohort split, not the aggregate.** "Supply grew 28%" and "the original chains shrank 24%" describe different systems, and the second one is the one that recurs.
-2. **Report gross and net together.** 1,393m gross against +0.9m net is a different statement about the same year than +0.9m alone. A coverage or reserve monitor reading only the level cannot see churn, and churn is where the operational risk sits.
+2. **Report gross and net together, and report path gross, not endpoint gross.** 1,393m of endpoint gross against +0.9m net already says the system churned. The path figure is 11,945.6m against the same +0.9m, roughly 12,900:1, and 32,285.2m across all legs. Endpoint gross is a floor; a monitor sizing a buffer against the floor is sizing it against a number that cannot be reached in a normal month.
 3. **Treat an interior concentration maximum as the headline, not the endpoint delta.** This panel's most concentrated observation is 8 October 2025 and 2.6x the end-point value.
 4. **Do not extrapolate a launch ramp.** Eight of seventeen legs halved from their own peak, at a median of 56 days, and the two fastest lost half their balance inside six weeks. A ramp reading is a moment, not a level.
 5. **Report concentration with and without the largest member.** The two readings disagree on direction, not just size. The full-panel path peaks mid-year; the ex-largest path is monotone. One number cannot tell a system that concentrated from a system that gained a very large member.
@@ -1234,9 +1271,9 @@ Suwappu builds cross-chain execution infrastructure on several chains in this pa
 
 ## Replication
 
-replication/code/supply_decomposition.py reads replication/data/usdt0_timeseries.csv and prints every figure above: the three-series decomposition, the round-trip gross-to-net ratio, per-leg half-lives with the censored legs separated from the ones that genuinely held, the ramp-window migration test, the entry batches, drawdown and 48-hour step size, top-leg persistence, concentration excluding the largest leg, and the tail share. Passing --write-svg regenerates the chart. Offline, no credentials.
+replication/code/supply_decomposition.py reads replication/data/usdt0_timeseries.csv and prints every figure above: the three-series decomposition, the round-trip gross-to-net ratio, per-leg half-lives with the censored legs separated from the ones that genuinely held, the ramp-window migration test, the entry batches, drawdown and 48-hour step size, top-leg persistence, concentration excluding the largest leg, the tail share and legs-to-threshold counts, and the path-versus-endpoint churn with its variance decomposition. Passing --write-svg regenerates all three exhibits. Offline, no credentials.
 
-replication/code/verify_supply_decomposition.py re-derives all 118 published figures by an independent route and exits non-zero on any disagreement, so no number can drift from the data it cites. Two figures were corrected with it before publication: the net change is 27.8%, not 27.9%, and three of the nine non-halving legs had ample time after their peak and genuinely held rather than being right-censored.`;
+replication/code/verify_supply_decomposition.py re-derives all 158 published figures by an independent route and exits non-zero on any disagreement, so no number can drift from the data it cites. Two figures were corrected with it before publication: the net change is 27.8%, not 27.9%, and three of the nine non-halving legs had ample time after their peak and genuinely held rather than being right-censored.`;
 
 export const researchPosts: ResearchPost[] = [
     {

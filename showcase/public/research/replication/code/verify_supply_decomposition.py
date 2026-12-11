@@ -17,6 +17,7 @@ Checks:
   H. ramp window          Plasma gain, incumbent fall, incumbent share of the ramp
   I. entry batches        legs grouped by first nonzero observation
   J. new analyses         drawdown, top-leg persistence, ex-largest concentration,
+                          tail share, legs-to-threshold
                           tail share — recomputed independently
 
 Each check prints PASS/FAIL with the computed and the published value; the script exits
@@ -304,6 +305,71 @@ def main():
         small = sum(v(r, c) for c in cols if 0 < v(r, c) < 0.01 * t)
         check(f'tail share {d} (%)', 100 * small / t, share, 0.05)
         check_eq(f'tail legs {d}', sum(1 for c in cols if 0 < v(r, c) < 0.01 * t), n_small)
+
+    # ------------------------------------------------------------ K. churn
+    print('\nK. path vs endpoint churn, variance attribution, legs-to-threshold')
+    path = {c: sum(abs(v(rows[i], c) - v(rows[i - 1], c)) for i in range(1, len(rows)))
+            for c in cols}
+    total_path = sum(path.values())
+    ep = sum(abs(v(last, c) - v(first, c)) for c in cols)
+    nx = [c for c in cols if c != 'supply_Plasma']
+
+    check('endpoint gross, all legs (m)', ep / M, 2127.4, 0.05)
+    check('path gross, all legs (m)', total_path / M, 32285.2, 0.05)
+    check('path is 15.2x endpoint', total_path / ep, 15.2, 0.05)
+    check('Plasma share of path movement (%)', 100 * path['supply_Plasma'] / total_path, 63.0, 0.05)
+    for leg, val in (('Arbitrum', 3157.5), ('Polygon', 2281.2), ('Mantle', 1875.2), ('HyperEVM', 1137.6)):
+        check(f'path movement {leg} (m)', path['supply_' + leg] / M, val, 0.05)
+    check('path movement Arbitrum share (%)', 100 * path['supply_Arbitrum'] / total_path, 9.8, 0.05)
+    check('path movement Polygon share (%)', 100 * path['supply_Polygon'] / total_path, 7.1, 0.05)
+    check('path movement Mantle share (%)', 100 * path['supply_Mantle'] / total_path, 5.8, 0.05)
+    check('path movement HyperEVM share (%)', 100 * path['supply_HyperEVM'] / total_path, 3.5, 0.05)
+
+    ex_path = sum(path[c] for c in nx)
+    ex_net = sum(v(last, c) for c in nx) - sum(v(first, c) for c in nx)
+    check('ex-Plasma path gross (m)', ex_path / M, 11945.6, 0.05)
+    check('ex-Plasma net (m)', ex_net / M, 0.928, 0.0005)
+    check('ex-Plasma churn per unit of net', ex_path / abs(ex_net), 12866, 1)
+    # the published ratio is quoted as "roughly 12,900:1"
+    check_eq('published churn ratio rounds to 12,900',
+             round(ex_path / abs(ex_net), -2), 12900)
+    # and it must be an order of magnitude above the endpoint ratio already published
+    check_eq('path churn exceeds endpoint churn by >5x',
+             (ex_path / abs(ex_net)) / (1392.5 / abs(ex_net)) > 5, True)
+
+    agg = [sum(v(rows[i], c) - v(rows[i - 1], c) for c in cols) for i in range(1, len(rows))]
+    ma = sum(agg) / len(agg)
+    va = sum((a - ma) ** 2 for a in agg)
+    for leg, r2 in (('Plasma', 0.967), ('Arbitrum', 0.025), ('Polygon', 0.025), ('Mantle', 0.003)):
+        d = [v(rows[i], 'supply_' + leg) - v(rows[i - 1], 'supply_' + leg) for i in range(1, len(rows))]
+        md = sum(d) / len(d)
+        cv = sum((a - ma) * (b - md) for a, b in zip(agg, d))
+        vd = sum((b - md) ** 2 for b in d)
+        got = (cv ** 2) / (va * vd)
+        check(f'R^2 of aggregate changes on {leg}', got, r2, 0.0005)
+    # correlation and slope quoted alongside R^2
+    dpl = [v(rows[i], 'supply_Plasma') - v(rows[i - 1], 'supply_Plasma') for i in range(1, len(rows))]
+    md = sum(dpl) / len(dpl)
+    cv = sum((a - ma) * (b - md) for a, b in zip(agg, dpl))
+    check('corr(aggregate, Plasma) = 0.983', cv / (va ** 0.5 * sum((b - md) ** 2 for b in dpl) ** 0.5), 0.983, 0.0005)
+    check('slope of aggregate on Plasma = 0.984', cv / va, 0.984, 0.0005)
+
+    for d, live, n50, n90 in (('2025-07-26', 8, 2, 3), ('2025-10-18', 10, 1, 3), ('2026-07-25', 17, 2, 6)):
+        r = by_date[d]
+        shares = sorted((v(r, c) for c in cols if v(r, c) > 0), reverse=True)
+        t = sum(shares)
+        counts = []
+        for th in (0.5, 0.9):
+            acc, n = 0.0, 0
+            for x in shares:
+                acc += x / t
+                n += 1
+                if acc >= th:
+                    break
+            counts.append(n)
+        check_eq(f'legs to 50% {d}', counts[0], n50)
+        check_eq(f'legs to 90% {d}', counts[1], n90)
+        check_eq(f'live legs {d}', len(shares), live)
 
     # ------------------------------------------------------------------ verdict
     print()
