@@ -144,10 +144,7 @@ export default async function Home() {
         agentApiChains: productStats.agentApiChains,
       }),
     },
-    {
-      q: h('faq.venuesQuestion', { routerCount: productStats.routerCount }),
-      a: h('faq.venuesAnswer'),
-    },
+    { q: h('faq.quoteQuestion'), a: h('faq.quoteAnswer') },
     { q: h('faq.authorityQuestion'), a: h('faq.authorityAnswer') },
     { q: h('faq.interfacesQuestion'), a: h('faq.interfacesAnswer') },
   ];

@@ -265,12 +265,12 @@
       "title": "The practical questions, answered plainly.",
       "coverageQuestion": "What does the platform actually cover?",
       "coverageAnswer": "The generated inventory lists {platformChains} platform chains and {routerCount} integrated routing venues. Routing is chain-gated, and the Agent API currently exposes {agentApiChains} chains.",
-      "venuesQuestion": "Do all {routerCount} venues compete for every quote?",
-      "venuesAnswer": "No. Venue support varies by chain and route. Suwappu evaluates the compatible subset and exposes the selected route.",
       "authorityQuestion": "Who authorizes execution?",
       "authorityAnswer": "Self-custody flows return unsigned transactions for the caller to sign. Managed REST execution can sign and broadcast through a managed wallet under server-side controls.",
       "interfacesQuestion": "Do REST, MCP, and A2A have the same authority?",
-      "interfacesAnswer": "No. REST includes managed and self-custody execution paths. MCP’s execute_swap prepares an unsigned transaction and does not broadcast it. A2A stops at discovery and quoting."
+      "interfacesAnswer": "No. REST includes managed and self-custody execution paths. MCP’s execute_swap prepares an unsigned transaction and does not broadcast it. A2A stops at discovery and quoting.",
+      "quoteQuestion": "How long does a quote last, and how do I retry safely?",
+      "quoteAnswer": "A quote_id is valid for about 60 seconds and is bound to the wallet that requested it. Re-quote instead of reusing an expired id. For managed execution, send the same Idempotency-Key after a timeout and read GET /swap/status/:swapId before retrying."
     },
     "close": {
       "eyebrow": "Choose the authority model",
