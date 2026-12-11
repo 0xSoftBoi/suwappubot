@@ -1,7 +1,7 @@
 import { withX402Keyless } from '../middleware/x402Keyless'
 import crypto from 'crypto'
 import { randomBytes, createHash } from 'node:crypto'
-import { and, desc, eq, gte, isNull, or, sql } from 'drizzle-orm'
+import { and, desc, eq, gte, inArray, isNull, or, sql } from 'drizzle-orm'
 import { Effect, Either, Option } from 'effect'
 import { Hono, type Context, type Next } from 'hono'
 import { z } from 'zod'
@@ -18,6 +18,7 @@ import { PURCHASABLE_TIERS, SUBSCRIPTION_PERIOD_DAYS, TIER_PRICES_USD } from '..
 import { openApiToPostmanCollection } from '../lib/postman'
 import { type SpendPermission, validateSpendPermission } from '../lib/spendPermission'
 import { assertSenderBound, consumePayment } from '../lib/paymentConsumption'
+import { rpcTxHash, txHashVariants } from '../lib/txHash'
 import { verifyX402Payment } from '../lib/x402Verify'
 import { verifyTradeProof } from '../hackathon/tokyo2026/world-id/guardianGate'
 import { loadWorldIdConfig, isWorldIdConfigured } from '../hackathon/tokyo2026/world-id/config'
@@ -4695,7 +4696,13 @@ agentRoutes.post('/billing/topup', async (c) => {
 		)
 	}
 
-	const { txHash, chain, amount } = parsed.data
+	const { txHash: rawTxHash, chain, amount } = parsed.data
+	// Legacy rows may hold the bare / as-given spelling: CHECK against every variant,
+	// WRITE only the canonical (0x + lowercase) form. Strictly additive (lib/txHash.ts).
+	// Lowercased on BOTH sides: the queries below fold lower() over the stored
+	// column, and txHashVariants carries the incoming value's own casing too.
+	const txHashLookup = [...new Set(txHashVariants(rawTxHash).map((v) => v.toLowerCase()))]
+	const txHash = ['solana', 'tron'].includes(chain.trim().toLowerCase()) ? rawTxHash.trim() : String(rpcTxHash(rawTxHash))
 	if (!Number.isFinite(amount) || amount <= 0) {
 		return c.json(
 			{ success: false, error: 'amount must be a positive number (USDC)', error_code: 'VALIDATION_ERROR' },
@@ -4714,7 +4721,15 @@ agentRoutes.post('/billing/topup', async (c) => {
 					db
 						.select()
 						.from(agentCreditTopups)
-						.where(eq(agentCreditTopups.txHash, txHash))
+						// lower() on the STORED column, not just on the variants:
+						// legacy rows were inserted with the client's own casing
+						// (the old code wrote txHash unmodified), so an agent
+						// holding a `0xAbC...` topup could resubmit `0xabc...`,
+						// miss this pre-check AND miss the unique-target conflict.
+						// Only consumed_payments currently stops that, which makes
+						// this guard decorative without the fold. Needs a
+						// lower(tx_hash) functional index to stay cheap.
+						.where(inArray(sql`lower(${agentCreditTopups.txHash})`, txHashLookup))
 						.limit(1),
 				catch: (e) => new Error(`Database error: ${e}`),
 			})
@@ -4899,7 +4914,13 @@ agentRoutes.post('/billing/subscribe', async (c) => {
 		)
 	}
 
-	const { txHash, chain, amount, tier } = parsed.data
+	const { txHash: rawTxHash, chain, amount, tier } = parsed.data
+	// Legacy rows may hold the bare / as-given spelling: CHECK against every variant,
+	// WRITE only the canonical (0x + lowercase) form. Strictly additive (lib/txHash.ts).
+	// Lowercased on BOTH sides: the queries below fold lower() over the stored
+	// column, and txHashVariants carries the incoming value's own casing too.
+	const txHashLookup = [...new Set(txHashVariants(rawTxHash).map((v) => v.toLowerCase()))]
+	const txHash = ['solana', 'tron'].includes(chain.trim().toLowerCase()) ? rawTxHash.trim() : String(rpcTxHash(rawTxHash))
 	const price = TIER_PRICES_USD[tier]
 	if (price === undefined) {
 		return c.json({ success: false, error: `Unknown tier: ${tier}`, error_code: 'VALIDATION_ERROR', purchasable: PURCHASABLE_TIERS }, 400)
@@ -4923,7 +4944,13 @@ agentRoutes.post('/billing/subscribe', async (c) => {
 			// 1) Fast idempotency pre-check on the funding tx.
 			const existing = yield* Effect.tryPromise({
 				try: () =>
-					db.select().from(agentSubscriptions).where(eq(agentSubscriptions.txHash, txHash)).limit(1),
+					// lower() on the stored column — see the agentCreditTopups
+					// pre-check above for why the fold is load-bearing.
+					db
+						.select()
+						.from(agentSubscriptions)
+						.where(inArray(sql`lower(${agentSubscriptions.txHash})`, txHashLookup))
+						.limit(1),
 				catch: (e) => new Error(`Database error: ${e}`),
 			})
 			if (existing[0]) {

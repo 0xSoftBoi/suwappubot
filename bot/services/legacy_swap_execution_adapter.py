@@ -22,6 +22,30 @@ from bot.models.execution import (
 from bot.models.swap import SwapStatus, SwapTransaction
 from bot.services.execution_lifecycle import ParentState, TERMINAL_STATES
 from bot.services.execution_store import ExecutionStore, ExecutionStoreError, execution_store
+from bot.utils.tx_hash import tx_hash_variants
+
+
+def _same_tx_identity(stored: Optional[str], swap_hash: str) -> bool:
+    """True when two spellings name the same transaction.
+
+    Case is folded on BOTH sides, which `tx_hash_variants` alone does not do:
+    it carries the *incoming* value's casing plus the lowercase spellings, so a
+    mixed-case value already sitting in the OTHER column is not covered.
+
+    That asymmetry is reachable and the consequence is severe. `/swap/record`
+    accepts a `0x`-prefixed hash in any case, so rows predating canonicalization
+    can hold `0xAbC...`. If `swap_transactions.tx_hash` is then folded to
+    `0xabc...` (which `scripts/backfill_tx_hash_prefix.py` does) while
+    `execution_child_placements.external_tx_hash` keeps `0xAbC...`, a
+    variants-membership test misses and this raises on EVERY poll pass. In
+    `tx_poller` that raise happens before the commit, so the swap could never be
+    written COMPLETED or FAILED and the user would never be notified -- a
+    permanently stuck money-path row produced by a backfill advertised as
+    cosmetic.
+    """
+    if not stored:
+        return False
+    return stored.strip().lower() in {v.lower() for v in tx_hash_variants(swap_hash)}
 
 
 class LegacySwapProjectionError(ExecutionStoreError):
@@ -139,7 +163,16 @@ def _ensure_child(
         child.submitted_at = child.submitted_at or swap.updated_at or datetime.utcnow()
         child.state = "submitted"
         session.flush()
-    elif swap.tx_hash and child.external_tx_hash != swap.tx_hash:
+    elif swap.tx_hash and not _same_tx_identity(child.external_tx_hash, swap.tx_hash):
+        # Compare across spellings, not with `==`. The same hash can be stored
+        # bare (EVM executors persisted `HexBytes.hex()`, which has no `0x`
+        # prefix from hexbytes 1.x on) or `0x`-prefixed (provider APIs, and
+        # everything written since normalization landed in swap_engine's
+        # _update_tx_hash). A plain `!=` reads that purely cosmetic difference
+        # as "the transaction identity changed" and aborts the projection for
+        # a swap that is in fact perfectly consistent -- a false alarm that
+        # gets MORE likely during the transition, since a child row written
+        # before the fix now meets a canonicalized swap.tx_hash.
         raise LegacySwapProjectionError(
             "legacy swap external tx identity changed after canonical child creation: "
             f"{child.external_tx_hash} -> {swap.tx_hash}"
