@@ -12,7 +12,7 @@
  * than introducing a viem client for these simple reads.
  */
 
-import { getRpcUrl, getRpcFallbackUrl } from '../config/chains'
+import { RPC_ENDPOINT_LISTS, getRpcFallbackUrl, getRpcUrl, getRpcUrls, rpcFetch } from '../config/chains'
 import { SOLANA_TOKENS } from '../services/JupiterService'
 
 export interface SimulationCheck {
@@ -112,7 +112,11 @@ interface RpcEndpoints {
  * a check's `detail`, since that flows straight into the API response.
  */
 function classifyRpcError(e: unknown): string {
-	if (e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
+	const cause = e instanceof Error ? e.cause : undefined
+	if (
+		(e instanceof Error && (e.name === 'TimeoutError' || e.name === 'AbortError')) ||
+		(cause instanceof Error && (cause.name === 'TimeoutError' || cause.name === 'AbortError'))
+	) {
 		return 'RPC timeout'
 	}
 	if (e instanceof Error) {
@@ -357,7 +361,13 @@ const EVM_ADDRESS_SHAPE_RE = /^0x[0-9a-fA-F]{40}$/
 /** Runs checks 2-5 (balance, allowance, gas, eth_call) for an EVM quote. Never throws. */
 export async function runEvmChecks(input: EvmCheckInput): Promise<SimulationCheck[]> {
 	const rpcUrl = getRpcUrl(input.chainId)
-	const rpc: RpcEndpoints | null = rpcUrl ? { primary: rpcUrl, fallback: getRpcFallbackUrl(input.chainId), expectedChainId: input.chainId } : null
+	// Fallback: the fixed, verified constant when the chain has one; otherwise the
+	// next entry of the chain's failover list. Either way rpcCall only trusts a
+	// fallback after an eth_chainId match against expectedChainId.
+	const fallbackUrl = rpcUrl
+		? (getRpcFallbackUrl(input.chainId) ?? getRpcUrls(input.chainId).find((u) => u !== rpcUrl) ?? null)
+		: null
+	const rpc: RpcEndpoints | null = rpcUrl ? { primary: rpcUrl, fallback: fallbackUrl, expectedChainId: input.chainId } : null
 	const isNative = isNativeEvmToken(input.fromTokenAddress)
 	const checks: SimulationCheck[] = []
 
@@ -623,7 +633,7 @@ const SOLANA_ADDRESS_SHAPE_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/
 /** Runs checks 2 and 4 (balance, gas/fee affordability) for a Solana quote. Never throws. */
 export async function runSolanaChecks(input: SolanaCheckInput): Promise<{ balance: SimulationCheck; gas: SimulationCheck }> {
 	// Solana isn't in CHAIN_ID_TO_KEY (that map is EVM-only), so resolve its RPC directly.
-	const solanaRpcUrl = process.env.SOLANA_RPC_URL || 'https://api.mainnet-beta.solana.com'
+	const solanaRpcUrls = RPC_ENDPOINT_LISTS.solana ?? []
 
 	if (!input.fromAddress) {
 		return {
@@ -666,12 +676,11 @@ export async function runSolanaChecks(input: SolanaCheckInput): Promise<{ balanc
 	const isNativeSol = !mintInfo || mintInfo.symbol === 'SOL' || mintInfo.symbol === 'WSOL'
 
 	try {
-		const res = await fetch(solanaRpcUrl, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getBalance', params: [input.fromAddress] }),
-			signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
-		})
+		const res = await rpcFetch(
+			solanaRpcUrls,
+			{ body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getBalance', params: [input.fromAddress] }) },
+			RPC_TIMEOUT_MS,
+		)
 		const data = (await res.json()) as { result?: { value?: number }; error?: { message: string } }
 		if (data.error || data.result?.value === undefined) {
 			const detail = `unavailable: ${data.error?.message ?? 'no result'}`
