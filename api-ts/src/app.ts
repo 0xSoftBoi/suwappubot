@@ -18,6 +18,13 @@ import { ipRateLimit } from './middleware/ipRateLimit'
 import { CHAINS } from './services/TokenService'
 import { adminGrowthRoutes } from './routes/adminGrowth'
 import { webEventRoutes } from './routes/webEvents'
+import { agentSessionRoutes } from './routes/agentSession'
+import { bankAgentRoutes, bankWebappRoutes } from './routes/bank'
+import { bankX402PublicRoutes } from './routes/bank/agents'
+import { bankCardWebhookRoutes } from './routes/bank/cardWebhooks'
+import { bankPublicRoutes } from './routes/bank/payments'
+import { bankNetworkPublicRoutes } from './routes/bank/platform'
+import { bankWebhookRoutes } from './routes/bank/webhooks'
 import { bodyLimit } from 'hono/body-limit'
 import {
 	a2aRoutes,
@@ -94,11 +101,14 @@ export interface AppConfig {
 // Per-request context variables set by middleware (see request-ID middleware below).
 type AppVariables = { requestId: string }
 
+// Remittance claim tokens are bearer secrets carried in the URL path: never write them to logs or Sentry.
+const redactClaimPath = (s: string) => s.replace(/(\/remittance\/claim\/|\/claim\/)[^/?\s]+/g, '$1[redacted]')
+
 export function createApp(config: AppConfig) {
 	const app = new Hono<{ Variables: AppVariables }>()
 
 	// Global middleware
-	app.use('*', honoLogger())
+	app.use('*', honoLogger((str, ...rest) => console.log(redactClaimPath(str), ...rest)))
 	app.use('*', createCorsMiddleware(config.allowedOrigins))
 
 	// OpenTelemetry request tracing — only registered when OTEL_ENABLED='true'.
@@ -125,7 +135,7 @@ export function createApp(config: AppConfig) {
 		const ms = performance.now() - start
 		c.header('X-Response-Time', `${ms.toFixed(0)}ms`)
 		if (ms > 100) {
-			logger.info(`${c.req.method} ${c.req.path} → ${c.res.status} in ${ms.toFixed(0)}ms`)
+			logger.info(`${c.req.method} ${redactClaimPath(c.req.path)} → ${c.res.status} in ${ms.toFixed(0)}ms`)
 		}
 	})
 
@@ -140,7 +150,7 @@ export function createApp(config: AppConfig) {
 			// traffic, not incidents — capturing them would flood the quota.
 			if (err.status >= 500) {
 				captureServerError(err, {
-					path: c.req.path,
+					path: redactClaimPath(c.req.path),
 					method: c.req.method,
 					requestId,
 					status: err.status,
@@ -162,7 +172,7 @@ export function createApp(config: AppConfig) {
 		}
 
 		logger.error({ err, requestId }, 'Unhandled error')
-		captureServerError(err, { path: c.req.path, method: c.req.method, requestId })
+		captureServerError(err, { path: redactClaimPath(c.req.path), method: c.req.method, requestId })
 		return c.json({ error: 'Internal Server Error', requestId, timestamp }, 500)
 	})
 
@@ -224,6 +234,34 @@ export function createApp(config: AppConfig) {
 	// Telegram init-data fall through to the existing api-ts implementation.
 	app.route('/', createTerminalSwapProxyRoutes({ baseUrl: config.internalApiUrl }))
 
+	// Suwappu Bank (webapp-authed). Must precede the general /webapp router.
+	// Bank request bodies are bounded: the largest legitimate payloads are an ISO 20022
+	// batch or a payroll run. Unbounded bodies let a single request pin the event loop.
+	app.use('/webapp/bank/*', bodyLimit({ maxSize: 2 * 1024 * 1024 }))
+	app.use('/v1/agent/bank/*', bodyLimit({ maxSize: 2 * 1024 * 1024 }))
+	app.use('/bank/webhooks/*', bodyLimit({ maxSize: 1024 * 1024 }))
+	app.use('/webhooks/bank/*', bodyLimit({ maxSize: 1024 * 1024 }))
+	app.use('/public/bank/*', bodyLimit({ maxSize: 64 * 1024 }))
+	app.use('/x402/bank/*', bodyLimit({ maxSize: 1024 * 1024 }))
+	app.route('/webapp/bank', bankWebappRoutes)
+	// Same Telegram-authed bank app at a second path. The production edge worker sends every
+	// `/webapp/*` request on api.suwappu.bot to python-api (allowlisted exceptions aside), so
+	// `/webapp/bank` is unreachable through that domain until the worker is redeployed;
+	// `/bank/app/*` is not under a python prefix and reaches api-ts today.
+	app.use('/bank/app/*', bodyLimit({ maxSize: 2 * 1024 * 1024 }))
+	app.route('/bank/app', bankWebappRoutes)
+	// Bank provider webhooks (raw-body signature verified, no user auth).
+	app.use('/bank/webhooks/*', ipRateLimit(600)) // signature-authenticated ramp provider callbacks
+	app.route('/bank/webhooks', bankWebhookRoutes)
+	// Bank public surfaces (no user auth). Each exposes ONLY the named handlers.
+	app.use('/webhooks/bank/*', ipRateLimit(600)) // signature-authenticated issuer callbacks
+	app.use('/public/bank/*', ipRateLimit(120))
+	app.use('/x402/bank/*', ipRateLimit(240))
+	app.route('/webhooks/bank/cards', bankCardWebhookRoutes) // signature-authenticated
+	app.route('/public/bank/network', bankNetworkPublicRoutes) // GET /.well-known/suwappu-pay/:handle
+	app.route('/public/bank', bankPublicRoutes) // GET /invoices/:slug
+	app.route('/x402/bank', bankX402PublicRoutes) // ALL /pay/:slug (x402 paywall)
+
 	// Native api-ts swap routes are still ahead of the general /webapp routers below.
 	app.route('/webapp/swap', swapRoutes)
 
@@ -267,6 +305,7 @@ export function createApp(config: AppConfig) {
 
 	// Core agent routes (v1/agent/*) enforce their own public/authenticated boundaries.
 	// Protocol-specific routes mounted below define their own auth boundary as well.
+	app.route('/v1/agent/wallet/session', agentSessionRoutes)
 	app.route('/v1/agent', agentRoutes)
 
 	// First-party marketing-site events (public; no auth, no PII). 120/min per
@@ -278,6 +317,8 @@ export function createApp(config: AppConfig) {
 	app.route('/v1/agent/perps', perpsRoutes)
 	app.route('/v1/agent/predict', predictRoutes)
 	app.route('/v1/agent/lend', lendRoutes)
+	// Suwappu Bank (agent-authed)
+	app.route('/v1/agent/bank', bankAgentRoutes)
 
 	// Market data distribution layer (Databento-parity, Phase 3) — reference,
 	// historical OHLCV, and live WS price ticks. Auth mirrors /v1/agent (org API
@@ -491,7 +532,7 @@ Authenticated calls use \`Authorization: Bearer suwappu_sk_...\`. Get one from P
 ## Managed Wallets
 - GET /v1/agent/wallets — List managed (Turnkey) wallets
 - POST /v1/agent/wallets — Create a managed wallet
-- POST /v1/agent/wallet/policy — Attach a spending-limit / address-whitelist policy
+- POST /v1/agent/wallet/policy — Attach a spending-limit (enforced: per-tx native value in wei only) / address-whitelist (recorded only, not enforced) policy
 - GET /v1/agent/wallet/policies — List wallet policies
 - DELETE /v1/agent/wallet/policy/:policyId — Remove a wallet policy
 

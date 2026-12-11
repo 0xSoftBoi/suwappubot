@@ -110,7 +110,15 @@
       "contactTitle": "Contact",
       "contactDesc": "Talk to the team",
       "language": "Language",
-      "mobileTitle": "Menu"
+      "mobileTitle": "Menu",
+      "copyTradingTitle": "Copy trading",
+      "copyTradingDesc": "Mirror wallets you pick",
+      "snipingTitle": "Sniping",
+      "snipingDesc": "New launches, with filters",
+      "predictionsTitle": "Predictions",
+      "predictionsDesc": "Prediction markets in the Terminal",
+      "spendPoliciesTitle": "Spend policies",
+      "spendPoliciesDesc": "Caps on what an agent can spend"
     }
   },
   "hero": {
@@ -161,9 +169,12 @@
       "networkFee": "Network fee",
       "priceImpact": "Price impact",
       "quoteExpires": "Quote expires",
+      "quoteType": "Quote type",
+      "indicative": "Indicative, not executable",
       "expired": "expired",
       "seconds": "{seconds}s",
-      "freshQuote": "Get a fresh quote"
+      "freshQuote": "Get a fresh quote",
+      "keyCta": "Run a live quote with a free key"
     },
     "evidence": {
       "ariaLabel": "Checkable product evidence",
@@ -245,7 +256,7 @@
       "managedTitle": "Managed signing",
       "managedBody": "Managed execution signs through KMS envelope encryption (kms_aesgcm_v2), Turnkey-held keys (opt-in per wallet), or an MPC signer, depending on the wallet path.",
       "policiesTitle": "Server-side policies",
-      "policiesBody": "2FA, spending limits, circuit breakers, and social recovery are enforced at the server boundary; approval monitoring auto-revokes what it flags.",
+      "policiesBody": "2FA, per-transaction spending caps on native value (checked at managed execution), circuit breakers, and social recovery are enforced at the server boundary; approval monitoring auto-revokes what it flags.",
       "boundaryTitle": "Current assurance boundary",
       "boundaryBody": "This page does not claim SOC 2 certification or a completed public third-party protocol audit. The security page documents current controls and limitations."
     },

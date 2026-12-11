@@ -12,7 +12,7 @@
  * than introducing a viem client for these simple reads.
  */
 
-import { RPC_ENDPOINT_LISTS, getRpcUrls, rpcFetch } from '../config/chains'
+import { RPC_ENDPOINT_LISTS, getRpcFallbackUrl, getRpcUrl, getRpcUrls, rpcFetch } from '../config/chains'
 import { SOLANA_TOKENS } from '../services/JupiterService'
 
 export interface SimulationCheck {
@@ -51,7 +51,6 @@ export interface SimulationReport {
 }
 
 const RPC_TIMEOUT_MS = 8_000
-const EVM_CHECKS_DEADLINE_MS = 20_000
 
 const NATIVE_EVM_ADDRESSES = new Set([
 	'0x0000000000000000000000000000000000000000',
@@ -87,6 +86,23 @@ interface RpcResult<T> {
 	ok: boolean
 	result?: T
 	error?: string
+	/**
+	 * True when the failure is a TRANSPORT failure (HTTP error, non-JSON body,
+	 * network error, timeout) — i.e. we never got a JSON-RPC answer from a node.
+	 * False/absent with ok=false means a real JSON-RPC `error` object (e.g.
+	 * "execution reverted"), which IS an authoritative node answer.
+	 */
+	transport?: boolean
+	/** True only for real NETWORK failures (unreachable, timeout, non-JSON/invalid body, non-2xx without a JSON-RPC error). A well-formed JSON-RPC error body is never `network` — only this trips the circuit breaker. */
+	network?: boolean
+}
+
+/** Primary RPC URL plus an optional second public endpoint tried once on transport failure. */
+interface RpcEndpoints {
+	primary: string
+	fallback?: string | null
+	/** Chain id the fallback must serve before its answer is trusted. */
+	expectedChainId?: number
 }
 
 /**
@@ -109,31 +125,177 @@ function classifyRpcError(e: unknown): string {
 	return 'RPC error (unknown)'
 }
 
+const RPC_MIN_ATTEMPT_MS = 1_500
+// With a fallback the primary gets a shorter slice so the whole call stays
+// bounded. The EVM report as a whole is additionally capped by
+// EVM_REPORT_DEADLINE_MS (checks run concurrently).
+const RPC_PRIMARY_WITH_FALLBACK_MS = 4_000
+const EVM_REPORT_DEADLINE_MS = 7_000
+// A primary with a transport failure is skipped (when a verified fallback
+// exists) for this long, so later calls don't each wait out the stall.
+const RPC_BREAKER_MS = 60_000
+const RPC_BREAKER_MAX_ENTRIES = 200
+const rpcDownUntil = new Map<string, number>()
+
+function isPrimaryDown(url: string): boolean {
+	const until = rpcDownUntil.get(url)
+	if (until === undefined) return false
+	if (until <= Date.now()) {
+		rpcDownUntil.delete(url)
+		return false
+	}
+	return true
+}
+
+function markPrimaryDown(url: string): void {
+	if (rpcDownUntil.size >= RPC_BREAKER_MAX_ENTRIES) {
+		const now = Date.now()
+		for (const [k, v] of rpcDownUntil) if (v <= now) rpcDownUntil.delete(k)
+		if (rpcDownUntil.size >= RPC_BREAKER_MAX_ENTRIES) rpcDownUntil.clear()
+	}
+	rpcDownUntil.set(url, Date.now() + RPC_BREAKER_MS)
+}
+
+const REVERT_RE = /revert/i
+
+type RpcErrorBody = { code?: unknown; message?: unknown; data?: unknown }
+
+/**
+ * Only a node's genuine execution failure counts as a revert: JSON-RPC code 3
+ * (the de-facto "execution reverted" code) or revert wording in message/data.
+ * Everything else (rate limits -32005, internal errors -32603, timeouts, odd
+ * shapes) is a provider failure, not a statement about the transaction.
+ */
+function isRevertError(err: RpcErrorBody): boolean {
+	if (err.code === 3) return true
+	const msg = typeof err.message === 'string' ? err.message : ''
+	const dat = typeof err.data === 'string' ? err.data : ''
+	return REVERT_RE.test(msg) || REVERT_RE.test(dat)
+}
+
+function interpretBody<T>(data: unknown): RpcResult<T> | null {
+	if (!data || typeof data !== 'object') return null
+	const body = data as { result?: T; error?: unknown }
+	if (body.error !== undefined && body.error !== null) {
+		if (typeof body.error !== 'object') {
+			return { ok: false, transport: true, error: 'RPC provider error' }
+		}
+		const err = body.error as RpcErrorBody
+		if (!isRevertError(err)) {
+			const code = typeof err.code === 'number' ? ` (code ${err.code})` : ''
+			return { ok: false, transport: true, error: `RPC provider error${code}` }
+		}
+		// A real revert from the node. Surface embedded revert data (if present)
+		// alongside the message so eth_call_revert_check can decode it.
+		const message = typeof err.message === 'string' && err.message ? err.message : 'execution reverted'
+		const dataPart = typeof err.data === 'string' && err.data ? ` (data: ${err.data})` : ''
+		return { ok: false, error: `${message}${dataPart}` }
+	}
+	if (body.result === undefined) return null
+	return { ok: true, result: body.result }
+}
+
+async function rpcCallOnce<T>(
+	rpcUrl: string,
+	method: string,
+	params: unknown[],
+	timeoutMs: number,
+): Promise<RpcResult<T>> {
+	try {
+		const res = await fetch(rpcUrl, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+			signal: AbortSignal.timeout(timeoutMs),
+		})
+		let data: unknown
+		try {
+			data = await res.json()
+		} catch {
+			return res.ok
+				? { ok: false, transport: true, network: true, error: 'RPC invalid response' }
+				: { ok: false, transport: true, network: true, error: `RPC HTTP ${res.status}` }
+		}
+		const parsed = interpretBody<T>(data)
+		// Some providers return reverts with HTTP 4xx/5xx — honour a JSON-RPC
+		// error body regardless of status; otherwise a non-2xx is transport.
+		if (!res.ok) {
+			return parsed && parsed.error !== undefined ? parsed : { ok: false, transport: true, network: true, error: `RPC HTTP ${res.status}` }
+		}
+		return parsed ?? { ok: false, transport: true, network: true, error: 'RPC invalid response' }
+	} catch (e) {
+		const error = classifyRpcError(e)
+		return { ok: false, transport: true, network: true, error: error === 'RPC timeout' ? error : 'RPC unreachable' }
+	}
+}
+
+// URLs already confirmed (this process) to serve the expected chain id, plus
+// in-flight probes so concurrent checks share ONE eth_chainId request.
+const verifiedFallbacks = new Set<string>()
+const fallbackProbes = new Map<string, Promise<boolean>>()
+
+function fallbackServesChain(url: string, chainId: number, timeoutMs: number): Promise<boolean> {
+	const key = `${chainId}|${url}`
+	if (verifiedFallbacks.has(key)) return Promise.resolve(true)
+	const inflight = fallbackProbes.get(key)
+	if (inflight) return inflight
+	const probe = (async () => {
+		const r = await rpcCallOnce<string>(url, 'eth_chainId', [], timeoutMs)
+		if (r.ok && typeof r.result === 'string' && Number(r.result) === chainId) {
+			verifiedFallbacks.add(key)
+			return true
+		}
+		return false
+	})().finally(() => fallbackProbes.delete(key))
+	fallbackProbes.set(key, probe)
+	return probe
+}
+
+/**
+ * Raw JSON-RPC call. On a transport failure retries ONCE against the fallback
+ * endpoint (if any, and only after confirming it serves the expected chain).
+ * A primary that recently had a transport failure is skipped (circuit breaker)
+ * when a fallback exists; with no fallback the primary is always attempted.
+ */
 async function rpcCall<T = unknown>(
-	rpcUrl: string[],
+	rpc: RpcEndpoints,
 	method: string,
 	params: unknown[],
 ): Promise<RpcResult<T>> {
-	try {
-		const res = await rpcFetch(
-			rpcUrl,
-			{ body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) },
-			RPC_TIMEOUT_MS,
+	const startedAt = Date.now()
+	const budget = () => Math.max(RPC_MIN_ATTEMPT_MS, RPC_TIMEOUT_MS - (Date.now() - startedAt))
+	let first: RpcResult<T>
+	// Skip a down primary only when the fallback is already VERIFIED for this
+	// chain; otherwise try the primary rather than return a synthetic failure.
+	if (
+		rpc.fallback &&
+		rpc.expectedChainId !== undefined &&
+		verifiedFallbacks.has(`${rpc.expectedChainId}|${rpc.fallback}`) &&
+		isPrimaryDown(rpc.primary)
+	) {
+		first = { ok: false, transport: true, error: 'RPC unreachable' }
+	} else {
+		first = await rpcCallOnce<T>(
+			rpc.primary,
+			method,
+			params,
+			rpc.fallback ? RPC_PRIMARY_WITH_FALLBACK_MS : RPC_TIMEOUT_MS,
 		)
-		const data = (await res.json()) as {
-			result?: T
-			error?: { message: string; data?: string }
-		}
-		if (data.error) {
-			// Surface embedded revert data (if present) alongside the message so
-			// eth_call_revert_check can decode it.
-			const dataPart = data.error.data ? ` (data: ${data.error.data})` : ''
-			return { ok: false, error: `${data.error.message}${dataPart}` }
-		}
-		return { ok: true, result: data.result }
-	} catch (e) {
-		return { ok: false, error: classifyRpcError(e) }
+		if (first.network) markPrimaryDown(rpc.primary)
+		else rpcDownUntil.delete(rpc.primary)
 	}
+	if (!first.transport || !rpc.fallback) return first
+	if (rpc.expectedChainId !== undefined && !(await fallbackServesChain(rpc.fallback, rpc.expectedChainId, budget()))) {
+		return first
+	}
+	const second = await rpcCallOnce<T>(rpc.fallback, method, params, budget())
+	// If the fallback also had a transport failure, report the primary's reason.
+	return second.transport ? first : second
+}
+
+/** Detail for a check that could not run because the RPC was unreachable. */
+function transportUnverifiedDetail(error: string | undefined): string {
+	return `Could not verify: RPC unavailable (${(error ?? 'unknown').replace(/^RPC /, '')})`
 }
 
 function padAddress(addr: string): string {
@@ -198,11 +360,18 @@ const EVM_ADDRESS_SHAPE_RE = /^0x[0-9a-fA-F]{40}$/
 
 /** Runs checks 2-5 (balance, allowance, gas, eth_call) for an EVM quote. Never throws. */
 export async function runEvmChecks(input: EvmCheckInput): Promise<SimulationCheck[]> {
-	const rpcUrl = getRpcUrls(input.chainId)
+	const rpcUrl = getRpcUrl(input.chainId)
+	// Fallback: the fixed, verified constant when the chain has one; otherwise the
+	// next entry of the chain's failover list. Either way rpcCall only trusts a
+	// fallback after an eth_chainId match against expectedChainId.
+	const fallbackUrl = rpcUrl
+		? (getRpcFallbackUrl(input.chainId) ?? getRpcUrls(input.chainId).find((u) => u !== rpcUrl) ?? null)
+		: null
+	const rpc: RpcEndpoints | null = rpcUrl ? { primary: rpcUrl, fallback: fallbackUrl, expectedChainId: input.chainId } : null
 	const isNative = isNativeEvmToken(input.fromTokenAddress)
 	const checks: SimulationCheck[] = []
 
-	if (rpcUrl.length === 0) {
+	if (!rpc) {
 		const unavailable = (name: string, unverified: boolean): SimulationCheck => ({
 			name,
 			status: 'warn',
@@ -236,34 +405,26 @@ export async function runEvmChecks(input: EvmCheckInput): Promise<SimulationChec
 		]
 	}
 
-	// Independent reads run in parallel under an overall deadline so a degraded
-	// endpoint list (N x 8s per call) can't hang the request.
-	const timedOut = (name: string, unverified: boolean): SimulationCheck => ({
-		name,
-		status: 'warn',
-		unverified,
-		detail: 'unverified: simulation timed out',
-	})
-	const withDeadline = <T>(p: Promise<T>, fallbackValue: T): Promise<T> =>
-		new Promise<T>((resolve) => {
-			const t = setTimeout(() => resolve(fallbackValue), EVM_CHECKS_DEADLINE_MS)
-			p.then(
-				(v) => {
-					clearTimeout(t)
-					resolve(v)
-				},
-				() => {
-					clearTimeout(t)
-					resolve(fallbackValue)
-				},
+	// The four checks are independent — run them concurrently, in a fixed output
+	// order, under one shared deadline. A check that hasn't finished by then is
+	// reported as unverified (which blocks would_execute) rather than hanging the
+	// whole report past the server's idle timeout.
+	const withDeadline = (name: string, p: Promise<SimulationCheck>): Promise<SimulationCheck> => {
+		let timer: ReturnType<typeof setTimeout> | undefined
+		const timeout = new Promise<SimulationCheck>((resolve) => {
+			timer = setTimeout(
+				() => resolve({ name, status: 'warn', unverified: true, detail: 'Could not verify: timed out' }),
+				EVM_REPORT_DEADLINE_MS,
 			)
 		})
+		return Promise.race([p, timeout]).finally(() => clearTimeout(timer))
+	}
 	checks.push(
 		...(await Promise.all([
-			withDeadline(checkEvmBalanceSufficient(rpcUrl, input, isNative), timedOut('balance_sufficient', true)),
-			withDeadline(checkEvmAllowanceSufficient(rpcUrl, input, isNative), timedOut('allowance_sufficient', false)),
-			withDeadline(checkEvmGasAffordable(rpcUrl, input, isNative), timedOut('gas_affordable', true)),
-			withDeadline(checkEvmEthCallRevert(rpcUrl, input), timedOut('eth_call_revert_check', false)),
+			withDeadline('balance_sufficient', checkEvmBalanceSufficient(rpc, input, isNative)),
+			withDeadline('allowance_sufficient', checkEvmAllowanceSufficient(rpc, input, isNative)),
+			withDeadline('gas_affordable', checkEvmGasAffordable(rpc, input, isNative)),
+			withDeadline('eth_call_revert_check', checkEvmEthCallRevert(rpc, input)),
 		])),
 	)
 
@@ -271,7 +432,7 @@ export async function runEvmChecks(input: EvmCheckInput): Promise<SimulationChec
 }
 
 async function checkEvmBalanceSufficient(
-	rpcUrl: string[],
+	rpc: RpcEndpoints,
 	input: EvmCheckInput,
 	isNative: boolean,
 ): Promise<SimulationCheck> {
@@ -286,9 +447,9 @@ async function checkEvmBalanceSufficient(
 	try {
 		const required = BigInt(input.fromAmount)
 		if (isNative) {
-			const bal = await rpcCall<string>(rpcUrl, 'eth_getBalance', [input.fromAddress, 'latest'])
+			const bal = await rpcCall<string>(rpc, 'eth_getBalance', [input.fromAddress, 'latest'])
 			if (!bal.ok || bal.result === undefined) {
-				return { name: 'balance_sufficient', status: 'warn', unverified: true, detail: `unavailable: ${bal.error ?? 'no result'}` }
+				return { name: 'balance_sufficient', status: 'warn', unverified: true, detail: bal.transport ? transportUnverifiedDetail(bal.error) : `unavailable: ${bal.error ?? 'no result'}` }
 			}
 			const balance = BigInt(bal.result)
 			return balance >= required
@@ -297,9 +458,9 @@ async function checkEvmBalanceSufficient(
 		}
 		// ERC-20 balanceOf(address)
 		const data = `0x70a08231${padAddress(input.fromAddress)}`
-		const res = await rpcCall<string>(rpcUrl, 'eth_call', [{ to: input.fromTokenAddress, data }, 'latest'])
+		const res = await rpcCall<string>(rpc, 'eth_call', [{ to: input.fromTokenAddress, data }, 'latest'])
 		if (!res.ok || res.result === undefined) {
-			return { name: 'balance_sufficient', status: 'warn', unverified: true, detail: `unavailable: ${res.error ?? 'no result'}` }
+			return { name: 'balance_sufficient', status: 'warn', unverified: true, detail: res.transport ? transportUnverifiedDetail(res.error) : `unavailable: ${res.error ?? 'no result'}` }
 		}
 		const balance = BigInt(res.result)
 		return balance >= required
@@ -311,7 +472,7 @@ async function checkEvmBalanceSufficient(
 }
 
 async function checkEvmAllowanceSufficient(
-	rpcUrl: string[],
+	rpc: RpcEndpoints,
 	input: EvmCheckInput,
 	isNative: boolean,
 ): Promise<SimulationCheck> {
@@ -319,16 +480,16 @@ async function checkEvmAllowanceSufficient(
 		return { name: 'allowance_sufficient', status: 'pass', detail: 'Native token — no ERC-20 allowance required' }
 	}
 	if (!input.fromAddress) {
-		return { name: 'allowance_sufficient', status: 'warn', detail: 'unavailable: no fromAddress provided, skipping allowance check' }
+		return { name: 'allowance_sufficient', status: 'warn', unverified: true, detail: 'unavailable: no fromAddress provided, skipping allowance check' }
 	}
 	if (!input.spender) {
-		return { name: 'allowance_sufficient', status: 'warn', detail: 'unavailable: quote did not include a spender/router address' }
+		return { name: 'allowance_sufficient', status: 'warn', unverified: true, detail: 'unavailable: quote did not include a spender/router address' }
 	}
 	try {
 		const data = `0xdd62ed3e${padAddress(input.fromAddress)}${padAddress(input.spender)}`
-		const res = await rpcCall<string>(rpcUrl, 'eth_call', [{ to: input.fromTokenAddress, data }, 'latest'])
+		const res = await rpcCall<string>(rpc, 'eth_call', [{ to: input.fromTokenAddress, data }, 'latest'])
 		if (!res.ok || res.result === undefined) {
-			return { name: 'allowance_sufficient', status: 'warn', detail: `unavailable: ${res.error ?? 'no result'} (spender: ${input.spender})` }
+			return { name: 'allowance_sufficient', status: 'warn', unverified: true, detail: res.transport ? `${transportUnverifiedDetail(res.error)} (spender: ${input.spender})` : `unavailable: ${res.error ?? 'no result'} (spender: ${input.spender})` }
 		}
 		const allowance = BigInt(res.result)
 		const required = BigInt(input.fromAmount)
@@ -336,12 +497,12 @@ async function checkEvmAllowanceSufficient(
 			? { name: 'allowance_sufficient', status: 'pass', detail: `Allowance ${allowance.toString()} >= required ${required.toString()} (spender: ${input.spender})` }
 			: { name: 'allowance_sufficient', status: 'warn', detail: `Allowance ${allowance.toString()} < required ${required.toString()} — an approval tx will be needed before swap (spender: ${input.spender})` }
 	} catch (e) {
-		return { name: 'allowance_sufficient', status: 'warn', detail: `unavailable: ${classifyRpcError(e)} (spender: ${input.spender})` }
+		return { name: 'allowance_sufficient', status: 'warn', unverified: true, detail: `unavailable: ${classifyRpcError(e)} (spender: ${input.spender})` }
 	}
 }
 
 async function checkEvmGasAffordable(
-	rpcUrl: string[],
+	rpc: RpcEndpoints,
 	input: EvmCheckInput,
 	isNative: boolean,
 ): Promise<SimulationCheck> {
@@ -355,14 +516,14 @@ async function checkEvmGasAffordable(
 	}
 	try {
 		const [balRes, gasPriceRes] = await Promise.all([
-			rpcCall<string>(rpcUrl, 'eth_getBalance', [input.fromAddress, 'latest']),
-			rpcCall<string>(rpcUrl, 'eth_gasPrice', []),
+			rpcCall<string>(rpc, 'eth_getBalance', [input.fromAddress, 'latest']),
+			rpcCall<string>(rpc, 'eth_gasPrice', []),
 		])
 		if (!balRes.ok || balRes.result === undefined) {
-			return { name: 'gas_affordable', status: 'warn', unverified: true, detail: `unavailable: ${balRes.error ?? 'no result'}` }
+			return { name: 'gas_affordable', status: 'warn', unverified: true, detail: balRes.transport ? transportUnverifiedDetail(balRes.error) : `unavailable: ${balRes.error ?? 'no result'}` }
 		}
 		if (!gasPriceRes.ok || gasPriceRes.result === undefined) {
-			return { name: 'gas_affordable', status: 'warn', unverified: true, detail: `unavailable: could not fetch gas price (${gasPriceRes.error ?? 'no result'})` }
+			return { name: 'gas_affordable', status: 'warn', unverified: true, detail: gasPriceRes.transport ? transportUnverifiedDetail(gasPriceRes.error) : `unavailable: could not fetch gas price (${gasPriceRes.error ?? 'no result'})` }
 		}
 		const balance = BigInt(balRes.result)
 		const gasPrice = BigInt(gasPriceRes.result)
@@ -388,16 +549,17 @@ async function checkEvmGasAffordable(
 	}
 }
 
-async function checkEvmEthCallRevert(rpcUrl: string[], input: EvmCheckInput): Promise<SimulationCheck> {
+async function checkEvmEthCallRevert(rpc: RpcEndpoints, input: EvmCheckInput): Promise<SimulationCheck> {
 	if (!input.tx || !input.fromAddress) {
 		return {
 			name: 'eth_call_revert_check',
 			status: 'warn',
+			unverified: true,
 			detail: 'skipped: no executable transaction data or fromAddress available for this quote',
 		}
 	}
 	try {
-		const res = await rpcCall<string>(rpcUrl, 'eth_call', [
+		const res = await rpcCall<string>(rpc, 'eth_call', [
 			{
 				from: input.tx.from,
 				to: input.tx.to,
@@ -406,8 +568,16 @@ async function checkEvmEthCallRevert(rpcUrl: string[], input: EvmCheckInput): Pr
 			},
 			'latest',
 		])
+		if (res.ok && (typeof res.result !== 'string' || !/^0x[0-9a-fA-F]*$/.test(res.result))) {
+			return { name: 'eth_call_revert_check', status: 'warn', unverified: true, detail: 'Could not verify: RPC unavailable (invalid response)' }
+		}
 		if (res.ok) {
 			return { name: 'eth_call_revert_check', status: 'pass', detail: 'eth_call simulation did not revert' }
+		}
+		// Transport failure (HTTP/non-JSON/network/timeout) is NOT a revert; we
+		// never got an answer from a node. Report as not verified.
+		if (res.transport) {
+			return { name: 'eth_call_revert_check', status: 'warn', unverified: true, detail: transportUnverifiedDetail(res.error) }
 		}
 		// Try to pull a decoded reason out of the error message/data.
 		const hexMatch = res.error?.match(/0x[0-9a-fA-F]+/)
@@ -417,7 +587,7 @@ async function checkEvmEthCallRevert(rpcUrl: string[], input: EvmCheckInput): Pr
 			: `Transaction would revert: ${res.error ?? 'unknown error'}`
 		return { name: 'eth_call_revert_check', status: 'fail', detail }
 	} catch (e) {
-		return { name: 'eth_call_revert_check', status: 'warn', detail: `unavailable: ${classifyRpcError(e)}` }
+		return { name: 'eth_call_revert_check', status: 'warn', unverified: true, detail: `unavailable: ${classifyRpcError(e)}` }
 	}
 }
 
@@ -556,7 +726,7 @@ export async function runSolanaChecks(input: SolanaCheckInput): Promise<{ balanc
  * would_execute is true only if every check that ran either passed, or
  * degraded to a 'warn' that is NOT a safety-critical unverified result.
  *
- * balance_sufficient and gas_affordable are safety-critical: a 'warn' there
+ * balance_sufficient, gas_affordable, allowance_sufficient and eth_call_revert_check are safety-critical: a 'warn' there
  * because the check couldn't actually run (no wallet_address, RPC
  * timeout/error, format mismatch) is an unverified result, not a verified
  * pass — so it must not let would_execute report true. Any other 'warn'
@@ -567,7 +737,7 @@ export async function runSolanaChecks(input: SolanaCheckInput): Promise<{ balanc
 export function computeWouldExecute(checks: SimulationCheck[]): boolean {
 	return checks.every((c) => {
 		if (c.status === 'fail') return false
-		if (c.unverified && (c.name === 'balance_sufficient' || c.name === 'gas_affordable')) return false
+		if (c.unverified && (c.name === 'balance_sufficient' || c.name === 'gas_affordable' || c.name === 'allowance_sufficient' || c.name === 'eth_call_revert_check')) return false
 		return true
 	})
 }

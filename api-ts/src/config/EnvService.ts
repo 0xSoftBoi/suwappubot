@@ -132,6 +132,28 @@ export const EnvSchema = Schema.Struct({
 	AUTOPILOT_LLM_MAX_CALLS: Schema.optionalWith(Schema.NumberFromString, { default: () => 8 }),
 	/** Minutes between scheduled cycles. 0 disables the scheduler entirely. */
 	AUTOPILOT_CYCLE_MINUTES: Schema.optionalWith(Schema.NumberFromString, { default: () => 0 }),
+	// Bank pending-transfer reconciler interval in seconds (0 = disabled).
+	// Bank job registry (services/bank/jobs.ts). BANK_JOBS_ENABLED=false stops every bank job.
+	// BANK_JOB_INTERVALS: comma list of `jobName=seconds` overrides (0 disables that job), e.g. "bills=120,partner-webhooks=0".
+	BANK_JOBS_ENABLED: Schema.optionalWith(Schema.String, { default: () => 'true' }),
+	BANK_JOB_INTERVALS: Schema.optionalWith(Schema.String, { default: () => '' }),
+	BANK_RECONCILE_SECONDS: Schema.optionalWith(Schema.NumberFromString, { default: () => 30 }),
+	// Bank M5 ramps. All optional: unset = provider reports PROVIDER_NOT_CONFIGURED.
+	BRIDGE_API_KEY: Schema.optional(Schema.String),
+	BRIDGE_API_BASE_URL: Schema.optionalWith(Schema.String, { default: () => 'https://api.bridge.xyz/v0' }),
+	/** PEM public key returned when the Bridge webhook endpoint was created. */
+	BRIDGE_WEBHOOK_PUBLIC_KEY: Schema.optional(Schema.String),
+	DUE_API_KEY: Schema.optional(Schema.String),
+	DUE_ACCOUNT_ID: Schema.optional(Schema.String),
+	DUE_API_BASE_URL: Schema.optionalWith(Schema.String, { default: () => 'https://api.due.network/v1' }),
+	/** Comma-separated rails the operator has onboarded on Due (e.g. "sepa,spei"). Unset = Due serves no rail. */
+	DUE_ENABLED_RAILS: Schema.optional(Schema.String),
+	// Bank M4 remittance. Base URL used to build claim links; expiry in hours; expiry-refund job seconds (0 disables).
+	BANK_CLAIM_BASE_URL: Schema.optional(Schema.String),
+	// Fixed institution domain advertised in published payment-address documents.
+	BANK_PAY_DOMAIN: Schema.optional(Schema.String),
+	BANK_REMIT_CLAIM_TTL_HOURS: Schema.optionalWith(Schema.NumberFromString, { default: () => 168 }),
+	BANK_REMIT_JOB_SECONDS: Schema.optionalWith(Schema.NumberFromString, { default: () => 300 }),
 	/**
 	 * JSON describing one PAPER agent this environment should have. Seeded on
 	 * boot if missing, never modified if it already exists. Cannot create a live
@@ -230,9 +252,18 @@ export const EnvSchema = Schema.Struct({
 
 	// Stripe billing
 	STRIPE_SECRET_KEY: Schema.optional(Schema.String),
+	/** Public by design (pk_...): used by the card-reveal client SDK. */
+	STRIPE_PUBLISHABLE_KEY: Schema.optional(Schema.String),
 	STRIPE_WEBHOOK_SECRET: Schema.optional(Schema.String),
 	STRIPE_PRO_PRICE_ID: Schema.optional(Schema.String),
 	STRIPE_PREMIUM_PRICE_ID: Schema.optional(Schema.String),
+	// Suwappu Bank cards (M6). All optional: absent -> typed PROVIDER_NOT_CONFIGURED errors.
+	STRIPE_ISSUING_ENABLED: Schema.optional(Schema.String),
+	STRIPE_ISSUING_WEBHOOK_SECRET: Schema.optional(Schema.String),
+	BANK_CARD_SETTLEMENT_ADDRESS_EVM: Schema.optional(Schema.String),
+	BANK_CARD_SETTLEMENT_ADDRESS_SOLANA: Schema.optional(Schema.String),
+	RAIN_API_KEY: Schema.optional(Schema.String),
+	RAIN_API_BASE_URL: Schema.optional(Schema.String),
 
 	// ERC-4337 smart accounts (Kernel v0.3.1 via permissionless.js / viem).
 	// OFF by default — predicting addresses is always available on supported
@@ -246,6 +277,16 @@ export const EnvSchema = Schema.Struct({
 	// it just can't read live isClaimed() state from the chain.
 	REWARDS_DISTRIBUTOR_ADDRESS: Schema.optional(Schema.String),
 	REWARDS_RPC_URL: Schema.optional(Schema.String),
+
+	// Chain-enforced agent session keys (EIP-7702 + delegation caveats, Base). Default OFF.
+	// String 'true'/'false' like the other *_ENABLED flags. Seed = native wei moved from the
+	// owner to the fresh session address in the setup tx (default 0.00005 ETH).
+	AGENT_SESSION_EXECUTION_ENABLED: Schema.optionalWith(Schema.String, { default: () => 'false' }),
+	AGENT_SESSION_GAS_SEED_WEI: Schema.optionalWith(Schema.String, { default: () => '50000000000000' }),
+	// Session lifetime in days (clamped 1..90; the chain enforces expiry via TimestampEnforcer).
+	AGENT_SESSION_TTL_DAYS: Schema.optionalWith(Schema.String, { default: () => '30' }),
+	// Ceiling for a session's daily cap in wei (default 1 ETH). per_tx <= daily <= this.
+	AGENT_SESSION_MAX_DAILY_CAP_WEI: Schema.optionalWith(Schema.String, { default: () => '1000000000000000000' }),
 
 	// OpenTelemetry tracing — fully optional, OFF by default. Unset/false = no
 	// SDK init, no exporter, no network calls, no added latency (see lib/otel.ts).

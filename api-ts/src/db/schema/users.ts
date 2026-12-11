@@ -63,6 +63,8 @@ export const users = pgTable('users', {
 	createdAt: timestamp('created_at').defaultNow(),
 	updatedAt: timestamp('updated_at').defaultNow(),
 	lastActiveAt: timestamp('last_active_at').defaultNow(),
+	/** Last time `username` was confirmed against Telegram (NULL = never). Written by the Python /start + webapp-login paths. */
+	usernameVerifiedAt: timestamp('username_verified_at'),
 })
 
 export type User = typeof users.$inferSelect
