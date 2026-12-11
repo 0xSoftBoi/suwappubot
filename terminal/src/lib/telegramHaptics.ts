@@ -1,3 +1,4 @@
+import { telegramWebApp } from './bankAuth'
 export type TelegramHapticFeedbackLike = {
   impactOccurred: (style: TelegramHapticImpactStyle) => void
   notificationOccurred: (type: TelegramHapticNotificationType) => void
@@ -6,7 +7,7 @@ export type TelegramHapticFeedbackLike = {
 
 function currentFeedback(): TelegramHapticFeedbackLike | undefined {
   if (typeof window === 'undefined') return undefined
-  return window.Telegram?.WebApp?.HapticFeedback
+  return (telegramWebApp() as { HapticFeedback?: TelegramHapticFeedbackLike } | undefined)?.HapticFeedback
 }
 
 function safelyHaptic(

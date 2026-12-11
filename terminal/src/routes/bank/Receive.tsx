@@ -23,7 +23,7 @@ export function Receive() {
   const net = a ? `${a.asset} on ${chainName(a.chain)}` : ''
   return (
     <BankShell title="Receive">
-      <div className="pt-3 pb-24 max-w-xl mx-auto w-full">
+      <div className="pt-3 pb-24 max-w-xl min-[900px]:max-w-none mx-auto w-full">
         {q.isLoading && (
           <div className="flex flex-col items-center gap-4" role="status" aria-label="Loading">
             <Skeleton className="h-9 w-48 !rounded-full" /><Skeleton className="w-[264px] h-[264px] !rounded-[20px]" /><Skeleton className="h-4 w-56" />

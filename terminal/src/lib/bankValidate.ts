@@ -19,6 +19,41 @@ export function isDecimalInput(v: string): boolean {
   return true
 }
 
+/**
+ * Pasted amount text -> plain digits with at most one ".", or null when it cannot be read without guessing.
+ * Both "," and ".": the LAST one is the decimal mark, the other is grouping. A single "," or "." followed by exactly
+ * 3 digits ("1,234", "1.234") is ambiguous (thousands or decimals) and is rejected, never guessed. Never changes magnitude.
+ */
+export function parsePastedAmount(raw: string): string | null {
+  let t = raw.trim()
+  while (t.length && '$€£ '.includes(t[0])) t = t.slice(1)
+  t = t.split(' ').join('').split('\u00a0').join('').split('_').join('')
+  if (!t || t.length > 60) return null
+  for (let i = 0; i < t.length; i++) { const c = t.charCodeAt(i); if (!isDigit(c) && c !== 44 && c !== 46) return null }
+  const lastDot = t.lastIndexOf('.'), lastComma = t.lastIndexOf(',')
+  const count = (ch: string) => t.split(ch).length - 1
+  let dec = -1
+  if (lastDot >= 0 && lastComma >= 0) {
+    dec = Math.max(lastDot, lastComma)
+    const group = lastDot > lastComma ? ',' : '.'
+    if (count(t[dec]) > 1) return null
+    // grouping must come first and every group after the first must be 3 digits
+    const head = t.slice(0, dec).split(group)
+    if (head.some((g, i) => g.length === 0 || (i > 0 && g.length !== 3) || g.includes(t[dec]))) return null
+    return head.join('') + '.' + t.slice(dec + 1)
+  }
+  const sep = lastDot >= 0 ? '.' : lastComma >= 0 ? ',' : ''
+  if (!sep) return t
+  const parts = t.split(sep)
+  if (parts.length > 2) {
+    // repeated single separator is grouping only when every later group is exactly 3 digits
+    return parts.slice(1).every((g) => g.length === 3) && parts[0].length > 0 ? parts.join('') : null
+  }
+  const h = parts[0]
+  if (parts[1].length === 3 && h.length >= 1 && h.length <= 3 && h[0] !== '0') return null // "1,234" / "1.234": thousands or decimals? do not guess
+  return parts[0] + '.' + parts[1]
+}
+
 /** Shape check only: one "@", something before it, a dot inside the domain, no whitespace. */
 export function isEmailLike(v: string): boolean {
   const s = v.trim()

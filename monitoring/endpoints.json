@@ -23,7 +23,7 @@
     "making Railway restart the otherwise healthy frontend container.",
     "",
     "Services with no public URL (python-worker, suwappu-relayer) cannot be",
-    "probed over HTTP at all — they are covered by the Railway deploy webhook",
+    "probed over HTTP at all \u2014 they are covered by the Railway deploy webhook",
     "and by `python3 scripts/status.py`, which reads the control plane."
   ],
   "prod": [
@@ -79,8 +79,11 @@
       "url": "https://suwappu-bridge-production.up.railway.app/"
     },
     {
-      "name": "webapp",
-      "url": "https://webapp-production-897e.up.railway.app/"
+      "name": "app-domain",
+      "url": "https://app.suwappu.bot/",
+      "expect_contains": [
+        "Suwappu"
+      ]
     }
   ],
   "dev": [

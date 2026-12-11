@@ -29,9 +29,9 @@ function useDebounced<T>(v: T, ms: number): T {
  * Recipient lookup: one field, debounced exact-match resolve, recents. States: resolving, found, not found (claim link offer), error.
  * `children` render under the results (extra rows the screen wants, such as "Send as a claim link").
  */
-export function RecipientSearch({ value, onChange, onPick, onClaim, allowAddress = true, placeholder = 'Name, @username or address', label = 'Recipient', children }: {
+export function RecipientSearch({ value, onChange, onPick, onClaim, allowAddress = true, placeholder = 'Name, @username or address', label = 'Recipient', autoFocus = false, children }: {
   value: string; onChange: (v: string) => void; onPick: (r: PickedRecipient) => void; onClaim?: (prefill?: string) => void
-  allowAddress?: boolean; placeholder?: string; label?: string
+  allowAddress?: boolean; placeholder?: string; label?: string; autoFocus?: boolean
   /** Extra rows under the results. Hidden while a not-found message is up, so the claim-link offer is never doubled. */
   children?: ReactNode
 }) {
@@ -45,11 +45,18 @@ export function RecipientSearch({ value, onChange, onPick, onClaim, allowAddress
   const r = q.data
   const showResult = usable && settled === trimmed
   const notFound = showResult && !waiting && !!r && !r.found
+  // Enter picks the resolved match shown below the field (same pick the row's click makes).
+  const onEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== 'Enter' || !showResult || waiting || !r?.found) return
+    e.preventDefault()
+    if (r.kind === 'user') onPick({ kind: 'user', handle: (r.handle ?? trimmed).replace(/^@/, ''), displayName: r.displayName, firstTime: r.firstTime, accounts: r.accounts ?? [], userId: r.userId, recipientRef: r.recipientRef })
+    else if (r.kind === 'address') onPick({ kind: 'address', address: r.address ?? trimmed, firstTime: r.firstTime })
+  }
   return (
     <div>
       <div className="px-4 relative">
         <Icon name="search" size={18} className="absolute left-7 top-1/2 -translate-y-1/2 text-[var(--bk-ink-3)]" />
-        <input aria-label={label} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} className={`${inputClass} pl-10`} autoComplete="off" autoCapitalize="off" spellCheck={false} enterKeyHint="search" />
+        <input aria-label={label} value={value} onChange={(e) => onChange(e.target.value)} onKeyDown={onEnter} placeholder={placeholder} className={`${inputClass} pl-10`} autoComplete="off" autoCapitalize="off" spellCheck={false} enterKeyHint="search" autoFocus={autoFocus} />
       </div>
       {trimmed !== '' && !usable && <p className="px-4 pt-3 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">{/^\d+$/.test(trimmed.replace(/^@/, '')) ? 'Enter a Suwappu @username or a wallet address. Phone numbers and ids can\'t be looked up.' : allowAddress ? 'Enter a Suwappu @username or a wallet address.' : 'Enter a Suwappu @username.'}</p>}
       {waiting && (
