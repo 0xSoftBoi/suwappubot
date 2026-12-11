@@ -35,14 +35,14 @@ from bot.services.price_service import price_service
 
 logger = logging.getLogger(__name__)
 
-# Statuses where the tx was (or may have been) broadcast (holdings really changed).
-# UNKNOWN is included because it MAY have broadcast; omitting it would understate a
-# disposal and leave holdings wrong.
+# Statuses where the tx was broadcast (holdings really changed). UNKNOWN is
+# deliberately excluded: it includes swaps that were never broadcast (hashless
+# orphans, approval-only), and this backfill runs once, so replaying them would
+# write permanent phantom holdings/basis that nothing reverses if they resolve FAILED.
 _REPLAY_STATUSES = (
     SwapStatus.SUBMITTED.value,
     SwapStatus.CONFIRMING.value,
     SwapStatus.COMPLETED.value,
-    SwapStatus.UNKNOWN.value,
 )
 _MAX_REPLAY = 1000  # bound one-time latency for heavy traders
 
@@ -83,11 +83,18 @@ async def backfill_user_positions(user_id: int) -> bool:
             if base.count() > _MAX_REPLAY:
                 raise _TooManySwaps(base.count())
             rows = base.order_by(SwapTransaction.created_at.asc()).all()
-            for s in rows:
-                if s.status == SwapStatus.UNKNOWN.value:
-                    logger.warning(
-                        f"backfill: replaying UNKNOWN (unverified) swap {s.id} for user {user_id}"
-                    )
+            n_unknown = (
+                session.query(SwapTransaction)
+                .filter(
+                    SwapTransaction.user_id == user_id,
+                    SwapTransaction.status == SwapStatus.UNKNOWN.value,
+                )
+                .count()
+            )
+            if n_unknown:
+                logger.warning(
+                    f"backfill: skipped {n_unknown} unverified (UNKNOWN) swaps for user {user_id}"
+                )
             return [
                 (
                     s.from_token,
