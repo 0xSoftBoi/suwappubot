@@ -3,6 +3,8 @@ import Image from 'next/image';
 import SummerNav from '@/components/SummerNav';
 import SummerFooter from '@/components/SummerFooter';
 import { publishedPosts, plannedPosts } from '@/content/research';
+import { Backdrop } from '@/components/v3';
+import '../content-v3.css';
 import styles from './research.module.css';
 
 const SITE = 'https://suwappu.bot';
@@ -44,6 +46,12 @@ const decisionLenses = [
     question: 'What happens when a solver is verified but its most important prediction fails outcome analysis?',
     href: '/research/airdrop-concentration',
     label: 'Model validation',
+  },
+  {
+    seat: 'Onboarding / funding',
+    question: 'When a bot routes native deposits through a third-party MPC bridge, which trust decisions does the bot actually enforce and which stay with the user?',
+    href: '/research/hyperliquid-egress',
+    label: 'HyperUnit integration',
   },
 ] as const;
 
@@ -94,7 +102,7 @@ export default function ResearchPage() {
   };
 
   return (
-    <div className="summer-page docs-shell institutional-page">
+    <div className="summer-page docs-shell institutional-page v3-tone-light cv3-page">
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{ __html: JSON.stringify(collectionLd) }}
@@ -102,7 +110,9 @@ export default function ResearchPage() {
       <SummerNav />
       <main id="main-content">
       <div className={`summer-shell mkt-page ${styles.page}`}>
-        <header className={styles.hero}>
+        <header className={`${styles.hero} cv3-research-hero`}>
+          <Backdrop kind="mesh" />
+          <Backdrop kind="grain" />
           <div className={styles.heroTopline}>
             <p className="summer-kicker">Suwappu Research</p>
             <p className={styles.series}>Treasury · payments · execution · tokenization · model risk</p>
@@ -143,7 +153,7 @@ export default function ResearchPage() {
         <section className={styles.decisionMap} aria-labelledby="decision-map">
           <div className={styles.sectionLabel}>
             <span id="decision-map">Read by decision</span>
-            <span>Five institutional lenses · one evidence standard</span>
+            <span>{decisionLenses.length} institutional lenses · one evidence standard</span>
           </div>
           <div className={styles.decisionList}>
             {decisionLenses.map((lens, index) => (

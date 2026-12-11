@@ -62,6 +62,22 @@ class SwapError(Exception):
         return f"SwapError({self.code.name}={self.code.value}, {self.args[0]!r})"
 
 
+class SwapBroadcastUnknown(SwapError):
+    """A signed swap tx was sent but the node's answer was lost (timeout, 5xx, ...).
+
+    The tx may or may not be live. Callers must NOT re-sign or retry; the
+    locally computed ``tx_hash`` lets reconciliation find the outcome.
+    """
+
+    def __init__(self, tx_hash: str, reason: str = "") -> None:
+        super().__init__(
+            f"Swap broadcast outcome unknown (tx_hash={tx_hash}): the transaction may "
+            f"already be on-chain; do not retry. {reason}".strip()
+        )
+        self.tx_hash = tx_hash
+        self.outcome = "unknown"
+
+
 class ValidationError(Exception):
     """Error during validation."""
 

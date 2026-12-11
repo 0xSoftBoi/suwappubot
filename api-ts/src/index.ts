@@ -6,6 +6,7 @@ import { arbiterEnabled, initHackathonEnv, trustLayerEnabled, worldIdEnabled } f
 import { isWorldIdConfigured } from './hackathon/tokyo2026/world-id/config'
 import { flushDataUsage, stopDataUsageFlusher } from './lib/dataUsage'
 import { logger } from './lib/logger'
+import { runWalletIntegrityCheck } from './lib/walletIntegrityCheck'
 import { initOtel, shutdownOtel } from './lib/otel'
 import { initSentry } from './lib/sentry'
 import { stopA2aCleanup } from './routes/a2a'
@@ -13,6 +14,7 @@ import { stopAgentCleanup } from './routes/agent'
 import { stopDataLiveTicker } from './routes/data'
 import { runEffect, shutdownRuntime } from './runtime'
 import { runAutopilotBootstrap } from './services/autopilot/bootstrap'
+import { startBankReconciler, stopBankReconciler } from './services/bank/reconciler'
 import { startAutopilotScheduler, stopAutopilotScheduler } from './services/autopilot/scheduler'
 
 async function main() {
@@ -86,6 +88,9 @@ async function main() {
 	logger.info(`Environment: ${env.NODE_ENV}`)
 	logger.info(`Database: ${env.DATABASE_URL ? 'configured' : 'not configured'}`)
 
+	// Read-only boot check; logs counts only and never blocks or fails startup.
+	void runWalletIntegrityCheck(env.DATABASE_URL).catch(() => {})
+
 	// Seed the paper agent this environment declares, if it is missing. Paper
 	// only, and never modifies an agent that already exists. If the schema is not
 	// up yet (dual-owned tables — see ADR 0003), the scheduler retries it.
@@ -96,6 +101,9 @@ async function main() {
 	// and (for real money) explicitly in live mode.
 	startAutopilotScheduler(env.AUTOPILOT_CYCLE_MINUTES, seeded ? undefined : env.AUTOPILOT_BOOTSTRAP)
 
+	// Bank pending-transfer reconciler (BANK_RECONCILE_SECONDS, 0 disables).
+	startBankReconciler(env)
+
 	// Graceful shutdown
 	const shutdown = async () => {
 		logger.info('Shutting down...')
@@ -103,6 +111,7 @@ async function main() {
 		stopAgentCleanup()
 		stopDataLiveTicker()
 		stopAutopilotScheduler()
+		stopBankReconciler()
 		// Drain the write-behind usage buffer before stopping the flush timer —
 		// otherwise any unflushed /v1/data/* request counts from the last <30s
 		// are silently dropped on every deploy/restart.
