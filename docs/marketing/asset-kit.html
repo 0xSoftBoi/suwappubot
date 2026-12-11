@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Suwappu — ladder key visuals</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=Newsreader:opsz,wght@6..72,400;6..72,500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{
+  --acc:#E58D2B; --acc-b:#F6A93C; --acc-d:#C9731D;
+  --ink:#17324A; --dim:#4F6F7F; --canvas:#FFFEFB; --cream:#FAF3E6;
+  --soil:#0D0F12; --soil1:#15181C; --line:rgba(23,50,74,.12);
+  --leaf:#3E6B4F; --leafw:rgba(94,156,111,.16);
+  --sans:'Archivo',sans-serif; --serif:'Newsreader',Georgia,serif; --mono:'JetBrains Mono',monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#6f6f6f;display:flex;flex-direction:column;align-items:center;gap:26px;padding:26px;font-family:var(--sans)}
+.cap{color:#eee;font:500 12px/1 var(--mono);letter-spacing:.12em;text-transform:uppercase;align-self:flex-start;margin-left:calc(50% - 600px);padding-top:10px}
+
+/* ---------- 1. portrait poster 1080x1350 ---------- */
+.poster{width:1080px;height:1350px;background:var(--canvas);position:relative;overflow:hidden;display:flex;flex-direction:column;padding:76px 82px 64px}
+.poster::before{content:"";position:absolute;inset:0;background:
+  radial-gradient(120% 70% at 88% -10%, rgba(246,169,60,.16), transparent 60%),
+  radial-gradient(90% 60% at -10% 110%, rgba(94,156,111,.10), transparent 65%)}
+.poster>*{position:relative}
+.mark{display:flex;align-items:center;gap:14px;font-weight:700;font-size:26px;letter-spacing:-.03em;color:var(--ink)}
+.glyph{width:26px;height:26px;border-radius:6px;background:linear-gradient(145deg,var(--acc-b),var(--acc-d))}
+.kick{font-family:var(--mono);font-size:13px;letter-spacing:.16em;text-transform:uppercase;color:var(--dim)}
+.poster h1{font-family:var(--serif);font-weight:500;font-size:92px;line-height:.98;letter-spacing:-.036em;color:var(--ink);margin-top:44px;max-width:15ch}
+.poster h1 em{font-style:normal;color:var(--acc-d)}
+.rows{margin-top:auto;display:flex;flex-direction:column}
+.r{display:grid;grid-template-columns:64px 1fr 210px;align-items:center;gap:20px;padding:17px 0;border-top:1px solid var(--line);color:var(--ink)}
+.r:last-child{border-bottom:1px solid var(--line)}
+.r b{font-family:var(--mono);font-size:17px;font-weight:500;color:#C08F55}
+.r span{font-size:26px;font-weight:600;letter-spacing:-.015em}
+.r i{justify-self:end;font-style:normal;font-family:var(--mono);font-size:12.5px;letter-spacing:.1em;text-transform:uppercase;padding:8px 14px;border-radius:999px;background:var(--leafw);color:var(--leaf);white-space:nowrap}
+.r.exec b{color:var(--acc-d)}
+.r.exec i{background:rgba(201,115,29,.18);color:#7f3d0f;box-shadow:inset 0 0 0 1px rgba(201,115,29,.4)}
+.pfoot{display:flex;justify-content:space-between;align-items:baseline;margin-top:34px;font-family:var(--mono);font-size:16px;color:var(--dim)}
+
+/* ---------- 2. wide 1200x630 ---------- */
+.wide{width:1200px;height:630px;background:var(--soil);color:#EDF1F6;position:relative;overflow:hidden;display:flex;flex-direction:column;justify-content:space-between;padding:62px 68px}
+.wide::after{content:"";position:absolute;inset:auto -10% -50% 44%;height:440px;background:radial-gradient(ellipse at center,rgba(229,141,43,.22),transparent 62%)}
+.wide>*{position:relative;z-index:1}
+.wtop{display:flex;justify-content:space-between;align-items:center}
+.wide .mark{color:#fff}
+.wide .kick{color:rgba(237,241,246,.62)}
+.wide h2{font-family:var(--serif);font-weight:500;font-size:76px;line-height:1.02;letter-spacing:-.034em;text-wrap:balance;max-width:19ch}
+.wide h2 em{font-style:normal;color:var(--acc-b)}
+.wbot{display:flex;justify-content:space-between;align-items:flex-end}
+.wbot .u{font-family:var(--mono);font-size:16px;color:rgba(237,241,246,.62)}
+.strip{display:flex;gap:7px}
+.lv{width:56px;height:60px;border-radius:8px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;background:rgba(237,241,246,.05);border:1px solid rgba(237,241,246,.13)}
+.lv b{font-family:var(--mono);font-size:16px;font-weight:500;color:rgba(237,241,246,.78)}
+.lv i{width:15px;height:3px;border-radius:2px;background:var(--leaf)}
+.lv.x{background:rgba(229,141,43,.16);border-color:rgba(246,169,60,.5)}
+.lv.x b{color:var(--acc-b)}
+.lv.x i{background:#e2726b}
+
+/* ---------- 3. square 1080x1080 stat ---------- */
+.sq{width:1080px;height:1080px;background:var(--cream);color:var(--ink);padding:72px;display:flex;flex-direction:column;justify-content:space-between}
+.sq h2{font-family:var(--serif);font-weight:500;font-size:78px;line-height:1.02;letter-spacing:-.033em;max-width:14ch;text-wrap:balance}
+.sq h2 em{font-style:normal;color:var(--acc-d)}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:26px;border-top:1px solid rgba(138,115,85,.3);padding-top:28px}
+.n{font-family:var(--serif);font-size:96px;line-height:.92;letter-spacing:-.03em}
+.l{display:block;margin-top:12px;font-family:var(--mono);font-size:13px;letter-spacing:.12em;text-transform:uppercase;color:#8A7355}
+.note{font-family:var(--mono);font-size:14px;color:#6B5738;margin-top:22px;line-height:1.5}
+</style>
+</head>
+<body>
+
+<div class="cap">A · poster 1080 × 1350</div>
+<div class="poster">
+  <div class="mark"><span class="glyph"></span>suwappu</div>
+  <p class="kick" style="margin-top:34px">Execution authority</p>
+  <h1>Five levels between an intent and <em>your money.</em></h1>
+  <div class="rows">
+    <div class="r"><b>00</b><span>Discover</span><i>Read-only</i></div>
+    <div class="r"><b>01</b><span>Quote</span><i>Read-only</i></div>
+    <div class="r"><b>02</b><span>Simulate</span><i>Nothing signed</i></div>
+    <div class="r"><b>03</b><span>Prepare</span><i>Nothing signed</i></div>
+    <div class="r exec"><b>04</b><span>Managed execute</span><i>Moves funds</i></div>
+  </div>
+  <div class="pfoot"><span>suwappu.bot/ladder</span><span>Verified 2026-12-10</span></div>
+</div>
+
+<div class="cap">B · wide 1200 × 630</div>
+<div class="wide">
+  <div class="wtop">
+    <div class="mark"><span class="glyph"></span>suwappu</div>
+    <span class="kick">The uncomfortable sentence</span>
+  </div>
+  <h2>Our most dangerous&#8209;sounding tool <em>cannot execute.</em></h2>
+  <div class="wbot">
+    <span class="u">suwappu.bot/ladder</span>
+    <div class="strip">
+      <div class="lv"><b>00</b><i></i></div><div class="lv"><b>01</b><i></i></div>
+      <div class="lv"><b>02</b><i></i></div><div class="lv"><b>03</b><i></i></div>
+      <div class="lv x"><b>04</b><i></i></div>
+    </div>
+  </div>
+</div>
+
+<div class="cap">C · square 1080 × 1080</div>
+<div class="sq">
+  <div>
+    <div class="mark"><span class="glyph"></span>suwappu</div>
+    <h2 style="margin-top:56px">21 venues race on every quote. <em>We show you which one won.</em></h2>
+  </div>
+  <div>
+    <div class="stats">
+      <div><div class="n">45</div><span class="l">Platform chains</span></div>
+      <div><div class="n">21</div><span class="l">Routing venues</span></div>
+      <div><div class="n">18</div><span class="l">Agent API chains</span></div>
+    </div>
+    <p class="note">Platform totals, generated 2026-11-21 — not a claim that every route races every provider.</p>
+  </div>
+</div>
+
+</body>
+</html>
