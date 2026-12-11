@@ -20,10 +20,10 @@ import './home-v3.css';
 // The title and description carry the two things that are actually ours: the route is
 // shown before signing, and execution stops at an unsigned transaction unless authority
 // is granted. "Full-stack cross-chain trading platform" described the category, not us.
-const HOME_TITLE = `Suwappu | ${productStats.platformChains}-chain swaps, and the route before you sign`;
+const HOME_TITLE = 'Suwappu | Cross-chain execution for agents';
 const HOME_DESC =
-  'Every venue that can serve the pair is quoted, the winner is named, and execution stops at an ' +
-  'unsigned transaction. Terminal, Telegram, API and MCP.';
+  'Quote, simulate, then prepare an unsigned transaction over one REST API or MCP server. ' +
+  `${productStats.agentApiChains} chains, ${productStats.routerCount} routing venues, signing on a separate call.`;
 
 export const metadata: Metadata = {
   title: { absolute: HOME_TITLE },
@@ -168,15 +168,18 @@ export default async function Home() {
                 <h1 id="home-hero-title">{h('hero.h1', { platformChains: productStats.platformChains })}</h1>
                 <p className="home-hero__lead">{h('hero.lead')}</p>
 
-                {/* One primary action. Telegram needs no wallet connection and works on a
-                    phone, so it is the lowest-friction way in; the Terminal stays as the
-                    second, and builders are one click away under /agents. */}
+                {/* Agent-first: the primary action issues a key, because the product is an
+                    execution API before it is a trading bot. /start is a one-call registration,
+                    /agents explains the stack, and human surfaces stay available but quiet. */}
                 <div className="home-actions">
-                  <TrackedLink className="hd__btn hd__btn--primary" href={TELEGRAM_URL} surface="home_hero" slug="home" kind="primary">
-                    {h('hero.ctaTelegram')}
+                  <TrackedLink className="hd__btn hd__btn--primary" href="/start" surface="home_hero" slug="home" kind="primary">
+                    {h('hero.ctaApi')}
                   </TrackedLink>
-                  <TrackedLink className="hd__btn hd__btn--ghost" href={TERMINAL_URL} sameTab surface="home_hero" slug="home" kind="secondary">
-                    {h('hero.ctaTerminal')}
+                  <TrackedLink className="hd__btn hd__btn--ghost" href="/agents" surface="home_hero" slug="home" kind="secondary">
+                    {h('hero.ctaAgents')} <span aria-hidden="true">→</span>
+                  </TrackedLink>
+                  <TrackedLink className="home-hero__alt" href={TELEGRAM_URL} surface="home_hero" slug="home" kind="link">
+                    {h('hero.ctaTelegram')}
                   </TrackedLink>
                 </div>
                 <p className="home-hero__byline">

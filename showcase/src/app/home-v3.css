@@ -219,3 +219,15 @@
   color: var(--v3-dim);
 }
 .home-hero__byline strong { color: var(--v3-ink); font-weight: 600; }
+
+/* Tertiary hero link: the human surface, present but not competing with the API action. */
+.home-hero__alt {
+  align-self: center;
+  margin-left: 0.35rem;
+  font-size: 0.92rem;
+  color: var(--v3-dim);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--v3-line-strong);
+}
+.home-hero__alt:hover { color: var(--v3-ink); }

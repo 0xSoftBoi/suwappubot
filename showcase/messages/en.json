@@ -137,16 +137,16 @@
   },
   "home": {
     "hero": {
-      "h1": "Swap across {platformChains} chains. Check the route before you sign.",
-      "lead": "Every venue that can serve your pair is quoted and the winner is named. Execution stops at an unsigned transaction unless you grant signing authority. Trade in the Terminal or Telegram; build with the REST API, SDK or MCP server.",
-      "ctaTerminal": "Launch Terminal",
+      "h1": "Quote, simulate, then stop at an unsigned transaction.",
+      "lead": "One REST API, an MCP server and typed SDKs for cross-chain execution. Every venue that can serve the pair is quoted and the winner is named. Server-side signing is a separate endpoint you grant deliberately. People trade the same engine in Telegram or the Terminal.",
+      "ctaTerminal": "Open the Terminal",
       "ctaApi": "Get an API key",
       "ctaTelegram": "Trade in Telegram",
       "telegramNav": "Telegram",
       "ticketLabel": "Execution ticket · production quote",
       "ticketStatus": "Production data · freshness labeled",
       "ticketNote": "This ticket only displays a quote. Simulation and authorization are separate steps; unavailable live data is never replaced with demo pricing.",
-      "ctaAgents": "For agents"
+      "ctaAgents": "See the agent stack"
     },
     "quote": {
       "stateChecking": "Checking quote",

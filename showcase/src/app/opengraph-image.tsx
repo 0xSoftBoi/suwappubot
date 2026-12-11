@@ -2,7 +2,7 @@ import { renderOgImage, OG_SIZE } from '@/lib/ogImage';
 import stats from '@/data/stats.generated.json';
 
 export const runtime = 'edge';
-export const alt = 'Suwappu: swap across 45 chains and check the route before you sign';
+export const alt = 'Suwappu: cross-chain execution for agents, quoting to an unsigned transaction';
 export const size = OG_SIZE;
 export const contentType = 'image/png';
 
@@ -11,6 +11,6 @@ export const contentType = 'image/png';
 // on top of the title and the og:title.
 export default function Image() {
   return renderOgImage(
-    `Swap across ${stats.platformChains} chains. Check the route before you sign.`
+    `Quote, simulate, then stop: cross-chain execution over ${stats.agentApiChains} chains.`
   );
 }
