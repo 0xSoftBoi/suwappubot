@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Adversarial verification of every figure published in the supply-decomposition study.
+
+The article and working paper quote numbers; this script re-derives each one from the
+released CSV by a route that is deliberately *different* from the one that produced
+them, and fails loudly on any disagreement. It is the guard against a number drifting
+from the data it cites — the failure mode that hand-typed figures have by default.
+
+Checks:
+  A. headline totals      start / peak / end, and their percentage changes
+  B. the round trip       ex-Plasma start, end, net, gross, gross/net ratio
+  C. cohort series        incumbent and entrant start / peak / end
+  D. concentration        HHI, effective legs, top-1 and top-3 share at three dates
+  E. peak composition     the five largest legs at the peak, and their shares
+  F. half-lives           per-leg days from peak to half, retention at end
+  G. censoring split      the six censored legs and the three that genuinely held
+  H. ramp window          Plasma gain, incumbent fall, incumbent share of the ramp
+  I. entry batches        legs grouped by first nonzero observation
+  J. new analyses         drawdown, top-leg persistence, ex-largest concentration,
+                          tail share — recomputed independently
+
+Each check prints PASS/FAIL with the computed and the published value; the script exits
+non-zero if any check fails, so it can be wired into CI.
+
+Usage:  python3 verify_supply_decomposition.py
+"""
+import csv
+import datetime
+import os
+import statistics
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.join(HERE, '..', 'data', 'usdt0_timeseries.csv')
+M = 1e6
+
+FAILURES = []
+CHECKS = 0
+
+
+def close(a, b, tol):
+    return abs(a - b) <= tol
+
+
+def check(label, computed, published, tol):
+    """Every assertion goes through here so the pass/fail accounting can't drift."""
+    global CHECKS
+    CHECKS += 1
+    ok = close(computed, published, tol)
+    if not ok:
+        FAILURES.append(f'{label}: computed {computed!r} vs published {published!r} (tol {tol})')
+    print(f'{"PASS" if ok else "FAIL"}  {label:52s} computed {computed!r:>14}  '
+          f'published {published!r:>14}')
+
+
+def check_eq(label, computed, published):
+    global CHECKS
+    CHECKS += 1
+    ok = computed == published
+    if not ok:
+        FAILURES.append(f'{label}: computed {computed!r} != published {published!r}')
+    print(f'{"PASS" if ok else "FAIL"}  {label:52s} computed {computed!r:>14}  '
+          f'published {published!r:>14}')
+
+
+def load():
+    with open(DATA) as f:
+        rows = list(csv.DictReader(f))
+    cols = [c for c in rows[0] if c.startswith('supply_')]
+    return rows, cols
+
+
+def main():
+    rows, cols = load()
+    v = lambda r, c: float(r[c] or 0)
+    tot = lambda r: sum(v(r, c) for c in cols)
+    names = lambda c: c.replace('supply_', '')
+    ex = lambda r: tot(r) - v(r, 'supply_Plasma')
+    by_date = {r['date']: r for r in rows}
+
+    first, last = rows[0], rows[-1]
+    peak = max(rows, key=tot)
+
+    # ---------------------------------------------------------------- A. headline
+    print('\nA. headline totals')
+    check('panel observations', len(rows), 183, 0)
+    check('chain legs', len(cols), 17, 0)
+    check_eq('first date', first['date'], '2025-07-26')
+    check_eq('last date', last['date'], '2026-07-25')
+    check('start supply (m)', tot(first) / M, 2642.5, 0.05)
+    check('peak supply (m)', tot(peak) / M, 7687.4, 0.05)
+    check_eq('peak date', peak['date'], '2025-10-18')
+    check('end supply (m)', tot(last) / M, 3378.3, 0.05)
+    check('net change (%)', 100 * (tot(last) / tot(first) - 1), 27.8, 0.05)
+    check('peak-to-end (%)', 100 * (tot(last) / tot(peak) - 1), -56.1, 0.05)
+
+    # ---------------------------------------------------------------- B. round trip
+    print('\nB. the round trip (17 legs minus the largest)')
+    nx = [c for c in cols if c != 'supply_Plasma']
+    gross = sum(abs(v(last, c) - v(first, c)) for c in nx)
+    check('ex-Plasma start (m)', ex(first) / M, 2642.5, 0.05)
+    check('ex-Plasma end (m)', ex(last) / M, 2643.4, 0.05)
+    check('ex-Plasma net (m)', (ex(last) - ex(first)) / M, 0.9, 0.05)
+    check('ex-Plasma net (%)', 100 * (ex(last) / ex(first) - 1), 0.035, 0.005)
+    check('gross |delta| ex-Plasma (m)', gross / M, 1393.0, 1.0)
+    check('gross / net ratio', gross / abs(ex(last) - ex(first)), 1500, 25)
+    check_eq('legs in the round trip', len(nx), 16)
+    check('Plasma share of net change (%)',
+          100 * (v(last, 'supply_Plasma') - v(first, 'supply_Plasma')) / (tot(last) - tot(first)),
+          99.9, 0.05)
+
+    # ---------------------------------------------------------------- C. cohorts
+    print('\nC. cohort series (live at start vs first read later)')
+    live0 = [c for c in cols if v(first, c) > 0]
+    ent0 = [c for c in cols if v(first, c) == 0]
+    check_eq('incumbent legs', len(live0), 8)
+    check_eq('entrant legs', len(ent0), 9)
+    inc = lambda r: sum(v(r, c) for c in live0)
+    ent = lambda r: sum(v(r, c) for c in ent0)
+    peak_inc = max(rows, key=inc)
+    peak_ent = max(rows, key=ent)
+    check('incumbent start (m)', inc(first) / M, 2642.5, 0.05)
+    check('incumbent peak (m)', inc(peak_inc) / M, 2977.4, 0.05)
+    check_eq('incumbent peak date', peak_inc['date'], '2025-08-19')
+    check('incumbent end (m)', inc(last) / M, 1996.4, 0.05)
+    check('incumbent net (%)', 100 * (inc(last) / inc(first) - 1), -24.5, 0.05)
+    check('entrant peak (m)', ent(peak_ent) / M, 5375.4, 0.05)
+    check_eq('entrant peak date', peak_ent['date'], '2025-10-08')
+    check('entrant end (m)', ent(last) / M, 1382.0, 0.05)
+
+    # ---------------------------------------------------------- D. concentration
+    print('\nD. concentration')
+    def shares(r):
+        t = tot(r)
+        return {c: v(r, c) / t for c in cols if v(r, c) > 0}
+
+    def hhi(r):
+        return sum(x * x for x in shares(r).values())
+
+    for label, r, h, eff, t1, t3, live in (
+        ('start', first, 0.376, 2.66, 47.1, 90.7, 8),
+        ('peak', peak, 0.513, 1.95, 69.4, 93.7, 10),
+        ('end', last, 0.199, 5.03, 26.2, 73.6, 17),
+    ):
+        check(f'{label} HHI', hhi(r), h, 0.0005)
+        check(f'{label} effective legs (1/HHI)', 1 / hhi(r), eff, 0.005)
+        s = shares(r)
+        check(f'{label} top-1 share (%)', 100 * max(s.values()), t1, 0.05)
+        check(f'{label} top-3 share (%)', 100 * sum(sorted(s.values())[-3:]), t3, 0.05)
+        check_eq(f'{label} live legs', len(s), live)
+
+    check_eq('start top-1 leg', names(max(shares(first), key=shares(first).get)), 'Polygon')
+    check_eq('peak top-1 leg', names(max(shares(peak), key=shares(peak).get)), 'Plasma')
+    check_eq('end top-1 leg', names(max(shares(last), key=shares(last).get)), 'Arbitrum')
+
+    # ------------------------------------------------------- E. peak composition
+    print('\nE. peak composition (2025-10-18)')
+    for name, share, end_m in (
+        ('Plasma', 69.4, 735.0),
+        ('Arbitrum', 12.7, 885.0),
+        ('Polygon', 11.6, 867.0),
+        ('HyperEVM', 2.5, 108.0),
+        ('Ink', 1.2, 67.0),
+    ):
+        c = f'supply_{name}'
+        check(f'peak {name} share (%)', 100 * v(peak, c) / tot(peak), share, 0.1)
+        check(f'peak {name} value (m)', v(peak, c) / M, share * 7687.4 / 100, 12.0)
+        check(f'end {name} value (m)', v(last, c) / M, end_m, 1.0)
+
+    check('Plasma retracement from own peak (%)',
+          100 * (v(last, 'supply_Plasma') / max(v(r, 'supply_Plasma') for r in rows) - 1),
+          -86.3, 0.1)
+    check('Polygon share on 2025-09-10 (%)',
+          100 * v(by_date['2025-09-10'], 'supply_Polygon') / tot(by_date['2025-09-10']),
+          52.9, 0.1)
+
+    # ------------------------------------------------------------- F. half-lives
+    print('\nF. half-lives from each leg\'s own peak')
+    D = lambda d: datetime.date.fromisoformat(d)
+    end = D(last['date'])
+    halved, censored, held = [], [], []
+    for c in cols:
+        vals = [v(r, c) for r in rows]
+        pk = max(vals)
+        if pk <= 0:
+            continue
+        pi = vals.index(pk)
+        d50 = next((j for j in range(pi + 1, len(vals)) if vals[j] < pk * 0.5), None)
+        name = names(c)
+        if d50 is not None:
+            halved.append(((d50 - pi) * 2, name, vals[-1] / pk * 100))
+        else:
+            age = (end - D(rows[pi]['date'])).days
+            (censored if age < 60 else held).append((age, name, vals[-1] / pk * 100))
+
+    published_halves = {
+        'Berachain': (14, 32.2), 'Plasma': (26, 13.7), 'Unichain': (38, 4.5),
+        'Mantle': (42, 54.1), 'Rootstock': (70, 45.2), 'Ink': (102, 26.6),
+        'Flare': (174, 26.9), 'HyperEVM': (246, 47.5),
+    }
+    check_eq('legs that halved', len(halved), 8)
+    got = {n: (d, r) for d, n, r in halved}
+    for name, (days, ret) in published_halves.items():
+        check(f'half-life {name} (days)', got[name][0], days, 0)
+        check(f'retention {name} (%)', got[name][1], ret, 0.05)
+    check('median half-life (days)', statistics.median(d for d, _, _ in halved), 56, 0)
+
+    # -------------------------------------------------------- G. censoring split
+    print('\nG. censoring: censored vs genuinely held')
+    check_eq('censored legs', sorted(n for _, n, _ in censored),
+             sorted(['Conflux', 'Monad', 'Morph', 'Stable', 'Tempo', 'XLayer']))
+    check_eq('held legs', sorted(n for _, n, _ in held),
+             sorted(['Arbitrum', 'Optimism', 'Polygon']))
+    held_by = {n: (a, r) for a, n, r in held}
+    check('Arbitrum days after peak', held_by['Arbitrum'][0], 346, 0)
+    check('Polygon days after peak', held_by['Polygon'][0], 318, 0)
+    check('Optimism days after peak', held_by['Optimism'][0], 116, 0)
+    check('Arbitrum retention (%)', held_by['Arbitrum'][1], 75.8, 0.05)
+    check('Polygon retention (%)', held_by['Polygon'][1], 58.5, 0.05)
+    check('Optimism retention (%)', held_by['Optimism'][1], 65.2, 0.05)
+
+    # ------------------------------------------------------------ H. ramp window
+    print('\nH. ramp window 2025-09-12 -> 2025-10-08')
+    a, b = by_date['2025-09-12'], by_date['2025-10-08']
+    ramp = v(b, 'supply_Plasma') - v(a, 'supply_Plasma')
+    inc_d = sum(v(b, c) for c in live0) - sum(v(a, c) for c in live0)
+    check('Plasma ramp (m)', ramp / M, 5349.0, 1.0)
+    check('incumbent fall (m)', -inc_d / M, 470.0, 1.0)
+    check('incumbent share of ramp (%)', 100 * abs(inc_d) / ramp, 8.8, 0.05)
+    check('total rise in window (%)', 100 * (tot(b) / tot(a) - 1), 175.7, 0.1)
+    check('Polygon fall (m)', (v(a, 'supply_Polygon') - v(b, 'supply_Polygon')) / M, 581.0, 1.0)
+    check('Arbitrum gain (m)', (v(b, 'supply_Arbitrum') - v(a, 'supply_Arbitrum')) / M, 94.0, 1.0)
+
+    # ----------------------------------------------------------- I. entry batches
+    print('\nI. entry batches')
+    groups = {}
+    for c in cols:
+        d = next((r['date'] for r in rows if v(r, c) > 0), None)
+        if d:
+            groups.setdefault(d, []).append(names(c))
+    check_eq('legs live at first observation', len(groups['2025-07-26']), 8)
+    check_eq('batch 2025-11-11',
+             sorted(groups['2025-11-11']), sorted(['Conflux', 'Mantle', 'Optimism']))
+    check_eq('distinct entry dates', len(groups), 8)
+    check_eq('single-leg entry dates after start',
+             sum(1 for d, ns in groups.items() if d != '2025-07-26' and len(ns) == 1), 6)
+
+    # ------------------------------------------------------- J. new analyses
+    print('\nJ. drawdown, persistence, ex-largest concentration, tail share')
+    def maxdd(series):
+        pk = series[0]
+        worst = 0.0
+        for x in series:
+            pk = max(pk, x)
+            if pk > 0:
+                worst = min(worst, (x / pk - 1) * 100)
+        return worst
+
+    all_tot = [tot(r) for r in rows]
+    all_ex = [ex(r) for r in rows]
+    check('max drawdown, 17 legs (%)', maxdd(all_tot), -57.4, 0.1)
+    check('max drawdown, ex-Plasma (%)', maxdd(all_ex), -26.1, 0.1)
+
+    steps = [(all_tot[i] - all_tot[i - 1]) / M for i in range(1, len(rows))]
+    check('mean |48h change| (m)', statistics.mean(abs(x) for x in steps), 124.3, 0.1)
+    check('largest 48h rise (m)', max(steps), 2162.5, 0.1)
+    check('largest 48h fall (m)', min(steps), -1584.2, 0.1)
+    check_eq('observations above start', sum(1 for x in all_tot if x > all_tot[0]), 181)
+
+    tops = {}
+    for r in rows:
+        t = tot(r)
+        n = names(max(((v(r, c), c) for c in cols if v(r, c) > 0))[1])
+        tops[n] = tops.get(n, 0) + 1
+    check_eq('Plasma observations as largest leg', tops.get('Plasma', 0), 101)
+    check_eq('Arbitrum observations as largest leg', tops.get('Arbitrum', 0), 51)
+    check_eq('Polygon observations as largest leg', tops.get('Polygon', 0), 31)
+
+    def hhi_ex(r):
+        vals = {c: v(r, c) for c in cols if c != 'supply_Plasma'}
+        t = sum(vals.values())
+        return sum((x / t) ** 2 for x in vals.values() if x > 0)
+
+    check('ex-largest HHI at start', hhi_ex(first), 0.376, 0.0005)
+    check('ex-largest HHI at peak', hhi_ex(peak), 0.326, 0.0005)
+    check('ex-largest HHI at end', hhi_ex(last), 0.247, 0.0005)
+    check('ex-largest effective legs at end', 1 / hhi_ex(last), 4.05, 0.005)
+
+    for d, share, n_small in (('2025-07-26', 0.1, 2), ('2025-10-18', 1.5, 4), ('2026-07-25', 3.0, 8)):
+        r = by_date[d]
+        t = tot(r)
+        small = sum(v(r, c) for c in cols if 0 < v(r, c) < 0.01 * t)
+        check(f'tail share {d} (%)', 100 * small / t, share, 0.05)
+        check_eq(f'tail legs {d}', sum(1 for c in cols if 0 < v(r, c) < 0.01 * t), n_small)
+
+    # ------------------------------------------------------------------ verdict
+    print()
+    if FAILURES:
+        print(f'FAILED {len(FAILURES)} of {CHECKS} checks:')
+        for f in FAILURES:
+            print('  -', f)
+        sys.exit(1)
+    print(f'PASSED all {CHECKS} checks against {os.path.relpath(DATA, HERE)}')
+
+
+if __name__ == '__main__':
+    main()

@@ -259,6 +259,58 @@ python3 code/settlement_latency_value.py
 
 ---
 
+## Paper 6 — Supply decomposition of a multichain stablecoin panel
+
+Paper 6 asks a prior question to Paper 1: what does the aggregate supply series
+actually describe? Across 183 observations at 48-hour intervals (25 July 2025 –
+25 July 2026) and 17 chain legs, measured supply rose 27.8% net and fell 56.1%
+from its peak. Decomposed by cohort and by leg, one deployment accounts for 99.9%
+of the net change; the other sixteen legs move 1,393m units gross and end +0.9m.
+
+### Code
+
+| File | What it does |
+|---|---|
+| `code/supply_decomposition.py` | Full analysis and the published figure. Cohort decomposition, round-trip gross-to-net, per-leg half-lives with censored legs separated from slow-decaying ones, ramp-window migration test, entry batches, drawdown and 48-hour step size, top-leg persistence, concentration excluding the largest leg, and the sub-1% tail share. Standard library only. |
+| `code/verify_supply_decomposition.py` | Independent re-derivation of all 118 figures quoted in the paper and the article. Exits non-zero on any disagreement, so a published number cannot drift from the data it cites. |
+
+```bash
+python3 code/supply_decomposition.py --write-svg
+python3 code/verify_supply_decomposition.py
+```
+
+`--write-svg` regenerates `/research/social/supply-decomposition.svg`.
+
+### Data
+
+Input is Paper 1's released panel, `data/usdt0_timeseries.csv` (183 rows, 17
+`supply_*` columns plus the backing columns). No new collection; no network access.
+
+### Corrections carried into this revision
+
+Both were caught by the verification suite, not by reading:
+
+- **Net change is 27.8%, not 27.9%.** The exact figure is 27.846%; the earlier
+  text rounded it up to 27.9% in five places.
+- **Three of the nine non-halving legs are not right-censored.** Arbitrum (346 days
+  after its peak), Polygon (318) and Optimism (116) had ample time to halve and
+  did not; they are slow-decaying deployments, not unobserved ones. Only six legs
+  peaked too close to the end of the panel to observe a half-life.
+
+### Known limits, stated in the paper
+
+- **Zero-fill direction.** A zero cell means "no measurable supply", not
+  "definitely no supply". Historical supply is biased *down*, which inflates the
+  entrant contribution at the margin.
+- **Supply is not usage.** No holders, volume or velocity exists in this panel; an
+  idle lockup and an active float are identical in the series.
+- **Descriptive, not causal.** The panel cannot separate market flow from
+  operator-side deployment decisions.
+- **One asset, one year, 48-hour cadence.** The shape of the finding is a caution
+  about cohort decomposition generally, not a law about stablecoins as a class.
+
+---
+
 ## Environment
 
 Python 3.12+ with `numpy`, `pandas`, `scipy`, `statsmodels`, `matplotlib`.

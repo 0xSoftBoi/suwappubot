@@ -1,0 +1,189 @@
+# The Aggregate Is Not the Portfolio: Cohort Decomposition of a Multichain Stablecoin Supply Panel
+
+*Working paper, 10 December 2026; revised 11 December 2026. Suwappu Research. Author: Tsolmondorj Natsagdorj (0xSoftBoi).*
+
+*This paper measures token-unit supply composition across a released 17-leg panel. It is not a reserve attestation, an audit, a valuation, or investment advice, and it makes no statement about the issuer's reserve portfolio, liquidity, or legal claims.*
+
+**Companion to** *Measuring Protocol Backing of an Omnichain Dollar* (Paper 1). That paper asks whether backing accounts cover direct supply. This paper asks a narrower and prior question: **what does the aggregate supply series actually describe?**
+
+---
+
+## Abstract
+
+Over 183 observations at 48-hour intervals (25 July 2025 – 25 July 2026), measured USDT0 supply across 17 chain legs rose 27.8% net and fell 56.1% from its peak. Both statements describe the same series.
+
+Decomposing the panel by cohort — eight legs live at the first observation, nine first measured later — separates two regimes the aggregate conceals, and removing the single largest leg changes the sign of the story entirely:
+
+| Series | Start | Peak (date) | End | Net | Peak to end |
+|---|---|---|---|---|---|
+| All 17 legs | 2,642.5m | 7,687.4m (18 Oct 25) | 3,378.3m | +27.8% | −56.1% |
+| Incumbents (8) | 2,642.5m | 2,977.4m (19 Aug 25) | 1,996.4m | −24.5% | −32.9% |
+| Entrants (9) | 0.0m | 5,375.4m (8 Oct 25) | 1,382.0m | — | −74.3% |
+| All legs except Plasma | 2,642.5m | 3,059.6m (9 Mar 26) | 2,643.4m | +0.035% | −13.6% |
+
+Three further results follow from the same panel. (i) The gross movement across the sixteen non-Plasma legs is 1,393m against a net of +0.9m, a ratio near 1,500:1. (ii) During Plasma's 26-day ramp the eight incumbent legs fell 470m while total supply rose 4,884m, so migration accounts for 8.8% of the increase and new issuance for the rest. (iii) Concentration is non-monotone: HHI runs 0.376 → 0.513 → 0.199, and the maximum is interior.
+
+Backing was not the binding constraint: at the peak the lockbox held 7,722m against 7,687m of measured supply (ratio 1.0045), and no post-migration observation is below par.
+
+The finding is a measurement caution, not a market claim: for a multichain asset an aggregate series is a sum over entities whose lifetimes differ, so it will be dominated by whichever deployment is largest at the time it is read.
+
+---
+
+## 1. Data
+
+Input: `data/usdt0_timeseries.csv`, the released 17-leg panel from Paper 1. Per observation: aligned Ethereum block, per-leg `totalSupply()` for each deployment, aggregate backing-account balance, and a derived ratio. Sampling is 48-hourly; the panel is unbalanced by construction, because legs become live during the window.
+
+Cohort assignment is mechanical and date-based:
+
+- **Incumbent** — leg nonzero at observation 1 (n = 8: Arbitrum, Berachain, Flare, HyperEVM, Ink, Polygon, Rootstock, Unichain).
+- **Entrant** — leg zero at observation 1 and nonzero later (n = 9: XLayer, Plasma, Optimism, Conflux, Mantle, Morph, Tempo, Stable, Monad).
+
+The assignment says nothing about chain quality or issuer intent.
+
+**A note on the derived columns.** In the generated CSV, `collateral` and `ratio` are the pre-correction series for the pre-migration window; Paper 1 documents the corrected pre-break coverage. This paper therefore uses only the `supply_*` columns for its findings and quotes backing arithmetic only from the post-migration window, where the perimeter is stable.
+
+## 2. Results
+
+### 2.1 Four series, one year
+
+The incumbent peak (19 August 2025) precedes the entrant peak (8 October 2025) by seven weeks, and the total peaks between and slightly after them (18 October 2025). The aggregate does not trace either cohort; it traces their sum.
+
+### 2.2 Excluding the largest leg
+
+With Plasma removed the panel begins at 2,642.5m and ends at 2,643.4m, a net of +0.035% over 365 days. The gross movement across the remaining sixteen legs is 1,393m, giving a gross-to-net ratio near 1,500:1. The aggregate's apparent 27.8% growth is therefore one deployment's ramp plus noise.
+
+| Series | Start | Peak (date) | End | Net | Peak to end |
+|---|---|---|---|---|---|
+| All 17 legs | 2,642.5m | 7,687.4m (18 Oct 25) | 3,378.3m | +27.8% | −56.1% |
+| 8 legs live at start | 2,642.5m | 2,977.4m (19 Aug 25) | 1,996.4m | −24.5% | −32.9% |
+| 9 legs first read later | 0.0m | 5,375.4m (8 Oct 25) | 1,382.0m | — | −74.3% |
+| All legs except Plasma | 2,642.5m | 3,059.6m (9 Mar 26) | 2,643.4m | +0.03% | −13.6% |
+
+### 2.3 The peak was one deployment
+
+| Chain | 18 Oct 2025 | Share of total | 25 Jul 2026 |
+|---|---|---|---|
+| Plasma | 5,337m | 69.4% | 735m |
+| Arbitrum | 976m | 12.7% | 885m |
+| Polygon | 890m | 11.6% | 867m |
+| HyperEVM | 189m | 2.5% | 108m |
+| Ink | 91m | 1.2% | 67m |
+
+Plasma went from first nonzero supply on 12 September 2025 to 5,349m on 8 October, then to 735m by the end of the panel (−86.3% from its own peak). A monitor reading only the aggregate would record a 175.7% increase over 26 days and a 56% nine-month decline with no backing event in between, because none occurred.
+
+### 2.4 Routing, not migration
+
+The largest single incumbent movement in that window is Polygon at −581m; Arbitrum gains 94m over the same 26 days. The aggregate change is therefore not a transfer between a source and a destination leg. Whatever capital left Polygon did not arrive on the other sixteen legs within the panel.
+
+### 2.5 Concentration is non-monotone
+
+| Date | HHI | Top-1 | Top-3 | Live legs |
+|---|---|---|---|---|
+| 26 Jul 2025 | 0.376 | 47.1% (Polygon) | 90.7% | 8 |
+| 18 Oct 2025 | 0.513 | 69.4% (Plasma) | 93.7% | 10 |
+| 25 Jul 2026 | 0.199 | 26.2% (Arbitrum) | 73.6% | 17 |
+
+End-point reporting implies monotone diversification. The measured path rose first: the maximum (0.513) is interior, and the end-point value is 2.6× smaller than it.
+
+### 2.6 Deployments decay
+
+For each leg we compute the time from its own maximum to half that maximum. Eight of the seventeen legs cross the threshold inside the panel; the rest do not, and the distinction matters for how the median is read.
+
+| Leg | Half-life from peak | Retention at end |
+|---|---|---|
+| Berachain | 14 days | 32.2% |
+| Plasma | 26 days | 13.7% |
+| Unichain | 38 days | 4.5% |
+| Mantle | 42 days | 54.1% |
+| Rootstock | 70 days | 45.2% |
+| Ink | 102 days | 26.6% |
+| Flare | 174 days | 26.9% |
+| HyperEVM | 246 days | 47.5% |
+| Median, 8 of 17 legs | 56 days | — |
+
+The nine legs that never halve are not one group. Six peak within the final month — four on the last observation — and are right-censored: their half-life is unobserved, not infinite. Three had ample time after their own peak and genuinely did not halve: Arbitrum (346 days after peak, 75.8% retained), Polygon (318 days, 58.5%), Optimism (116 days, 65.2%). These are slow-decaying deployments rather than censored observations, and collapsing them with the six would have hidden both facts. A median computed over all seventeen legs would be biased upward by the censored six, which is why it is reported on the eight that crossed the threshold.
+
+### 2.7 Legs arrive in batches
+
+First-nonzero readings cluster. Seven distinct dates produce the nine legs that arrive after the panel begins, and one date carries three of them.
+
+| Date | Legs | Names |
+|---|---|---|
+| 6 Sep 2025 | 1 | XLayer |
+| 12 Sep 2025 | 1 | Plasma |
+| 11 Nov 2025 | 3 | Conflux, Mantle, Optimism |
+| 7 Feb 2026 | 1 | Morph |
+| 19 Mar 2026 | 1 | Tempo |
+| 21 Jul 2026 | 1 | Monad |
+| 25 Jul 2026 | 1 | Stable |
+
+A shared date is a deployment batch, not three legs independently attracting demand inside the same 48 hours. Chain-level growth is therefore a weak demand signal at the point of arrival: the arrival is administrative, and only the ramp afterwards is a market observation.
+
+### 2.8 The path, not the endpoint
+
+Peak-to-end is a single pair of observations. Three path statistics characterise the year better.
+
+| Statistic | All 17 legs | Ex-Plasma |
+|---|---|---|
+| Max drawdown from a running high | −57.4% | −26.1% |
+
+Averaged over the 182 inter-observation intervals, the aggregate moved 124.3m units per 48 hours in absolute terms; the largest single rise was +2,162.5m and the largest fall −1,584.2m.
+
+The largest leg changed hands three times: Plasma held the top position in 101 of 183 observations (55.2%), Arbitrum in 51 (27.9%), Polygon in 31 (16.9%). A series whose leading term is a different entity at different dates is not describing one system across time.
+
+### 2.9 Concentration excluding the largest leg
+
+HHI on the full panel is dominated by whichever deployment is largest. Removing Plasma asks whether the *rest* of the system is diversifying.
+
+| Date | HHI, 17 legs | HHI, ex-Plasma | Effective legs, ex-Plasma |
+|---|---|---|---|
+| 26 Jul 2025 | 0.376 | 0.376 | 2.66 |
+| 18 Oct 2025 | **0.513** | 0.326 | 3.07 |
+| 25 Jul 2026 | 0.199 | **0.247** | 4.05 |
+
+On the full panel the maximum is interior (0.513 in October). Excluding Plasma the interior maximum disappears: the remaining sixteen legs run 0.376 → 0.326 → 0.247, monotonically less concentrated. The October squeeze was therefore not the system concentrating; it was one deployment arriving on top of a system that was diversifying underneath it. Both statements describe the same panel, which is why a headline HHI on the aggregate cannot distinguish a system that concentrated from a system that gained a very large member.
+
+### 2.10 The tail is a count, not a balance
+
+| Date | Legs under 1% of aggregate | Their share of supply |
+|---|---|---|
+| 26 Jul 2025 | 2 | 0.1% |
+| 18 Oct 2025 | 4 | 1.5% |
+| 25 Jul 2026 | 8 | 3.0% |
+
+Eight of seventeen legs sit below 1% of aggregate supply at the end of the panel and hold 3.0% between them. The live-deployment count rose from 8 to 17 across the year while the tail's economic weight stayed in low single digits. A claim resting on "chains supported" describes administrative reach, not the distribution of balances.
+
+## 3. Interpretation
+
+Five implications, stated narrowly.
+
+1. **Aggregate supply is a lifetime-weighted sum.** Any coverage or size metric computed on it inherits the largest deployment's launch and unwind. Cohort splits are cheap to compute and change the interpretation materially.
+2. **Gross and net are different questions.** A net change near zero is compatible with 1,393m units of reallocation. Reporting the net alone hides the churn; reporting gross alone hides that nothing accumulated.
+3. **Composition belongs in the control set.** The backing ratio stayed above par across the whole episode, so a control limited to "is it backed" would not have registered the event the data record.
+4. **Report paths, not endpoints, for concentration.** A one-year HHI delta of −0.177 is true and misleads; the maximum of the path (0.513) occurred mid-year.
+5. **Concentration must be measured with and without the largest member.** The two readings disagree about direction, not just magnitude: on the full panel the path peaks mid-year, while excluding the largest deployment it is monotone. A single HHI cannot tell a system that concentrated from a system that gained a very large member, and reporting one without the other invites the wrong conclusion in either direction.
+
+## 4. Limits
+
+- **Zero-fill.** A zero leg may be undeployed or archive-unreadable; the two are indistinguishable in the raw collection (Paper 1, §4). Historical supply is biased down, which inflates the entrant contribution at the margin.
+- **Supply ≠ usage.** No holders, transfer volume, or velocity is in this panel. Idle escrow and active circulation are identical in this series. Any inference from supply to users or to economic activity is unsupported by this data.
+- **Descriptive only.** No causal claim is made about entrants and incumbents; both series are consistent with operator decisions and with market flows, and this design cannot separate them. The 8.8% routing figure bounds migration *within the panel window*; it does not prove that no migration occurred.
+- **Cadence and coverage.** 48-hour sampling; two observations straddle the August 2025 perimeter migration; one asset; one year. The shared-entry-date result is a property of the sampling cadence as much as of the deployments: at 48-hour resolution, coins that went live the same afternoon cannot be separated.
+
+## 5. Replication
+
+`code/supply_decomposition.py` reads `data/usdt0_timeseries.csv` and prints every figure in this paper — the four-series decomposition, the round-trip gross-to-net ratio, per-leg half-lives with the censored legs separated from the slow-decaying ones, the ramp-window routing test, the entry batches, drawdown and step size, top-leg persistence, concentration excluding the largest leg, and the tail share — with no network access. `--write-svg` regenerates `social/supply-decomposition.svg`.
+
+```
+python3 code/supply_decomposition.py --write-svg
+```
+
+`code/verify_supply_decomposition.py` is the guard on the published numbers. It re-derives all 118 figures quoted in this paper and in the article by an independent route and exits non-zero on any disagreement, so a number cannot drift from the data it cites without failing. It is the reason two published figures were corrected on revision (a 27.9% net change that is 27.8%, and a claim that all nine non-halving legs were right-censored when three had ample time and genuinely held).
+
+```
+python3 code/verify_supply_decomposition.py
+```
+
+## 6. Disclosures
+
+Suwappu builds cross-chain execution infrastructure spanning several chains measured here and holds operational stablecoin balances, including USDT and USDT0, incidental to running that infrastructure, with no directional position informed by this analysis. No issuer or chain named reviewed this paper before publication. Nothing here is investment advice, a reserve attestation, an audit or legal opinion, or a recommendation concerning any asset.

@@ -1,0 +1,439 @@
+"""
+Supply decomposition for a multichain stablecoin panel.
+
+Question: does the aggregate supply series describe the system, or one deployment?
+
+Reads data/usdt0_timeseries.csv (183 observations at 48-hour intervals, 2025-07-26 to
+2026-07-25), splits the 17 chain legs into the eight that were live at the first
+observation ("incumbents") and the nine that were not ("entrants"), and reports:
+
+  * total, incumbent and entrant supply at start / peak / end
+  * drawdown from each series' own peak
+  * concentration (HHI, top-1 and top-3 share) at start and end
+  * the composition of the peak observation
+
+Also writes the figure used by the published article:
+../../social/supply-decomposition.svg
+
+Zero-filled cells. `usdt0_panel_v1_12chain.csv` labels a leg `not-deployed` when a read
+returns nothing, and the parent paper states that archive-depth failure and genuine
+non-deployment are indistinguishable there. This script therefore inherits one
+assumption: a zero cell means "no measurable supply", not "definitely no supply".
+Section "Limits" of the article says what that does to the entrant numbers.
+
+Usage:  python3 supply_decomposition.py [--write-svg]
+"""
+import csv
+import datetime
+import os
+import statistics
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.join(HERE, '..', 'data', 'usdt0_timeseries.csv')
+SVG = os.path.join(HERE, '..', '..', 'social', 'supply-decomposition.svg')
+
+M = 1e6
+
+
+def load():
+    with open(DATA) as f:
+        rows = list(csv.DictReader(f))
+    cols = [c for c in rows[0] if c.startswith('supply_')]
+    return rows, cols
+
+
+def at(rows, cols, r):
+    return sum(float(r[c] or 0) for c in cols)
+
+
+def main():
+    rows, cols = load()
+    v = lambda r, c: float(r[c] or 0)
+
+    live0 = [c for c in cols if v(rows[0], c) > 0]
+    ent0 = [c for c in cols if v(rows[0], c) == 0]
+    inc = lambda r: sum(v(r, c) for c in live0)
+    ent = lambda r: sum(v(r, c) for c in ent0)
+    tot = lambda r: inc(r) + ent(r)
+
+    first, last = rows[0], rows[-1]
+    peak = max(rows, key=tot)
+    peak_inc = max(rows, key=inc)
+    peak_ent = max(rows, key=ent)
+
+    print(f'observations {len(rows)}  {first["date"]} .. {last["date"]}')
+    print(f'legs {len(cols)}  live at start {len(live0)}  live at end '
+          f'{sum(1 for c in cols if v(last, c) > 0)}')
+    print()
+    print(f'total      {at(rows, cols, first)/M:9,.0f}m -> {at(rows, cols, peak)/M:9,.0f}m '
+          f'({peak["date"]}) -> {at(rows, cols, last)/M:9,.0f}m')
+    print(f'  net start->end  {(tot(last)-tot(first))/M:+,.0f}m  ({100*(tot(last)/tot(first)-1):+.2f}%)')
+    print(f'  peak->end       {(tot(last)-tot(peak))/M:+,.0f}m  ({100*(tot(last)/tot(peak)-1):+.2f}%)')
+    print(f'incumbents {inc(first)/M:9,.0f}m -> {inc(peak_inc)/M:9,.0f}m '
+          f'({peak_inc["date"]}) -> {inc(last)/M:9,.0f}m  ({100*(inc(last)/inc(first)-1):+.2f}% vs start)')
+    print(f'entrants   {ent(first)/M:9,.0f}m -> {ent(peak_ent)/M:9,.0f}m '
+          f'({peak_ent["date"]}) -> {ent(last)/M:9,.0f}m')
+    print()
+
+    # concentration
+    def shares(r):
+        vals = {c: v(r, c) for c in cols}
+        t = sum(vals.values())
+        return {c: x / t for c, x in vals.items() if x > 0}
+
+    for label, r in (('start', first), ('peak', peak), ('end', last)):
+        s = shares(r)
+        hhi = sum(x * x for x in s.values())
+        top1 = max(s, key=s.get)
+        print(f'{label:6s} {r["date"]}  HHI {hhi:.3f}  top1 {100*max(s.values()):.1f}% '
+              f'({top1.replace("supply_","")})  top3 {100*sum(sorted(s.values())[-3:]):.1f}%  '
+              f'live {len(s)}')
+    print()
+
+    # what the peak was made of
+    print(f'peak composition ({peak["date"]}):')
+    for c in sorted(cols, key=lambda c: -v(peak, c))[:5]:
+        print(f'  {c.replace("supply_",""):10s} {v(peak,c)/M:9,.0f}m  '
+              f'{100*v(peak,c)/tot(peak):5.1f}% of total   end {v(last,c)/M:8,.0f}m')
+    print(f'  backing   {float(peak["collateral"])/M:9,.0f}m locked vs '
+          f'{float(peak["liabilities"])/M:9,.0f}m supply  (ratio {float(peak["ratio"]):.4f})')
+
+    print()
+    roundtrip(rows, cols, v)
+    print()
+    half_lives(rows, cols, v)
+    print()
+    migration_test(rows, cols, v, live0)
+    print()
+    entry_waves(rows, cols, v)
+    print()
+    drawdown(rows, cols, v)
+    print()
+    persistence(rows, cols, v)
+    print()
+    concentration_ex_largest(rows, cols, v)
+    print()
+    tail_share(rows, cols, v)
+
+    if '--write-svg' in sys.argv:
+        write_svg(rows, cols, v)
+        print(f'\nwrote {SVG}')
+
+
+def roundtrip(rows, cols, v):
+    """The cycle the net change hides.
+
+    Every leg's start and end value is observed, so gross movement is not an
+    estimate. Comparing gross to net is the point: a system can move a billion
+    units and report approximately zero.
+    """
+    first, last = rows[0], rows[-1]
+    tot = lambda r: sum(v(r, c) for c in cols)
+    nx = [c for c in cols if c != 'supply_Plasma']
+    ex = lambda r: tot(r) - v(r, 'supply_Plasma')
+    gross_ex = sum(abs(v(last, c) - v(first, c)) for c in nx)
+    net_ex = ex(last) - ex(first)
+    net_all = tot(last) - tot(first)
+
+    print(f'ex-Plasma: start {ex(first)/M:9,.1f}m -> end {ex(last)/M:9,.1f}m  '
+          f'({100*(ex(last)/ex(first)-1):+.3f}% over the panel)')
+    print(f'  gross |delta| across its {len(nx)} legs  {gross_ex/M:9,.0f}m')
+    print(f'  net change                              {net_ex/M:+9,.1f}m')
+    print(f'  gross / net                             {gross_ex/abs(net_ex):9,.0f}x')
+    print(f'Plasma contributes {100*(v(last,"supply_Plasma")-v(first,"supply_Plasma"))/net_all:.1f}% '
+          f'of the {net_all/M:+,.0f}m net change')
+
+
+# A leg whose own peak sits less than this many days before the end of the panel
+# has not been observed long enough to halve. Beyond it, "never halved" is a
+# finding about the deployment, not a gap in the record.
+CENSOR_HORIZON_DAYS = 60
+
+
+def half_lives(rows, cols, v):
+    """Days from each leg's own peak to half that peak.
+
+    Legs that never halved are split into two groups, because they are not the
+    same thing and merging them misstates the evidence:
+
+      censored   peak too close to the end of the panel to observe a half-life;
+                 the half-life is unobserved, not infinite. Excluded from the
+                 median, since including them would bias it upward.
+      held       observed for CENSOR_HORIZON_DAYS or more after their peak and
+                 still above half; a genuinely slow-decaying deployment.
+    """
+    D = lambda d: datetime.date.fromisoformat(d)
+    end = D(rows[-1]['date'])
+    halved, censored, held = [], [], []
+    for c in cols:
+        nz = [r for r in rows if v(r, c) > 0]
+        if not nz:
+            continue
+        pk = max(nz, key=lambda r: v(r, c))
+        pv = v(pk, c)
+        d50 = next((r['date'] for r in rows
+                    if r['date'] > pk['date'] and v(r, c) < pv * 0.5), None)
+        name = c.replace('supply_', '')
+        if d50:
+            halved.append(((D(d50) - D(pk['date'])).days, name))
+            continue
+        age = (end - D(pk['date'])).days
+        retained = (v(rows[-1], c) / pv) * 100 if pv else 0.0
+        if age < CENSOR_HORIZON_DAYS:
+            censored.append((age, name, retained))
+        else:
+            held.append((age, name, retained))
+    halved.sort()
+    print(f'legs that halved from their own peak: {len(halved)} of {len(cols)}')
+    for d, n in halved:
+        print(f'  {n:10s} {d:4d} days')
+    print(f'  median {statistics.median([d for d, _ in halved]):.0f} days')
+    print(f'  right-censored (<{CENSOR_HORIZON_DAYS}d after peak, half-life unobserved): '
+          f'{", ".join(sorted(n for _, n, _ in censored)) or "none"}')
+    print(f'  held above half with time to decay (slow, not censored):')
+    for age, n, retained in sorted(held, key=lambda t: -t[0]):
+        print(f'    {n:10s} {age:4d}d after peak, {retained:5.1f}% retained')
+
+
+def entry_waves(rows, cols, v):
+    """Legs arrive in batches, not one at a time.
+
+    A shared first-nonzero date is evidence of issuer-side batching rather than
+    independent chain-level demand, so it belongs in the record.
+    """
+    groups = {}
+    for c in cols:
+        d = next((r['date'] for r in rows if v(r, c) > 0), None)
+        if d:
+            groups.setdefault(d, []).append(c.replace('supply_', ''))
+    print('first nonzero reading, by date:')
+    for d in sorted(groups):
+        print(f'  {d}  n={len(groups[d])}  {sorted(groups[d])}')
+
+
+def migration_test(rows, cols, v, live0):
+    """Did the new supply come from the old chains, or from outside?
+
+    Window is Plasma's ramp, from its first material observation to its peak.
+    If entrants were funded by rotation out of incumbents, incumbent supply
+    would fall by roughly the entrant's gain inside this window.
+    """
+    a = next(r for r in rows if r['date'] == '2025-09-12')
+    b = next(r for r in rows if r['date'] == '2025-10-08')
+    ramp = v(b, 'supply_Plasma') - v(a, 'supply_Plasma')
+    inc_d = sum(v(b, c) for c in live0) - sum(v(a, c) for c in live0)
+    tot_d = sum(v(b, c) for c in cols) - sum(v(a, c) for c in cols)
+    print(f'Plasma ramp {a["date"]} -> {b["date"]}: {ramp/M:,.0f}m')
+    print(f'  incumbents  {inc_d/M:+9,.0f}m  ({100*abs(inc_d)/ramp:.1f}% of the ramp)')
+    print(f'  total       {tot_d/M:+9,.0f}m  ({100*tot_d/ramp:.1f}% of the ramp)')
+    print(f'  largest incumbent move in window:')
+    for c in sorted(cols, key=lambda c: -(v(b, c) - v(a, c))):
+        d = v(b, c) - v(a, c)
+        if abs(d) > 20 * M:
+            print(f'    {c.replace("supply_",""):10s} {d/M:+9,.0f}m')
+
+
+def _max_drawdown(series):
+    """Deepest fall from a running peak, as a negative percentage."""
+    peak = series[0]
+    worst = 0.0
+    for x in series:
+        peak = max(peak, x)
+        if peak > 0:
+            worst = min(worst, (x / peak - 1.0) * 100)
+    return worst
+
+
+def drawdown(rows, cols, v):
+    """How far the system fell from its own high, on both series.
+
+    Peak-to-end is a single pair of observations. Max drawdown is a property of
+    the whole path, and the two series answer different questions: the aggregate
+    fell twice as far because it carried a launch that unwound.
+    """
+    tot = lambda r: sum(v(r, c) for c in cols)
+    ex = lambda r: tot(r) - v(r, 'supply_Plasma')
+    all_tot = [tot(r) for r in rows]
+    all_ex = [ex(r) for r in rows]
+
+    # 48h cadence, so consecutive observations are two days apart
+    steps = [(all_tot[i] - all_tot[i - 1]) / M for i in range(1, len(rows))]
+    print('drawdown and step size:')
+    print(f'  max drawdown, 17 legs   {_max_drawdown(all_tot):7.1f}%')
+    print(f'  max drawdown, ex-Plasma {_max_drawdown(all_ex):7.1f}%')
+    print(f'  per-48h change  mean|.| {statistics.mean(abs(x) for x in steps):7.1f}m  '
+          f'largest +{max(steps):,.1f}m  largest {min(steps):,.1f}m')
+
+    above = sum(1 for x in all_tot if x > all_tot[0])
+    print(f'  observations above start {above} of {len(rows)} '
+          f'({100*above/len(rows):.1f}%)')
+
+
+def persistence(rows, cols, v):
+    """Which leg was largest, and for how long.
+
+    If the aggregate's top slot changes hands, the aggregate is describing a
+    different system at each date. Persistence is the share of observations a
+    single deployment held the top position.
+    """
+    tot = lambda r: sum(v(r, c) for c in cols)
+    tops = []
+    for r in rows:
+        t = tot(r)
+        tops.append(max(((v(r, c), c.replace('supply_', '')) for c in cols if v(r, c) > 0))[1])
+    counts = {}
+    for n in tops:
+        counts[n] = counts.get(n, 0) + 1
+    print('largest leg by observation:')
+    for n, k in sorted(counts.items(), key=lambda kv: -kv[1]):
+        print(f'  {n:10s} {k:4d} of {len(rows)} observations  ({100*k/len(rows):5.1f}%)')
+
+
+def concentration_ex_largest(rows, cols, v):
+    """Concentration with the largest deployment removed entirely.
+
+    The aggregate HHI is dominated by whichever deployment is largest. Excluding
+    that leg asks a different question: is the *rest* of the system diversifying,
+    or was the apparent diversification only the big leg's arrival and unwinding?
+    """
+    def hhi_ex(r):
+        vals = {c: v(r, c) for c in cols if c != 'supply_Plasma'}
+        t = sum(vals.values())
+        return sum((x / t) ** 2 for x in vals.values() if x > 0)
+
+    print('concentration excluding the largest leg:')
+    for label, r in (('start', rows[0]),
+                     ('peak', max(rows, key=lambda r: sum(v(r, c) for c in cols))),
+                     ('end', rows[-1])):
+        h = hhi_ex(r)
+        print(f'  {label:6s} {r["date"]}  HHI {h:.3f}  effective legs {1/h:.2f}')
+
+
+def tail_share(rows, cols, v):
+    """Share of supply held by legs below 1% of the aggregate.
+
+    A diversification claim should show up here. If it does not, the "many
+    chains" story is a count of deployments rather than a description of where
+    the balance actually sits.
+    """
+    print('supply held by legs under 1% of the aggregate:')
+    for d in (rows[0]['date'],
+              max(rows, key=lambda r: sum(v(r, c) for c in cols))['date'],
+              rows[-1]['date']):
+        r = next(x for x in rows if x['date'] == d)
+        t = sum(v(r, c) for c in cols)
+        small = sum(v(r, c) for c in cols if 0 < v(r, c) < 0.01 * t)
+        n_small = sum(1 for c in cols if 0 < v(r, c) < 0.01 * t)
+        print(f'  {d}  {n_small:2d} legs  {100*small/t:.1f}% of supply')
+
+
+def write_svg(rows, cols, v):
+    """Two series on one axis: everything, and everything except the largest leg.
+
+    The point of the chart is the gap between them. The navy line is the number
+    a monitor would read; the orange line is the same system with one deployment
+    removed, and it returns to its starting value.
+    """
+    W, H = 960, 620
+    left, right, top, bottom = 96, 872, 168, 470
+    n = len(rows)
+    step = (right - left) / (n - 1)
+    tot = lambda r: sum(v(r, c) for c in cols)
+    ex = lambda r: tot(r) - v(r, 'supply_Plasma')
+    ymax = 8200.0 * M
+
+    def y(x):
+        return bottom - (x / ymax) * (bottom - top)
+
+    def path(key):
+        pts = [(left + i * step, y(key(r))) for i, r in enumerate(rows)]
+        return ' '.join(f'{px:.1f},{py:.1f}' for px, py in pts)
+
+    peak_i = max(range(n), key=lambda i: tot(rows[i]))
+    pk = rows[peak_i]
+    px = left + peak_i * step
+    base = ex(rows[0])
+
+    svg = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" role="img" '
+        f'aria-labelledby="t d">',
+        '<title id="t">Aggregate supply with and without its largest chain deployment</title>',
+        f'<desc id="d">Total measured supply rose from {tot(rows[0])/M:,.0f} million units to a peak of '
+        f'{tot(pk)/M:,.0f} million on {pk["date"]} and ended at {tot(rows[-1])/M:,.0f} million. '
+        f'With the largest deployment removed the series starts and ends at '
+        f'{ex(rows[0])/M:,.0f} and {ex(rows[-1])/M:,.0f} million, a change of '
+        f'{100*(ex(rows[-1])/ex(rows[0])-1):+.2f} percent, while moving '
+        f'{sum(abs(v(rows[-1],c)-v(rows[0],c)) for c in cols if c!="supply_Plasma")/M:,.0f} million units gross.</desc>',
+        f'<rect width="{W}" height="{H}" fill="#fbfaf5"/>',
+        '<text x="54" y="44" fill="#b75e12" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" '
+        'font-size="12.5" font-weight="700" letter-spacing="1.2">SUPPLY DECOMPOSITION / 12 MONTHS</text>',
+        '<text x="54" y="82" fill="#17324a" font-family="Georgia, \'Times New Roman\', serif" font-size="27">'
+        'Twelve months, 3.4bn units, no net growth.</text>',
+        '<text x="54" y="108" fill="#667b87" font-family="Arial, sans-serif" font-size="13">'
+        'USDT0 direct supply, 17 chain legs, 183 observations at 48-hour intervals, 2025-07-26 to 2026-07-25'
+        '</text>',
+    ]
+
+    # gridlines
+    for frac in (0, 0.25, 0.5, 0.75, 1.0):
+        val = ymax * frac
+        svg.append(f'<line x1="{left}" x2="{right}" y1="{y(val):.1f}" y2="{y(val):.1f}" stroke="#e3e6e3"/>')
+        svg.append(f'<text x="{left-10}" y="{y(val)+4:.1f}" text-anchor="end" fill="#667b87" '
+                   f'font-family="Arial, sans-serif" font-size="11">{val/M/1000:,.0f}bn</text>')
+
+    # start line, the level the ex-Plasma series returns to
+    svg.append(f'<line x1="{left}" x2="{right}" y1="{y(base):.1f}" y2="{y(base):.1f}" '
+               f'stroke="#8d9aa0" stroke-width="1" stroke-dasharray="4 4"/>')
+
+    svg.append(f'<polyline points="{path(tot)}" fill="none" stroke="#17324a" stroke-width="2"/>')
+    svg.append(f'<polyline points="{path(ex)}" fill="none" stroke="#b75e12" stroke-width="2.4"/>')
+
+    # peak annotation
+    svg.append(f'<line x1="{px:.1f}" x2="{px:.1f}" y1="{top-6}" y2="{bottom}" stroke="#17324a" '
+               f'stroke-width="1" stroke-dasharray="3 3" opacity="0.5"/>')
+    svg.append(f'<circle cx="{px:.1f}" cy="{y(tot(pk)):.1f}" r="4.5" fill="#17324a"/>')
+    svg.append(f'<text x="{px:.1f}" y="{top-24}" text-anchor="middle" fill="#17324a" '
+               f'font-family="Arial, sans-serif" font-size="12" font-weight="700">'
+               f'peak {tot(pk)/M:,.0f}m</text>')
+    svg.append(f'<text x="{px:.1f}" y="{top-8}" text-anchor="middle" fill="#667b87" '
+               f'font-family="Arial, sans-serif" font-size="11">{pk["date"]} \u00b7 69% one chain</text>')
+
+    # x ticks
+    for i in range(0, n, 30):
+        svg.append(f'<text x="{left + i*step:.1f}" y="{bottom+22}" text-anchor="middle" fill="#667b87" '
+                   f'font-family="Arial, sans-serif" font-size="11">{rows[i]["date"][:7]}</text>')
+
+    # right-hand labels, each on its own cream chip so the dark band doesn't eat them
+    labels = [
+        (f'all 17 legs: {tot(rows[-1])/M:,.0f}m', y(tot(rows[-1])) - 26, '#17324a'),
+        (f'excl. largest: {ex(rows[-1])/M:,.0f}m ({100*(ex(rows[-1])/ex(rows[0])-1):+.1f}%)',
+         y(ex(rows[-1])) + 30, '#8f4510'),
+    ]
+    for label, ylab, ink in labels:
+        w = len(label) * 6.6 + 14
+        svg.append(f'<rect x="{right-w:.1f}" y="{ylab-13:.1f}" width="{w:.1f}" height="19" rx="3" '
+                   f'fill="#fbfaf5" opacity="0.94"/>')
+        svg.append(f'<text x="{right-7:.1f}" y="{ylab:.1f}" text-anchor="end" fill="{ink}" '
+                   f'font-family="Arial, sans-serif" font-size="12" font-weight="700">{label}</text>')
+
+    # caption band
+    gross = sum(abs(v(rows[-1], c) - v(rows[0], c)) for c in cols if c != 'supply_Plasma')
+    svg.append('<rect x="54" y="512" width="852" height="80" rx="3" fill="#eef3f2" stroke="#d8dedc"/>')
+    svg.append('<text x="76" y="537" fill="#b75e12" font-family="Arial, sans-serif" font-size="11" '
+               'font-weight="700" letter-spacing=".8">THE HEADLINE NUMBER DESCRIBES ONE DEPLOYMENT</text>')
+    svg.append(f'<text x="76" y="561" fill="#17324a" font-family="Arial, sans-serif" font-size="15" font-weight="700">'
+               f'{gross/M:,.0f}m units of gross movement across the other 16 legs, {ex(rows[-1])/M - ex(rows[0])/M:+,.1f}m net.</text>')
+    svg.append(f'<text x="76" y="580" fill="#5b6f7a" font-family="Arial, sans-serif" font-size="11.5">'
+               f'Largest deployment alone: +{(v(rows[-1],"supply_Plasma"))/M:,.0f}m net, 99.9% of the change in the navy line.</text>')
+    svg.append('<text x="906" y="611" text-anchor="end" fill="#7a8a91" font-family="Arial, sans-serif" font-size="10">'
+               'Source: Suwappu Research \u00b7 generated by supply_decomposition.py</text>')
+    svg.append('</svg>')
+
+    os.makedirs(os.path.dirname(SVG), exist_ok=True)
+    with open(SVG, 'w') as f:
+        f.write('\n'.join(svg))
+
+
+if __name__ == '__main__':
+    main()
