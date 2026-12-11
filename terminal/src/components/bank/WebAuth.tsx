@@ -6,8 +6,14 @@ import { TELEGRAM_BOT_URL } from '../../lib/botLink'
 import { useBankSession } from '../../hooks/bank/useBankSession'
 import { PersimmonMark } from '../brand/PersimmonLogo'
 import { humanError } from './humanError'
+import { useAccount } from 'wagmi'
+import { useBankConnect, useRememberedWallet } from './wallet/walletHooks'
+import { forgetWallet, shortAddr } from './wallet/walletUtil'
+import { WalletHelp, WalletSignIn } from './wallet/WalletSignIn'
+import { WalletChip, useDisconnectBankWallet } from './wallet/WalletSession'
 import { mmss, useCountdown } from './ApprovalPanel'
 import { Button, QRTile } from './ui'
+import { openSignedInBrowsers } from './SignInVisibility'
 
 type Phase = 'idle' | 'starting' | 'waiting' | 'approved' | 'declined' | 'expired' | 'limited' | 'error'
 
@@ -32,6 +38,11 @@ export function SignIn() {
   const sess = useBankSession()
   const qc = useQueryClient()
   const [phase, setPhase] = useState<Phase>('idle')
+  const [mode, setMode] = useState<'choose' | 'wallet'>('choose')
+  const { status: walletStatus } = useAccount()
+  const remembered = useRememberedWallet()
+  const connectWallet = useBankConnect()
+  const [autoOpen, setAutoOpen] = useState(false)
   const [login, setLogin] = useState<WebLoginStart | null>(null)
   const [problem, setProblem] = useState('')
   const loginRef = useRef<WebLoginStart | null>(null)
@@ -115,17 +126,36 @@ export function SignIn() {
 
   return (
     <div className="min-h-[100dvh] px-6 py-10 flex flex-col justify-center">
-      <div className="w-full max-w-[440px] mx-auto">
+      <div className={`w-full mx-auto ${phase === 'idle' && mode === 'choose' ? 'max-w-[680px]' : 'max-w-[440px]'}`}>
         <span className="grid place-items-center w-14 h-14 rounded-[16px] bg-[var(--bk-raised)] border border-[var(--bk-line-strong)]">
           <PersimmonMark size={32} palette="sunrise" variant="slice" shell="coin" cutoutMode="none" withGlow={false} leafCount={4} />
         </span>
         <h1 className="bk-display mt-6 text-[28px] leading-9">Sign in to Suwappu Bank</h1>
+        {sess.endedNote && phase === 'idle' && <p role="status" className="mt-3 rounded-[var(--bk-r-control)] bg-[var(--bk-raised)] border border-[var(--bk-line-strong)] px-3 py-2.5 text-[14px] leading-5">{sess.endedNote}</p>}
         {sess.expiredNote && phase === 'idle' && <p role="status" className="mt-3 rounded-[var(--bk-r-control)] bg-[var(--bk-raised)] border border-[var(--bk-line-strong)] px-3 py-2.5 text-[14px] leading-5">You've been signed out. Sign in again to pick up where you left off.</p>}
 
-        {phase === 'idle' && (
+        {phase === 'idle' && mode === 'wallet' && <WalletSignIn autoOpen={autoOpen} onBack={() => { setMode('choose'); setAutoOpen(false) }} />}
+        {phase === 'idle' && mode === 'choose' && (
           <>
-            <p className="mt-3 text-[15px] leading-[22px] text-[var(--bk-ink-2)]">Your bank signs you in with your Telegram account. You'll get a short code here and approve it in Telegram. No password.</p>
-            <Button block className="mt-8" onClick={() => void start()}>Sign in with Telegram</Button>
+            <p className="mt-3 text-[15px] leading-[22px] text-[var(--bk-ink-2)]">Choose how you want to sign in. No password.</p>
+            <div className="mt-6 grid gap-3 min-[640px]:grid-cols-2">
+              <section aria-label="Sign in with a wallet" className="flex flex-col rounded-[var(--bk-r-surface)] border border-[var(--bk-line-strong)] bg-[var(--bk-raised)] p-4">
+                <h2 className="text-[17px] leading-6 font-semibold">Wallet</h2>
+                <p className="mt-1 text-[14px] leading-5 text-[var(--bk-ink-2)]">MetaMask, Coinbase, OKX, Ledger and more. Signing in is free and does not move funds.</p>
+                {remembered && walletStatus !== 'connected' ? (
+                  <>
+                    <Button block className="mt-4" onClick={() => { setAutoOpen(false); setMode('wallet'); void connectWallet(remembered.connector).catch(() => {}) }}>Continue with {remembered.connector.name} <span className="bk-mono ml-1 opacity-80">{shortAddr(remembered.address)}</span></Button>
+                    <button type="button" className="bk-focus mt-1 min-h-[44px] w-full text-[14px] font-semibold text-[var(--bk-accent)]" onClick={() => { forgetWallet(); setAutoOpen(true); setMode('wallet') }}>Use a different wallet</button>
+                  </>
+                ) : <Button block className="mt-4" onClick={() => { setAutoOpen(walletStatus !== 'connected'); setMode('wallet') }}>Connect wallet</Button>}
+                <WalletHelp />
+              </section>
+              <section aria-label="Sign in with Telegram" className="flex flex-col rounded-[var(--bk-r-surface)] border border-[var(--bk-line-strong)] bg-[var(--bk-raised)] p-4">
+                <h2 className="text-[17px] leading-6 font-semibold">Telegram</h2>
+                <p className="mt-1 text-[14px] leading-5 text-[var(--bk-ink-2)]">You get a short code here and approve it in Telegram.</p>
+                <div className="mt-auto pt-4"><Button block onClick={() => void start()}>Sign in with Telegram</Button></div>
+              </section>
+            </div>
           </>
         )}
         {phase === 'starting' && <p role="status" className="mt-6 text-[15px] text-[var(--bk-ink-2)]">Getting your code…</p>}
@@ -176,6 +206,7 @@ export function SessionBar({ variant }: { variant: 'top' | 'card' }) {
   const qc = useQueryClient()
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
+  const dropWallet = useDisconnectBankWallet()
   if (s.source !== 'web' || s.status !== 'authed' || !s.user) return null
   const until = clock(s.sessionExpiresAt)
   const logout = async () => {
@@ -185,17 +216,21 @@ export function SessionBar({ variant }: { variant: 'top' | 'card' }) {
       if (!(e instanceof BankApiError && e.status === 401)) { setBusy(false); setFailed(true); return }
     }
     qc.clear(); resetSession()
+    if (s.authMethod === 'wallet') await dropWallet() // the bank's own wagmi session only
   }
   const failNote = failed && (
     <p role="alert" className="text-[12px] leading-4 text-[var(--bk-fail)]">Couldn't sign out. Try again, or use "Sign out everywhere" from Telegram.</p>
   )
-  const who = <><span className="font-medium text-[var(--bk-ink)]">{s.user.displayName}</span>{s.user.handle && <span className="text-[var(--bk-ink-2)]"> @{s.user.handle.replace(/^@/, '')}</span>}</>
+  const wallet = s.authMethod === 'wallet'
+  const approveWhere = wallet && s.approvalMethod === 'wallet' ? 'in your wallet' : 'in Telegram'
+  const who = wallet ? <WalletChip compact /> : <><span className="font-medium text-[var(--bk-ink)]">{s.user.displayName}</span>{s.user.handle && <span className="text-[var(--bk-ink-2)]"> @{s.user.handle.replace(/^@/, '')}</span>}</>
   if (variant === 'top') {
     return (
       <>
-        <span className="hidden min-[1180px]:inline text-[12px] leading-4 text-[var(--bk-ink-3)]">Money moves need your approval in Telegram</span>
+        <span className="hidden min-[1180px]:inline text-[12px] leading-4 text-[var(--bk-ink-3)]">Money moves need your approval {approveWhere}</span>
         <span className="flex flex-col items-end leading-4"><span className="text-[13px] leading-[18px]">{who}</span>{until && <span className="text-[12px] leading-4 text-[var(--bk-ink-2)]">Signed in on this browser until {until}</span>}</span>
         {failNote}
+        <Button variant="text" className="!min-h-9 !px-2 !text-[13px]" onClick={() => openSignedInBrowsers()}>Signed-in browsers</Button>
         <Button variant="secondary" className="!h-9 !px-3 !text-[13px]" disabled={busy} onClick={() => void logout()}>Log out</Button>
       </>
     )
@@ -204,9 +239,12 @@ export function SessionBar({ variant }: { variant: 'top' | 'card' }) {
     <section aria-label="Your session" className="mx-4 mt-3 rounded-[var(--bk-r-surface)] border border-[var(--bk-line)] bg-[var(--bk-raised)] p-4 min-[900px]:hidden">
       <p className="text-[15px] leading-5">{who}</p>
       {until && <p className="mt-0.5 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Signed in on this browser until {until}</p>}
-      <p className="mt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Money moves need your approval in Telegram.</p>
+      <p className="mt-2 text-[13px] leading-[18px] text-[var(--bk-ink-2)]">Money moves need your approval {approveWhere}.</p>
       {failNote && <div className="mt-2">{failNote}</div>}
-      <Button variant="secondary" className="mt-3 !h-10" disabled={busy} onClick={() => void logout()}>Log out</Button>
+      <div className="mt-3 flex items-center gap-2">
+        <Button variant="secondary" className="!h-10" disabled={busy} onClick={() => void logout()}>Log out</Button>
+        <Button variant="text" onClick={() => openSignedInBrowsers()}>Signed-in browsers</Button>
+      </div>
     </section>
   )
 }

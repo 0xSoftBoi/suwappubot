@@ -200,6 +200,39 @@ ADRs 0001–0005.
   collection rasterized as black rectangles until the art-director pass
   caught it. Always rasterize through cairosvg before shipping card art.
 
+### Money-path state is validated by replay, against a stated number (2026-08)
+- **What**: `python3 -m scripts.replay --days 1` rebuilds per-user money state from
+  a deterministically ordered canonical event stream and compares it to the
+  aggregates production maintains, checkpointing every 100 events and exiting 1 on
+  the first divergence past epsilon. The acceptance claim, adopted from Tektonic's
+  ADL reconstruction: **max divergence < $0.01 across all compared accounts at every
+  checkpoint**. On a 1,200-swap fixture: 3,467 events, 40 accounts, 35 checkpoints,
+  max divergence 0, ~384k events/sec.
+- **Why**: incremental accounting drifts silently. An end-of-run total says something
+  is wrong somewhere; a checkpoint every 100 events says which event.
+- **Consequence**: without the epsilon written down, "the numbers look right" is the
+  standard, and a cent of drift per swap is invisible until someone audits a year.
+
+### A pool split must conserve the pool; a threshold must count only settled money
+- **What**: two defects found by `scripts/audit/money_precision_scan.py`. The 40/60
+  staking/protocol fee split was two independent float multiplications and failed to
+  sum back to the net fee in 121 of 2,000 cent-stepped values — now allocated by
+  largest-remainder `bot.utils.money.pro_rata` (0 of 2,000 fail). The $10 referral
+  volume gate counted `submitted` swaps, which are broadcast but unconfirmed, so a
+  referee could cross the payout threshold on volume that later reverted — now
+  `COMPLETED` only.
+- **Why**: Tektonic quantified greedy allocation as moving $45–52M unnecessarily where
+  integer pro-rata cut it to ~$3M, and enforce "0.00% inflation from reverted
+  executions" at ingest rather than at query time.
+- **Consequence**: allocation dust accrues to whichever side rounds up, and revenue
+  reported over in-flight rows is inflated by construction. Use `bot/utils/money`
+  for money arithmetic; new money columns are `Numeric(38, 18)`, never `Float`.
+- **Correction (2026-08-30)**: the same audit rated 48 existing `Float` money columns
+  "high" on the claim that they accumulate drift. Measured, that is false at our scale —
+  2,900 sequential partial sells drifted 4.8e-9 USD from exact `Decimal`. Downgraded to
+  low. Prefer `Numeric` for new columns because exact representation helps audit and
+  comparison, not because doubles lose money here.
+
 ### Demo hardening 2026-09-26: eight prod bugs, one root cause each (see docs/demo-readiness.md)
 - **What**: On the World ID → ENS passport path alone, prod had: trust layer never
   enabled; secret set under the wrong env name; verifier sent the IDKit envelope
@@ -259,3 +292,33 @@ ADRs 0001–0005.
   rejects). A `[skip ci]` journal commit must never be the head of a push that
   also carries code commits: GitHub reads the head commit and skips the whole
   push, so the code is never tested.
+
+## 2026-11-21 — Python x402 moves to the official `x402` SDK (v2); short names stay internal
+
+- **Context**: api-ts speaks x402 v2 on `@x402/core`; the Python verifier
+  (`bot/services/x402_service.py`, `POST /internal/x402/verify`) was tx-hash +
+  v1 short names only.
+- **Decision**: `bot/services/x402_protocol.py` wraps `x402.server.x402ResourceServer`
+  + `x402.http.HTTPFacilitatorClient` (exact EVM scheme). CAIP-2 ids
+  (`eip155:8453`) are accepted at every boundary and normalized to the short
+  chain name (`base`) internally via `normalize_network()`. The internal verify
+  contract is additive only: `tx_hash` still works; `payment_payload` is the new
+  alternative and is verified **and settled**.
+- **Gotchas**: requirements are server-built, never taken from the payload's
+  `accepted`. The replay ledger keys on the canonical short name, so the same tx
+  can't be consumed once as `eip155:8453` and again as `base` — api-ts must
+  consume under the `chain` the verify response returns. Bot-side signed payloads
+  are sender-bound **before** settlement (settling moves funds). `batch-settlement`
+  vouchers are refused here; api-ts's channel manager owns them. Facilitator is
+  off by default (`X402_FACILITATOR_ENABLED`).
+- **Review fixes (money-path-reviewer BLOCK)**: `normalize_network` accepts only
+  canonical `eip155:<id>` (`int()` let `eip155:08453`/`+8453`/`8_453` alias one
+  chain into many ledger keys). The internal tx_hash path still takes **short
+  names only** until api-ts consumes under the returned canonical `chain`. Settled
+  payloads are re-confirmed on-chain (facilitator's word isn't enough). The
+  internal endpoint takes short names on BOTH paths (a payload's settlement tx
+  also passes the tx_hash path). Receipt-lag after settle is retried and the
+  settlement hash is always surfaced. The internal payload path requires
+  `expected_payers` and binds the signer before
+  settling. Open: api-ts's 15s verify timeout is below the facilitator's 90s
+  settle timeout — raise it before api-ts starts sending payloads.

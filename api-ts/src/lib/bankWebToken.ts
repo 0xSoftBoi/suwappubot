@@ -32,11 +32,21 @@ export interface BankWebClaims {
 	jti: string
 	iat: number
 	exp: number
+	/** 'telegram' unless the token carries `am: 'wallet'` (then `wa` = lower-case wallet address, `wc` = chain id; both fixed for the session). */
+	authMethod: 'telegram' | 'wallet'
+	walletAddress?: string
+	walletChainId?: number
+	/** Wallet session: how the wallet proved itself. 'contract' proofs (ERC-1271/6492) are valid on walletChainId ONLY. */
+	walletProof?: 'eoa' | 'contract'
 }
 
-export function signBankWebToken(jwtSecret: string, a: { userId: number; jti: string; iat: number }): { token: string; exp: number } {
+export function signBankWebToken(
+	jwtSecret: string,
+	a: { userId: number; jti: string; iat: number; wallet?: { address: string; chainId: number; proof: 'eoa' | 'contract' } },
+): { token: string; exp: number } {
 	const exp = a.iat + BANK_WEB_SESSION_SECONDS
-	const token = jwt.sign({ userId: a.userId, src: BANK_WEB_SRC, aud: BANK_WEB_AUD, jti: a.jti, iat: a.iat, exp }, deriveBankWebKey(jwtSecret), { algorithm: 'HS256' })
+	const wallet = a.wallet ? { am: 'wallet', wa: a.wallet.address.toLowerCase(), wc: a.wallet.chainId, wp: a.wallet.proof } : {}
+	const token = jwt.sign({ userId: a.userId, src: BANK_WEB_SRC, aud: BANK_WEB_AUD, jti: a.jti, iat: a.iat, exp, ...wallet }, deriveBankWebKey(jwtSecret), { algorithm: 'HS256' })
 	return { token, exp }
 }
 
@@ -47,5 +57,14 @@ export function verifyBankWebToken(token: string, jwtSecret: string): BankWebCla
 	const { userId, jti, iat, exp } = d
 	if (typeof userId !== 'number' || !Number.isSafeInteger(userId) || userId <= 0) throw new Error('bad userId')
 	if (typeof jti !== 'string' || !jti.startsWith('bws_') || typeof iat !== 'number' || typeof exp !== 'number') throw new Error('bad claims')
-	return { userId, jti, iat, exp }
+	if (d.am === 'wallet') {
+		const wa = d.wa
+		const wc = d.wc
+		if (typeof wa !== 'string' || !/^0x[0-9a-f]{40}$/.test(wa) || typeof wc !== 'number' || !Number.isSafeInteger(wc) || wc <= 0) throw new Error('bad wallet claims')
+		const wp = d.wp
+		if (wp !== 'eoa' && wp !== 'contract') throw new Error('bad wallet proof') // pre-security-round tokens carry no proof kind: re-sign-in required
+		return { userId, jti, iat, exp, authMethod: 'wallet', walletAddress: wa, walletChainId: wc, walletProof: wp }
+	}
+	if (d.am !== undefined) throw new Error('bad auth method')
+	return { userId, jti, iat, exp, authMethod: 'telegram' }
 }
