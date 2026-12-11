@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { bankMode } from '../../lib/bankAuth'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { bank, formatSignedMinor, type BankAccount, type ReconcileReport } from '../../lib/bankApi'
@@ -52,7 +53,7 @@ export function AccountDetail() {
   // Deposits are picked up automatically while this screen is open (and again when the app returns to the foreground).
   const inflight = useRef(false)
   useEffect(() => {
-    if (!id) return
+    if (!id || bankMode() === 'web') return // deposit sync is a Telegram-only write (403 MINIAPP_ONLY on web)
     let alive = true
     let delay = 45_000
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -91,7 +92,7 @@ export function AccountDetail() {
   const held = !!sa0 && sa0.holdsMinor !== '0' && sa0.availableMinor !== sa0.balanceMinor
   return (
     <BankShell title={a?.label || sa?.displayName || (a ? KIND[a.kind] ?? 'Account' : 'Account')}>
-      <div className="pb-24 max-w-xl mx-auto w-full pt-2">
+      <div className="pb-24 max-w-xl min-[900px]:max-w-none mx-auto w-full pt-2">
         {acct.isLoading && <BalanceHero label="Balance" loading />}
         {acct.isError && <><BalanceHero label="Balance" error={<span>Couldn't load this account.</span>} /><ErrorState what="Couldn't load this account." error={acct.error} onRetry={() => void acct.refetch()} /></>}
         {a && (

@@ -32,7 +32,8 @@ type Deps = BankDeps | BankTransferService | BankRampService | EnvService | Bank
 type Fx<A> = Effect.Effect<A, BankError, Deps>
 
 export type Recipient =
-	| { kind: 'user'; telegramId?: number | undefined; username?: string | undefined }
+	/** boundUserId: SERVER-SET only (web approval binding), never read from a client body. The send pays exactly this user id; a recipient that now resolves elsewhere fails APPROVAL_CHANGED. */
+	| { kind: 'user'; telegramId?: number | undefined; username?: string | undefined; boundUserId?: number | undefined }
 	| { kind: 'address'; address: string }
 	/** telegramId/username (optional): bind the claim link to that identity; omitted = open bearer link. */
 	| { kind: 'claim'; label?: string | undefined; telegramId?: number | undefined; username?: string | undefined }
@@ -162,7 +163,7 @@ const USERNAME_FRESH_MS = USERNAME_FRESH_DAYS * 86_400_000
 /** Display-only: who a claim link is locked to. No internal ids. */
 export interface BoundRecipient { bound: boolean; displayName?: string; displayNameIsHint?: true; handle?: string; basis: 'telegram_id' | 'telegram_username' | 'username_only' }
 /** Who is looking, as proven by the request's auth. `username` is from VERIFIED Telegram init data (null = none set); `via:'agent'` has no init data at all. */
-export interface ClaimViewer { via: 'telegram' | 'agent'; username?: string | null | undefined }
+export interface ClaimViewer { via: 'telegram' | 'agent' | 'web'; username?: string | null | undefined }
 const normName = (s: string | null | undefined) => (s ?? '').replace(/^@/, '').trim().toLowerCase()
 type ClaimFor = { telegramId?: number; username?: string }
 type Eligibility = { ok: true } | { ok: false; reason: 'not_bound_to_you' | 'username_required' | 'username_mismatch' | 'telegram_required'; code: 'FORBIDDEN' | 'CLAIM_USERNAME_REQUIRED' | 'CLAIM_USERNAME_MISMATCH' | 'CLAIM_TELEGRAM_REQUIRED'; message: string }
@@ -245,7 +246,10 @@ const impl: BankRemittanceServiceInterface = {
 			const fail = (reason: string) => (e: BankError) => setRem(id, { status: 'failed', metadata: { failure: reason, error: e.message } }).pipe(Effect.zipRight(Effect.fail(e)))
 
 			if (rec.kind === 'user') {
-				const rid = yield* resolveUser(rec)
+				let rid = yield* resolveUser(rec)
+				// MONEY-PATH: a web approval bound a recipient user id; pay exactly that user. If the name/id now resolves to someone else, nothing executes (approval stays consumed).
+				if (rec.boundUserId != null && rid !== rec.boundUserId) return yield* Effect.fail(bankErr('APPROVAL_CHANGED', 'The recipient changed since you approved this; start again and request a new approval'))
+				if (rec.boundUserId != null) rid = rec.boundUserId
 				const ro: BankOwner = { ownerType: 'user', ownerId: String(rid) }
 				if (ro.ownerType === owner.ownerType && ro.ownerId === owner.ownerId) return yield* Effect.fail(bankErr('VALIDATION', 'Cannot send to yourself'))
 				yield* insert({ recipientType: 'user', recipientId: ro.ownerId, recipientRef: rec.username ?? String(rec.telegramId) })

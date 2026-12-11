@@ -7,7 +7,7 @@ export { accountName, accountLabel }
 
 /** Picker sheet: one row per account with its balance. Picking an account closes the sheet. */
 export function AccountPickerSheet({ title = 'Choose an account', accounts, value, exclude, hideBalance = false, onPick, onClose }: { title?: string; accounts: BankAccount[]; value: string; exclude?: string; hideBalance?: boolean; onPick: (id: string) => void; onClose: () => void }) {
-  const list = accounts.filter((a) => a.id !== exclude)
+  const list = accounts.filter((a) => a.id !== exclude && a.selectable !== false)
   return (
     <Sheet title={title} onClose={onClose}>
       <div className="-mx-5 pb-2">

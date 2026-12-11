@@ -13,6 +13,7 @@ const SOLVE_UPDATED = '2026-11-21'; // keep in step with src/data/solve.ts
 const products = JSON.parse(readFileSync(join(scriptDir, '../src/data/products.json'), 'utf-8')).pages;
 const abs = (h) => (h.startsWith('/') ? `${SITE}${h}` : h);
 const PRODUCTS_UPDATED = '2026-11-21'; // keep in step with src/data/products.ts
+const ladder = JSON.parse(readFileSync(join(scriptDir, '../src/data/ladder.json'), 'utf-8'));
 
 const H1 = '# Suwappu API';
 const SUMMARY =
@@ -46,6 +47,17 @@ const INSTRUCTIONS = `## Instructions for LLM Agents
 - Pay per call: metered calls draw prepaid credits (quote or dry run 1, swap 5; 1 credit is about $0.001), an API key is still required, and HTTP 402 means credits ran out (top up via POST /v1/agent/billing/topup). On-chain per-request x402 payment is built but not enabled. See https://suwappu.bot/pricing#agent-api for credit costs, rate limits, and subscription tiers before assuming a subscription is required.
 - Agent-surface swap fees are route/configuration-specific rather than subscription-tier discounts. Inspect the live quote; do not hardcode an EVM/Solana fee into strategy economics.
 - Every docs page is available as clean Markdown by appending \`.md\` to its URL (or sending \`Accept: text/markdown\`).`;
+
+const ladderLines = ladder.levels
+  .map((l) => `- Level ${l.n} ${l.name}: ${l.movesFunds ? 'CAN move funds' : 'cannot move funds'} (${l.badge}). ${l.what}`)
+  .join('\n');
+const LADDER = [
+  '## Execution ladder (what an agent is allowed to do)',
+  '',
+  ladderLines,
+  '',
+  'Only the last level moves funds. `execute_swap` over MCP is a prepare step and returns an unsigned transaction. Full page: ' + SITE + '/ladder',
+].join('\n');
 
 const SKILLS = `## Agent skills
 
@@ -128,6 +140,8 @@ const llms = [
   PREAMBLE,
   '',
   INSTRUCTIONS,
+  '',
+  LADDER,
   '',
   SKILLS,
   '',

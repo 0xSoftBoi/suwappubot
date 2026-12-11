@@ -266,7 +266,7 @@ export function PartialRow({ what, onRetry, busy }: { what: string; onRetry: () 
   )
 }
 
-export const inboxCount = (b: BankInbox | undefined) => b?.items.length ?? 0
+export const inboxCount = (b: BankInbox | undefined) => (b?.items.length ?? 0) + (b?.pendingApprovals?.length ?? 0)
 
 /**
  * Home "Needs you". `critical` renders only when the top item is urgent (above Accounts); `rest` renders otherwise (below Accounts).
@@ -277,15 +277,20 @@ export function NeedsYou({ limit = 1, mode = 'rest' }: { limit?: number; mode?: 
   const q = useInbox()
   const b = q.data
   const items = b?.items ?? []
-  const urgent = items[0]?.severity === 'critical'
+  const pending = b?.pendingApprovals ?? []
+  // A pending approval (browser sign-in or a money move waiting on you) is the most urgent thing there is: first, above Accounts.
+  const urgent = pending.length > 0 || items[0]?.severity === 'critical'
   if (mode === 'critical' && !urgent) return null
   if (mode === 'rest' && urgent) return null
   if (q.isLoading) return mode === 'rest' ? <Section title="Needs you"><SkeletonList rows={1} /></Section> : null
   if (q.isError && !b) return mode === 'rest' ? <Section title="Needs you"><ErrorState what="Couldn't check what needs you." error={q.error} onRetry={() => void q.refetch()} /></Section> : null
-  if (items.length === 0 && !b?.partial) return null
+  if (items.length === 0 && pending.length === 0 && !b?.partial) return null
+  const total = items.length + pending.length
+  const room = Math.max(0, limit - pending.length)
   return (
-    <Section title="Needs you" action={items.length > limit ? <Button variant="text" onClick={() => nav('/bank/needs-you')}>{`See all ${items.length}`}</Button> : undefined}>
-      {items.slice(0, limit).map((i) => <InboxRow key={i.id} i={i} onOpen={nav} />)}
+    <Section title="Needs you" action={total > pending.length + room ? <Button variant="text" onClick={() => nav('/bank/needs-you')}>{`See all ${total}`}</Button> : undefined}>
+      {pending.map((a) => <ListRow key={a.id} leading={<Avatar icon="alert" />} title={a.kind === 'login' ? 'Approve a browser sign-in' : a.summary.title} meta={`From ${a.summary.requestedFrom.ua || 'a browser'}`} chevron onClick={() => nav(a.kind === 'login' ? `/bank/approve/login/${a.id}` : `/bank/approve/${a.id}`)} />)}
+      {items.slice(0, room).map((i) => <InboxRow key={i.id} i={i} onOpen={nav} />)}
       {b?.partial && <PartialRow what="Some items couldn't be loaded" onRetry={() => void q.refetch()} busy={q.isFetching} />}
     </Section>
   )

@@ -6,7 +6,8 @@
  * - Every money-moving POST takes an idempotency key that the caller generates once per user
  *   intent (see hooks/bank/useIdempotencyKey) and reuses on retry.
  */
-import { isLocalHost, telegramInitData } from './bankAuth'
+import { DEV_BYPASS, bankMode, markSessionUnavailable, markSignedOut, telegramInitData, type BankSessionInfo } from './bankAuth'
+import { approvalStore, type ApprovalRequired202, type ApprovalView } from './bankApproval'
 
 /**
  * Terminal transport. `/webapp/bank/*` sits behind api-ts `telegramAuth()` (middleware/telegram.ts),
@@ -22,9 +23,11 @@ const api = {
       ...(options.headers as Record<string, string>),
     }
     const initData = telegramInitData()
-    if (initData) headers['X-Telegram-Init-Data'] = initData
-    else if (isLocalHost()) headers['X-Dev-User-Id'] = '12345'
-    return fetch(`${API_BASE}${endpoint}`, { ...options, headers, signal: options.signal ?? AbortSignal.timeout(20000) })
+    // Mini App: signed init data, exactly as before. Web: cookie session, same-origin credentials + CSRF header, NEVER init data.
+    if (initData) return fetch(`${API_BASE}${endpoint}`, { ...options, headers: { ...headers, 'X-Telegram-Init-Data': initData }, signal: options.signal ?? AbortSignal.timeout(20000) })
+    if (DEV_BYPASS) headers['X-Dev-User-Id'] = '12345'
+    headers['X-Suwappu-Web'] = '1'
+    return fetch(`${API_BASE}${endpoint}`, { ...options, headers, credentials: 'include', signal: options.signal ?? AbortSignal.timeout(20000) })
   },
 }
 
@@ -42,10 +45,13 @@ export class BankApiError extends Error {
   readonly reason?: string
   /** Server correlation id on INTERNAL errors, for support. */
   readonly correlationId?: string
+  /** Login approval: wrong-code tries left (LOGIN_CODE_INVALID). */
+  readonly attemptsLeft?: number
   /** Seconds from Retry-After (429 / 503). */
   readonly retryAfter?: number
-  constructor(message: string, status: number, code: string, extra?: { missing?: string; fields?: Record<string, string>; reason?: string; correlationId?: string; retryAfter?: number }) {
+  constructor(message: string, status: number, code: string, extra?: { missing?: string; fields?: Record<string, string>; reason?: string; correlationId?: string; retryAfter?: number; attemptsLeft?: number }) {
     super(message)
+    this.attemptsLeft = extra?.attemptsLeft
     this.name = 'BankApiError'
     this.status = status
     this.code = code
@@ -216,7 +222,7 @@ function toError(res: Response, body: unknown): BankApiError {
   const ra = Number(res.headers.get('Retry-After'))
   return new BankApiError(message, res.status, code, {
     missing: typeof b.missing === 'string' ? b.missing : undefined, fields, reason: typeof b.reason === 'string' ? b.reason : undefined,
-    correlationId: typeof b.correlation_id === 'string' ? b.correlation_id : undefined, retryAfter: Number.isFinite(ra) && ra > 0 ? ra : undefined,
+    correlationId: typeof b.correlation_id === 'string' ? b.correlation_id : undefined, attemptsLeft: typeof b.attemptsLeft === 'number' ? b.attemptsLeft : undefined, retryAfter: Number.isFinite(ra) && ra > 0 ? ra : undefined,
   })
 }
 
@@ -235,18 +241,108 @@ async function req<T>(method: string, path: string, opts: ReqOpts = {}): Promise
   const headers: Record<string, string> = {}
   if (opts.idempotencyKey) headers['Idempotency-Key'] = opts.idempotencyKey
   const body = opts.body === undefined ? undefined : JSON.stringify(opts.idempotencyKey ? { ...(opts.body as object), idempotencyKey: opts.idempotencyKey } : opts.body)
+  const url = `${pre(path)}${path}${qs(opts.query)}`
   // Wallet-busy responses come back 429 or a transient 503. With an idempotency key it is safe (and required) to retry the SAME key; never mint a new one.
-  let res = await api.rawRequest(`${pre(path)}${path}${qs(opts.query)}`, { method, headers, body, signal: opts.signal })
-  let parsed = await parse(res)
-  for (let attempt = 0; opts.idempotencyKey && attempt < 3 && isTransient(res, parsed); attempt++) {
-    const ra = Number(res.headers.get('Retry-After'))
-    await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? Math.min(ra, 8) * 1000 : 800 * 2 ** attempt))
-    res = await api.rawRequest(`${pre(path)}${path}${qs(opts.query)}`, { method, headers, body, signal: opts.signal })
-    parsed = await parse(res)
+  const send = async (extra?: Record<string, string>) => {
+    const h = extra ? { ...headers, ...extra } : headers
+    let res = await api.rawRequest(url, { method, headers: h, body, signal: opts.signal })
+    let parsed = await parse(res)
+    for (let attempt = 0; opts.idempotencyKey && attempt < 3 && isTransient(res, parsed); attempt++) {
+      const ra = Number(res.headers.get('Retry-After'))
+      await new Promise((r) => setTimeout(r, Number.isFinite(ra) && ra > 0 ? Math.min(ra, 8) * 1000 : 800 * 2 ** attempt))
+      res = await api.rawRequest(url, { method, headers: h, body, signal: opts.signal })
+      parsed = await parse(res)
+    }
+    return { res, parsed }
   }
-  if (!res.ok) throw toError(res, parsed)
+  let { res, parsed } = await send()
+  // WEB only: the server did not run the action; it asks for approval in Telegram. Mini App requests never take this branch.
+  if (bankMode() === 'web' && res.status === 202 && isApprovalRequired(parsed)) {
+    ;({ res, parsed } = await awaitApprovalAndResend(parsed, send))
+  }
+  if (!res.ok) {
+    if (res.status === 401 && bankMode() === 'web') markSignedOut({ note: true })
+    const err = toError(res, parsed)
+    if (res.status === 503 && bankMode() === 'web' && err.code === 'SESSION_UNAVAILABLE') markSessionUnavailable()
+    throw err
+  }
   if (parsed && typeof parsed === 'object' && (parsed as { success?: boolean }).success === false) throw toError(res, parsed)
   return parsed as T
+}
+
+function isApprovalRequired(p: unknown): p is ApprovalRequired202 {
+  const o = p as Partial<ApprovalRequired202> | null
+  return !!o && typeof o === 'object' && o.approvalRequired === true && typeof o.approvalId === 'string' && !!o.summary
+}
+
+const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
+  const t = setTimeout(done, ms)
+  const onVis = () => { if (document.visibilityState === 'visible') done() }
+  function done() { clearTimeout(t); document.removeEventListener('visibilitychange', onVis); signal?.removeEventListener('abort', done); resolve() }
+  document.addEventListener('visibilitychange', onVis)
+  signal?.addEventListener('abort', done)
+})
+
+let approvalQueue: Promise<unknown> = Promise.resolve()
+
+/**
+ * MONEY-PATH. The request was held for approval. Poll until the user decides in Telegram, then re-send the SAME request
+ * (same body, same Idempotency-Key header/body field) with `X-Bank-Approval`. Never builds a new key or body. A lost response on the
+ * re-send is retried with the same approval id: the server replays the original for transfers; elsewhere APPROVAL_USED means it already ran.
+ */
+function awaitApprovalAndResend(first: ApprovalRequired202, send: (extra?: Record<string, string>) => Promise<{ res: Response; parsed: unknown }>): Promise<{ res: Response; parsed: unknown }> {
+  const run = async () => {
+    const id = first.approvalId
+    approvalStore.begin({ id, expiresAt: first.expiresAt, summary: first.summary, deepLink: first.telegramDeepLink, notified: first.notified !== false })
+    const fail = (code: string, message: string) => new BankApiError(message, 409, code)
+    try {
+      let delay = 1800
+      for (;;) {
+        const cur = approvalStore.get()
+        if (cur?.cancelRequested) {
+          approvalStore.patch({ phase: 'cancelling' })
+          try { await req<unknown>('POST', `/approvals/${encodeURIComponent(id)}/cancel`, { body: {} }) } catch { /* it may already be decided; the next poll tells */ }
+          const v = await readApproval(id).catch(() => null)
+          if (v?.status === 'approved') { approvalStore.patch({ cancelRequested: false, phase: 'waiting' }); continue }
+          throw fail('APPROVAL_CANCELLED', 'Cancelled')
+        }
+        let v: ApprovalView | null = null
+        try { v = await readApproval(id) } catch (e) { if (e instanceof BankApiError && (e.status === 401 || e.status === 404)) throw e }
+        if (v) {
+          if (v.status === 'declined') throw fail('APPROVAL_DECLINED', 'Declined')
+          if (v.status === 'expired' || v.status === 'cancelled') throw fail(v.status === 'expired' ? 'APPROVAL_EXPIRED' : 'APPROVAL_CANCELLED', v.status)
+          if (v.status === 'approved' || v.status === 'consumed') break
+        }
+        if (Date.now() > Date.parse(first.expiresAt) + 15_000) throw fail('APPROVAL_EXPIRED', 'Expired')
+        await sleep(document.visibilityState === 'visible' ? delay : 5000)
+        delay = Math.min(3000, delay + 300)
+      }
+      approvalStore.patch({ phase: 'sending' })
+      let lastErr: unknown
+      for (let attempt = 0; attempt < 6; attempt++) {
+        try {
+          const r = await send({ 'X-Bank-Approval': id })
+          if (r.res.status === 202) throw fail('APPROVAL_NOT_APPROVED', 'Still needs approval')
+          return r
+        } catch (e) {
+          if (e instanceof BankApiError) throw e
+          lastErr = e // network / timeout: same key, same approval id, again
+          await sleep(1000 * (attempt + 1))
+        }
+      }
+      throw lastErr
+    } finally {
+      approvalStore.end()
+    }
+  }
+  const p = approvalQueue.then(run, run)
+  approvalQueue = p.catch(() => undefined)
+  return p
+}
+
+async function readApproval(id: string): Promise<ApprovalView> {
+  const r = await get<{ approval?: ApprovalView } & Partial<ApprovalView>>(`/approvals/${encodeURIComponent(id)}`)
+  return (r.approval ?? r) as ApprovalView
 }
 
 /** Plain-text download (CSV export). */
@@ -374,6 +470,8 @@ export type Json = Record<string, unknown>
 export interface BankAsset { symbol: string; chain: string; family: string; decimals: number; currency: string; name: string; address: string }
 export interface BankAccount {
   id: string
+  /** Server flag: false for system sub-accounts (remit/escrow/earn). Never offer these as a source or destination. */
+  selectable?: boolean
   kind: string
   asset: string
   chain: string
@@ -613,7 +711,7 @@ export interface InboxItem {
   id: string; type: InboxType; title: string; subtitle: string; amountMinor?: string; asset?: string; decimals?: number
   dueAt?: string; severity: 'info' | 'warn' | 'critical'; href: string; createdAt: string
 }
-export interface BankInbox { items: InboxItem[]; counts: Record<InboxType, number>; partial: boolean; failedSources: InboxType[]; truncated: boolean }
+export interface BankInbox { items: InboxItem[]; counts: Record<InboxType, number>; partial: boolean; failedSources: InboxType[]; truncated: boolean; pendingApprovals?: ApprovalView[] }
 
 export type FeedItemType =
   | 'transfer' | 'fx' | 'earn_deposit' | 'earn_withdrawal' | 'earn_yield' | 'credit_draw' | 'credit_repayment'
@@ -870,4 +968,52 @@ export async function fetchPublicInvoice(slug: string): Promise<PublicInvoice> {
 /** Link a payer opens in the app: a real page, not the JSON endpoint. */
 export function invoicePayLink(slug: string): string {
   return `${window.location.origin}/pay/${encodeURIComponent(slug)}`
+}
+
+// ---------------------------------------------------------------- session, approvals, browser sign-in (WP-D)
+
+export interface WebLoginStart { loginId: string; code: string; deepLink: string; expiresAt: string }
+export interface WebLoginPoll { status: 'pending' | 'approved' | 'declined' | 'expired' | 'consumed'; expiresAt: string; locked?: true }
+
+/** Public web-login endpoints (outside /bank/app, no session yet). Cookie `suwappu_wl` binds the browser, so credentials are included. */
+async function loginReq<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`${API_BASE}/bank/web-login${path}`, {
+    method, credentials: 'include', cache: 'no-store',
+    headers: { 'X-Suwappu-Web': '1', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(15000),
+  })
+  const parsed = await parse(res)
+  if (!res.ok) throw toError(res, parsed)
+  return parsed as T
+}
+
+export const bankWebLogin = {
+  start: () => loginReq<WebLoginStart>('POST', '/start', {}),
+  poll: (loginId: string) => loginReq<WebLoginPoll>('GET', `/${encodeURIComponent(loginId)}`),
+  complete: (loginId: string) => loginReq<{ success: true; sessionExpiresAt: string }>('POST', '/complete', { loginId }),
+}
+
+export const bankSession = {
+  get: () => get<BankSessionInfo>('/session'),
+  logout: () => post<{ success?: boolean }>('/session/logout', {}),
+}
+
+/** Mini App only (init-data auth). A web session is refused by the server (APPROVAL_MINIAPP_ONLY). */
+export const bankApprovals = {
+  get: (id: string) => get<{ approval?: ApprovalView } & Partial<ApprovalView>>(`/approvals/${encodeURIComponent(id)}`).then((r) => (r.approval ?? r) as ApprovalView),
+  approve: (id: string) => post<{ approval: ApprovalView }>(`/approvals/${encodeURIComponent(id)}/approve`, {}),
+  decline: (id: string) => post<{ approval: ApprovalView }>(`/approvals/${encodeURIComponent(id)}/decline`, {}),
+  getLogin: (id: string) => get<{ approval?: ApprovalView } & Partial<ApprovalView>>(`/approvals/login/${encodeURIComponent(id)}`).then((r) => (r.approval ?? r) as ApprovalView),
+  approveLogin: (id: string, code: string) => post<{ approval: ApprovalView }>(`/approvals/login/${encodeURIComponent(id)}/approve`, { code }),
+  declineLogin: (id: string) => post<{ approval: ApprovalView }>(`/approvals/login/${encodeURIComponent(id)}/decline`, {}),
+  pending: () => get<{ approvals: ApprovalView[] }>('/approvals', { status: 'pending' }),
+}
+
+export interface WebSessionRow { id: string; createdAt: string; lastSeenAt: string; expiresAt: string; ua: string | null; ipMasked: string | null }
+/** Mini App only: browsers currently signed in to this bank. */
+export const bankWebSessions = {
+  list: () => get<{ sessions?: WebSessionRow[] }>('/web-sessions').then((r) => r.sessions ?? []),
+  revoke: (id: string) => post<unknown>(`/web-sessions/${encodeURIComponent(id)}/revoke`, {}),
+  revokeAll: () => post<unknown>('/web-sessions/revoke-all', {}),
 }

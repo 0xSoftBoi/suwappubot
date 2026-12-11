@@ -1,0 +1,185 @@
+{
+  "_comment": "Single source for /ladder. Every statement must be checkable in docs/agent-clients.md, docs/product-status.md or the endpoint docs. Prefer a specific fact over a sentence that sounds good: no antithesis, no aphorisms, no commentary about the copy itself.",
+  "updated": "2026-12-10",
+  "slug": "ladder",
+  "title": "Agent execution authority, level by level | Suwappu",
+  "metaDescription": "Five levels of execution authority for an agent API. Levels 0-3 cannot move money. Level 4 is POST /swap/execute, signed server-side against a spend policy. Which surface supports which level is listed.",
+  "h1": "What an agent key can do at each level",
+  "answer": "Suwappu splits execution into five levels. Levels 0 to 3 cannot move money. Level 4 signs and broadcasts with a managed wallet, against a spend policy you set. This page lists which level each surface supports, and what the API returns at each one.",
+  "levels": [
+    {
+      "n": "00",
+      "name": "Discover",
+      "what": "Lists chains, tokens, prices, balances and market metadata. Four discovery tools answer without an API key.",
+      "surfaces": [
+        "REST",
+        "MCP",
+        "SDK",
+        "A2A"
+      ],
+      "movesFunds": false,
+      "badge": "Read-only",
+      "tone": "read",
+      "note": "No key needed."
+    },
+    {
+      "n": "01",
+      "name": "Quote",
+      "what": "Prices a route and returns the venues that can serve that pair on those chains. The response carries a quote_id that expires after about 60 seconds.",
+      "surfaces": [
+        "REST",
+        "MCP",
+        "SDK",
+        "A2A"
+      ],
+      "movesFunds": false,
+      "badge": "Read-only",
+      "tone": "read",
+      "note": "quote_id expires in ~60s."
+    },
+    {
+      "n": "02",
+      "name": "Simulate",
+      "what": "Runs the swap as a dry run: balances, allowances, gas and revert checks. Returns the reason a swap would fail, before any transaction exists.",
+      "surfaces": [
+        "REST",
+        "MCP"
+      ],
+      "movesFunds": false,
+      "badge": "Nothing signed",
+      "tone": "unsigned",
+      "note": "No transaction object is created."
+    },
+    {
+      "n": "03",
+      "name": "Prepare",
+      "what": "Returns an unsigned self-custody transaction. Your wallet signs and broadcasts it. The MCP tool for this level is named execute_swap.",
+      "surfaces": [
+        "REST",
+        "MCP",
+        "SDK"
+      ],
+      "movesFunds": false,
+      "badge": "Nothing signed",
+      "tone": "unsigned",
+      "note": "MCP execute_swap maps here, not to level 04."
+    },
+    {
+      "n": "04",
+      "name": "Managed execute",
+      "what": "POST /swap/execute signs and broadcasts with a managed wallet, inside the spend policy. It writes a record you can poll at GET /swap/status/:swapId.",
+      "surfaces": [
+        "REST",
+        "Managed SDK"
+      ],
+      "movesFunds": true,
+      "badge": "Can move funds",
+      "tone": "moves",
+      "note": "Needs a managed wallet."
+    }
+  ],
+  "why": {
+    "heading": "Where the limits are set",
+    "intro": "Three controls apply to level 04. All three are configuration, on the account, not in the prompt.",
+    "items": [
+      {
+        "title": "Spend policy",
+        "body": "Caps per token, per chain and per period. A swap above the cap is rejected before it is signed and returns an error code."
+      },
+      {
+        "title": "Approvals",
+        "body": "A threshold above which a human approves. The agent prepares the trade; the approval happens in the bot or the terminal, on a screen the agent does not control."
+      },
+      {
+        "title": "Idempotency-Key",
+        "body": "Managed executions accept an Idempotency-Key. Send the same key after a timeout and you get the original result. A timeout is an unknown outcome: read the status record before retrying."
+      }
+    ]
+  },
+  "walkthrough": {
+    "heading": "Four calls",
+    "intro": "Levels 0 to 3 need no policy and no managed wallet. An integration can be built and tested entirely at these levels.",
+    "steps": [
+      {
+        "title": "Register",
+        "body": "POST /v1/agent/register with a name. The response contains a suwappu_sk_ key, shown once. Put it in an environment variable."
+      },
+      {
+        "title": "Discover at runtime",
+        "body": "GET /v1/agent/chains and GET /v1/agent/tokens?chain=… The lists change as integrations land, so query them rather than hardcoding a count."
+      },
+      {
+        "title": "Quote, then simulate",
+        "body": "POST /v1/agent/quote, then POST /v1/agent/swap/simulate with the quote_id. Neither call moves funds or produces a signature."
+      },
+      {
+        "title": "Choose the execution path",
+        "body": "POST /v1/agent/swap returns an unsigned transaction. POST /v1/agent/swap/execute signs with a managed wallet. Different endpoints, different authorisation."
+      }
+    ],
+    "code": {
+      "lang": "bash",
+      "label": "Levels 0 to 3",
+      "code": "# register: the key is returned once\ncurl -X POST https://api.suwappu.bot/v1/agent/register \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"name\":\"my-agent\"}'\n\n# discover: do not hardcode these lists\ncurl https://api.suwappu.bot/v1/agent/chains \\\n  -H \"Authorization: Bearer $SUWAPPU_API_KEY\"\n\n# quote: the id expires after about 60 seconds\ncurl -X POST https://api.suwappu.bot/v1/agent/quote \\\n  -H \"Authorization: Bearer $SUWAPPU_API_KEY\" \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"from\":\"USDC\",\"to\":\"ETH\",\"chain\":\"base\",\"amount\":\"100\"}'\n\n# simulate: reports the revert reason, creates nothing\ncurl -X POST https://api.suwappu.bot/v1/agent/swap/simulate \\\n  -H \"Authorization: Bearer $SUWAPPU_API_KEY\" \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"quote_id\":\"<quote_id>\"}'\n\n# prepare: unsigned, you sign and broadcast\ncurl -X POST https://api.suwappu.bot/v1/agent/swap \\\n  -H \"Authorization: Bearer $SUWAPPU_API_KEY\" \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"quote_id\":\"<quote_id>\",\"wallet_address\":\"0x...\"}'"
+    }
+  },
+  "limits": [
+    "MCP execute_swap prepares a transaction. It does not sign or broadcast one.",
+    "A2A returns quotes and discovery data. It has no execution method.",
+    "Chain coverage differs by surface: 45 chains on the platform, 18 on the Agent API. A quote uses only the venues that serve the requested route.",
+    "Agent API swap fees are set per route, not by subscription tier. Read the quote.",
+    "Rate limits are per plan. A rejected request returns HTTP 429 with an error code; read the body and back off."
+  ],
+  "faq": [
+    {
+      "q": "What happens when a quote expires?",
+      "a": "The quote_id stops being valid after about 60 seconds and later calls using it fail. Request a new quote. Do not keep an id in a retry loop."
+    },
+    {
+      "q": "How do I retry a managed execution without trading twice?",
+      "a": "Send one Idempotency-Key per intended trade and keep it. After a timeout or a 5xx, read GET /v1/agent/swap/status/:swapId, then resend with the same key. A new key is a new trade."
+    },
+    {
+      "q": "Is a quote a guaranteed price?",
+      "a": "No. It is priced at request time and the rate you receive depends on the route when it executes. Slippage limits are part of the swap request."
+    },
+    {
+      "q": "Do I need a paid plan to test an integration?",
+      "a": "No. Registration is unauthenticated, and quotes are metered against prepaid credits. A subscription lowers the per-swap fee; the API is available without one."
+    },
+    {
+      "q": "Do agent wallets support session keys?",
+      "a": "Not by default. The code exists behind two flags and a security audit lists open findings, so this page does not describe it as available. It will be documented here when those close."
+    }
+  ],
+  "proof": [
+    {
+      "label": "Product status: what is production, hosted or shadow",
+      "href": "https://suwappu.bot/product-status"
+    },
+    {
+      "label": "Endpoint reference: swap, swap/execute, status",
+      "href": "https://suwappu.bot/docs"
+    },
+    {
+      "label": "llms.txt, including this ladder for agents",
+      "href": "https://suwappu.bot/llms.txt"
+    },
+    {
+      "label": "OpenAPI 3.1 for the Agent API",
+      "href": "https://api.suwappu.bot/v1/agent/openapi"
+    },
+    {
+      "label": "How this compares to other agent tooling",
+      "href": "https://suwappu.bot/compare"
+    }
+  ],
+  "cta": {
+    "label": "Register an agent",
+    "href": "https://api.suwappu.bot/v1/agent/register"
+  },
+  "secondaryCta": {
+    "label": "Endpoint reference",
+    "href": "/docs"
+  }
+}
