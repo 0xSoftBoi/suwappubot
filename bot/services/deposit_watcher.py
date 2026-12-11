@@ -167,7 +167,7 @@ class _NoHistory(Exception):
     """An endpoint returned no token activity at all for an old range: pruned."""
 
 
-_URL_IN_TEXT = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_URL_IN_TEXT = re.compile(r"(?:https?|wss?)://[^\s'\"<>]+", re.IGNORECASE)
 # urllib3 names the failing request by its relative target, with no host:
 # "Max retries exceeded with url: /v2/<key> (Caused by ...)".
 _RELATIVE_URL = re.compile(r"(\burl:\s*)/[^\s'\"<>]*", re.IGNORECASE)
@@ -190,7 +190,12 @@ def _scrub(err) -> str:
         try:
             parts = urlsplit(m.group(0))
             tail = "/***" if parts.path.strip("/") or parts.query else ""
-            return f"{parts.scheme}://{parts.netloc}{tail}"
+            host = parts.hostname or ""
+            if ":" in host:  # IPv6 literal
+                host = f"[{host}]"
+            if parts.port:
+                host = f"{host}:{parts.port}"
+            return f"{parts.scheme}://{host}{tail}"
         except Exception:
             return "<url>"
 
