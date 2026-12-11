@@ -78,13 +78,13 @@ export function ReviewRow({ label, value, strong = false }: { label: string; val
 export function ConfirmSheet({ title, lead, amount, recipient, children, warning, confirmLabel, onConfirm, onEdit, submitting = false, destructive = false, editLabel = 'Edit', error, approval }: {
   error?: ReactNode
   /** Web only: replaces the review with the "Approve in Telegram" state inside this same dialog. */
-  approval?: { body: ReactNode; footer: ReactNode }
+  approval?: { body: ReactNode; footer: ReactNode; title?: string }
   title: string; lead?: string; amount?: ReactNode; recipient?: ReactNode; children?: ReactNode; warning?: ReactNode
   confirmLabel: string; onConfirm: () => void; onEdit: () => void; submitting?: boolean; destructive?: boolean; editLabel?: string
 }) {
   useEffect(() => { if (destructive) warningHaptic() }, [destructive])
   const native = useMainButton({ text: confirmLabel, onClick: onConfirm, loading: submitting, destructive })
-  if (approval) return <Sheet title="Approve in Telegram" onClose={onEdit} dismissible={false} stickyFooter footer={approval.footer}>{approval.body}</Sheet>
+  if (approval) return <Sheet title={approval.title ?? 'Approve in Telegram'} onClose={onEdit} dismissible={false} stickyFooter footer={approval.footer}>{approval.body}</Sheet>
   return (
     <Sheet
       title={title}

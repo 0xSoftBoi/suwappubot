@@ -11,6 +11,8 @@ be explicit and idempotent rather than an accident of import order.
 from __future__ import annotations
 
 import logging
+import re
+import sys
 
 # httpx logs every request URL at INFO and the Telegram Bot API puts the bot
 # token IN the path, so a plain INFO log level published the full token to the
@@ -21,6 +23,56 @@ _NOISY_LOGGERS = ("httpx", "httpcore", "urllib3", "telegram.request")
 _FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 
 _configured = False
+
+# Telegram bot tokens look like "<bot id>:<35-char secret>". Exception text from
+# python-telegram-bot includes the token verbatim ("The token `…` was rejected
+# by the server"), and that went straight to Railway logs. Redact it from every
+# formatted line — message and traceback — whatever logger emitted it.
+# No \b: a "bot" prefix ("bot123:…", "/bot123:…/" in API URLs) has no word
+# boundary before the digits, so \b let the most common forms through.
+_TELEGRAM_TOKEN_RE = re.compile(r"(?<![0-9])[0-9]{6,12}:[A-Za-z0-9_-]{30,}")
+
+
+class _RedactingFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return _TELEGRAM_TOKEN_RE.sub("<redacted-telegram-token>", super().format(record))
+
+
+class _BelowErrorFilter(logging.Filter):
+    """Pass only records strictly below ERROR (they go to stdout)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return record.levelno < logging.ERROR
+
+
+def _build_handlers() -> list[logging.Handler]:
+    """INFO/WARNING -> stdout, ERROR+ -> stderr.
+
+    Railway tags every stderr line severity "error", so a single stderr handler
+    made all of our INFO traffic look like an outage and buried real errors.
+    """
+    formatter = _RedactingFormatter(_FORMAT)
+    out = logging.StreamHandler(sys.stdout)
+    out.addFilter(_BelowErrorFilter())
+    out.setFormatter(formatter)
+    err = logging.StreamHandler(sys.stderr)
+    err.setLevel(logging.ERROR)
+    err.setFormatter(formatter)
+    return [out, err]
+
+
+def route_server_loggers() -> None:
+    """Make uvicorn's loggers follow the root handlers.
+
+    uvicorn installs its own dictConfig (stderr handler, propagate=False) when
+    the server starts — after our import-time setup — so this must be callable
+    again from the app lifespan, which runs after uvicorn has configured itself.
+    """
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        lg = logging.getLogger(name)
+        for h in list(lg.handlers):
+            lg.removeHandler(h)
+        lg.propagate = True
 
 
 def configure_logging(level: str | None = None) -> None:
@@ -39,8 +91,23 @@ def configure_logging(level: str | None = None) -> None:
 
     numeric_level = getattr(logging, str(level).upper(), logging.INFO)
     if not _configured:
-        logging.basicConfig(format=_FORMAT, level=numeric_level)
+        # Replace only plain StreamHandlers (e.g. a default stderr handler a
+        # library installed first). Not basicConfig(force=True): that strips
+        # EVERY root handler, including pytest's capture handlers (subclasses,
+        # so the exact-type check skips them).
+        root = logging.getLogger()
+        for h in list(root.handlers):
+            if type(h) is logging.StreamHandler:
+                root.removeHandler(h)
+        for h in _build_handlers():
+            root.addHandler(h)
+        root.setLevel(numeric_level)
+        # Route warnings.warn() (e.g. PTBUserWarning at handler registration)
+        # through logging, so they follow the stdout split and the redaction
+        # instead of going raw to stderr, which Railway tags as "error".
+        logging.captureWarnings(True)
         _configured = True
+    route_server_loggers()
 
     for name in _NOISY_LOGGERS:
         logging.getLogger(name).setLevel(logging.WARNING)
