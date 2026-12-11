@@ -171,6 +171,9 @@ export default async function Home() {
                 {/* Agent-first: the primary action issues a key, because the product is an
                     execution API before it is a trading bot. /start is a one-call registration,
                     /agents explains the stack, and human surfaces stay available but quiet. */}
+                <p className="home-hero__byline">
+                  {heroBase('byline_pre')} <strong>{heroBase('byline_book')}</strong>
+                </p>
                 <div className="home-actions">
                   <TrackedLink className="hd__btn hd__btn--primary" href="/start" surface="home_hero" slug="home" kind="primary">
                     {h('hero.ctaApi')}
@@ -182,9 +185,7 @@ export default async function Home() {
                     {h('hero.ctaTelegram')}
                   </TrackedLink>
                 </div>
-                <p className="home-hero__byline">
-                  {heroBase('byline_pre')} <strong>{heroBase('byline_book')}</strong>
-                </p>
+
               </div>
             </section>
 

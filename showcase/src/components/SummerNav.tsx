@@ -142,12 +142,15 @@ export default function SummerNav({ tone }: { tone?: 'light' | 'dark' }) {
           <div className="site-nav__lang">
             <LanguageMenu current={locale} />
           </div>
+          <a className="site-nav__quiet" href={TERMINAL_URL}>
+            {hero('ctaTerminal')}
+          </a>
           <a
             className="site-nav__cta"
-            href={TERMINAL_URL}
-            onClick={() => track('cta_clicked', { surface: 'homepage_nav', destination: 'terminal' })}
+            href="/start"
+            onClick={() => track('cta_clicked', { surface: 'homepage_nav', destination: 'start' })}
           >
-            {hero('ctaTerminal')}
+            {hero('ctaApi')}
           </a>
 
           <Dialog open={mobileOpen} onOpenChange={setMobileOpen}>
@@ -210,8 +213,11 @@ export default function SummerNav({ tone }: { tone?: 'light' | 'dark' }) {
 
               <div className="site-nav__sheet-foot">
                 <LanguageSwitcher current={locale} />
-                <a className="site-nav__cta site-nav__cta--block" href={TERMINAL_URL}>
+                <a className="site-nav__quiet" href={TERMINAL_URL}>
                   {hero('ctaTerminal')}
+                </a>
+                <a className="site-nav__cta site-nav__cta--block" href="/start">
+                  {hero('ctaApi')}
                 </a>
               </div>
             </DialogContent>

@@ -5,7 +5,7 @@
 
 /* Hero: bigger, calmer headline rhythm */
 .hd .home-hero { padding-top: clamp(3rem, 8vh, 6rem); padding-bottom: clamp(2rem, 4vw, 3rem); text-align: center; }
-.hd .home-hero h1 { max-width: 14ch; margin-inline: auto; font-size: clamp(2.5rem, 1.7rem + 3.4vw, 4.5rem); font-weight: 400; line-height: 1.04; letter-spacing: -0.03em; hyphens: none; text-wrap: balance; }
+.hd .home-hero h1 { max-width: 17ch; margin-inline: auto; font-size: clamp(2.5rem, 1.7rem + 3.4vw, 4.5rem); font-weight: 400; line-height: 1.04; letter-spacing: -0.03em; hyphens: none; text-wrap: balance; }
 .hd .home-hero__lead { max-width: 36rem; margin-inline: auto; font-size: clamp(1.0625rem, 1rem + 0.2vw, 1.125rem); line-height: 1.55; color: rgba(250, 250, 250, 0.82); }
 .hd .home-hero .home-actions { justify-content: center; }
 .hd .hd__btn.hd__btn--primary { background: #f6a93c; border-color: #f6a93c; color: #1a1208; font-weight: 650; }
@@ -210,24 +210,37 @@
 .hd .hv3-proof__links a { text-decoration: none; }
 @media (max-width: 640px) { .hv3-proof__links small { white-space: normal; } .hv3-proof__routes a { font-size: 0.875rem; } }
 
-/* Trust line under the hero CTAs: the credential a visitor can verify, not a badge. */
+/* Trust line above the hero CTAs: the credential is read before the decision,
+   not after it. Muted, but not so muted that it reads as body copy. */
 .home-hero__byline {
-  margin: 1.1rem 0 0;
+  margin: 1.5rem auto 0;
   max-width: 46ch;
-  font-size: 0.9rem;
-  line-height: 1.55;
-  color: var(--v3-dim);
+  font-size: 0.875rem;
+  line-height: 1.5;
+  text-align: center;
+  color: rgba(250, 250, 250, 0.66);
 }
-.home-hero__byline strong { color: var(--v3-ink); font-weight: 600; }
+.home-hero__byline strong { color: rgba(250, 250, 250, 0.92); font-weight: 600; }
+.home-hero .home-actions { margin-top: 0.9rem; }
 
-/* Tertiary hero link: the human surface, present but not competing with the API action. */
+/* The arrow on a ghost CTA needs air, or it reads as part of the word. */
+.home-actions a span[aria-hidden='true'] { margin-left: 0.4em; }
+
+/* Tertiary human link: compact, so it stops occupying a button-sized slot. */
 .home-hero__alt {
   align-self: center;
-  margin-left: 0.35rem;
+  flex: 0 0 auto;
+  width: auto;
+  margin: 0 0 0 0.5rem;
+  padding: 0.35rem 0.2rem;
   font-size: 0.92rem;
-  color: var(--v3-dim);
+  color: rgba(250, 250, 250, 0.72);
   text-decoration: underline;
   text-underline-offset: 3px;
-  text-decoration-color: var(--v3-line-strong);
+  text-decoration-color: rgba(250, 250, 250, 0.3);
 }
-.home-hero__alt:hover { color: var(--v3-ink); }
+.home-hero__alt:hover { color: #fff; }
+@media (max-width: 640px) {
+  .home-hero__alt { margin: 0.45rem auto 0; }
+}
+
