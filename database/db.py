@@ -2548,6 +2548,11 @@ def _add_turnkey_columns(
                 conn.execute(text(ddl))
 
 
+# Migrations that could not apply. Non-empty => /health/ready returns 503 (fail closed).
+SCHEMA_FAILURES: dict[str, str] = {}
+WALLET_PROOF_DDL_ATTEMPTS = 4
+
+
 def _add_wallet_ownership_proof_columns(db_engine, inspector, is_sqlite: bool) -> None:
     """wallets.ownership_proof / proof_chain_id / proved_at (mirrors api-ts drizzle 0058). Additive + idempotent.
 
@@ -2560,9 +2565,11 @@ def _add_wallet_ownership_proof_columns(db_engine, inspector, is_sqlite: bool) -
     ts = "TIMESTAMP" if is_sqlite else "TIMESTAMPTZ"
     fresh = "ownership_proof" not in cols
     adds = [("ownership_proof", "VARCHAR(24)"), ("proof_chain_id", "INTEGER"), ("proved_at", ts)]
+
     # ALTER(s) + backfill in ONE transaction (Postgres DDL is transactional) so a concurrent booter /
     # sign-in cannot slip a row in between; the table lock held by ALTER serialises replicas.
-    try:
+    def _apply() -> None:
+        nonlocal adds, fresh
         with db_engine.begin() as conn:
             if not is_sqlite:
                 # Serialise replicas booting together; second one re-checks columns under the lock.
@@ -2598,15 +2605,34 @@ def _add_wallet_ownership_proof_columns(db_engine, inspector, is_sqlite: bool) -
                 conn.execute(text(ddl))
             if fresh and not is_sqlite:
                 _backfill_wallet_signin_legacy(conn)
-    except Exception as e:
-        if is_sqlite:
-            raise
-        # Never crash boot on DDL contention; transaction rolled back, retried next boot.
-        logger.error(
-            "WALLET_PROOF_COLUMNS_FAILED: could not add wallets ownership-proof columns "
-            "(will retry next boot): %s",
-            e,
-        )
+
+    last_err: Exception | None = None
+    for attempt in range(1, WALLET_PROOF_DDL_ATTEMPTS + 1):
+        try:
+            _apply()
+            SCHEMA_FAILURES.pop("wallets_ownership_proof", None)
+            return
+        except Exception as e:
+            if is_sqlite:
+                raise
+            last_err = e
+            logger.warning(
+                "WALLET_PROOF_COLUMNS_RETRY: attempt %d/%d failed: %s",
+                attempt,
+                WALLET_PROOF_DDL_ATTEMPTS,
+                e,
+            )
+            if attempt < WALLET_PROOF_DDL_ATTEMPTS:
+                time.sleep(min(2.0 * attempt, 10.0))
+    # The Wallet ORM model already maps these columns, so every Wallet query errors until they
+    # exist. Fail closed: surface to /health/ready (503) instead of silently continuing.
+    SCHEMA_FAILURES["wallets_ownership_proof"] = str(last_err)[:300]
+    logger.error(
+        "WALLET_PROOF_COLUMNS_FAILED: could not add wallets ownership-proof columns after %d "
+        "attempts; readiness will report not-ready: %s",
+        WALLET_PROOF_DDL_ATTEMPTS,
+        last_err,
+    )
 
 
 def _backfill_wallet_signin_legacy(conn) -> None:

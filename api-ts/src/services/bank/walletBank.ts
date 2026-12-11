@@ -323,7 +323,7 @@ export const ensureUserCustodyWallet = (uid: number) =>
 			try: () => db0.transaction(async (tx) => {
 				const got = (await tx.execute(sql`select pg_try_advisory_xact_lock(hashtext(${'bank-custody-open:' + String(uid)})) as ok`)) as unknown as Array<{ ok: boolean }>
 				if (!got[0]?.ok) throw bankErr('ACCOUNT_OPENING_IN_PROGRESS', 'Your account is already being opened; try again in a few seconds')
-				if ((await tx.select({ id: wallets.id }).from(wallets).where(and(eq(wallets.userId, uid), eq(wallets.walletProvider, 'turnkey'), eq(wallets.chainType, 'evm'))).limit(1)).length) return false
+				if ((await tx.select({ id: wallets.id }).from(wallets).where(and(eq(wallets.userId, uid), eq(wallets.walletProvider, 'turnkey'), eq(wallets.chainType, 'evm'), eq(wallets.isActive, true), sql`${wallets.turnkeySubOrgId} is not null`)).limit(1)).length) return false
 				const ac = new AbortController()
 				const timer = setTimeout(() => ac.abort(), 15_000)
 				let tk: { address: string; subOrgId: string; walletId: string; accountId: string }

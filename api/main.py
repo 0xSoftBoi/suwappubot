@@ -1270,7 +1270,7 @@ async def health_ready():
     heartbeats. Returns 503 if any critical dependency is unhealthy so that
     the load balancer stops routing traffic to this instance.
     """
-    from database.db import DATABASE_AVAILABLE
+    from database.db import DATABASE_AVAILABLE, SCHEMA_FAILURES
     from bot.utils.redis_cache import redis_cache
 
     # Bot mode
@@ -1354,13 +1354,14 @@ async def health_ready():
         "memory": memory_guard.snapshot(),
     }
     # Critical: DB must be up; Redis + bot strongly preferred
-    is_ready = checks["database"]
+    is_ready = checks["database"] and not SCHEMA_FAILURES
     status_code = 200 if is_ready else 503
 
     return JSONResponse(
         status_code=status_code,
         content={
             "ready": is_ready,
+            "schema_failures": dict(SCHEMA_FAILURES),
             "service": "suwappu-bot",
             # Which build is actually serving this request. See
             # _compute_source_fingerprint() — a green deploy is not proof the
