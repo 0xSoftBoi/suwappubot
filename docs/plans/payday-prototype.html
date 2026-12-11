@@ -474,7 +474,7 @@ V.them=()=>{const k=S.persona||'diego',[nm,role]=PERS[k];let phone='',side='';
 function stub(p){const c=calc(p);return `<div class="kv"><span>Gross pay</span><span class="num">${money(c.g,2)}</span></div><div class="kv"><span>Federal income tax</span><span class="num">−${money(c.fed,2)}</span></div><div class="kv"><span>Social Security & Medicare</span><span class="num">−${money(c.fica,2)}</span></div><div class="kv"><span>State tax</span><span class="num">−${money(c.st,2)}</span></div><div class="kv"><span>401(k) & health</span><span class="num">−${money(c.pre,2)}</span></div><div class="kv"><span>Reimbursements</span><span class="num">+${money(c.reimb,2)}</span></div><div class="kv total"><span>Take-home</span><span class="num">${money(c.net,2)}</span></div>${p.note?`<div class="alert info">Note: ${esc(p.note)}</div>`:''}`}
 
 /* ---------- Render / drawers ---------- */
-function render(){renderNav();$('#view').innerHTML=V[S.view]()}
+function render(){renderNav();if(!Object.prototype.hasOwnProperty.call(V,S.view))S.view=Object.keys(V)[0];$('#view').innerHTML=V[S.view]()}
 function go(v){if(v==='payroll')v='run';S.view=v;try{history.replaceState(null,'','#'+v)}catch(_){}render();window.scrollTo(0,0);$('#bellpop').innerHTML=''}
 function drawer(html,mount){$('#layer').innerHTML=`<div class="drawer-scrim"><div class="drawer" role="dialog" aria-modal="true">${html}</div></div>`;const sc=$('.drawer-scrim');sc.addEventListener('click',e=>{if(e.target===sc||e.target.closest('[data-x]'))close()});mount&&mount($('.drawer'))}
 const close=()=>{$('#layer').innerHTML=''};
