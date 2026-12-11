@@ -24,8 +24,7 @@
     "webmcp:lint": "node scripts/webmcp-lint-descriptions.mjs",
     "qa:browserbase": "node scripts/browserbase-production-qa.mjs",
     "test:docs": "bunx playwright test",
-    "test:docs:ui": "bunx playwright test --ui",
-    "research:verify": "python3 public/research/replication/code/verify_supply_decomposition.py"
+    "test:docs:ui": "bunx playwright test --ui"
   },
   "dependencies": {
     "@chenglou/pretext": "^0.0.8",
