@@ -1,10 +1,14 @@
 import { TelegramOnlySheet } from '../../components/bank/TelegramOnly'
 import { isWeb } from '../../lib/bankWebCapabilities'
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
+import { BankWalletProvider } from '../../components/bank/wallet/BankWalletProvider'
+import { useBankSession } from '../../hooks/bank/useBankSession'
+
+const WalletPaySection = lazy(() => import('../../components/bank/wallet/WalletPaySection'))
 import { useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { bank, BankApiError, cmpMinor, fetchPublicInvoice, formatMinor, invoicePayLink, isMinor, transferIdOf, type PaymentRequest, type PublicInvoice } from '../../lib/bankApi'
-import { telegramInitData } from '../../lib/bankAuth'
+import { bankMode, telegramInitData } from '../../lib/bankAuth'
 import { TELEGRAM_BOT_URL } from '../../lib/botLink'
 import { BankShell } from '../../components/bank/BankShell'
 import { PersimmonMark } from '../../components/brand/PersimmonLogo'
@@ -331,7 +335,7 @@ export function PayInvoice() {
     </section>
   )
 
-  const wallet = inv && payable && (
+  const walletAny = inv && payable && (
     <section className="mt-10">
       <h2 className="px-4 mb-4 text-[17px] leading-6 font-semibold">Pay from any wallet</h2>
       {walletOk && req ? (
@@ -347,6 +351,12 @@ export function PayInvoice() {
       )}
     </section>
   )
+
+  const walletSess = useBankSession()
+  const bankWalletPay = inv && walletOk && !partial && bankMode() === 'web' && walletSess.status === 'authed' && walletSess.authMethod === 'wallet' && (
+    <Suspense fallback={null}><BankWalletProvider><WalletPaySection inv={inv} /></BankWalletProvider></Suspense>
+  )
+  const wallet = inv && payable && <>{bankWalletPay}{walletAny}</>
 
   return (
     <BankShell bare title="Pay invoice">

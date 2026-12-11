@@ -6,7 +6,7 @@
  * - Every money-moving POST takes an idempotency key that the caller generates once per user
  *   intent (see hooks/bank/useIdempotencyKey) and reuses on retry.
  */
-import { DEV_BYPASS, bankMode, markSessionUnavailable, markSignedOut, telegramInitData, type BankSessionInfo } from './bankAuth'
+import { DEV_BYPASS, bankMode, currentApprovalMethod, markSessionUnavailable, markSignedOut, telegramInitData, type BankSessionInfo } from './bankAuth'
 import { approvalStore, type ApprovalRequired202, type ApprovalView } from './bankApproval'
 
 /**
@@ -75,6 +75,7 @@ const NOT_AVAILABLE_CODES = new Set([
   'POOL_UNFUNDED',
   'RAMP_UNAVAILABLE',
   'ISSUER_NOT_CONFIGURED',
+  'CUSTODY_UNAVAILABLE',
 ])
 
 /**
@@ -197,6 +198,8 @@ interface ReqOpts {
   signal?: AbortSignal
   query?: Query
   body?: unknown
+  /** Default true: the key is also copied into the JSON body. Strict-schema routes want the header only. */
+  keyInBody?: boolean
   idempotencyKey?: string
 }
 
@@ -240,7 +243,7 @@ const pre = (path: string) => (path.startsWith('/enterprise/') ? '' : BASE)
 async function req<T>(method: string, path: string, opts: ReqOpts = {}): Promise<T> {
   const headers: Record<string, string> = {}
   if (opts.idempotencyKey) headers['Idempotency-Key'] = opts.idempotencyKey
-  const body = opts.body === undefined ? undefined : JSON.stringify(opts.idempotencyKey ? { ...(opts.body as object), idempotencyKey: opts.idempotencyKey } : opts.body)
+  const body = opts.body === undefined ? undefined : JSON.stringify(opts.idempotencyKey && opts.keyInBody !== false ? { ...(opts.body as object), idempotencyKey: opts.idempotencyKey } : opts.body)
   const url = `${pre(path)}${path}${qs(opts.query)}`
   // Wallet-busy responses come back 429 or a transient 503. With an idempotency key it is safe (and required) to retry the SAME key; never mint a new one.
   const send = async (extra?: Record<string, string>) => {
@@ -293,7 +296,7 @@ let approvalQueue: Promise<unknown> = Promise.resolve()
 function awaitApprovalAndResend(first: ApprovalRequired202, send: (extra?: Record<string, string>) => Promise<{ res: Response; parsed: unknown }>): Promise<{ res: Response; parsed: unknown }> {
   const run = async () => {
     const id = first.approvalId
-    approvalStore.begin({ id, expiresAt: first.expiresAt, summary: first.summary, deepLink: first.telegramDeepLink, notified: first.notified !== false })
+    approvalStore.begin({ id, expiresAt: first.expiresAt, summary: first.summary, deepLink: first.telegramDeepLink, notified: first.notified !== false, method: currentApprovalMethod() })
     const fail = (code: string, message: string) => new BankApiError(message, 409, code)
     try {
       let delay = 1800
@@ -773,7 +776,7 @@ export const bank = {
   account: (id: string) => get<Ok<{ account: BankAccount }>>(`/accounts/${id}`),
   statement: (id: string, q: { limit?: number; cursor?: string }) => get<Ok<StatementPage>>(`/accounts/${id}/statement`, q),
   reconcile: (id: string) => get<Ok<ReconcileReport>>(`/accounts/${id}/reconcile`),
-  syncDeposit: (id: string) => post<Ok<Json>>(`/accounts/${id}/sync-deposit`),
+  syncDeposit: (id: string, txHash?: string) => post<Ok<Json>>(`/accounts/${id}/sync-deposit`, txHash ? { txHash } : undefined),
   transfer: (b: { fromAccountId: string; toAccountId?: string; toExternal?: { address: string }; amountMinor: string; memo?: string }, key: string) =>
     post<Ok<{ transfer: BankTransfer }>>('/transfers', b, key),
   getTransfer: (id: string) => get<Ok<{ transfer: BankTransfer }>>(`/transfers/${id}`),
@@ -976,15 +979,21 @@ export interface WebLoginStart { loginId: string; code: string; deepLink: string
 export interface WebLoginPoll { status: 'pending' | 'approved' | 'declined' | 'expired' | 'consumed'; expiresAt: string; locked?: true }
 
 /** Public web-login endpoints (outside /bank/app, no session yet). Cookie `suwappu_wl` binds the browser, so credentials are included. */
-async function loginReq<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${API_BASE}/bank/web-login${path}`, {
+async function loginReq<T>(method: 'GET' | 'POST', path: string, body?: unknown, sameOriginOnly = false): Promise<T> {
+  // Wallet sign-in is bound to the browser by a host-only SameSite=Strict cookie + Origin check: it MUST be same-origin, whatever VITE_API_URL says.
+  const res = await fetch(`${sameOriginOnly ? '' : API_BASE}/bank/web-login${path}`, {
     method, credentials: 'include', cache: 'no-store',
     headers: { 'X-Suwappu-Web': '1', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(15000),
   })
   const parsed = await parse(res)
-  if (!res.ok) throw toError(res, parsed)
+  if (!res.ok) {
+    const err = toError(res, parsed)
+    const pc = (parsed as { provenChainId?: unknown } | null)?.provenChainId
+    if (typeof pc === 'number') Object.assign(err, { provenChainId: pc })
+    throw err
+  }
   return parsed as T
 }
 
@@ -994,10 +1003,35 @@ export const bankWebLogin = {
   complete: (loginId: string) => loginReq<{ success: true; sessionExpiresAt: string }>('POST', '/complete', { loginId }),
 }
 
+// ---------------------------------------------------------------- wallet sign-in + wallet approvals (WP-W4)
+// Client for WP-W1/W2. Shapes follow docs/plans/neobank-wallet-version.md; align with docs/plans/neobank-wallet-api-status.md when it lands.
+
+export interface WalletChallenge { message: string; expiresAt?: string }
+export interface WalletTypedData {
+  domain: Record<string, unknown>
+  types: Record<string, { name: string; type: string }[]>
+  primaryType: string
+  message: Record<string, unknown>
+}
+export const bankWalletLogin = {
+  /** The message is returned verbatim and must be signed EXACTLY as is. */
+  challenge: (address: string, chainId: number) => loginReq<WalletChallenge>('POST', '/wallet/challenge', { address, chainId }, true),
+  verify: (message: string, signature: string) => loginReq<{ success?: boolean; sessionExpiresAt?: string }>('POST', '/wallet/verify', { message, signature }, true),
+}
+export const bankWalletApprovals = {
+  typedData: (id: string) => get<{ typedData?: WalletTypedData } & Partial<WalletTypedData>>(`/approvals/${encodeURIComponent(id)}/typed-data`).then((r) => (r.typedData ?? r) as WalletTypedData),
+  approve: (id: string, signature: string) => post<unknown>(`/approvals/${encodeURIComponent(id)}/approve-wallet`, { signature }),
+}
+
 export const bankSession = {
   get: () => get<BankSessionInfo>('/session'),
   logout: () => post<{ success?: boolean }>('/session/logout', {}),
+  /** Web sessions only: browsers currently signed in to this bank (active ones). */
+  sessions: () => get<{ sessions?: SignedInBrowser[] }>('/session/sessions').then((r) => r.sessions ?? []),
+  revoke: (sessionId: string) => post<{ success?: boolean; revoked?: boolean }>('/session/revoke', { sessionId }),
+  revokeOthers: () => post<{ success?: boolean; revoked?: number }>('/session/revoke-others', {}),
 }
+export interface SignedInBrowser { id: string; createdAt: string; lastSeenAt: string; expiresAt: string; ua: string | null; ipMasked: string | null; authMethod: 'telegram' | 'wallet'; current: boolean }
 
 /** Mini App only (init-data auth). A web session is refused by the server (APPROVAL_MINIAPP_ONLY). */
 export const bankApprovals = {
@@ -1016,4 +1050,40 @@ export const bankWebSessions = {
   list: () => get<{ sessions?: WebSessionRow[] }>('/web-sessions').then((r) => r.sessions ?? []),
   revoke: (id: string) => post<unknown>(`/web-sessions/${encodeURIComponent(id)}/revoke`, {}),
   revokeAll: () => post<unknown>('/web-sessions/revoke-all', {}),
+}
+
+// ---------------------------------------------------------------- WP-W5: non-custodial "Your wallet" (wallet sessions only)
+export type WalletHex = `0x${string}`
+export interface WalletChainBalances {
+  chain: string; chainId: number; status: 'ok' | 'unavailable'; reason?: string; blockNumber: string | null
+  native: { nativeAsset: string; balanceWei: string; lowForSend: boolean } | null
+  assets: Array<{ asset: string; tokenAddress: string; decimals: number; balanceMinor: string; reporting: { valueMinor: string; rate: string; rateSource: string; rateAsOf: string; assumedPeg: boolean } | null }>
+}
+export interface WalletBalancesRes {
+  walletAddress: string; asOf: string; chains: WalletChainBalances[]
+  total: { currency: 'USD'; decimals: 2; totalMinor: string; excluded: Array<{ chain: string; asset: string; reason: string }>; assumedPegAssets: string[]; incomplete: boolean }
+  scope: 'session_wallet'
+}
+export interface WalletUnsignedTx {
+  success: true
+  tx: { chainId: number; from: string; to: string; data: WalletHex; value: string }
+  summary: { recipient: string; recipientLabel: 'suwappu_user_wallet' | 'suwappu_deposit_address' | null; amount: string; amountMinor: string; asset: string; network: string; tokenAddress: string }
+  checks: { balanceSufficient: boolean; gasSufficient: boolean | null; recipientIsContract: boolean | null; recipientIsTokenContract: false; firstTimeRecipient: boolean | null }
+  invoice?: { slug: string; payTo: string; invoiceId?: string }
+  account?: { id: string; label: string | null }
+}
+export interface WalletTx {
+  id: string; chainId: number; chain: string; txHash: string; asset: string; to: string; amountMinor: string; decimals: number
+  status: 'pending' | 'confirmed' | 'failed'; blockNumber: string | null; createdAt: string; explorerUrl: string; direction: 'out'
+}
+export interface WalletActivityRes { items: WalletTx[]; nextCursor: string | null; scope: 'sent_from_this_app'; incoming: 'not_included' }
+export const bankWalletTx = {
+  /** Opt-in: the SAME idempotency key is reused by the approval resubmit (web approvals require one). */
+  openAccount: (b: { kind: 'checking'; asset: string; chain: string }) => req<{ success: true; account: BankAccount }>('POST', '/accounts', { body: b, idempotencyKey: newIdempotencyKey(), keyInBody: false }),
+  balances: () => get<WalletBalancesRes>('/wallet/balances'),
+  transfer: (b: { chainId: number; asset: string; to: string; amountMinor: string }) => post<WalletUnsignedTx>('/wallet/tx/transfer', b),
+  invoicePay: (slug: string) => post<WalletUnsignedTx>('/wallet/tx/invoice-pay', { slug }),
+  deposit: (b: { accountId: string; amountMinor: string }) => post<WalletUnsignedTx>('/wallet/tx/deposit', b),
+  record: (b: { chainId: number; txHash: string }) => post<{ success: true; tx: WalletTx; verified: boolean }>('/wallet/tx/record', b),
+  activity: (cursor?: string | null, limit = 20) => get<WalletActivityRes>('/wallet/activity', { limit: String(limit), ...(cursor ? { cursor } : {}) }),
 }

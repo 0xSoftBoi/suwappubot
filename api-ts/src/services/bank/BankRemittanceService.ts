@@ -13,8 +13,9 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { and, desc, eq, inArray, lt, or, sql } from 'drizzle-orm'
 import { Context, Effect, Layer } from 'effect'
+import { getAddress, isAddress } from 'viem'
 import { EnvService } from '../../config/EnvService'
-import { type BankRemittance, bankRemittances, bankTransfers, bankRampTransfers, users } from '../../db'
+import { type BankRemittance, bankAccounts, hotWallets, bankRemittances, bankTransfers, bankRampTransfers, users, wallets } from '../../db'
 import type { DrizzleService } from '../../db'
 import { logger } from '../../lib/logger'
 import { BankEarnService } from './BankEarnService'
@@ -24,6 +25,10 @@ import { type BankDeps, BankTransferService } from './BankTransferService'
 import { findAsset } from './assets'
 import { type BankOwner, bankDb, newId } from './db'
 import { type BankError, bankErr } from './errors'
+import { chainOkForProof, isBankEvmChain } from './walletAuth'
+
+/** Wallet-bound claim links default to Base when the creator does not name the recipient wallet's network. */
+const DEFAULT_CLAIM_CHAIN_ID = 8453
 import { assertSpendable, systemDebit } from './systemDebit'
 import { nextAttemptKey } from './paymentsCommon'
 import { RAIL_INFO, type Rail } from './ramps/rails'
@@ -37,6 +42,9 @@ export type Recipient =
 	| { kind: 'address'; address: string }
 	/** telegramId/username (optional): bind the claim link to that identity; omitted = open bearer link. */
 	| { kind: 'claim'; label?: string | undefined; telegramId?: number | undefined; username?: string | undefined }
+	/** Claim link bound to an EVM wallet address (checksum or lowercase; normalised + stored lowercase). Redeemable ONLY by a bank session signed in with that wallet. */
+	/** chainId: the network the recipient wallet is on (default Base 8453). Contract-proof (ERC-1271/6492) sessions may only claim on this chain; EOA proofs claim on any chain. */
+	| { kind: 'wallet'; address: string; chainId?: number | undefined }
 	| { kind: 'payout'; rail: Rail; externalAccountId: string }
 
 export interface SendInput {
@@ -161,19 +169,28 @@ import { gasNotRequired, gasPreflightForTransfer } from './gasPreflight'
 export const USERNAME_FRESH_DAYS = 7
 const USERNAME_FRESH_MS = USERNAME_FRESH_DAYS * 86_400_000
 /** Display-only: who a claim link is locked to. No internal ids. */
-export interface BoundRecipient { bound: boolean; displayName?: string; displayNameIsHint?: true; handle?: string; basis: 'telegram_id' | 'telegram_username' | 'username_only' }
+export interface BoundRecipient { bound: boolean; displayName?: string; displayNameIsHint?: true; handle?: string; basis: 'telegram_id' | 'telegram_username' | 'username_only' | 'wallet_address' }
 /** Who is looking, as proven by the request's auth. `username` is from VERIFIED Telegram init data (null = none set); `via:'agent'` has no init data at all. */
-export interface ClaimViewer { via: 'telegram' | 'agent' | 'web'; username?: string | null | undefined }
+export interface ClaimViewer { via: 'telegram' | 'agent' | 'web' | 'wallet'; username?: string | null | undefined; /** via 'wallet': the SESSION wallet (established by a signature from it). */ wallet?: string | null | undefined; /** via 'wallet': session chain + proof kind (contract proofs are chain-bound). */ chainId?: number | null | undefined; proof?: 'eoa' | 'contract' | null | undefined }
 const normName = (s: string | null | undefined) => (s ?? '').replace(/^@/, '').trim().toLowerCase()
-type ClaimFor = { telegramId?: number; username?: string }
-type Eligibility = { ok: true } | { ok: false; reason: 'not_bound_to_you' | 'username_required' | 'username_mismatch' | 'telegram_required'; code: 'FORBIDDEN' | 'CLAIM_USERNAME_REQUIRED' | 'CLAIM_USERNAME_MISMATCH' | 'CLAIM_TELEGRAM_REQUIRED'; message: string }
+type ClaimFor = { telegramId?: number; username?: string; /** lowercase 0x address */ wallet?: string; /** network the wallet is on; contract-proof sessions must match it */ chainId?: number }
+type Eligibility = { ok: true } | { ok: false; reason: 'not_bound_to_you' | 'username_required' | 'username_mismatch' | 'telegram_required' | 'wallet_required' | 'wallet_mismatch'; code: 'FORBIDDEN' | 'CLAIM_USERNAME_REQUIRED' | 'CLAIM_USERNAME_MISMATCH' | 'CLAIM_TELEGRAM_REQUIRED' | 'CLAIM_WALLET_REQUIRED' | 'CLAIM_WALLET_MISMATCH'; message: string }
 /**
  * MONEY-PATH: may `claimer` redeem a link bound to `claimFor`? An immutable telegram id on the link wins (only that id). Username-bound links (new or legacy
  * username-only) are checked against the username inside the VERIFIED init data of this request: never the cached users.username, never a client field.
  */
 const claimEligibility = (claimFor: ClaimFor | undefined, claimer: BankOwner | undefined, live: ClaimViewer): Fx<Eligibility> =>
 	Effect.gen(function* () {
+		// A web session (Telegram or wallet) may only redeem a WALLET-bound link addressed to its own wallet; unbound / telegram-bound links stay Telegram-only.
+		if ((live.via === 'web' || live.via === 'wallet') && !claimFor?.wallet) return { ok: false, reason: 'telegram_required', code: 'CLAIM_TELEGRAM_REQUIRED', message: 'This link can only be claimed from Telegram' } as const
 		if (!claimFor) return { ok: true } as const
+		// MONEY-PATH: wallet-bound link. The bank session itself is the proof (it was established by a signature FROM that wallet); Telegram / Mini App / agent / sender never match.
+		if (claimFor.wallet) {
+			if (live.via !== 'wallet') return { ok: false, reason: 'wallet_required', code: 'CLAIM_WALLET_REQUIRED', message: 'This link is addressed to a wallet and can only be claimed from a session signed in with that wallet' } as const
+			if (live.wallet && live.wallet.toLowerCase() === claimFor.wallet && !chainOkForProof(live.proof ?? 'contract', live.chainId ?? undefined, claimFor.chainId ?? DEFAULT_CLAIM_CHAIN_ID))
+				return { ok: false, reason: 'wallet_mismatch', code: 'CLAIM_WALLET_MISMATCH', message: 'This link is for that wallet on a different network; sign in with the wallet on the network the link was issued for' } as const
+			return live.wallet && live.wallet.toLowerCase() === claimFor.wallet ? ({ ok: true } as const) : ({ ok: false, reason: 'wallet_mismatch', code: 'CLAIM_WALLET_MISMATCH', message: 'This claim link was issued to a different wallet' } as const)
+		}
 		if (claimFor.telegramId != null) {
 			const me = claimer && claimer.ownerType === 'user' && /^\d+$/.test(claimer.ownerId)
 				? yield* bankDb(async (db) => (await db.select({ telegramId: users.telegramId }).from(users).where(eq(users.id, Number(claimer.ownerId))).limit(1))[0])
@@ -233,9 +250,9 @@ const impl: BankRemittanceServiceInterface = {
 
 			const id = newId('xfer').replace('xfer_', 'rem_')
 			const rec = i.recipient
-			const token = rec.kind === 'claim' ? randomBytes(24).toString('base64url') : null
+			const token = rec.kind === 'claim' || rec.kind === 'wallet' ? randomBytes(24).toString('base64url') : null
 			const expires = token ? claimExpiryFrom(env) : null
-			const base = { id, senderType: owner.ownerType, senderId: owner.ownerId, mode: rec.kind === 'user' ? ('internal' as const) : rec.kind === 'address' ? ('address' as const) : rec.kind === 'claim' ? ('claim' as const) : ('payout' as const), corridor: `${from.currency}->${from.currency}`, sendAsset: from.asset, sendChain: from.chain, sendCurrency: from.currency, amountMinor: i.amountMinor, fromAccountId: from.id, idempotencyKey: i.idempotencyKey, memo: i.memo ?? null, autoEarn: i.autoEarn ? 'true' : 'false', claimTokenHash: token ? sha(token) : null, claimExpiresAt: expires }
+			const base = { id, senderType: owner.ownerType, senderId: owner.ownerId, mode: rec.kind === 'user' ? ('internal' as const) : rec.kind === 'address' ? ('address' as const) : rec.kind === 'claim' || rec.kind === 'wallet' ? ('claim' as const) : ('payout' as const), corridor: `${from.currency}->${from.currency}`, sendAsset: from.asset, sendChain: from.chain, sendCurrency: from.currency, amountMinor: i.amountMinor, fromAccountId: from.id, idempotencyKey: i.idempotencyKey, memo: i.memo ?? null, autoEarn: i.autoEarn ? 'true' : 'false', claimTokenHash: token ? sha(token) : null, claimExpiresAt: expires }
 
 			const insert = (extra: Partial<typeof bankRemittances.$inferInsert>) =>
 				bankDb(async (db) => {
@@ -266,13 +283,38 @@ const impl: BankRemittanceServiceInterface = {
 				return { remittance: r }
 			}
 
-			if (rec.kind === 'claim') {
+			if (rec.kind === 'claim' || rec.kind === 'wallet') {
+				const cr: { label?: string | undefined; telegramId?: number | undefined; username?: string | undefined } = rec.kind === 'claim' ? rec : {}
+				// MONEY-PATH: wallet binding. Checksum-normalised (strict: a wrong mixed-case checksum is refused), stored lowercase; never the sender's own wallet.
+				let walletBound: string | undefined
+				let walletChain: number | undefined
+				if (rec.kind === 'wallet') {
+					if (!isAddress(rec.address, { strict: true })) return yield* Effect.fail(bankErr('VALIDATION', 'Recipient wallet address is invalid (bad checksum or length)'))
+					walletBound = rec.address.toLowerCase()
+					walletChain = rec.chainId ?? DEFAULT_CLAIM_CHAIN_ID
+					if (!isBankEvmChain(walletChain)) return yield* Effect.fail(bankErr('VALIDATION', 'Unsupported network for a wallet-bound claim link'))
+					// MONEY-PATH: never bind to a Suwappu custody wallet / deposit address (custody keys, bank accounts, hot wallets): nobody can "sign in" as those.
+					const wb = walletBound
+					const custody = yield* bankDb(async (db) => {
+						const w = await db.select({ id: wallets.id }).from(wallets).where(and(sql`lower(${wallets.address}) = ${wb}`, or(sql`${wallets.walletProvider} not in ('external','ledger')`, sql`${wallets.encryptedPrivateKey} is not null`, sql`${wallets.turnkeyWalletId} is not null`))).limit(1)
+						if (w.length) return true
+						const a = await db.select({ id: bankAccounts.id }).from(bankAccounts).where(sql`lower(${bankAccounts.address}) = ${wb}`).limit(1)
+						if (a.length) return true
+						const h = await db.select({ id: hotWallets.id }).from(hotWallets).where(sql`lower(${hotWallets.address}) = ${wb}`).limit(1)
+						return h.length > 0
+					})
+					if (custody) return yield* Effect.fail(bankErr('VALIDATION', 'A claim link cannot be addressed to a Suwappu custody or deposit address'))
+					if (/^\d+$/.test(owner.ownerId) && owner.ownerType === 'user') {
+						const mine = yield* bankDb(async (db) => db.select({ id: wallets.id }).from(wallets).where(and(eq(wallets.userId, Number(owner.ownerId)), sql`lower(${wallets.address}) = ${walletBound}`)).limit(1))
+						if (mine.length) return yield* Effect.fail(bankErr('VALIDATION', 'A claim link cannot be addressed to your own wallet'))
+					}
+				}
 				// MONEY-PATH: sender named a recipient -> remember it so only that identity can redeem the token.
 				// A cached users.username can NEVER prove who holds a username now (released/re-registered names), so an @username is NOT resolved to a telegram id here:
 				// the normalised username is stored and checked at claim time against the claimer's own Telegram-signed init data. Only an explicit immutable telegramId binds to an id.
-				const uname = rec.username ? rec.username.replace(/^@/, '').trim().toLowerCase() : undefined
-				if (rec.username && rec.telegramId == null && (!uname || !/^[a-z0-9_]{3,32}$/.test(uname))) return yield* Effect.fail(bankErr('VALIDATION', 'Recipient username is empty or invalid'))
-				const boundId: number | undefined = rec.telegramId
+				const uname = cr.username ? cr.username.replace(/^@/, '').trim().toLowerCase() : undefined
+				if (cr.username && cr.telegramId == null && (!uname || !/^[a-z0-9_]{3,32}$/.test(uname))) return yield* Effect.fail(bankErr('VALIDATION', 'Recipient username is empty or invalid'))
+				const boundId: number | undefined = cr.telegramId
 				let display: { displayName?: string; displayNameIsHint?: true; handle?: string } = {}
 				if (boundId != null) {
 					const [h] = yield* bankDb(async (db) => db.select({ firstName: users.firstName, username: users.username }).from(users).where(eq(users.telegramId, boundId)).limit(1))
@@ -283,9 +325,9 @@ const impl: BankRemittanceServiceInterface = {
 					const h = hit.length === 1 ? hit[0] : undefined
 					display = { handle: `@${uname}`, ...(h?.firstName && h.verifiedAt != null && Date.now() - h.verifiedAt.getTime() <= USERNAME_FRESH_MS ? { displayName: h.firstName, displayNameIsHint: true as const } : {}) }
 				}
-				const boundRecipient: BoundRecipient = boundId != null ? { bound: true, basis: 'telegram_id', ...display } : uname ? { bound: true, basis: 'telegram_username', ...display } : { bound: false, basis: 'username_only' }
-				const claimFor = boundId != null || uname ? { ...(boundId != null ? { telegramId: boundId } : {}), ...(uname ? { username: uname } : {}) } : null
-				yield* insert({ recipientRef: rec.label ?? (claimFor ? String(claimFor.telegramId ?? claimFor.username) : null), ...(claimFor ? { metadata: { claimFor } } : {}) })
+				const boundRecipient: BoundRecipient = walletBound ? { bound: true, basis: 'wallet_address', handle: getAddress(walletBound) } : boundId != null ? { bound: true, basis: 'telegram_id', ...display } : uname ? { bound: true, basis: 'telegram_username', ...display } : { bound: false, basis: 'username_only' }
+				const claimFor: ClaimFor | null = walletBound ? { wallet: walletBound, chainId: walletChain ?? DEFAULT_CLAIM_CHAIN_ID } : boundId != null || uname ? { ...(boundId != null ? { telegramId: boundId } : {}), ...(uname ? { username: uname } : {}) } : null
+				yield* insert({ recipientRef: walletBound ? getAddress(walletBound) : cr.label ?? (claimFor ? String(claimFor.telegramId ?? claimFor.username) : null), ...(claimFor ? { metadata: { claimFor } } : {}) })
 				// MONEY-PATH: the claim escrow needs a custody wallet like every other account (same as BankEscrowService): reuse the sender's.
 				if (from.walletId == null || from.walletUserId == null || !from.address) return yield* Effect.fail(bankErr('WALLET_UNAVAILABLE', 'Source account has no custody wallet'))
 				const escrow = yield* ledger.openAccount({ owner, kind: 'escrow', asset: from.asset, chain: from.chain, label: `remit:${id}`.slice(0, 80), metadata: { remittanceId: id }, wallet: { walletId: from.walletId, walletUserId: from.walletUserId, address: from.address } }).pipe(Effect.tapError(fail('escrow account')))
@@ -335,10 +377,12 @@ const impl: BankRemittanceServiceInterface = {
 			if (found.senderType === claimer.ownerType && found.senderId === claimer.ownerId) return yield* Effect.fail(bankErr('VALIDATION', 'Sender cannot claim their own remittance (use cancel)'))
 			// MONEY-PATH: recipient-bound link: only the named Telegram identity may redeem (checked before the single-use CAS so a wrong claimer cannot burn it).
 			const claimFor = (found.metadata as { claimFor?: ClaimFor } | null)?.claimFor
-			if (claimFor) {
+			{
 				const el = yield* claimEligibility(claimFor, claimer, i.live)
 				if (!el.ok) return yield* Effect.fail(bankErr(el.code, el.message))
 			}
+			// MONEY-PATH defence in depth (allowlist): web viewers (wallet or Telegram web) may only keep; the route/middleware also refuse with MINIAPP_ONLY.
+			if ((i.live.via === 'wallet' || i.live.via === 'web') && i.choice !== 'keep') return yield* Effect.fail(bankErr('FORBIDDEN', 'Cash-out is only available in the Telegram Mini App'))
 			if (i.choice === 'cashout' && !i.externalAccountId) return yield* Effect.fail(bankErr('VALIDATION', 'cashout requires externalAccountId'))
 			// Single-use: only one caller wins this swap. Expired links never match.
 			const won = yield* cas(and(eq(bankRemittances.claimTokenHash, th), eq(bankRemittances.status, 'awaiting_claim'), sql`${bankRemittances.claimExpiresAt} > now()`), 'pending')

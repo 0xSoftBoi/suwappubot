@@ -466,6 +466,7 @@ def _ensure_schema(db_engine) -> None:
     if "wallets" in tables:
         _add_encryption_columns(db_engine, inspector, "wallets", is_sqlite)
         _add_turnkey_columns(db_engine, inspector, "wallets", is_sqlite, include_sub_org=True)
+        _add_wallet_ownership_proof_columns(db_engine, inspector, is_sqlite)
 
     # --- hot_wallets: envelope encryption columns ---
     if "hot_wallets" in tables:
@@ -2545,6 +2546,109 @@ def _add_turnkey_columns(
                 ddl = f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_type} DEFAULT {default}"
             with db_engine.begin() as conn:
                 conn.execute(text(ddl))
+
+
+# Migrations that could not apply. Non-empty => /health/ready returns 503 (fail closed).
+SCHEMA_FAILURES: dict[str, str] = {}
+WALLET_PROOF_DDL_ATTEMPTS = 4
+
+
+def _add_wallet_ownership_proof_columns(db_engine, inspector, is_sqlite: bool) -> None:
+    """wallets.ownership_proof / proof_chain_id / proved_at (mirrors api-ts drizzle 0058). Additive + idempotent.
+
+    The one-time backfill runs ONLY when the proof column is first created. It marks as
+    'signin_legacy' (proven, kind/chain unknown) just the rows the web sign-in itself created:
+    keyless external/ledger wallet, user.telegram_id NULL, username == web_<addr[:8]> (sol_<addr[:8]>
+    for Solana) and it is that user's ONLY wallet. Everything else stays unproven.
+    """
+    cols = {c["name"] for c in inspector.get_columns("wallets")}
+    ts = "TIMESTAMP" if is_sqlite else "TIMESTAMPTZ"
+    fresh = "ownership_proof" not in cols
+    adds = [("ownership_proof", "VARCHAR(24)"), ("proof_chain_id", "INTEGER"), ("proved_at", ts)]
+
+    # ALTER(s) + backfill in ONE transaction (Postgres DDL is transactional) so a concurrent booter /
+    # sign-in cannot slip a row in between; the table lock held by ALTER serialises replicas.
+    def _apply() -> None:
+        nonlocal adds, fresh
+        with db_engine.begin() as conn:
+            if not is_sqlite:
+                # Serialise replicas booting together; second one re-checks columns under the lock.
+                conn.execute(
+                    text(
+                        "SELECT pg_advisory_xact_lock(hashtext('migrate:wallets_ownership_proof'))"
+                    )
+                )
+                # Read-only catalog check: ADD COLUMN IF NOT EXISTS still takes ACCESS EXCLUSIVE
+                # on wallets before checking, so only ALTER when something is really missing.
+                existing = {
+                    r[0]
+                    for r in conn.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_name = 'wallets' AND table_schema = current_schema()"
+                        )
+                    )
+                }
+                adds = [(n, t) for n, t in adds if n not in existing]
+                fresh = "ownership_proof" not in existing
+                if not adds:
+                    return
+                # Fail fast instead of queueing behind a live transaction on wallets. A timeout
+                # rolls back the whole transaction (ALTERs + backfill); next boot retries.
+                conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+            for name, typ in adds:
+                if is_sqlite and name in cols:
+                    continue
+                ddl = f"ALTER TABLE wallets ADD COLUMN {name} {typ}"
+                if not is_sqlite:
+                    ddl = f"ALTER TABLE wallets ADD COLUMN IF NOT EXISTS {name} {typ}"
+                conn.execute(text(ddl))
+            if fresh and not is_sqlite:
+                _backfill_wallet_signin_legacy(conn)
+
+    last_err: Exception | None = None
+    for attempt in range(1, WALLET_PROOF_DDL_ATTEMPTS + 1):
+        try:
+            _apply()
+            SCHEMA_FAILURES.pop("wallets_ownership_proof", None)
+            return
+        except Exception as e:
+            if is_sqlite:
+                raise
+            last_err = e
+            logger.warning(
+                "WALLET_PROOF_COLUMNS_RETRY: attempt %d/%d failed: %s",
+                attempt,
+                WALLET_PROOF_DDL_ATTEMPTS,
+                e,
+            )
+            if attempt < WALLET_PROOF_DDL_ATTEMPTS:
+                time.sleep(min(2.0 * attempt, 10.0))
+    # The Wallet ORM model already maps these columns, so every Wallet query errors until they
+    # exist. Fail closed: surface to /health/ready (503) instead of silently continuing.
+    SCHEMA_FAILURES["wallets_ownership_proof"] = str(last_err)[:300]
+    logger.error(
+        "WALLET_PROOF_COLUMNS_FAILED: could not add wallets ownership-proof columns after %d "
+        "attempts; readiness will report not-ready: %s",
+        WALLET_PROOF_DDL_ATTEMPTS,
+        last_err,
+    )
+
+
+def _backfill_wallet_signin_legacy(conn) -> None:
+    """One-time backfill; caller runs it in the same transaction that added the column."""
+    conn.execute(text("""
+                UPDATE wallets w SET ownership_proof = 'signin_legacy', proved_at = w.created_at
+                FROM users u
+                WHERE u.id = w.user_id AND u.telegram_id IS NULL
+                  AND w.ownership_proof IS NULL
+                  AND w.wallet_provider IN ('external', 'ledger')
+                  AND w.encrypted_private_key IS NULL
+                  AND w.turnkey_sub_org_id IS NULL AND w.turnkey_wallet_id IS NULL
+                  AND ((w.chain_type = 'evm' AND u.username = 'web_' || left(lower(w.address), 8))
+                    OR (w.chain_type = 'solana' AND u.username = 'sol_' || left(w.address, 8)))
+                  AND (SELECT count(*) FROM wallets x WHERE x.user_id = w.user_id) = 1
+            """))
 
 
 def _add_internal_wallet_lifecycle_columns(db_engine, inspector, is_sqlite: bool) -> None:
