@@ -17,6 +17,24 @@ class Base(DeclarativeBase):
     pass
 
 
+def normalize_database_url(database_url: str) -> str:
+    """Pin PostgreSQL URLs to the psycopg2 driver.
+
+    SQLAlchemy 2.1 changed the default driver for a bare ``postgresql://`` URL
+    from psycopg2 to psycopg (v3). Only ``psycopg2-binary`` is installed, so the
+    first production build on SQLAlchemy 2.1 failed every connection with
+    "No module named 'psycopg'" and both Python services failed their health
+    checks. Naming the driver keeps the URL meaning the same on 2.0 and 2.1.
+    A URL that already names a driver (``postgresql+...``) is left alone.
+    """
+    if not database_url:
+        return database_url
+    for prefix in ("postgresql://", "postgres://"):
+        if database_url.startswith(prefix):
+            return "postgresql+psycopg2://" + database_url[len(prefix) :]
+    return database_url
+
+
 # These will be initialized when init_db is called
 engine = None
 SessionLocal = None
@@ -35,6 +53,8 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
     if not database_url:
         logger.error("No DATABASE_URL provided")
         return False
+
+    database_url = normalize_database_url(database_url)
 
     # Log the database type (mask credentials)
     if "postgresql" in database_url or "postgres" in database_url:
