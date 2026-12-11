@@ -109,7 +109,7 @@ def test_unpadded_legacy_secret_is_healed(sqlite_db):
     # A genuine legacy plaintext secret whose length isn't a multiple of 8 (so it
     # has no base32 padding) must still be recognized and healed, not rejected —
     # otherwise the user is locked out of their own 2FA.
-    unpadded = "JBSWY3DPEHPK3PXPAA"  # 18 chars (90 bits, >=80 for pyotp 2.12+), valid base32 once padded
+    unpadded = "JBSWY3DPEHPK3PXPAA"  # 18 chars: unpadded, >=80 bits (pyotp 2.12+)
     assert twofa_service._is_legacy_plaintext_secret(unpadded) is True
     user = _FakeUser(unpadded)
     assert twofa_service._read_secret(user) == unpadded
