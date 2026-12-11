@@ -162,7 +162,9 @@ class LedgerReconciler:
         if not database_url:
             raise RuntimeError("no database URL available for reconciliation")
 
-        engine = create_engine(database_url, future=True)
+        from database.db import normalize_database_url
+
+        engine = create_engine(normalize_database_url(database_url), future=True)
         try:
             with engine.connect() as conn:
                 events, warnings = build_canonical_stream(conn, start, end)

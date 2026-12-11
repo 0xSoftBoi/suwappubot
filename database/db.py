@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from typing import Generator, TypeVar, Callable
 from concurrent.futures import ThreadPoolExecutor
 import asyncio
+import importlib.util
 import json
 import logging
 import time
@@ -15,6 +16,31 @@ class Base(DeclarativeBase):
     """Base class for all database models."""
 
     pass
+
+
+def normalize_database_url(database_url: str) -> str:
+    """Name an installed PostgreSQL driver in the URL.
+
+    SQLAlchemy 2.1 changed the default driver for a bare ``postgresql://`` URL
+    from psycopg2 to psycopg (v3). Production installs only ``psycopg2-binary``,
+    so the first production build on SQLAlchemy 2.1 failed every connection with
+    "No module named 'psycopg'" and both Python services failed their health
+    checks. This picks psycopg2 when it is installed (production), otherwise
+    psycopg (v3, used by the CI schema-drift job), so the URL works on
+    SQLAlchemy 2.0 and 2.1 alike. A URL that already names a driver
+    (``postgresql+...``) is left alone.
+    """
+    if not database_url:
+        return database_url
+    for prefix in ("postgresql://", "postgres://"):
+        if database_url.startswith(prefix):
+            rest = database_url[len(prefix) :]
+            if importlib.util.find_spec("psycopg2") is not None:
+                return "postgresql+psycopg2://" + rest
+            if importlib.util.find_spec("psycopg") is not None:
+                return "postgresql+psycopg://" + rest
+            return "postgresql://" + rest
+    return database_url
 
 
 # These will be initialized when init_db is called
@@ -35,6 +61,8 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
     if not database_url:
         logger.error("No DATABASE_URL provided")
         return False
+
+    database_url = normalize_database_url(database_url)
 
     # Log the database type (mask credentials)
     if "postgresql" in database_url or "postgres" in database_url:
