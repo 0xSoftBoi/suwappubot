@@ -27,6 +27,7 @@ import logging
 import re
 import time
 from datetime import datetime
+from urllib.parse import urlsplit
 from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
@@ -165,6 +166,43 @@ HISTORY_SAMPLE_BLOCKS = 20
 
 class _NoHistory(Exception):
     """An endpoint returned no token activity at all for an old range: pruned."""
+
+
+_URL_IN_TEXT = re.compile(r"(?:https?|wss?)://[^\s'\"<>]+", re.IGNORECASE)
+# urllib3 names the failing request by its relative target, with no host:
+# "Max retries exceeded with url: /v2/<key> (Caused by ...)".
+_RELATIVE_URL = re.compile(r"(\burl:\s*)/[^\s'\"<>]*", re.IGNORECASE)
+# A key passed as a query parameter, wherever it appears in the text.
+_KEY_PARAM = re.compile(
+    r"([?&;](?:api[-_]?key|apikey|key|token|access[-_]?token|auth)=)[^&\s'\"<>]+", re.IGNORECASE
+)
+
+
+def _scrub(err) -> str:
+    """An error's text with every URL cut to scheme://host/***.
+
+    requests and web3 put the full endpoint URL in their exception text
+    ("400 Client Error: Bad Request for url: https://..."), and keyed providers
+    carry the key in the path (Alchemy's /v2/<key>) or the query string. The RPC
+    manager redacts its own log lines; these are the watcher's.
+    """
+
+    def _cut(m: "re.Match[str]") -> str:
+        try:
+            parts = urlsplit(m.group(0))
+            tail = "/***" if parts.path.strip("/") or parts.query else ""
+            host = parts.hostname or ""
+            if ":" in host:  # IPv6 literal
+                host = f"[{host}]"
+            if parts.port:
+                host = f"{host}:{parts.port}"
+            return f"{parts.scheme}://{host}{tail}"
+        except Exception:
+            return "<url>"
+
+    text = _URL_IN_TEXT.sub(_cut, str(err))
+    text = _RELATIVE_URL.sub(r"\1/***", text)
+    return _KEY_PARAM.sub(r"\1***", text)
 
 
 def _check_history(client, params: dict) -> None:
@@ -473,7 +511,7 @@ class DepositWatcher:
                 # serialization failure): an outage, not this deposit. Retry
                 # for as long as it takes; never count it toward quarantine,
                 # or a long write outage would quarantine deposit after deposit.
-                logger.error("Failed to credit deposit %s (database outage): %s", key, exc)
+                logger.error("Failed to credit deposit %s (database outage): %s", key, _scrub(exc))
                 raise
             failures = self._credit_failures.get(key, 0) + 1
             if failures < MAX_CREDIT_ATTEMPTS:
@@ -483,7 +521,7 @@ class DepositWatcher:
                     key,
                     failures,
                     MAX_CREDIT_ATTEMPTS,
-                    exc,
+                    _scrub(exc),
                 )
                 raise
             # The database answers but this one deposit will not book: a poison
@@ -506,7 +544,7 @@ class DepositWatcher:
                 from_address=from_address,
                 to_address=to_address,
                 key=key,
-                note=f"QUARANTINED block {block_number}, log {log_index}: {str(exc)[:200]}",
+                note=f"QUARANTINED block {block_number}, log {log_index}: {_scrub(exc)[:200]}",
             )
             logger.critical(
                 "DEPOSIT QUARANTINED, manual credit required: key=%s user_id=%s "
@@ -541,7 +579,7 @@ class DepositWatcher:
                 )
             return True
         except Exception as exc:
-            logger.error("Could not record quarantined deposit %s: %s", key, exc)
+            logger.error("Could not record quarantined deposit %s: %s", key, _scrub(exc))
             return False
 
     def _already_credited(self, user_id: int, key: str) -> Optional[bool]:
@@ -644,7 +682,9 @@ class DepositWatcher:
                 # Only raised while span > MIN_BLOCK_RANGE (see allow_range_shrink).
                 span = max(MIN_BLOCK_RANGE, span // 2)
                 self._span[chain] = span
-                logger.info("get_logs range on %s halved to %d blocks: %s", chain, span, exc)
+                logger.info(
+                    "get_logs range on %s halved to %d blocks: %s", chain, span, _scrub(exc)
+                )
             except _Lagging as exc:
                 # The primary failed and the best fallback has confirmed only
                 # part of the range. Read just that part; to_block strictly
@@ -658,12 +698,16 @@ class DepositWatcher:
                         safe_head,
                     )
                     continue
-                logger.warning("get_logs failed on %s %s-%s: %s", chain, from_block, to_block, exc)
+                logger.warning(
+                    "get_logs failed on %s %s-%s: %s", chain, from_block, to_block, _scrub(exc)
+                )
                 return 0
             except Exception as exc:
                 # Do NOT advance the cursor past a range we failed to read —
                 # that is how a deposit goes missing permanently.
-                logger.warning("get_logs failed on %s %s-%s: %s", chain, from_block, to_block, exc)
+                logger.warning(
+                    "get_logs failed on %s %s-%s: %s", chain, from_block, to_block, _scrub(exc)
+                )
                 return 0
 
         credited = 0
@@ -805,7 +849,7 @@ class DepositWatcher:
             except Exception as exc:
                 attempts += 1
                 if allow_range_shrink and _RANGE_LIMIT_ERROR.search(str(exc)):
-                    raise _RangeLimited(str(exc)[:160]) from exc
+                    raise _RangeLimited(_scrub(exc)[:160]) from exc
                 last_exc = exc
                 if url is not None:
                     cooldown[(chain, url)] = time.monotonic() + LOGS_ENDPOINT_COOLDOWN
@@ -933,7 +977,11 @@ class DepositWatcher:
             except Exception as exc:
                 # Same rule as the live scan: never move past an unread range.
                 logger.warning(
-                    "Deposit backfill read failed on %s %s-%s: %s", chain, from_block, to_block, exc
+                    "Deposit backfill read failed on %s %s-%s: %s",
+                    chain,
+                    from_block,
+                    to_block,
+                    _scrub(exc),
                 )
                 break
             # A failed credit raises out of here before the progress write, so
@@ -964,7 +1012,7 @@ class DepositWatcher:
                 try:
                     result = await self.backfill_chain(chain, pending[chain])
                 except Exception as exc:
-                    logger.error("Deposit backfill failed for %s: %s", chain, exc)
+                    logger.error("Deposit backfill failed for %s: %s", chain, _scrub(exc))
                     resume_at[chain] = time.monotonic() + BACKFILL_FAILURE_PAUSE
                     continue
                 if result is None:
@@ -984,9 +1032,9 @@ class DepositWatcher:
                     # Dropped/reset connections (requests' ConnectionError and
                     # aiohttp's ClientOSError are OSErrors) retry next poll from
                     # the stored cursor; no deposit is lost, so not an ERROR.
-                    logger.warning("Deposit scan transient failure for %s: %s", chain, exc)
+                    logger.warning("Deposit scan transient failure for %s: %s", chain, _scrub(exc))
                 except Exception as exc:  # one bad chain must not stop the rest
-                    logger.error("Deposit scan failed for %s: %s", chain, exc)
+                    logger.error("Deposit scan failed for %s: %s", chain, _scrub(exc))
             await asyncio.sleep(self.poll_seconds)
 
     async def start(self) -> None:
@@ -1000,7 +1048,7 @@ class DepositWatcher:
 
             plan = _parse_backfill(getattr(settings, "deposit_backfill", ""))
         except Exception as exc:
-            logger.warning("Could not read DEPOSIT_BACKFILL: %s", exc)
+            logger.warning("Could not read DEPOSIT_BACKFILL: %s", _scrub(exc))
             plan = {}
         if plan:
             self._backfill_task = asyncio.create_task(self._backfill_loop(plan))
