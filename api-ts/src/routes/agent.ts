@@ -2,7 +2,7 @@ import crypto from 'crypto'
 import { randomBytes, createHash } from 'node:crypto'
 import { and, desc, eq, gte, isNull, or, sql } from 'drizzle-orm'
 import { Effect, Either, Option } from 'effect'
-import { Hono, type Context } from 'hono'
+import { Hono, type Context, type Next } from 'hono'
 import { z } from 'zod'
 import { createPublicClient, getAddress, http, isAddress } from 'viem'
 import openApiSpec from '../../openapi-agent.json'
@@ -644,6 +644,47 @@ agentRoutes.use('/wallet/policy/*', agentFlexAuth())
 agentRoutes.use('/wallet/policies', agentFlexAuth())
 agentRoutes.use('/billing', agentFlexAuth())
 agentRoutes.use('/billing/*', agentFlexAuth())
+// agentFlexAuth authenticates EITHER an org API key (sets apiKeyAuth, leaves
+// `agent` unset) OR an agent key. Every handler on these paths acts on the
+// agent's own record / managed wallet / credits / policies and dereferences
+// `agent`, so an org key would otherwise crash them with a TypeError -> 500.
+// Explicit paths, not '/swap/*': Hono's '/swap/*' also matches bare '/swap',
+// which is agentOrMppAuth territory. /prices, /tokens and /audit stay
+// org-key-compatible and are intentionally not listed.
+const requireAgentKey = async (c: Context, next: Next) => {
+	if (!c.get('agent')) {
+		return agentError(
+			c,
+			403,
+			'UNAUTHORIZED',
+			'This endpoint requires an agent API key (suwappu_sk_...), not an organisation key.',
+		)
+	}
+	await next()
+}
+for (const path of [
+	'/me',
+	'/me/*',
+	'/execute',
+	'/portfolio',
+	'/wallets',
+	'/wallets/*',
+	'/swap/simulate',
+	'/swap/execute',
+	'/swap/status/*',
+	'/swaps',
+	'/webhooks',
+	'/webhooks/*',
+	'/keys/*',
+	'/wallet/policy',
+	'/wallet/policy/*',
+	'/wallet/policies',
+	'/billing',
+	'/billing/*',
+	'/link/code',
+]) {
+	agentRoutes.use(path, requireAgentKey)
+}
 agentRoutes.use('/reactivate', agentBearerAuthAllowInactive())
 // Approval queue (human-in-the-loop maker-checker):
 // - GET /approvals/:id is the agent polling its OWN pending request -> agent key auth.
