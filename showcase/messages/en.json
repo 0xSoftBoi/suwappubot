@@ -285,8 +285,8 @@
     },
     "useCases": {
       "eyebrow": "What you can do",
-      "title": "Built for every trade, on every venue.",
-      "lead": "Eight ways to act on an idea, from a single swap to running Suwappu as an agent.",
+      "title": "The same engine, if you would rather click than call.",
+      "lead": "Swap, bridge, trade perps, automate and copy in the Terminal or Telegram. This is the routing and execution described above, reached through an interface instead of an API.",
       "ariaLabel": "Suwappu use cases",
       "item01Title": "Swap & route",
       "item01Body": "Best quote across Jupiter, OKX, 0x, Li.Fi, CoW, Socket, and Jito, raced on every request.",

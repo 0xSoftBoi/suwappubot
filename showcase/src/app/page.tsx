@@ -282,55 +282,7 @@ export default async function Home() {
             </Reveal>
           </V3Section>
 
-          {/* 4 For traders: capability cards (anchors kept for redirects), the real
-              perps capture, portfolio (moved here from the cream band), CTAs. */}
-          <V3Section id="terminal" labelledBy="usecases-title" backdrop={<Backdrop kind="mesh" />}>
-            <Reveal>
-              <SectionHead id="usecases-title" title={h('useCases.title')} lead={h('close.tradersLead')} />
-            </Reveal>
-            <Reveal stagger className="v3-bento hv3-caps">
-              {capabilities.map((capability) => (
-                <SpotlightCard
-                  key={capability.id}
-                  id={capability.id}
-                  className="v3-span-2 v3-tile--row"
-                  index={capability.kicker}
-                  title={capability.title}
-                >
-                  {capability.body}
-                </SpotlightCard>
-              ))}
-            </Reveal>
-            <Reveal className="hv3-proofshot">
-              <ProofShot
-                src="/proof/perps-desk.png"
-                width={3160}
-                height={720}
-                alt={h('markets.screenshotAlt')}
-                caption={h('markets.screenshotCaption')}
-                mobileHint={h('proof.mobileHint')}
-              />
-            </Reveal>
-            <Reveal id="portfolio" className="hv3-portfolio">
-              <h3 className="hv3-portfolio__title">{h('portfolio.title')}</h3>
-              <ul className="hv3-facts">
-                {portfolioFacts.map((fact) => (
-                  <li key={fact.title}>
-                    <strong>{fact.title}</strong>
-                    <p>{fact.body}</p>
-                  </li>
-                ))}
-              </ul>
-            </Reveal>
-            <Reveal className="home-actions">
-              <a className="hd__btn hd__btn--primary" href={TERMINAL_URL}>{h('hero.ctaTerminal')}</a>
-              <a className="hd__btn hd__btn--ghost" href={TELEGRAM_URL} target="_blank" rel="noopener noreferrer">
-                {h('hero.ctaTelegram')} <span aria-hidden="true">→</span>
-              </a>
-            </Reveal>
-          </V3Section>
-
-          {/* 5 For agents and developers: the surfaces and the MCP tool orbit. */}
+          {/* 4 The surfaces: the surfaces and the MCP tool orbit. */}
           <V3Section id="developers" labelledBy="interfaces-title" variant="bleed" backdrop={<Backdrop kind="mesh" />}>
             <div className="v3-split v3-split--reverse">
               <Reveal>
@@ -373,7 +325,7 @@ export default async function Home() {
             </div>
           </V3Section>
 
-          {/* 6 Control and authority. */}
+          {/* 5 Control and authority. */}
           <V3Section id="security" labelledBy="security-title">
             <Reveal className="hv3-security v3-glass">
               <div className="hv3-security__intro">
@@ -394,6 +346,54 @@ export default async function Home() {
                   <p>{h('security.boundaryBody')}</p>
                 </aside>
               </div>
+            </Reveal>
+          </V3Section>
+
+          {/* 6 For people who trade:: capability cards (anchors kept for redirects), the real
+              perps capture, portfolio (moved here from the cream band), CTAs. */}
+          <V3Section id="terminal" labelledBy="usecases-title" backdrop={<Backdrop kind="mesh" />}>
+            <Reveal>
+              <SectionHead id="usecases-title" title={h('useCases.title')} lead={h('useCases.lead')} />
+            </Reveal>
+            <Reveal stagger className="v3-bento hv3-caps">
+              {capabilities.map((capability) => (
+                <SpotlightCard
+                  key={capability.id}
+                  id={capability.id}
+                  className="v3-span-2 v3-tile--row"
+                  index={capability.kicker}
+                  title={capability.title}
+                >
+                  {capability.body}
+                </SpotlightCard>
+              ))}
+            </Reveal>
+            <Reveal className="hv3-proofshot">
+              <ProofShot
+                src="/proof/perps-desk.png"
+                width={3160}
+                height={720}
+                alt={h('markets.screenshotAlt')}
+                caption={h('markets.screenshotCaption')}
+                mobileHint={h('proof.mobileHint')}
+              />
+            </Reveal>
+            <Reveal id="portfolio" className="hv3-portfolio">
+              <h3 className="hv3-portfolio__title">{h('portfolio.title')}</h3>
+              <ul className="hv3-facts">
+                {portfolioFacts.map((fact) => (
+                  <li key={fact.title}>
+                    <strong>{fact.title}</strong>
+                    <p>{fact.body}</p>
+                  </li>
+                ))}
+              </ul>
+            </Reveal>
+            <Reveal className="home-actions">
+              <a className="hd__btn hd__btn--primary" href={TERMINAL_URL}>{h('hero.ctaTerminal')}</a>
+              <a className="hd__btn hd__btn--ghost" href={TELEGRAM_URL} target="_blank" rel="noopener noreferrer">
+                {h('hero.ctaTelegram')} <span aria-hidden="true">→</span>
+              </a>
             </Reveal>
           </V3Section>
 
