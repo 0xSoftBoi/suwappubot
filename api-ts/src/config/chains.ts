@@ -14,6 +14,7 @@
 
 import { fallback, http, keccak256, type Hex, type Transport } from 'viem'
 import { logger } from '../lib/logger'
+import { rpcTxHash } from '../lib/txHash'
 
 const alchemyKey = process.env.ALCHEMY_API_KEY || ''
 
@@ -552,36 +553,21 @@ export async function getTransactionReceipt(chainId: number, txHash: string): Pr
 	if (urls.length === 0) return null
 
 	try {
-<<<<<<< HEAD
-		const response = await fetch(rpcUrl, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				jsonrpc: '2.0',
-				method: 'eth_getTransactionReceipt',
-				// Strict nodes (e.g. eth.drpc.org) reject a bare hash with a JSON-RPC
-				// error ("hex string without 0x prefix") and no `result`, which used to
-				// read as "still pending" forever. Legacy rows hold bare hashes (see
-				// lib/txHash.ts), so force the 0x form. This call is EVM-only.
-				params: [rpcTxHash(txHash)],
-				id: 1,
-			}),
-			signal: AbortSignal.timeout(10000),
-		})
-=======
 		const response = await rpcFetch(
 			urls,
 			{
 				body: JSON.stringify({
 					jsonrpc: '2.0',
 					method: 'eth_getTransactionReceipt',
-					params: [txHash],
+					// Strict nodes reject a bare hash with a JSON-RPC error and no `result`,
+					// which used to read as "still pending" forever. Legacy rows hold bare
+					// hashes (see lib/txHash.ts), so force 0x. EVM-only.
+					params: [rpcTxHash(txHash)],
 					id: 1,
 				}),
 			},
 			10000,
 		)
->>>>>>> origin/main
 
 		const data = (await response.json()) as {
 			result?: { status: string } | null
