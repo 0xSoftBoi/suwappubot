@@ -1,0 +1,54 @@
+{
+  "dataset": "usdt0_timeseries.csv",
+  "observations": 183,
+  "cadence_hours": 48,
+  "window": [
+    "2025-07-26",
+    "2026-07-25"
+  ],
+  "legs": 17,
+  "unit": "token units (not USD)",
+  "aggregate": {
+    "start": 2642.5,
+    "peak": 7687.4,
+    "peak_date": "2025-10-18",
+    "end": 3378.3,
+    "net_pct": 27.8
+  },
+  "ex_largest": {
+    "start": 2642.5,
+    "end": 2643.4,
+    "endpoint_gross": 1392.5,
+    "path_gross": 11945.6
+  },
+  "churn": {
+    "path_gross_all": 32285.2,
+    "endpoint_gross_all": 2127.4,
+    "plasma_share_of_path_pct": 63.0
+  },
+  "concentration": {
+    "hhi_start": 0.376,
+    "hhi_end": 0.199,
+    "hhi_max": 0.517,
+    "hhi_max_date": "2025-10-08"
+  },
+  "variance": {
+    "aggregate": 9.966680488031253e+16,
+    "own_share_pct": 104.0,
+    "covariance_share_pct": -4.0,
+    "plasma_share_pct": 100.0
+  },
+  "reconciliation": {
+    "native_legs_start": 2642.5,
+    "native_legs_end": 3378.3,
+    "legacy_escrows_start": 243.3,
+    "legacy_escrows_end": 215.0
+  },
+  "definitions": {
+    "aggregate": "sum of the 17 native omnichain chain legs; excluded: three legacy bridge escrows, recorded separately as legacy_escrows",
+    "path_gross": "sum over legs of sum over 48h intervals of |delta|; endpoint_gross is sum of |end - start| per leg and is a floor",
+    "hhi": "sum of squared shares across legs with nonzero supply",
+    "effective_legs": "1 / HHI",
+    "variance": "sample variance of the 48h change in the aggregate, split into the legs own variances plus all covariance terms"
+  }
+}

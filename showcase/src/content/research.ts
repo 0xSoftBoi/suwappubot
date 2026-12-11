@@ -1067,7 +1067,7 @@ Each ships as its own change with its own review; this memo will be updated with
 
 const SUPPLY_BODY = `# The aggregate is not the portfolio: twelve months of a multichain stablecoin
 
-*Empirical note. First published 10 December 2026; revised 11 December 2026 with the round-trip, half-life, entry-batch, churn, co-movement, multi-measure concentration, legacy-escrow and measurement-coverage analyses below. This study decomposes the released 17-leg USDT0 supply panel. It does not measure holders, velocity, redemption, or any USD mark, and it draws no inference about Tether's reserve portfolio. Not investment advice, not an audit, not an opinion on any issuer's solvency. The working paper in the replication bundle carries the detail; this is the read-out.*
+*Empirical note. First published 10 December 2026; revised 11 December 2026 with the round-trip, half-life, entry-batch, churn, co-movement, multi-measure concentration, reconciliation, legacy-escrow and measurement-coverage analyses below. This study decomposes the released 17-leg USDT0 supply panel. It does not measure holders, velocity, redemption, or any USD mark, and it draws no inference about Tether's reserve portfolio. Not investment advice, not an audit, not an opinion on any issuer's solvency. The working paper in the replication bundle carries the detail; this is the read-out.*
 
 The headline on a multichain stablecoin is usually one number. Over the twelve months to 25 July 2026, measured USDT0 supply rose 27.8%, from 2,642.5m to 3,378.3m token units, after peaking at 7,687.4m. Both figures are correct. Both describe one deployment.
 
@@ -1085,10 +1085,11 @@ Read the same series with the largest leg removed. It starts at 2,642.5m and end
 8. **Concentration is not monotone.** HHI falls from 0.376 to 0.199 across the year (effective legs 2.66 to 5.03) but rises first to a maximum of **0.517 on 8 October 2025** — 1.93 effective legs, the least diversified observation in the panel — falling back to 0.513 by the supply peak ten days later. End-point reporting shows diversification; the path shows a squeeze.
 9. **The squeeze was one deployment, not the system.** Excluding the largest leg, concentration is *monotone*: 0.376 → 0.326 → 0.247, effective legs 2.66 → 3.07 → 4.05. The October maximum only exists when the arriving deployment is counted inside the total it is dominating.
 10. **The incumbent cohort changed leader while netting to zero.** The eight original legs fell 24.5% together, but Arbitrum went from 38.6% to 44.3% of that cohort and Polygon from 47.1% to 43.4%: leadership changed hands inside the cohort whose aggregate was flat.
-11. **A standing legacy layer is outside the seventeen legs.** Three bridge escrows hold 215.0m units at the end of the panel, 6.4% of the aggregate, down 11.6% over the year and **up 15.4% across the Plasma ramp**. Like the supply series, this layer does not show capital leaving the old bridges when new supply arrives.
-12. **The legs do not co-move.** Across the 28 pairs of the eight original legs the mean 48-hour correlation is −0.005, and the covariance terms in the aggregate's variance sum to −4.0% rather than a positive number. There is no common flow visible here: the pools are independent. What is coupled is the index, not the chains.
-13. **Two standard concentration measures disagree about the year.** HHI falls 47.2% (0.376 to 0.199) while Gini rises 6.4% (0.662 to 0.704), on the same legs, because HHI follows the largest leg down and Gini follows the tail splitting up. Both are right.
-14. **Seventeen chains is a count, not a balance.** Eight of the seventeen legs sit below 1% of aggregate supply at the end of the panel and hold 3.0% between them. The count of live deployments rose from 8 to 17, but it takes six legs to carry 90% of supply at the end against three at the start; the tail's economic weight stayed in low single digits.
+11. **The published aggregate is 17 native legs, and it says so.** Adding the legacy escrows gives 2,885.8m to 3,593.4m, a 24.5% rise rather than 27.8%, with the legs at 91.6% and 94.0% of the combined total. Every share here uses the seventeen-leg denominator; the boundary is stated rather than assumed.
+12. **A standing legacy layer is outside the seventeen legs.** Three bridge escrows hold 215.0m units at the end of the panel, 6.4% of the aggregate, down 11.6% over the year and **up 15.4% across the Plasma ramp**. Like the supply series, this layer does not show capital leaving the old bridges when new supply arrives.
+13. **The legs do not co-move.** Across the 28 pairs of the eight original legs the mean 48-hour correlation is −0.005, and the covariance terms in the aggregate's variance sum to −4.0% rather than a positive number. There is no common flow visible here: the pools are independent. What is coupled is the index, not the chains.
+14. **Two standard concentration measures disagree about the year.** HHI falls 47.2% (0.376 to 0.199) while Gini rises 6.4% (0.662 to 0.704), on the same legs, because HHI follows the largest leg down and Gini follows the tail splitting up. Both are right.
+15. **Seventeen chains is a count, not a balance.** Eight of the seventeen legs sit below 1% of aggregate supply at the end of the panel and hold 3.0% between them. The count of live deployments rose from 8 to 17, but it takes six legs to carry 90% of supply at the end against three at the start; the tail's economic weight stayed in low single digits.
 
 ## The round trip
 
@@ -1299,6 +1300,37 @@ Live deployments more than doubled, from 8 to 17, and the number of legs needed 
 8. **Count what sits outside the frame before quoting a share.** 215.0m units, 6.4% of the aggregate, sit in legacy bridge escrows the seventeen-leg series does not include. A coverage claim that ignores them overstates its own completeness, and a migration claim that ignores them repeats the analysis this section contradicts.
 9. **Do not report chain count as distribution.** Eight of the seventeen legs hold 3.0% of supply between them at the end of the panel. "Live deployments" measures coverage of administrative reach; the tail share measures where the balance is.
 
+## What the number includes, in someone else's terms
+
+"Stablecoin supply" is not one measurement. Trackers differ on whether bridged representations and issuer treasuries are counted, and the differences are large enough to change a headline: Artemis subtracts bridged supply from chain totals, usdc.cool reports TokenSupply − Treasury − Banned as native and then Native + BridgedIn − BridgedOut as net, Allium publishes total, circulating and adjusted circulating supply with a per-deployment is_native flag, and DefiLlama shows Minted and Bridged In as separate columns on the same table. A figure is comparable only once its boundary is stated.
+
+This panel is one issuer's **omnichain representation**. Its seventeen legs are native issuance for that instrument, and three legacy bridge escrows are recorded alongside without being part of them:
+
+| Line | 26 Jul 25 | 25 Jul 26 |
+|---|---|---|
+| Sum of 17 native chain legs — **the aggregate used throughout this article** | 2,642.5m | 3,378.3m |
+| Legacy bridge escrows — recorded, excluded | 243.3m | 215.0m |
+| Sum of both | 2,885.8m | 3,593.4m |
+
+The seventeen legs are **91.6%** of the combined opening total and **94.0%** of the closing one. Every share quoted above uses the seventeen-leg denominator. A reader who instead adds the legacy layer is comparing against a system 8.4 percentage points larger at the start of the panel, and the largest shift that creates is in the entrant's share, not in any conclusion.
+
+### The definition record
+
+Per-figure caveats scattered through a paper are hard to use. The same information as a record, in the form on-chain research generally expects:
+
+| Field | This study |
+|---|---|
+| Metric | Supply by chain deployment, and its aggregate, in token units |
+| Unit | Token units. **Not USD** — no price, peg or mark is applied anywhere. |
+| Address set | 17 chain deployments of one omnichain stablecoin. No wallet-level data. |
+| Entity model | None. No address clustering, no holder classes, no labels. |
+| Time boundary | UTC timestamp, 48-hour cadence, 183 observations, 26 Jul 2025 – 25 Jul 2026. |
+| Price source | None. A unit count inherits no price methodology. |
+| Transformation | Summation across legs; shares, HHI, Gini, half-lives and gross movement computed from the leg series. **No smoothing** on any published figure. |
+| Revision policy | The panel is fixed. A figure that changes is a defect in the replication code, not a data revision. |
+
+Two of those rows carry most of the weight. **No smoothing** is deliberate: the whole argument rests on path behaviour — interior maxima, path-versus-endpoint churn, a variance decomposition — and every one of those would be dulled or destroyed by a moving average. **Token units, not USD** is the other: at a stable peg the two are near-identical, which is exactly why applying a price would add a dependency and buy nothing.
+
 ## What the panel does not record
 
 Three things sit outside or inside the measurement frame, and each one changes how far a result travels.
@@ -1354,9 +1386,9 @@ Suwappu builds cross-chain execution infrastructure on several chains in this pa
 
 ## Replication
 
-replication/code/supply_decomposition.py reads replication/data/usdt0_timeseries.csv and prints every figure above: the three-series decomposition, the round-trip gross-to-net ratio, per-leg half-lives with the censored legs separated from the ones that genuinely held, the ramp-window migration test, the entry batches, drawdown and 48-hour step size, top-leg persistence, concentration excluding the largest leg, the tail share and legs-to-threshold counts, the path-versus-endpoint churn with its variance decomposition, the pairwise co-movement matrix, HHI against Gini, within-cohort share shifts, the legacy escrow layer, and the measurement-coverage checks (frozen reads, the rpc-error episode, chains_live against deployed legs). Passing --write-svg regenerates all four exhibits. Offline, no credentials.
+replication/code/supply_decomposition.py reads replication/data/usdt0_timeseries.csv and prints every figure above: the three-series decomposition, the round-trip gross-to-net ratio, per-leg half-lives with the censored legs separated from the ones that genuinely held, the ramp-window migration test, the entry batches, drawdown and 48-hour step size, top-leg persistence, concentration excluding the largest leg, the tail share and legs-to-threshold counts, the path-versus-endpoint churn with its variance decomposition, the pairwise co-movement matrix, HHI against Gini, within-cohort share shifts, the legacy escrow layer, the supply reconciliation and the measurement-coverage checks (frozen reads, the rpc-error episode, chains_live against deployed legs). Passing --write-data regenerates the tidy long panel and a machine-readable metrics record, and the verifier reconstructs the aggregate from the long file rather than trusting it. Passing --write-svg regenerates all four exhibits. Offline, no credentials.
 
-replication/code/verify_supply_decomposition.py re-derives all 222 published figures by an independent route and exits non-zero on any disagreement, so no number can drift from the data it cites. Two figures were corrected with it before publication: the net change is 27.8%, not 27.9%, and three of the nine non-halving legs had ample time after their peak and genuinely held rather than being right-censored.`;
+replication/code/verify_supply_decomposition.py re-derives all 255 published figures by an independent route and exits non-zero on any disagreement, so no number can drift from the data it cites. Two figures were corrected with it before publication: the net change is 27.8%, not 27.9%, and three of the nine non-halving legs had ample time after their peak and genuinely held rather than being right-censored.`;
 
 export const researchPosts: ResearchPost[] = [
     {

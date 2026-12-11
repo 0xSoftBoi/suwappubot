@@ -24,6 +24,7 @@ Section "Limits" of the article says what that does to the entrant numbers.
 Usage:  python3 supply_decomposition.py [--write-svg]
 """
 import csv
+import json
 import datetime
 import os
 import statistics
@@ -35,6 +36,8 @@ SVG = os.path.join(HERE, '..', '..', 'social', 'supply-decomposition.svg')
 SVG_CONC = os.path.join(HERE, '..', '..', 'social', 'supply-concentration-path.svg')
 SVG_DECAY = os.path.join(HERE, '..', '..', 'social', 'supply-decay.svg')
 SVG_GINI = os.path.join(HERE, '..', '..', 'social', 'supply-index-disagreement.svg')
+LONG = os.path.join(HERE, '..', 'data', 'supply_long.csv')
+METRICS = os.path.join(HERE, '..', 'data', 'metrics.json')
 
 M = 1e6
 
@@ -131,6 +134,8 @@ def main():
     print()
     legacy_layer(rows, cols, v)
     print()
+    reconciliation(rows, cols, v)
+    print()
     data_quality(rows, cols, v)
 
     if '--write-svg' in sys.argv:
@@ -139,6 +144,8 @@ def main():
         write_decay_svg(rows, cols, v)
         write_gini_svg(rows, cols, v)
         print(f'\nwrote {SVG}\n      {SVG_CONC}\n      {SVG_DECAY}\n      {SVG_GINI}')
+    if '--write-data' in sys.argv:
+        write_data(rows, cols, v)
 
 
 def roundtrip(rows, cols, v):
@@ -608,6 +615,140 @@ def within_cohort(rows, cols, v):
     loss = min(ds, key=lambda t: t[2] - t[1])
     print(f'  largest share gain {gain[0]} {gain[2]-gain[1]:+.1f}pp;'
           f' largest loss {loss[0]} {loss[2]-loss[1]:+.1f}pp')
+
+
+def reconciliation(rows, cols, v):
+    """What the published number includes, in the terms other trackers use.
+
+    Stablecoin supply is not one number: trackers differ on whether bridged
+    representations and issuer treasuries are counted (Artemis subtracts bridged
+    supply; usdc.cool reports TokenSupply minus treasury minus banned, then
+    Native plus BridgedIn minus BridgedOut; Allium publishes total, circulating
+    and adjusted circulating, with an is_native flag; DefiLlama shows Minted and
+    Bridged In as separate columns). This panel is the issuer's omnichain
+    representation, so the legs are native issuance. The three legacy bridge
+    escrows recorded alongside are a different, older layer and are NOT in the
+    legs. Stating both, and their sum, is the only way a reader can place the
+    figure against another provider's number.
+    """
+    esc = ['escrow_Arbitrum_L1Gateway', 'escrow_Optimism_L1Bridge',
+           'escrow_Polygon_ERC20Pred']
+    f, l = rows[0], rows[-1]
+    legs0 = sum(v(f, c) for c in cols)
+    legs1 = sum(v(l, c) for c in cols)
+    e0 = sum(v(f, c) for c in esc)
+    e1 = sum(v(l, c) for c in esc)
+    c0, c1 = legs0 + e0, legs1 + e1
+    print('supply reconciliation (native legs vs native legs plus legacy escrows):')
+    print(f'  {"line":<46}{"start":>12}{"end":>12}')
+    print(f'  {"sum of 17 native chain legs (this paper)":<46}{legs0/M:>11,.1f}m{legs1/M:>11,.1f}m')
+    print(f'  {"legacy bridge escrows (recorded, excluded)":<46}{e0/M:>11,.1f}m{e1/M:>11,.1f}m')
+    print(f'  {"sum of both":<46}{c0/M:>11,.1f}m{c1/M:>11,.1f}m')
+    print(f'  change over the year: legs {100*(legs1-legs0)/legs0:+.1f}%,'
+          f' legs+escrows {100*(c1-c0)/c0:+.1f}%')
+    print(f'  the 17 legs are {100*legs0/c0:.1f}% of the combined start total and'
+          f' {100*legs1/c1:.1f}% of the end total')
+    pk = max(rows, key=lambda r: sum(v(r, c) for c in cols) + sum(v(r, c) for c in esc))
+    print(f'  combined peak {sum(v(pk,c) for c in cols)/M + sum(v(pk,c) for c in esc)/M:,.1f}m'
+          f' on {pk["date"]}')
+
+
+def write_data(rows, cols, v):
+    """Emit the long-format panel and a machine-readable record of the metrics."""
+    orig = {'Arbitrum', 'Berachain', 'Flare', 'HyperEVM', 'Ink', 'Polygon',
+            'Rootstock', 'Unichain'}
+    first = {}
+    for c in cols:
+        for r in rows:
+            if v(r, c) >= 1e6:
+                first[c] = r['date']
+                break
+    with open(LONG, 'w', newline='') as fh:
+        w = csv.writer(fh)
+        w.writerow(['date', 'leg', 'supply_units', 'cohort', 'first_material_date', 'age_days'])
+        for r in rows:
+            for c in cols:
+                name = c.replace('supply_', '')
+                fm = first.get(c)
+                age = ((datetime.date.fromisoformat(r['date'])
+                        - datetime.date.fromisoformat(fm)).days if fm else '')
+                w.writerow([r['date'], name, f'{v(r, c):.6f}',
+                            'original' if name in orig else 'later',
+                            fm or '', age])
+    print(f'wrote {os.path.relpath(LONG, HERE)}'
+          f'  ({len(rows)*len(cols)} rows, {len(cols)} legs, {len(rows)} observations)')
+
+    tot = lambda r: sum(v(r, c) for c in cols)
+    esc = ['escrow_Arbitrum_L1Gateway', 'escrow_Optimism_L1Bridge',
+           'escrow_Polygon_ERC20Pred']
+    agg = [tot(rows[i]) - tot(rows[i - 1]) for i in range(1, len(rows))]
+    va = _var(agg)
+    own = {c: _var([v(rows[i], c) - v(rows[i - 1], c) for i in range(1, len(rows))])
+           for c in cols}
+    path = {c: sum(abs(v(rows[i], c) - v(rows[i - 1], c)) for i in range(1, len(rows)))
+            for c in cols}
+    hhi = lambda r: sum((v(r, c) / tot(r)) ** 2 for c in cols if v(r, c) > 0)
+    metrics = {
+        'dataset': 'usdt0_timeseries.csv',
+        'observations': len(rows),
+        'cadence_hours': 48,
+        'window': [rows[0]['date'], rows[-1]['date']],
+        'legs': len(cols),
+        'unit': 'token units (not USD)',
+        'aggregate': {
+            'start': round(tot(rows[0]) / M, 1),
+            'peak': round(max(tot(r) for r in rows) / M, 1),
+            'peak_date': max(rows, key=tot)['date'],
+            'end': round(tot(rows[-1]) / M, 1),
+            'net_pct': round(100 * (tot(rows[-1]) - tot(rows[0])) / tot(rows[0]), 1),
+        },
+        'ex_largest': {
+            'start': round((tot(rows[0]) - v(rows[0], 'supply_Plasma')) / M, 1),
+            'end': round((tot(rows[-1]) - v(rows[-1], 'supply_Plasma')) / M, 1),
+            'endpoint_gross': round(sum(abs(v(rows[-1], c) - v(rows[0], c))
+                                        for c in cols if c != 'supply_Plasma') / M, 1),
+            'path_gross': round(sum(path[c] for c in cols if c != 'supply_Plasma') / M, 1),
+        },
+        'churn': {
+            'path_gross_all': round(sum(path.values()) / M, 1),
+            'endpoint_gross_all': round(sum(abs(v(rows[-1], c) - v(rows[0], c))
+                                            for c in cols) / M, 1),
+            'plasma_share_of_path_pct': round(
+                100 * path['supply_Plasma'] / sum(path.values()), 1),
+        },
+        'concentration': {
+            'hhi_start': round(hhi(rows[0]), 3),
+            'hhi_end': round(hhi(rows[-1]), 3),
+            'hhi_max': round(max(hhi(r) for r in rows), 3),
+            'hhi_max_date': max(rows, key=hhi)['date'],
+        },
+        'variance': {
+            'aggregate': va,
+            'own_share_pct': round(100 * sum(own.values()) / va, 1),
+            'covariance_share_pct': round(100 * (va - sum(own.values())) / va, 1),
+            'plasma_share_pct': round(100 * own['supply_Plasma'] / va, 1),
+        },
+        'reconciliation': {
+            'native_legs_start': round(tot(rows[0]) / M, 1),
+            'native_legs_end': round(tot(rows[-1]) / M, 1),
+            'legacy_escrows_start': round(sum(v(rows[0], c) for c in esc) / M, 1),
+            'legacy_escrows_end': round(sum(v(rows[-1], c) for c in esc) / M, 1),
+        },
+        'definitions': {
+            'aggregate': 'sum of the 17 native omnichain chain legs; excluded: three '
+                         'legacy bridge escrows, recorded separately as legacy_escrows',
+            'path_gross': 'sum over legs of sum over 48h intervals of |delta|; '
+                          'endpoint_gross is sum of |end - start| per leg and is a floor',
+            'hhi': 'sum of squared shares across legs with nonzero supply',
+            'effective_legs': '1 / HHI',
+            'variance': 'sample variance of the 48h change in the aggregate, split into '
+                        'the legs own variances plus all covariance terms',
+        },
+    }
+    with open(METRICS, 'w') as fh:
+        json.dump(metrics, fh, indent=2, sort_keys=False)
+        fh.write('\n')
+    print(f'wrote {os.path.relpath(METRICS, HERE)}')
 
 
 def write_svg(rows, cols, v):
