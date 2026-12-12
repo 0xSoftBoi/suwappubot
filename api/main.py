@@ -153,6 +153,29 @@ def _track_degraded(name: str, log_prefix: str, auto_clear: bool = True):
 # --- Lifespan Manager ---
 
 
+async def _admin_notice_bot():
+    """A send-only Telegram client for admin notices in worker mode.
+
+    The worker runs with RUN_TELEGRAM_BOT=false, so there is no bot Application and
+    services started with ``bot=None`` stay silent. This client never polls or takes
+    webhooks (that stays with python-api); it only calls send_message, which is safe
+    alongside the main bot on the same token. Returns None if it cannot initialise,
+    so the caller degrades to log-only rather than failing startup.
+    """
+    from telegram import Bot
+
+    token = getattr(settings, "telegram_bot_token", None)
+    if not token:
+        return None
+    try:
+        notice_bot = Bot(token)
+        await notice_bot.initialize()
+        return notice_bot
+    except Exception as exc:  # noqa: BLE001 - notices are optional
+        logger.warning("Admin notice bot unavailable, ledger alerts will be log-only: %s", exc)
+        return None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifecycle manager for the consolidated API + Bot service."""
@@ -463,7 +486,9 @@ async def lifespan(app: FastAPI):
         with _track_degraded("ledger_reconciler", "⚠️ Ledger reconciler failed to start"):
             from bot.services.ledger_reconciler import ledger_reconciler
 
-            await ledger_reconciler.start(bot=bot_app.bot if bot_initialized else None)
+            await ledger_reconciler.start(
+                bot=bot_app.bot if bot_initialized else await _admin_notice_bot()
+            )
         await asyncio.sleep(2)
         # Market data capture (candles for the Historical API). No-op unless
         # market_data_capture_enabled (default True).

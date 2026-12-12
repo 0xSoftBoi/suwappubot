@@ -151,6 +151,17 @@ _OPENING_POINTS_SQL = """
 """
 
 
+# Points burned by SUWP claims before the window. See _TOKEN_CLAIMS_SQL in canonical.py:
+# claims write no point_transactions row, so without this every claimant's opening
+# spend is short by what they burned.
+_OPENING_CLAIMS_SQL = """
+    SELECT user_id, SUM(points_burned) AS spent
+      FROM token_claims
+     WHERE created_at < :start
+     GROUP BY user_id
+"""
+
+
 def load_points_snapshot(conn) -> dict[int, dict[str, Decimal]]:
     """L2 anchor: the aggregates production maintains incrementally.
 
@@ -195,6 +206,16 @@ def load_opening_balances(conn, start: datetime) -> dict[int, dict[str, Decimal]
             "points_earned": q_points(m["earned"] or 0),
             "points_spent": q_points(m["spent"] or 0),
         }
+
+    from sqlalchemy import inspect as sa_inspect
+
+    if sa_inspect(conn).has_table("token_claims"):
+        for row in conn.execute(text(_OPENING_CLAIMS_SQL), {"start": start}):
+            m = row._mapping
+            entry = opening.setdefault(
+                int(m["user_id"]), {"points_earned": q_points(0), "points_spent": q_points(0)}
+            )
+            entry["points_spent"] = q_points(entry["points_spent"] + q_points(m["spent"] or 0))
     return opening
 
 
