@@ -164,6 +164,16 @@ _POINTS_SQL = """
      WHERE created_at >= :start AND created_at < :end
 """
 
+# Points -> SUWP conversions burn points (UserPoints.points_spent) without writing a
+# point_transactions row (bot/services/staking_service.py), so the claim itself is
+# the ledger entry for that spend. Every status counts: the points are deducted when
+# the claim is created and no path refunds them.
+_TOKEN_CLAIMS_SQL = """
+    SELECT id, user_id, points_burned, status, created_at
+      FROM token_claims
+     WHERE created_at >= :start AND created_at < :end
+"""
+
 _REFERRAL_SQL = """
     SELECT id, referrer_id, referred_id, stream_type, amount_usd, token,
            commission_rate, created_at
@@ -234,6 +244,19 @@ def extract_points(conn, start: datetime, end: datetime) -> Iterator[CanonicalEv
         )
 
 
+def extract_token_claims(conn, start: datetime, end: datetime) -> Iterator[CanonicalEvent]:
+    for row in _rows(conn, _TOKEN_CLAIMS_SQL, start, end):
+        yield CanonicalEvent(
+            kind="points_spent",
+            user_id=int(row["user_id"]),
+            ts=_as_utc(row["created_at"]),
+            source_table="token_claims",
+            source_id=int(row["id"]),
+            points=-q_points(row["points_burned"] or 0),
+            meta={"action": "suwp_claim", "status": row["status"]},
+        )
+
+
 def extract_referrals(conn, start: datetime, end: datetime) -> Iterator[CanonicalEvent]:
     for row in _rows(conn, _REFERRAL_SQL, start, end):
         yield CanonicalEvent(
@@ -269,6 +292,7 @@ EXTRACTORS = {
     "swap_transactions": extract_swaps,
     "fee_transactions": extract_fees,
     "point_transactions": extract_points,
+    "token_claims": extract_token_claims,
     "referral_earnings": extract_referrals,
     "spend_events": extract_spend,
 }

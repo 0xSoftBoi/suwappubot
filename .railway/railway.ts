@@ -108,7 +108,7 @@ export default defineRailway(() => {
   });
   const pythonApi = service("python-api", {
     source: suwappubot2,
-    build: { buildEnvironment: "V3", builder: "RAILPACK", watchPatterns: ["/api/**", "/bot/**", "/database/**", "/requirements*.txt", "/pyproject.toml", "/uv.lock", "/railway.python-api.json"] },
+    build: { buildEnvironment: "V3", builder: "RAILPACK", watchPatterns: ["/api/**", "/bot/**", "/database/**", "/scripts/replay/**", "/requirements*.txt", "/pyproject.toml", "/uv.lock", "/railway.python-api.json"] },
     healthcheck: "/health",
     healthcheckTimeout: 300,
     replicas: { "us-east4-eqdc4a": 1 },
@@ -118,7 +118,7 @@ export default defineRailway(() => {
   // Created 2026-11-06 via `railway add` with variable REFERENCES to python-api (variables are unmanaged here).
   const pythonWorker = service("python-worker", {
     source: suwappubot2,
-    build: { buildEnvironment: "V3", builder: "RAILPACK", watchPatterns: ["/api/**", "/bot/**", "/database/**", "/requirements*.txt", "/pyproject.toml", "/uv.lock", "/railway.python-worker.json"] },
+    build: { buildEnvironment: "V3", builder: "RAILPACK", watchPatterns: ["/api/**", "/bot/**", "/database/**", "/scripts/replay/**", "/requirements*.txt", "/pyproject.toml", "/uv.lock", "/railway.python-worker.json"] },
     healthcheck: "/health",
     healthcheckTimeout: 300,
     replicas: { "us-east4-eqdc4a": 1 },
