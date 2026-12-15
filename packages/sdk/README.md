@@ -334,7 +334,26 @@ suwappu logout [provider]
 |---|---|---|
 | `chatgpt` | OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) plan-usage flow, in your browser | Your ChatGPT plan (manage at chatgpt.com/settings/usage) |
 | `claude` | A [Claude Console](https://console.anthropic.com/settings/keys) API key | Your Console account |
+| `grok` | An [xAI](https://console.x.ai) API key | Your xAI API account |
+| `minimax`, `kimi`, `zai` | The provider's **plan** API key | Your MiniMax, Kimi Code or Z.ai GLM coding plan |
 | `openai`, `deepseek`, `openrouter`, `groq`, `custom` | API key | That provider |
+
+Coding plans follow each provider's own rules, which `suwappu login` shows
+before you paste a key:
+
+- **MiniMax** allows its plan key in any OpenAI-compatible tool. The plan key
+  (`sk-cp-…`) is not interchangeable with a pay-as-you-go key.
+- **Kimi Code** is for personal, interactive use only (no scripted or batch
+  runs) and forbids altering client identity. Use `kimi-cn` for mainland China
+  accounts.
+- **Z.ai** limits the GLM Coding Plan to its officially supported tools.
+  Suwappu CLI is not on that list, so plan quota may not apply.
+
+Suwappu always sends its real `User-Agent` (`suwappu-cli/<version>`) and never
+presents itself as another client.
+
+There is no SuperGrok / X Premium sign-in: xAI has not published one for new
+apps, and the existing integrations reuse the Grok CLI's own client identity.
 
 There is no "sign in with your Claude subscription". Anthropic
 [does not permit](https://code.claude.com/docs/en/legal-and-compliance)

@@ -12,6 +12,11 @@
  *    there must not be one without Anthropic's written approval.
  *    https://code.claude.com/docs/en/legal-and-compliance
  *
+ *  - Grok: xAI API key only. xAI's subscription sign-in is not published for
+ *    new apps; existing tools reuse the Grok CLI's own client identity, which
+ *    we will not do.
+ *  - MiniMax / Kimi / Z.ai coding plans: the vendor's plan API key, under the
+ *    vendor's plan rules (shown at login). We always send our real User-Agent.
  *  - Everything else (OpenAI API, DeepSeek, OpenRouter, Groq, custom): API key.
  */
 import readline from "node:readline";
@@ -177,6 +182,8 @@ async function loginApiKey(info: ProviderInfo, opts: LoginOptions, output: Outpu
     if (!quiet) console.error(theme.loss("Warning: this endpoint is plain http on a non-local host — your API key will be sent unencrypted."));
   }
 
+  // The provider's own rules for this credential, before the user commits to it.
+  if (!quiet && info.notice) console.log(`${theme.label("Note")} ${info.notice}\n`);
   let apiKey: string;
   let fromEnv = false;
   if (opts.keyStdin) apiKey = await readStdin();
@@ -187,6 +194,7 @@ async function loginApiKey(info: ProviderInfo, opts: LoginOptions, output: Outpu
     if (!quiet) console.log(`Using the key from ${info.envVar} (not saved to disk).`);
   } else if (isInteractive()) {
     if (!quiet && info.keyUrl) console.log(`Create a key at ${info.keyUrl}`);
+    if (!quiet && info.keyHint && info.id !== "custom") console.log(theme.muted(info.keyHint));
     apiKey = await promptSecret(`${info.label} API key${info.id === "custom" ? " (leave empty if none)" : ""}: `);
   } else {
     throw new CliError("invalid_input", `No API key. Pipe it with --key-stdin or set ${info.envVar}. (Keys are never accepted as a flag: flags leak into shell history.)`);
@@ -230,8 +238,8 @@ async function loginApiKey(info: ProviderInfo, opts: LoginOptions, output: Outpu
 export function registerLogin(program: Command) {
   program
     .command("login")
-    .description("Connect an AI provider for `suwappu ai` (ChatGPT plan, Claude API key, OpenAI, DeepSeek, OpenRouter, Groq, or custom)")
-    .argument("[provider]", "chatgpt | claude | openai | deepseek | openrouter | groq | custom")
+    .description("Connect an AI provider for `suwappu ai` (ChatGPT plan, Claude or Grok API key, a MiniMax / Kimi / Z.ai coding plan, OpenAI, DeepSeek, OpenRouter, Groq, or a custom endpoint)")
+    .argument("[provider]", "chatgpt | claude | openai | grok | deepseek | openrouter | groq | minimax | kimi | zai | custom")
     .option("--model <id>", "Model to use (otherwise the provider default, or you are asked)")
     .option("--endpoint <url>", "OpenAI-compatible base URL (custom provider only)")
     .option("--key-stdin", "Read the API key from stdin instead of prompting")

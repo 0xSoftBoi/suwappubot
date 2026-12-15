@@ -1,4 +1,5 @@
 /** Static catalog of supported LLM providers, plus model listing / key validation. */
+import { createRequire } from "node:module";
 import { CliError } from "../../utils/output.js";
 import type { ProviderAdapter } from "../types.js";
 import { createAnthropicAdapter } from "./anthropic.js";
@@ -14,6 +15,10 @@ export interface ProviderInfo {
   defaultModel?: string;
   keyUrl: string;
   keyHint?: string;
+  /** True when the key draws on a flat-rate subscription plan, not metered API billing. */
+  plan?: boolean;
+  /** The provider's own usage rules for the plan, shown at login. */
+  notice?: string;
 }
 
 export const PROVIDERS: ProviderInfo[] = [
@@ -61,6 +66,66 @@ export const PROVIDERS: ProviderInfo[] = [
     keyUrl: "https://console.groq.com/keys",
   },
   {
+    id: "xai",
+    label: "Grok (xAI API key)",
+    kind: "openai-compat",
+    baseUrl: "https://api.x.ai/v1",
+    envVar: "XAI_API_KEY",
+    keyUrl: "https://console.x.ai",
+    notice:
+      "This uses an xAI API key (metered). xAI has not published a way for new apps to sign in with a SuperGrok or X Premium subscription, so Suwappu does not offer that.",
+  },
+  // Flat-rate coding plans. The key is a PLAN key, different from the same
+  // vendor's pay-as-you-go API key, and each vendor sets rules for plan use.
+  {
+    id: "minimax",
+    label: "MiniMax plan (plan API key)",
+    kind: "openai-compat",
+    baseUrl: "https://api.minimax.io/v1",
+    envVar: "MINIMAX_API_KEY",
+    defaultModel: "MiniMax-M4",
+    keyUrl: "https://platform.minimax.io/console/plan",
+    keyHint: "Use the plan key (starts with sk-cp-), not a pay-as-you-go key: the two are not interchangeable.",
+    plan: true,
+  },
+  {
+    id: "kimi",
+    label: "Kimi Code plan (plan API key)",
+    kind: "openai-compat",
+    baseUrl: "https://api.kimi.ai/coding/v1",
+    envVar: "KIMI_API_KEY",
+    defaultModel: "kimi-for-coding",
+    keyUrl: "https://www.kimi.com/code",
+    keyHint: "Create the key in the Kimi Code Console. Mainland China accounts: use `suwappu login kimi-cn`.",
+    plan: true,
+    notice:
+      "Kimi Code's guidelines: the subscription is for personal, interactive use only — not scripted or batch runs — and may not be resold. Suwappu identifies itself truthfully to Kimi.",
+  },
+  {
+    id: "kimi-cn",
+    label: "Kimi Code plan, mainland China (plan API key)",
+    kind: "openai-compat",
+    baseUrl: "https://api.kimi.com/coding/v1",
+    envVar: "KIMI_API_KEY",
+    defaultModel: "kimi-for-coding",
+    keyUrl: "https://www.kimi.com/code",
+    plan: true,
+    notice:
+      "Kimi Code's guidelines: the subscription is for personal, interactive use only — not scripted or batch runs — and may not be resold. Suwappu identifies itself truthfully to Kimi.",
+  },
+  {
+    id: "zai",
+    label: "Z.ai GLM Coding Plan (plan API key)",
+    kind: "openai-compat",
+    baseUrl: "https://api.z.ai/api/coding/paas/v4",
+    envVar: "ZAI_API_KEY",
+    defaultModel: "glm-5.4",
+    keyUrl: "https://z.ai/manage-apikey/apikey-list",
+    plan: true,
+    notice:
+      "Z.ai's terms limit the GLM Coding Plan to its officially supported tools. Suwappu CLI is not on Z.ai's published list, so Z.ai may decline these requests or not count them against your plan. Check with Z.ai if you rely on it.",
+  },
+  {
     id: "custom",
     label: "Custom OpenAI-compatible endpoint",
     kind: "openai-compat",
@@ -70,6 +135,20 @@ export const PROVIDERS: ProviderInfo[] = [
     keyHint: "Supply the endpoint base URL (e.g. http://localhost:11434/v1).",
   },
 ];
+
+/**
+ * How this CLI identifies itself to model providers. Always the truth: several
+ * plan providers forbid presenting as another client, and we never do.
+ */
+export function clientUserAgent(): string {
+  let version = "0";
+  try {
+    version = (createRequire(import.meta.url)("../../../../package.json") as { version: string }).version;
+  } catch {
+    /* keep the placeholder */
+  }
+  return `suwappu-cli/${version}`;
+}
 
 export function getProvider(id: string): ProviderInfo | undefined {
   return PROVIDERS.find((p) => p.id === id);
@@ -93,7 +172,12 @@ export function createAdapter(
   if (!baseUrl) {
     throw new CliError("missing_base_url", `Provider ${info.id} needs a base URL.`);
   }
-  return createOpenAiCompatAdapter({ id: info.id, baseUrl, apiKey: cred.apiKey });
+  return createOpenAiCompatAdapter({
+    id: info.id,
+    baseUrl,
+    apiKey: cred.apiKey,
+    extraHeaders: { "user-agent": clientUserAgent() },
+  });
 }
 
 /** GET /models. Doubles as API-key validation at login. Returns sorted ids. */
@@ -112,6 +196,7 @@ export async function listModels(
   } else if (apiKey) {
     headers.authorization = `Bearer ${apiKey}`;
   }
+  headers["user-agent"] = clientUserAgent();
   const scrub = (t: string) => redactSecrets(t, [apiKey]);
 
   let res: Response;
