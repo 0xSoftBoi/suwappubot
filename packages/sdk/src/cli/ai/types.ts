@@ -16,6 +16,12 @@ export interface ToolCall {
   id: string;
   name: string;
   args: Record<string, unknown>;
+  /**
+   * Opaque fields the provider attached to this call and requires back
+   * unchanged (e.g. Gemini's thought signature). Only ever echoed to the
+   * provider that issued them.
+   */
+  providerMeta?: { provider: string; fields: Record<string, unknown> };
 }
 
 export interface UserMessage {

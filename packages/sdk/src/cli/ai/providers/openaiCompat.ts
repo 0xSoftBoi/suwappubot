@@ -26,7 +26,7 @@ export interface OpenAiCompatOptions {
 
 type WireMessage = Record<string, unknown>;
 
-function toWireMessages(system: string, messages: Message[]): WireMessage[] {
+function toWireMessages(system: string, messages: Message[], providerId: string): WireMessage[] {
   const out: WireMessage[] = [];
   if (system) out.push({ role: "system", content: system });
   for (const m of messages) {
@@ -36,6 +36,8 @@ function toWireMessages(system: string, messages: Message[]): WireMessage[] {
       const msg: WireMessage = { role: "assistant", content: m.content === "" ? null : m.content };
       if (m.toolCalls && m.toolCalls.length > 0) {
         msg.tool_calls = m.toolCalls.map((tc) => ({
+          // Provider-issued extras go back only to the provider that sent them.
+          ...(tc.providerMeta?.provider === providerId ? tc.providerMeta.fields : {}),
           id: tc.id,
           type: "function",
           function: { name: tc.name, arguments: JSON.stringify(tc.args) },
@@ -66,7 +68,12 @@ interface PendingCall {
   id?: string;
   name: string;
   args: string;
+  /** Non-standard fields on the call (e.g. Gemini `extra_content`), kept verbatim. */
+  extra?: Record<string, unknown>;
 }
+
+const STANDARD_CALL_KEYS = new Set(["index", "id", "type", "function"]);
+const MAX_EXTRA_CHARS = 64 * 1024;
 
 export function createOpenAiCompatAdapter(opts: OpenAiCompatOptions): ProviderAdapter {
   const baseUrl = opts.baseUrl.replace(/\/+$/, "");
@@ -77,7 +84,7 @@ export function createOpenAiCompatAdapter(opts: OpenAiCompatOptions): ProviderAd
   async function* stream(req: ProviderRequest): AsyncGenerator<StreamEvent> {
     const body: Record<string, unknown> = {
       model: req.model,
-      messages: toWireMessages(req.system, req.messages),
+      messages: toWireMessages(req.system, req.messages, opts.id),
       stream: true,
       stream_options: { include_usage: true },
     };
@@ -208,6 +215,10 @@ export function createOpenAiCompatAdapter(opts: OpenAiCompatOptions): ProviderAd
                 if (tc.id) p.id = tc.id;
                 if (tc.function?.name) p.name += tc.function.name;
                 if (typeof tc.function?.arguments === "string") p.args += tc.function.arguments;
+                for (const [k, v] of Object.entries(tc as Record<string, unknown>)) {
+                  if (STANDARD_CALL_KEYS.has(k) || v == null || k === "__proto__") continue;
+                  (p.extra ??= {})[k] = v;
+                }
               }
             }
           }
@@ -238,6 +249,9 @@ export function createOpenAiCompatAdapter(opts: OpenAiCompatOptions): ProviderAd
           name: p.name,
           args,
         };
+        if (p.extra && JSON.stringify(p.extra).length <= MAX_EXTRA_CHARS) {
+          call.providerMeta = { provider: opts.id, fields: p.extra };
+        }
         yield { type: "tool_call", call };
       }
       if (usage) yield { type: "usage", usage };

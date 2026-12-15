@@ -238,8 +238,8 @@ async function loginApiKey(info: ProviderInfo, opts: LoginOptions, output: Outpu
 export function registerLogin(program: Command) {
   program
     .command("login")
-    .description("Connect an AI provider for `suwappu ai` (ChatGPT plan, Claude or Grok API key, a MiniMax / Kimi / Z.ai coding plan, OpenAI, DeepSeek, OpenRouter, Groq, or a custom endpoint)")
-    .argument("[provider]", "chatgpt | claude | openai | grok | deepseek | openrouter | groq | minimax | kimi | zai | custom")
+    .description("Connect an AI provider for `suwappu ai` (ChatGPT plan, Claude, Gemini or Grok API key, a MiniMax / Kimi / Z.ai coding plan, OpenAI, DeepSeek, OpenRouter, Groq, or a custom endpoint)")
+    .argument("[provider]", "chatgpt | claude | openai | gemini | grok | deepseek | openrouter | groq | minimax | kimi | zai | custom")
     .option("--model <id>", "Model to use (otherwise the provider default, or you are asked)")
     .option("--endpoint <url>", "OpenAI-compatible base URL (custom provider only)")
     .option("--key-stdin", "Read the API key from stdin instead of prompting")

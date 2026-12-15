@@ -334,6 +334,7 @@ suwappu logout [provider]
 |---|---|---|
 | `chatgpt` | OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) plan-usage flow, in your browser | Your ChatGPT plan (manage at chatgpt.com/settings/usage) |
 | `claude` | A [Claude Console](https://console.anthropic.com/settings/keys) API key | Your Console account |
+| `gemini` | A [Google AI Studio](https://aistudio.google.com/apikey) API key | Your Gemini API account (not a Gemini / Google AI Pro subscription — Google does not allow that sign-in in third-party apps) |
 | `grok` | An [xAI](https://console.x.ai) API key | Your xAI API account |
 | `minimax`, `kimi`, `zai` | The provider's **plan** API key | Your MiniMax, Kimi Code or Z.ai GLM coding plan |
 | `openai`, `deepseek`, `openrouter`, `groq`, `custom` | API key | That provider |

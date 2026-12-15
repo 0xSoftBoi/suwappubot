@@ -69,7 +69,7 @@ export function resolveModel(ai: AiConfig | undefined, overrides: ResolveOverrid
   if (!providerId) {
     throw new CliError(
       "not_configured",
-      "No AI provider configured. Run `suwappu login` to connect one (Claude, ChatGPT/OpenAI, Grok, DeepSeek, OpenRouter, Groq, a MiniMax / Kimi / Z.ai plan, or any OpenAI-compatible endpoint).",
+      "No AI provider configured. Run `suwappu login` to connect one (Claude, ChatGPT/OpenAI, Gemini, Grok, DeepSeek, OpenRouter, Groq, a MiniMax / Kimi / Z.ai plan, or any OpenAI-compatible endpoint).",
     );
   }
   if (providerId === CHATGPT_PROVIDER_ID) {
@@ -144,6 +144,7 @@ export function normalizeProviderId(id: string | undefined): string | undefined 
   const aliases: Record<string, string> = {
     claude: "anthropic",
     grok: "xai",
+    google: "gemini",
     "z.ai": "zai",
     glm: "zai",
     moonshot: "kimi",

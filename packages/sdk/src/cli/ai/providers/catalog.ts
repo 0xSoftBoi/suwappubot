@@ -66,6 +66,17 @@ export const PROVIDERS: ProviderInfo[] = [
     keyUrl: "https://console.groq.com/keys",
   },
   {
+    id: "gemini",
+    label: "Gemini (Google AI Studio API key)",
+    kind: "openai-compat",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    envVar: "GEMINI_API_KEY",
+    defaultModel: "gemini-4-hydrogen",
+    keyUrl: "https://aistudio.google.com/apikey",
+    notice:
+      "This uses a Gemini API key from Google AI Studio. Google does not allow Gemini / Google AI Pro subscription sign-in in third-party apps, so Suwappu does not offer that.",
+  },
+  {
     id: "xai",
     label: "Grok (xAI API key)",
     kind: "openai-compat",
@@ -225,6 +236,8 @@ export async function listModels(
   const list: unknown[] = Array.isArray(json?.data) ? json.data : Array.isArray(json) ? json : [];
   const ids = list
     .map((m) => (typeof m === "string" ? m : (m as { id?: unknown })?.id))
-    .filter((x): x is string => typeof x === "string");
+    .filter((x): x is string => typeof x === "string")
+    // Gemini lists ids as "models/<id>"; the bare id is what requests use.
+    .map((x) => (info.id === "gemini" ? x.replace(/^models\//, "") : x));
   return [...new Set(ids)].sort();
 }
