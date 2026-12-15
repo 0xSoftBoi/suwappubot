@@ -112,8 +112,11 @@ async function loginChatGpt(opts: LoginOptions, output: OutputFormat): Promise<v
   }
   const result = await loginWithChatGpt({
     newAccount: opts.newAccount,
-    onAuthorizeUrl: (url) => {
+    onAuthorizeUrl: (url, attempt) => {
       // stderr so `-o json` stdout stays machine-readable.
+      if (attempt > 1) {
+        console.error("\nOpenAI registered this app but asked for one more confirmation. Continue in the browser once more.");
+      }
       console.error(`\nIf the browser does not open, visit this link on this machine:\n${url}\n`);
     },
   });

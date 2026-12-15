@@ -282,9 +282,7 @@ async function startCallbackListener(): Promise<CallbackListener> {
   let authorizeUrl: string | undefined;
   let expectedState: string | undefined;
   let resolveParams: (p: URLSearchParams) => void = () => {};
-  const params = new Promise<URLSearchParams>((resolve) => {
-    resolveParams = resolve;
-  });
+  let params: Promise<URLSearchParams> = new Promise(() => {});
   server.on("request", (req, res) => {
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
     // Reject DNS-rebinding and anything not addressed to this exact listener.
@@ -319,6 +317,10 @@ async function startCallbackListener(): Promise<CallbackListener> {
     arm: (u, st) => {
       authorizeUrl = u;
       expectedState = st;
+      // One callback per armed attempt; re-arming starts a fresh wait.
+      params = new Promise<URLSearchParams>((resolve) => {
+        resolveParams = resolve;
+      });
     },
     wait: () =>
       Promise.race([
@@ -368,7 +370,7 @@ export interface ChatGptLoginOptions {
   /** Register a new account/workspace instead of re-authorizing the saved one. */
   newAccount?: boolean;
   /** Receives a one-time local link (127.0.0.1) that redirects to OpenAI. Safe to print. */
-  onAuthorizeUrl?: (url: string) => void;
+  onAuthorizeUrl?: (url: string, attempt: number) => void;
 }
 
 export async function loginWithChatGpt(opts: ChatGptLoginOptions = {}): Promise<ChatGptLoginResult> {
@@ -383,116 +385,125 @@ export async function loginWithChatGpt(opts: ChatGptLoginOptions = {}): Promise<
 
   const listener = await startCallbackListener();
   try {
-    const state = b64url(crypto.randomBytes(32));
-    const nonce = b64url(crypto.randomBytes(32));
-    const verifier = b64url(crypto.randomBytes(48));
-    const challenge = b64url(crypto.createHash("sha256").update(verifier).digest());
+    // `issued` = a client id OpenAI issued during THIS login whose first code
+    // could not be exchanged. Per the sign-in docs, that code is discarded and
+    // authorization is started again with the issued id (not a new registration).
+    let issued: string | undefined;
+    for (let attempt = 1; ; attempt++) {
+      const state = b64url(crypto.randomBytes(32));
+      const nonce = b64url(crypto.randomBytes(32));
+      const verifier = b64url(crypto.randomBytes(48));
+      const challenge = b64url(crypto.createHash("sha256").update(verifier).digest());
+      const knownClientId = issued ?? saved?.clientId;
 
-    const query = new URLSearchParams({
-      client_id: saved ? saved.clientId : DYNAMIC_CLIENT_ID,
-      ext_agent_host_id: hostId,
-      response_type: "code",
-      redirect_uri: listener.redirectUri,
-      scope: SCOPES,
-      resource: CHATGPT_API_BASE,
-      state,
-      nonce,
-      code_challenge_method: "S256",
-      code_challenge: challenge,
-    });
-    if (saved) {
-      if (saved.email) query.set("login_hint", saved.email);
-    } else {
-      query.set("agent_name_hint", AGENT_NAME); // initial registration only
-    }
-    // The hint is a token: it reaches OpenAI's authorize endpoint via the
-    // browser redirect only — never the terminal, never a command line.
-    if (retainedIdToken) query.set("id_token_hint", retainedIdToken);
+      const query = new URLSearchParams({
+        client_id: knownClientId ?? DYNAMIC_CLIENT_ID,
+        ext_agent_host_id: hostId,
+        response_type: "code",
+        redirect_uri: listener.redirectUri,
+        scope: SCOPES,
+        resource: CHATGPT_API_BASE,
+        state,
+        nonce,
+        code_challenge_method: "S256",
+        code_challenge: challenge,
+      });
+      if (!knownClientId) query.set("agent_name_hint", AGENT_NAME); // initial registration only
+      if (saved?.email && !issued) query.set("login_hint", saved.email);
+      // The hint is a token: it reaches OpenAI's authorize endpoint via the
+      // browser redirect only — never the terminal, never a command line.
+      if (retainedIdToken && !issued) query.set("id_token_hint", retainedIdToken);
 
-    listener.arm(`${AUTHORIZE_URL}?${query.toString()}`, state);
-    opts.onAuthorizeUrl?.(listener.startUrl);
-    openBrowser(listener.startUrl);
+      listener.arm(`${AUTHORIZE_URL}?${query.toString()}`, state);
+      opts.onAuthorizeUrl?.(listener.startUrl, attempt);
+      openBrowser(listener.startUrl);
 
-    const cb = await listener.wait();
+      const cb = await listener.wait();
 
-    // 1. state first, before trusting anything else in the callback.
-    if (!sameSecret(cb.get("state") ?? "", state)) {
-      throw new CliError("chatgpt_login_failed", "Sign-in response did not match this attempt (state mismatch). Nothing was saved.");
-    }
-    const error = cb.get("error");
-    if (error === "access_denied") {
-      throw new CliError(
-        "chatgpt_access_denied",
-        "ChatGPT plan use was not authorized. Run `suwappu login chatgpt` again if you want to enable it.",
-      );
-    }
-    if (error) throw new CliError("chatgpt_login_failed", `Sign-in failed: ${error.slice(0, 80)}`);
-    const code = cb.get("code");
-    if (!code) throw new CliError("chatgpt_login_failed", "Sign-in response had no authorization code.");
-
-    // 2. The issued client id.
-    const returnedClientId = cb.get("client_id") ?? undefined;
-    let clientId: string;
-    if (saved) {
-      if (returnedClientId && returnedClientId !== saved.clientId) {
-        throw new CliError("chatgpt_login_failed", "Sign-in returned a different client than the saved account. Nothing was saved.");
+      // 1. state first, before trusting anything else in the callback.
+      if (!sameSecret(cb.get("state") ?? "", state)) {
+        throw new CliError("chatgpt_login_failed", "Sign-in response did not match this attempt (state mismatch). Nothing was saved.");
       }
-      clientId = saved.clientId;
-    } else {
-      if (!returnedClientId || returnedClientId === DYNAMIC_CLIENT_ID) {
-        throw new CliError("chatgpt_login_failed", "Registration was incomplete (no client id was issued). Nothing was saved.");
+      const error = cb.get("error");
+      if (error === "access_denied") {
+        throw new CliError(
+          "chatgpt_access_denied",
+          "ChatGPT plan use was not authorized. Run `suwappu login chatgpt` again if you want to enable it.",
+        );
       }
-      clientId = returnedClientId;
-    }
+      if (error) throw new CliError("chatgpt_login_failed", `Sign-in failed: ${error.slice(0, 80)}`);
+      const code = cb.get("code");
+      if (!code) throw new CliError("chatgpt_login_failed", "Sign-in response had no authorization code.");
 
-    // 3. Exchange.
-    let tokens: TokenResponse;
-    try {
-      tokens = await tokenRequest(
-        {
-          grant_type: "authorization_code",
-          client_id: clientId,
-          code,
-          code_verifier: verifier,
-          redirect_uri: listener.redirectUri,
-          resource: CHATGPT_API_BASE,
-        },
-        [code, verifier],
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new CliError("chatgpt_login_failed", `Token exchange failed (${msg}). Run \`suwappu login chatgpt\` to try again.`);
-    }
-    if (!tokens.access_token || !tokens.id_token) {
-      throw new CliError("chatgpt_login_failed", "Token response was incomplete. Nothing was saved.");
-    }
+      // 2. The issued client id.
+      const returnedClientId = cb.get("client_id") ?? undefined;
+      let clientId: string;
+      if (knownClientId) {
+        if (returnedClientId && returnedClientId !== knownClientId) {
+          throw new CliError("chatgpt_login_failed", "Sign-in returned a different client than expected. Nothing was saved.");
+        }
+        clientId = knownClientId;
+      } else {
+        if (!returnedClientId || returnedClientId === DYNAMIC_CLIENT_ID) {
+          throw new CliError("chatgpt_login_failed", "Registration was incomplete (no client id was issued). Nothing was saved.");
+        }
+        clientId = returnedClientId;
+      }
 
-    // 4. Validate identity, then the plan-usage permission itself.
-    const claims = await validateIdToken(tokens.id_token, { clientId, nonce });
-    const subject = claims.sub as string;
-    if (saved && saved.subject !== subject) {
-      throw new CliError(
-        "chatgpt_login_failed",
-        "You signed in as a different ChatGPT account than the saved one. Nothing was changed. Use `suwappu login chatgpt --new-account` to add another account.",
-      );
-    }
-    const granted = (tokens.scope ?? "").split(/\s+/).filter(Boolean);
-    if (!granted.includes(PLAN_SCOPE)) {
-      throw new CliError(
-        "chatgpt_plan_not_granted",
-        "Signed in, but ChatGPT plan usage was not granted for this app, so nothing was saved. Plan usage needs an eligible ChatGPT plan and your approval on the consent screen.",
-      );
-    }
+      // 3. Exchange.
+      let tokens: TokenResponse;
+      try {
+        tokens = await tokenRequest(
+          {
+            grant_type: "authorization_code",
+            client_id: clientId,
+            code,
+            code_verifier: verifier,
+            redirect_uri: listener.redirectUri,
+            resource: CHATGPT_API_BASE,
+          },
+          [code, verifier],
+        );
+      } catch (err) {
+        if (err instanceof OAuthError && err.code === "invalid_grant" && attempt === 1 && !saved) {
+          issued = clientId; // keep the registration; discard only the code
+          continue;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        const status = err instanceof OAuthError && err.status ? ` HTTP ${err.status}` : "";
+        throw new CliError("chatgpt_login_failed", `Token exchange failed (${msg}${status}). Run \`suwappu login chatgpt\` to try again.`);
+      }
+      if (!tokens.access_token || !tokens.id_token) {
+        throw new CliError("chatgpt_login_failed", "Token response was incomplete. Nothing was saved.");
+      }
 
-    // 5. Persist: tokens in the 0600 credentials file, non-secret mapping alongside.
-    saveTokens(tokens, { clientId, subject, email: claims.email, idToken: tokens.id_token });
-    const fresh = readHostState();
-    const registrations = fresh.registrations.filter((r) => r.clientId !== clientId);
-    registrations.push({ clientId, subject, email: claims.email });
-    const firstSignIn = !fresh.welcomed;
-    writePrivateJson(hostStatePath(), { ...fresh, hostId, registrations, welcomed: true });
+      // 4. Validate identity, then the plan-usage permission itself.
+      const claims = await validateIdToken(tokens.id_token, { clientId, nonce });
+      const subject = claims.sub as string;
+      if (saved && saved.subject !== subject) {
+        throw new CliError(
+          "chatgpt_login_failed",
+          "You signed in as a different ChatGPT account than the saved one. Nothing was changed. Use `suwappu login chatgpt --new-account` to add another account.",
+        );
+      }
+      const granted = (tokens.scope ?? "").split(/\s+/).filter(Boolean);
+      if (!granted.includes(PLAN_SCOPE)) {
+        throw new CliError(
+          "chatgpt_plan_not_granted",
+          "Signed in, but ChatGPT plan usage was not granted for this app, so nothing was saved. Plan usage needs an eligible ChatGPT plan and your approval on the consent screen.",
+        );
+      }
 
-    return { email: claims.email, subject, firstSignIn };
+      // 5. Persist: tokens in the 0600 credentials file, non-secret mapping alongside.
+      saveTokens(tokens, { clientId, subject, email: claims.email, idToken: tokens.id_token });
+      const fresh = readHostState();
+      const registrations = fresh.registrations.filter((r) => r.clientId !== clientId);
+      registrations.push({ clientId, subject, email: claims.email });
+      const firstSignIn = !fresh.welcomed;
+      writePrivateJson(hostStatePath(), { ...fresh, hostId, registrations, welcomed: true });
+
+      return { email: claims.email, subject, firstSignIn };
+    }
   } finally {
     listener.close();
   }
