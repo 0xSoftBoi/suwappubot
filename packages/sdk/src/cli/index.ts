@@ -5,6 +5,7 @@ import { registerAi } from "./commands/ai.js";
 import { registerAuth } from "./commands/auth.js";
 import { registerBilling } from "./commands/billing.js";
 import { registerChains } from "./commands/chains.js";
+import { registerLogin } from "./commands/login.js";
 import { registerMe } from "./commands/me.js";
 import { registerPortfolio } from "./commands/portfolio.js";
 import { registerPrices } from "./commands/prices.js";
@@ -41,6 +42,7 @@ registerPortfolio(program);
 registerQuote(program);
 registerSwap(program);
 registerSwapStatus(program);
+registerLogin(program);
 registerAi(program);
 
 program.parseAsync(process.argv).catch((err) => {

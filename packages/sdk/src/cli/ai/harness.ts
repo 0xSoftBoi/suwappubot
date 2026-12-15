@@ -48,8 +48,10 @@ export interface JournalEntry {
  */
 export function appendJournalEntry(entry: JournalEntry): void {
   try {
-    fs.mkdirSync(harnessDir(), { recursive: true });
-    fs.appendFileSync(journalFile(), `${JSON.stringify(entry)}\n`);
+    fs.mkdirSync(harnessDir(), { recursive: true, mode: 0o700 });
+    // Prompt prefixes are private: owner-only, like the session logs.
+    fs.appendFileSync(journalFile(), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+    fs.chmodSync(journalFile(), 0o600); // tighten a journal created by an older version
   } catch {
     // Intentionally swallowed — see doc comment above.
   }
