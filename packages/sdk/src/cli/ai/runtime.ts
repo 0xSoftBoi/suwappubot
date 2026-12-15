@@ -101,7 +101,9 @@ export function resolveModel(ai: AiConfig | undefined, overrides: ResolveOverrid
   const storedBaseUrl = stored?.type === "api_key" ? stored.baseUrl : undefined;
   // A base URL only carries over from config when it belongs to this provider.
   const configBaseUrl = ai?.backend === "provider" && ai.provider === info.id ? ai.baseUrl : undefined;
-  const baseUrl = configBaseUrl || storedBaseUrl || info.baseUrl;
+  // Only the custom provider takes a user-supplied endpoint. A named provider's
+  // key (stored or from the environment) is only ever sent to that provider.
+  const baseUrl = info.id === "custom" ? configBaseUrl || storedBaseUrl || info.baseUrl : info.baseUrl;
 
   if (!baseUrl) {
     throw new CliError(

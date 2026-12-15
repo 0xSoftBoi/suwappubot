@@ -20,7 +20,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { configPath } from "../../utils/config.js";
-import { deleteCredential, getCredential, setCredential } from "../../utils/credentials.js";
+import { assertPrivateDir, deleteCredential, getCredential, setCredential } from "../../utils/credentials.js";
 import { CliError } from "../../utils/output.js";
 import { redactSecrets } from "../providers/redact.js";
 
@@ -81,6 +81,7 @@ function hostStatePath(): string {
 function writePrivateJson(file: string, value: unknown): void {
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  assertPrivateDir(dir);
   const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`);
   const fd = fs.openSync(tmp, "wx", 0o600);
   try {
@@ -232,6 +233,14 @@ async function validateIdToken(idToken: string, expected: { clientId: string; no
 
 interface CallbackListener {
   redirectUri: string;
+  /**
+   * One-time local link that 302s to the real authorize URL. The browser is
+   * opened on THIS link, so the authorize URL (state, nonce, PKCE challenge,
+   * id_token_hint) never appears in a process list or on the terminal.
+   */
+  startUrl: string;
+  /** Arms the listener: where /start redirects, and the only state it accepts. */
+  arm(authorizeUrl: string, expectedState: string): void;
   wait(): Promise<URLSearchParams>;
   close(): void;
 }
@@ -255,6 +264,12 @@ function listen(port: number): Promise<{ server: http.Server; port: number }> {
   });
 }
 
+function sameSecret(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
+}
+
 async function startCallbackListener(): Promise<CallbackListener> {
   let bound: { server: http.Server; port: number };
   try {
@@ -263,14 +278,34 @@ async function startCallbackListener(): Promise<CallbackListener> {
     bound = await listen(0); // only the port may vary between sign-ins
   }
   const { server, port } = bound;
+  const startToken = b64url(crypto.randomBytes(24));
+  let authorizeUrl: string | undefined;
+  let expectedState: string | undefined;
   let resolveParams: (p: URLSearchParams) => void = () => {};
   const params = new Promise<URLSearchParams>((resolve) => {
     resolveParams = resolve;
   });
   server.on("request", (req, res) => {
     const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
-    if (req.method !== "GET" || url.pathname !== CALLBACK_PATH) {
+    // Reject DNS-rebinding and anything not addressed to this exact listener.
+    if (req.method !== "GET" || req.headers.host !== `127.0.0.1:${port}`) {
+      res.writeHead(400).end();
+      return;
+    }
+    if (url.pathname === `/start/${startToken}` && authorizeUrl) {
+      res.writeHead(302, { location: authorizeUrl, "cache-control": "no-store", "referrer-policy": "no-referrer" });
+      res.end();
+      return;
+    }
+    if (url.pathname !== CALLBACK_PATH) {
       res.writeHead(404).end();
+      return;
+    }
+    // A request without this attempt's state is not our callback (another
+    // local process, or a web page probing the port). Ignore it and keep
+    // waiting, so it can neither inject a code nor cancel the sign-in.
+    if (!expectedState || !sameSecret(url.searchParams.get("state") ?? "", expectedState)) {
+      res.writeHead(400, { "cache-control": "no-store" }).end();
       return;
     }
     // Static page only: never reflect query parameters into HTML.
@@ -280,6 +315,11 @@ async function startCallbackListener(): Promise<CallbackListener> {
   });
   return {
     redirectUri: `http://127.0.0.1:${port}${CALLBACK_PATH}`,
+    startUrl: `http://127.0.0.1:${port}/start/${startToken}`,
+    arm: (u, st) => {
+      authorizeUrl = u;
+      expectedState = st;
+    },
     wait: () =>
       Promise.race([
         params,
@@ -327,7 +367,7 @@ export interface ChatGptLoginResult {
 export interface ChatGptLoginOptions {
   /** Register a new account/workspace instead of re-authorizing the saved one. */
   newAccount?: boolean;
-  /** Receives a URL safe to print (never contains an id_token_hint). */
+  /** Receives a one-time local link (127.0.0.1) that redirects to OpenAI. Safe to print. */
   onAuthorizeUrl?: (url: string) => void;
 }
 
@@ -365,21 +405,18 @@ export async function loginWithChatGpt(opts: ChatGptLoginOptions = {}): Promise<
     } else {
       query.set("agent_name_hint", AGENT_NAME); // initial registration only
     }
-    const printable = `${AUTHORIZE_URL}?${query.toString()}`;
-    // The hint is a token: it goes to OpenAI's authorize endpoint only, never to the terminal.
+    // The hint is a token: it reaches OpenAI's authorize endpoint via the
+    // browser redirect only — never the terminal, never a command line.
     if (retainedIdToken) query.set("id_token_hint", retainedIdToken);
 
-    opts.onAuthorizeUrl?.(printable);
-    openBrowser(`${AUTHORIZE_URL}?${query.toString()}`);
+    listener.arm(`${AUTHORIZE_URL}?${query.toString()}`, state);
+    opts.onAuthorizeUrl?.(listener.startUrl);
+    openBrowser(listener.startUrl);
 
     const cb = await listener.wait();
 
     // 1. state first, before trusting anything else in the callback.
-    const returnedState = cb.get("state") ?? "";
-    const stateOk =
-      returnedState.length === state.length &&
-      crypto.timingSafeEqual(Buffer.from(returnedState), Buffer.from(state));
-    if (!stateOk) {
+    if (!sameSecret(cb.get("state") ?? "", state)) {
       throw new CliError("chatgpt_login_failed", "Sign-in response did not match this attempt (state mismatch). Nothing was saved.");
     }
     const error = cb.get("error");
@@ -487,6 +524,8 @@ function lockPath(): string {
   return path.join(configDir(), "chatgpt.refresh.lock");
 }
 
+const LOCK_STALE_MS = 60_000;
+
 async function withRefreshLock<T>(fn: () => Promise<T>): Promise<T> {
   const file = lockPath();
   fs.mkdirSync(configDir(), { recursive: true, mode: 0o700 });
@@ -497,10 +536,17 @@ async function withRefreshLock<T>(fn: () => Promise<T>): Promise<T> {
       break;
     } catch {
       try {
-        // A holder that died mid-refresh must not block sign-in forever.
-        if (Date.now() - fs.statSync(file).mtimeMs > 60_000) fs.unlinkSync(file);
+        // A holder that died mid-refresh must not block sign-in forever. A live
+        // holder keeps the mtime fresh (heartbeat below), so "old" means dead.
+        // Break by rename: atomic, so exactly one waiter wins the break.
+        if (Date.now() - fs.statSync(file).mtimeMs > LOCK_STALE_MS) {
+          const grave = `${file}.stale-${crypto.randomBytes(6).toString("hex")}`;
+          fs.renameSync(file, grave);
+          fs.unlinkSync(grave);
+          continue;
+        }
       } catch {
-        // lock vanished between calls — retry
+        // lock vanished, or another process broke it first — retry
       }
       if (Date.now() > deadline) {
         throw new CliError("chatgpt_refresh_busy", "Another suwappu process is refreshing the ChatGPT session. Try again in a moment.");
@@ -508,9 +554,19 @@ async function withRefreshLock<T>(fn: () => Promise<T>): Promise<T> {
       await new Promise((r) => setTimeout(r, 150));
     }
   }
+  const heartbeat = setInterval(() => {
+    try {
+      const now = new Date();
+      fs.utimesSync(file, now, now);
+    } catch {
+      // lock gone — nothing to keep alive
+    }
+  }, 10_000);
+  heartbeat.unref();
   try {
     return await fn();
   } finally {
+    clearInterval(heartbeat);
     try {
       fs.unlinkSync(file);
     } catch {

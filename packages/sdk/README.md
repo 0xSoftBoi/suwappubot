@@ -345,7 +345,8 @@ API keys are read from a hidden prompt, `--key-stdin`, or the provider's
 environment variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`,
 `OPENROUTER_API_KEY`, `GROQ_API_KEY`) — never from a flag. Saved credentials
 live in `~/.config/suwappu/credentials.json` (mode 0600), separate from
-`config.json`. Set `SUWAPPU_NO_BROWSER=1` to print the ChatGPT sign-in URL
+`config.json`. A named provider's key is only ever sent to that provider's own
+host; `--endpoint` applies to `custom` only. Set `SUWAPPU_NO_BROWSER=1` to print the ChatGPT sign-in URL
 instead of opening a browser (the callback must still reach `127.0.0.1` on the
 machine running the CLI).
 
@@ -353,8 +354,15 @@ machine running the CLI).
 
 - *Read* tools (prices, quotes, balances, market data) run without asking.
 - *Simulate* and *execute* tools ask for approval every time, showing the exact
-  arguments. There is no "always allow". With no interactive terminal
-  (pipes, `-o json`) they are refused, not auto-approved.
+  arguments. You approve by typing back a one-time code shown in the prompt, so
+  neither stray keystrokes nor text printed by the model can approve a call.
+  There is no "always allow". With no interactive terminal (pipes, `-o json`)
+  these tools are refused, not auto-approved.
+- Several read tools (quotes, prices, balances, token lists) call metered
+  endpoints and use API credits. The assistant is limited to 8 tool calls per
+  step and 40 per turn.
+- For swaps, the wallet address you approve is both the sender and the
+  recipient of the output. Check it is yours.
 - The only execute tool is `build_swap_transaction`, which returns an unsigned
   transaction. The CLI never signs or broadcasts.
 - Not available to the assistant at all: managed swap execution, key rotation,
@@ -373,7 +381,8 @@ Sessions are saved as append-only logs under `~/.suwappu/harness/sessions/`
 `suwappu ai setup --backend claude|chatgpt` hands a one-shot prompt to your own
 installed Claude Code or Codex CLI, which uses whatever login you configured in
 it. Suwappu never reads or stores those credentials, and this mode has no
-Suwappu tools or approvals. `suwappu ai setup --backend router` (inline
+Suwappu tools or approvals: what that CLI may do (including running shell
+commands) is governed by its own permission settings, not by anything above. `suwappu ai setup --backend router` (inline
 OpenRouter-style key in `config.json`) also still works; `suwappu login` is the
 replacement.
 

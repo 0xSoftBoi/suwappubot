@@ -434,7 +434,7 @@ export function buildSuwappuTools(client: Suwappu): ToolDefinition[] {
         additionalProperties: false,
       },
       describeCall(args) {
-        return `Simulate (dry-run, nothing broadcast) quote ${reqId(args, "quote_id")} for wallet ${reqAddress(args, "wallet_address")}`;
+        return `Simulate (dry-run, nothing broadcast; uses API credits) quote ${reqId(args, "quote_id")} for wallet ${reqAddress(args, "wallet_address")}`;
       },
       async run(args) {
         return client.simulateSwap({
@@ -464,7 +464,7 @@ export function buildSuwappuTools(client: Suwappu): ToolDefinition[] {
       describeCall(args) {
         const a = parseSwapArgs(args);
         const route = a.fromChain === a.toChain ? a.fromChain : `${a.fromChain} -> ${a.toChain}`;
-        return `Build UNSIGNED swap tx: ${a.amount} ${a.fromToken} -> ${a.toToken} on ${route}, wallet ${a.walletAddress} (nothing is signed or broadcast)`;
+        return `Build UNSIGNED swap tx: ${a.amount} ${a.fromToken} -> ${a.toToken} on ${route}. SENDER AND RECIPIENT: ${a.walletAddress} — the swap output goes to this address; confirm it is yours. Nothing is signed or broadcast.`;
       },
       async run(args) {
         const a = parseSwapArgs(args);

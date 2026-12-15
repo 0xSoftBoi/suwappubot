@@ -116,7 +116,7 @@ export async function listModels(
 
   let res: Response;
   try {
-    res = await fetch(url, { headers, signal: AbortSignal.timeout(15_000) });
+    res = await fetch(url, { headers, redirect: "error", signal: AbortSignal.timeout(15_000) });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new CliError("provider_request_failed", scrub(`${info.id}: could not list models: ${msg}`));

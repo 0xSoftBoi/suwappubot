@@ -35,6 +35,72 @@ export function credentialsPath(): string {
   return path.join(configDir(), "credentials.json");
 }
 
+/**
+ * The directory holding credentials must belong to this user and must not be
+ * writable by anyone else — otherwise another local user could swap the files
+ * in it. Fails closed. (No-op on platforms without POSIX uids.)
+ */
+export function assertPrivateDir(dir: string): void {
+  if (typeof process.getuid !== "function") return;
+  const st = fs.lstatSync(dir);
+  if (!st.isDirectory()) {
+    throw new CliError("insecure_config_dir", `Refusing to use ${dir}: not a real directory.`);
+  }
+  if (st.uid !== process.getuid()) {
+    throw new CliError("insecure_config_dir", `Refusing to use ${dir}: it is owned by another user.`);
+  }
+  if ((st.mode & 0o022) !== 0) {
+    throw new CliError("insecure_config_dir", `Refusing to use ${dir}: it is writable by other users (chmod 700 it).`);
+  }
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * Serializes every read-modify-write of the credentials file across processes,
+ * so one process cannot write back a stale copy over a token another process
+ * just rotated. Held for milliseconds; a lock older than 30s is from a dead
+ * process and is broken atomically (rename, so only one breaker wins).
+ */
+function withCredentialsLock<T>(fn: () => T): T {
+  const dir = configDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const lock = path.join(dir, "credentials.lock");
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    try {
+      fs.closeSync(fs.openSync(lock, "wx", 0o600));
+      break;
+    } catch {
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > 30_000) {
+          const grave = `${lock}.stale-${randomBytes(6).toString("hex")}`;
+          fs.renameSync(lock, grave);
+          fs.unlinkSync(grave);
+          continue;
+        }
+      } catch {
+        // lock vanished or another process broke it first — retry
+      }
+      if (Date.now() > deadline) {
+        throw new CliError("credentials_busy", "Another suwappu process is updating credentials. Try again.");
+      }
+      sleepSync(25);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.unlinkSync(lock);
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
 function empty(): CredentialFile {
   return { version: 1, providers: {} };
 }
@@ -91,8 +157,9 @@ function writeAtomic(file: CredentialFile): void {
   try {
     fs.chmodSync(dir, 0o700);
   } catch {
-    /* best effort (e.g. not owner) */
+    /* not the owner — assertPrivateDir below rejects it */
   }
+  assertPrivateDir(dir);
 
   if (isSymlink(target)) {
     throw new CliError("insecure_credentials_path", `Refusing to write credentials through a symlink: ${target}`);
@@ -131,17 +198,21 @@ function writeAtomic(file: CredentialFile): void {
 }
 
 export function setCredential(id: string, cred: StoredCredential): void {
-  const file = readCredentials();
-  file.providers[id] = cred;
-  writeAtomic(file);
+  withCredentialsLock(() => {
+    const file = readCredentials();
+    file.providers[id] = cred;
+    writeAtomic(file);
+  });
 }
 
 export function deleteCredential(id: string): boolean {
-  const file = readCredentials();
-  if (!Object.prototype.hasOwnProperty.call(file.providers, id)) return false;
-  delete file.providers[id];
-  writeAtomic(file);
-  return true;
+  return withCredentialsLock(() => {
+    const file = readCredentials();
+    if (!Object.prototype.hasOwnProperty.call(file.providers, id)) return false;
+    delete file.providers[id];
+    writeAtomic(file);
+    return true;
+  });
 }
 
 /** Env var wins over the stored file. OAuth entries are not returned here. */

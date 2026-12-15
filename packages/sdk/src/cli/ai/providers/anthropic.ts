@@ -129,6 +129,7 @@ export function createAnthropicAdapter(opts: AnthropicOptions): ProviderAdapter 
       try {
         res = await fetch(`${baseUrl}/v1/messages`, {
           method: "POST",
+          redirect: "error", // never re-send a credential to a redirect target
           headers: {
             "x-api-key": opts.apiKey,
             "anthropic-version": "2023-06-01",

@@ -1,8 +1,9 @@
 /**
  * Approval policy for the agent. Fail closed everywhere: the only way a
- * non-read tool runs is an explicit "y"/"yes" typed by a human for THAT call.
+ * non-read tool runs is a human typing back a one-time code shown for THAT call.
  * There is deliberately no "always allow" / "yes to all" path.
  */
+import { randomInt } from "node:crypto";
 import { createInterface } from "node:readline";
 import type {
   ApprovalDecision,
@@ -63,9 +64,49 @@ function formatArgs(args: Record<string, unknown>): string {
   return sanitizeForTerminal(text);
 }
 
+// No 0/O, 1/I/L: the code is read off a terminal and typed back.
+const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
 /**
- * Interactive y/N prompt. Only an explicit "y"/"yes" (case-insensitive, trimmed)
- * approves; empty input, EOF, a closed stream, or anything else denies.
+ * A fresh random code for ONE approval. The human must type it back, so an
+ * approval cannot be given by:
+ *  - input typed before the prompt appeared (type-ahead / pasted lines), or
+ *  - a look-alike prompt the model printed in its own text — the model never
+ *    sees the code, which is generated only when the real prompt is shown.
+ */
+export function newApprovalCode(): string {
+  let code = "";
+  for (let i = 0; i < 4; i++) code += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
+  return code;
+}
+
+/** Everything the human needs to judge the call. Shared by every approval UI. */
+export function formatApprovalRequest(req: ApprovalRequest): string {
+  return [
+    "",
+    `━━ APPROVAL REQUIRED · ${req.tool.tier} · ${sanitizeForTerminal(req.call.name)} ━━`,
+    `  ${sanitizeForTerminal(req.summary)}`,
+    "  Arguments:",
+    formatArgs(req.call.args)
+      .split("\n")
+      .map((l) => `    ${l}`)
+      .join("\n"),
+    "",
+  ].join("\n");
+}
+
+export function approvalQuestion(code: string): string {
+  return `Type ${code} to approve, anything else to decline: `;
+}
+
+/** Exact code only (case-insensitive, trimmed). "y" does not approve. */
+export function isApprovalAnswer(answer: string | null | undefined, code: string): boolean {
+  return typeof answer === "string" && code.length > 0 && answer.trim().toUpperCase() === code;
+}
+
+/**
+ * Interactive prompt for one-shot runs. Only the per-call code approves; empty
+ * input, EOF, a closed stream, or anything else denies.
  */
 export function createTtyApprovalHandler(io?: {
   input: NodeJS.ReadableStream;
@@ -77,6 +118,7 @@ export function createTtyApprovalHandler(io?: {
   return (req: ApprovalRequest): Promise<ApprovalDecision> => {
     return new Promise<ApprovalDecision>((resolve) => {
       let settled = false;
+      const code = newApprovalCode();
       const rl = createInterface({ input, terminal: false });
 
       const finish = (decision: ApprovalDecision): void => {
@@ -87,27 +129,14 @@ export function createTtyApprovalHandler(io?: {
       };
 
       rl.once("line", (line) => {
-        const answer = line.trim().toLowerCase();
-        if (answer === "y" || answer === "yes") finish({ approved: true });
+        if (isApprovalAnswer(line, code)) finish({ approved: true });
         else finish({ approved: false, reason: "declined by user" });
       });
       rl.once("close", () => finish({ approved: false, reason: "no answer (input closed)" }));
       rl.once("error", () => finish({ approved: false, reason: "input error" }));
 
       try {
-        output.write(
-          [
-            "",
-            `Approval required [${req.tool.tier}] ${sanitizeForTerminal(req.call.name)}`,
-            `  ${sanitizeForTerminal(req.summary)}`,
-            "  Arguments:",
-            formatArgs(req.call.args)
-              .split("\n")
-              .map((l) => `    ${l}`)
-              .join("\n"),
-            "Approve? [y/N] ",
-          ].join("\n"),
-        );
+        output.write(formatApprovalRequest(req) + approvalQuestion(code));
       } catch {
         finish({ approved: false, reason: "could not display approval prompt" });
       }

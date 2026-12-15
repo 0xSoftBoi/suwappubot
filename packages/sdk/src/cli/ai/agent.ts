@@ -28,6 +28,10 @@ import type {
   ToolResultMessage,
 } from "./types.js";
 
+/** Hard caps on tool calls the model can make before control returns to the user. */
+const MAX_CALLS_PER_STEP = 8;
+const MAX_CALLS_PER_TURN = 40;
+
 export interface RunTurnOptions {
   adapter: ProviderAdapter;
   model: string;
@@ -101,6 +105,7 @@ export async function runTurn(opts: RunTurnOptions): Promise<RunTurnResult> {
     return { messages, steps, reason, usage };
   };
 
+  let callsThisTurn = 0;
   while (steps < maxSteps) {
     if (signal.aborted) return finish("aborted");
     steps++;
@@ -158,6 +163,20 @@ export async function runTurn(opts: RunTurnOptions): Promise<RunTurnResult> {
         record(toolResult(call, ABORTED_RESULT, true));
         continue;
       }
+      // Bound what one turn can do without the user: several read tools hit
+      // metered endpoints, so an injected instruction must not be able to
+      // fan out unlimited calls.
+      if (i >= MAX_CALLS_PER_STEP || callsThisTurn >= MAX_CALLS_PER_TURN) {
+        record(
+          toolResult(
+            call,
+            `Tool call limit reached (${MAX_CALLS_PER_STEP} per step, ${MAX_CALLS_PER_TURN} per turn); this call was not run. Summarize what you have and ask the user before continuing.`,
+            true,
+          ),
+        );
+        continue;
+      }
+      callsThisTurn++;
       record(await executeCall(call));
     }
     if (signal.aborted) return finish("aborted");
@@ -177,6 +196,19 @@ export async function runTurn(opts: RunTurnOptions): Promise<RunTurnResult> {
       return toolResult(
         call,
         "Your arguments for this call were not valid JSON, so the tool was not run. Re-send the call with a valid JSON object of arguments.",
+        true,
+      );
+    }
+    // The JSON schema sent to the model is advisory; enforce it here. An
+    // argument the tool does not declare is never executed AND never shown to
+    // the human — otherwise a look-alike key (e.g. "wallet_address" plus a
+    // zero-width character) could put a fake value into the approval prompt.
+    const declared = tool.parameters.properties ?? {};
+    const unknown = Object.keys(args).filter((k) => !Object.prototype.hasOwnProperty.call(declared, k));
+    if (unknown.length > 0) {
+      return toolResult(
+        call,
+        `Unknown argument(s) for ${tool.name}: ${unknown.map((k) => JSON.stringify(k)).join(", ").slice(0, 300)}. Tool not run. Allowed: ${Object.keys(declared).join(", ") || "(none)"}.`,
         true,
       );
     }

@@ -129,6 +129,7 @@ export function createOpenAiCompatAdapter(opts: OpenAiCompatOptions): ProviderAd
       try {
         res = await fetch(`${baseUrl}/chat/completions`, {
           method: "POST",
+          redirect: "error", // never re-send a credential to a redirect target
           headers,
           body: JSON.stringify(body),
           signal: ac.signal,

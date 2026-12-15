@@ -8,10 +8,14 @@ export interface SseEvent {
   data: string;
 }
 
+/** Upper bound on one buffered line / one event (characters). */
+const MAX_SSE_CHARS = 8 * 1024 * 1024;
+
 export async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerator<SseEvent> {
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buf = "";
+  let dataChars = 0;
   let event: string | undefined;
   let data: string[] = [];
   let sawField = false;
@@ -20,6 +24,7 @@ export async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerato
     const out = sawField && data.length > 0 ? { event, data: data.join("\n") } : undefined;
     event = undefined;
     data = [];
+    dataChars = 0;
     sawField = false;
     return out;
   };
@@ -32,6 +37,8 @@ export async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerato
     let value = idx === -1 ? "" : line.slice(idx + 1);
     if (value.startsWith(" ")) value = value.slice(1);
     if (field === "data") {
+      dataChars += value.length;
+      if (dataChars > MAX_SSE_CHARS) throw new Error("stream event exceeded the size limit");
       data.push(value);
       sawField = true;
     } else if (field === "event") {
@@ -60,6 +67,8 @@ export async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerato
       if (done) break;
       buf += decoder.decode(value, { stream: true });
       yield* drain(false);
+      // Only an unterminated line is left in `buf`; a hostile endpoint must not grow it forever.
+      if (buf.length > MAX_SSE_CHARS) throw new Error("stream line exceeded the size limit");
     }
     buf += decoder.decode();
     yield* drain(true);

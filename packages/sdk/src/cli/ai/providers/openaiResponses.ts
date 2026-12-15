@@ -159,6 +159,7 @@ export function createChatGptPlanAdapter(opts: {
       try {
         res = await fetch(`${baseUrl}/responses`, {
           method: "POST",
+          redirect: "error", // the token goes to api.openai.com only
           headers: {
             authorization: `Bearer ${token}`,
             "content-type": "application/json",
@@ -275,6 +276,7 @@ export async function listChatGptModels(accessToken: string, baseUrl = CHATGPT_A
   try {
     res = await fetch(`${baseUrl.replace(/\/+$/, "")}/models`, {
       headers: { authorization: `Bearer ${accessToken}` },
+      redirect: "error",
       signal: AbortSignal.timeout(20_000),
     });
   } catch (err) {

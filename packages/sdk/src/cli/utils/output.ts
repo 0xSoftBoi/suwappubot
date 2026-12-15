@@ -7,6 +7,7 @@
  */
 import type { Command } from "commander";
 import { SuwappuError } from "../../client.js";
+import { sanitizeForTerminal } from "../ai/policy.js";
 
 export type OutputFormat = "human" | "json";
 
@@ -103,11 +104,13 @@ export function emitError(err: unknown, output: OutputFormat): void {
     return;
   }
 
-  console.error(`Error: ${message}`);
-  if (guidance) console.error(guidance);
+  // Error text can carry bytes from a remote server: strip terminal control
+  // sequences before printing (JSON mode above is safe — JSON escapes them).
+  console.error(`Error: ${sanitizeForTerminal(message)}`);
+  if (guidance) console.error(sanitizeForTerminal(guidance));
   if (fields) {
     for (const [field, detail] of Object.entries(fields)) {
-      console.error(`  ${field}: ${detail}`);
+      console.error(`  ${sanitizeForTerminal(field)}: ${sanitizeForTerminal(String(detail))}`);
     }
   }
 }

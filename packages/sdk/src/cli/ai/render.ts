@@ -74,9 +74,11 @@ export function createNdjsonRenderer(out: NodeJS.WritableStream = process.stdout
 }
 
 export function formatUsage(u: TokenUsage): string {
+  // Provider-supplied values: print only finite numbers, never raw strings.
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? Math.trunc(v) : undefined);
   const parts: string[] = [];
-  if (u.inputTokens != null) parts.push(`${u.inputTokens} in`);
-  if (u.outputTokens != null) parts.push(`${u.outputTokens} out`);
-  if (u.cacheReadTokens) parts.push(`${u.cacheReadTokens} cached`);
+  if (n(u.inputTokens) !== undefined) parts.push(`${n(u.inputTokens)} in`);
+  if (n(u.outputTokens) !== undefined) parts.push(`${n(u.outputTokens)} out`);
+  if (n(u.cacheReadTokens)) parts.push(`${n(u.cacheReadTokens)} cached`);
   return parts.length ? parts.join(" / ") : "n/a";
 }

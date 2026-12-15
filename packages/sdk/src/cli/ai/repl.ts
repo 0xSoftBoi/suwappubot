@@ -8,7 +8,13 @@ import { theme } from "../ui/colors.js";
 import { readConfig } from "../utils/config.js";
 import { CliError } from "../utils/output.js";
 import { EXCLUDED_CAPABILITIES } from "./tools.js";
-import { sanitizeForTerminal } from "./policy.js";
+import {
+  approvalQuestion,
+  formatApprovalRequest,
+  isApprovalAnswer,
+  newApprovalCode,
+  sanitizeForTerminal,
+} from "./policy.js";
 import { createHumanRenderer, formatUsage } from "./render.js";
 import { Conversation, resolveModel, type ConversationOptions } from "./runtime.js";
 import type { ApprovalHandler, TokenUsage } from "./types.js";
@@ -28,32 +34,38 @@ export type ReplOptions = Omit<ConversationOptions, "approve">;
 
 export async function runRepl(opts: ReplOptions): Promise<void> {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-  const ask = (q: string) =>
+  const ask = (q: string, signal?: AbortSignal) =>
     new Promise<string | null>((resolve) => {
+      if (signal?.aborted) return resolve(null);
       const onClose = () => resolve(null);
       rl.once("close", onClose);
-      rl.question(q, (answer) => {
+      const done = (answer: string | null) => {
         rl.off("close", onClose);
+        signal?.removeEventListener("abort", onAbort);
         resolve(answer);
-      });
+      };
+      // Aborting cancels the pending question so the next typed line cannot answer it.
+      const onAbort = () => done(null);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal) rl.question(q, { signal }, (answer) => done(answer));
+      else rl.question(q, (answer) => done(answer));
     });
 
-  // Explicit "y"/"yes" only. No "always" option: every simulate/execute call
-  // is approved individually, with the exact arguments on screen.
+  let active: AbortController | null = null;
+
+  // Every simulate/execute call is approved individually by typing back a
+  // one-time code (see policy.ts). No "always" option. Ctrl-C declines.
   const approve: ApprovalHandler = async (req) => {
-    process.stdout.write(
-      `\n${theme.label(`Approve ${req.tool.tier} action?`)}  ${sanitizeForTerminal(req.tool.name)}\n` +
-        `  ${sanitizeForTerminal(req.summary)}\n` +
-        `${theme.muted(sanitizeForTerminal(JSON.stringify(req.call.args, null, 2)))}\n`,
-    );
-    const answer = await ask("Approve? [y/N] ");
-    if (answer !== null && /^(y|yes)$/i.test(answer.trim())) return { approved: true };
+    const code = newApprovalCode();
+    process.stdout.write(formatApprovalRequest(req));
+    const answer = await ask(approvalQuestion(code), active?.signal);
+    if (answer === null) return { approved: false, reason: "interrupted before an answer" };
+    if (isApprovalAnswer(answer, code)) return { approved: true };
     return { approved: false, reason: "declined by user" };
   };
 
   const convo = new Conversation({ ...opts, approve });
   const total: TokenUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 };
-  let active: AbortController | null = null;
   let sigintArmed = false;
 
   rl.on("SIGINT", () => {
@@ -72,7 +84,7 @@ export async function runRepl(opts: ReplOptions): Promise<void> {
 
   const m = convo.model;
   console.log(
-    `${theme.label("suwappu ai")}  ${m.providerLabel} · ${m.model} · ${opts.mode === "read-only" ? "read-only" : "asks before simulate/execute"}`,
+    `${theme.label("suwappu ai")}  ${m.providerLabel} · ${sanitizeForTerminal(m.model)} · ${opts.mode === "read-only" ? "read-only" : "asks before simulate/execute"}`,
   );
   if (opts.resumeId) console.log(theme.muted(`Resumed session ${convo.log.id} (${convo.messageCount} messages).`));
   console.log(theme.muted("Type /help for commands. Swaps are only ever built unsigned — you sign in your own wallet.\n"));
@@ -113,7 +125,7 @@ export async function runRepl(opts: ReplOptions): Promise<void> {
           console.log(n ? `Summarized ${n} older messages (the session log keeps the originals).` : "Nothing to compact yet.");
         } else console.log(`Unknown command /${cmd}. Try /help.`);
       } catch (err) {
-        console.error(theme.loss(err instanceof Error ? err.message : String(err)));
+        console.error(theme.loss(sanitizeForTerminal(err instanceof Error ? err.message : String(err))));
       }
       continue;
     }
@@ -127,7 +139,7 @@ export async function runRepl(opts: ReplOptions): Promise<void> {
       total.cacheReadTokens = (total.cacheReadTokens ?? 0) + (result.usage.cacheReadTokens ?? 0);
     } catch (err) {
       renderer.finish();
-      console.error(theme.loss(`Error: ${err instanceof Error ? err.message : String(err)}`));
+      console.error(theme.loss(`Error: ${sanitizeForTerminal(err instanceof Error ? err.message : String(err))}`));
     } finally {
       renderer.finish();
       active = null;

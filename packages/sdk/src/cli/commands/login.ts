@@ -24,6 +24,7 @@ import {
   logoutChatGpt,
 } from "../ai/chatgpt/oauth.js";
 import { maskApiKey } from "../ai/mask.js";
+import { sanitizeForTerminal } from "../ai/policy.js";
 import { getProvider, listModels, PROVIDERS, type ProviderInfo } from "../ai/providers/catalog.js";
 import { listChatGptModels } from "../ai/providers/openaiResponses.js";
 import { normalizeProviderId } from "../ai/runtime.js";
@@ -71,7 +72,8 @@ async function readStdin(): Promise<string> {
 /** Numbered menu. Returns the chosen value, or undefined if the user just pressed Enter. */
 async function choose(title: string, items: Array<{ value: string; label: string }>): Promise<string | undefined> {
   console.log(title);
-  items.forEach((item, i) => console.log(`  ${String(i + 1).padStart(2)}. ${item.label}`));
+  // Labels can come from a provider's model list: strip terminal control sequences.
+  items.forEach((item, i) => console.log(`  ${String(i + 1).padStart(2)}. ${sanitizeForTerminal(item.label)}`));
   const answer = await ask("Choose a number (or type a value): ");
   if (!answer) return undefined;
   const n = Number(answer);
@@ -112,7 +114,7 @@ async function loginChatGpt(opts: LoginOptions, output: OutputFormat): Promise<v
     newAccount: opts.newAccount,
     onAuthorizeUrl: (url) => {
       // stderr so `-o json` stdout stays machine-readable.
-      console.error(`\nIf the browser does not open, visit:\n${url}\n`);
+      console.error(`\nIf the browser does not open, visit this link on this machine:\n${url}\n`);
     },
   });
 
@@ -139,7 +141,7 @@ async function loginChatGpt(opts: LoginOptions, output: OutputFormat): Promise<v
     console.log(JSON.stringify({ success: true, provider: CHATGPT_PROVIDER_ID, account: result.email ?? null, model, using_chatgpt_plan: true }));
     return;
   }
-  console.log(`Signed in${result.email ? ` as ${result.email}` : ""}. Model: ${model}`);
+  console.log(`Signed in${result.email ? ` as ${sanitizeForTerminal(result.email)}` : ""}. Model: ${sanitizeForTerminal(model)}`);
   if (result.firstSignIn) {
     console.log(`\n${CHATGPT_WELCOME}\n`);
     if (isInteractive()) await ask("Got it — press Enter to continue ");
@@ -151,6 +153,14 @@ async function loginApiKey(info: ProviderInfo, opts: LoginOptions, output: Outpu
   const quiet = output === "json";
   if (info.id === "anthropic" && !quiet) console.log(`${CLAUDE_NOTICE}\n`);
 
+  // A named provider always talks to its own host. Allowing an endpoint
+  // override there would let that provider's key be sent somewhere else.
+  if (opts.endpoint && info.id !== "custom") {
+    throw new CliError(
+      "invalid_input",
+      `--endpoint is only for the custom provider. To use a proxy or another host, run \`suwappu login custom --endpoint <url>\`.`,
+    );
+  }
   let baseUrl = opts.endpoint?.replace(/\/+$/, "");
   if (info.id === "custom" && !baseUrl) {
     if (!isInteractive()) throw new CliError("invalid_input", "The custom provider needs --endpoint <url> (an OpenAI-compatible base URL).");
@@ -209,7 +219,7 @@ async function loginApiKey(info: ProviderInfo, opts: LoginOptions, output: Outpu
     console.log(JSON.stringify({ success: true, provider: info.id, model, base_url: baseUrl ?? info.baseUrl, api_key: apiKey ? maskApiKey(apiKey) : null }));
     return;
   }
-  console.log(`Connected ${info.label}. Model: ${model}`);
+  console.log(`Connected ${info.label}. Model: ${sanitizeForTerminal(model)}`);
   if (apiKey && !fromEnv) console.log(theme.muted(`Key ${maskApiKey(apiKey)} saved to ${credentialsPath()} (mode 0600).`));
   console.log("Run `suwappu ai` to start.");
 }
@@ -220,7 +230,7 @@ export function registerLogin(program: Command) {
     .description("Connect an AI provider for `suwappu ai` (ChatGPT plan, Claude API key, OpenAI, DeepSeek, OpenRouter, Groq, or custom)")
     .argument("[provider]", "chatgpt | claude | openai | deepseek | openrouter | groq | custom")
     .option("--model <id>", "Model to use (otherwise the provider default, or you are asked)")
-    .option("--endpoint <url>", "OpenAI-compatible base URL (custom provider, or to override a provider's default)")
+    .option("--endpoint <url>", "OpenAI-compatible base URL (custom provider only)")
     .option("--key-stdin", "Read the API key from stdin instead of prompting")
     .option("--new-account", "ChatGPT: register a different account or workspace")
     .action(async (providerArg: string | undefined, opts: LoginOptions, cmd) => {
