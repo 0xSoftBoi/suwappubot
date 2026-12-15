@@ -18,16 +18,27 @@ function configFile(): string {
   return path.join(configDir(), "config.json");
 }
 
-/** Which LLM backend `suwappu ai` dispatches to. See src/cli/ai/. */
-export type AiBackend = "router" | "claude" | "chatgpt";
+/**
+ * Which LLM backend `suwappu ai` dispatches to. See src/cli/ai/.
+ *  - "provider": the built-in agent, talking to a provider from
+ *    ai/providers/catalog.ts with a credential from utils/credentials.ts.
+ *  - "router":   legacy — same agent, OpenAI-compatible endpoint, key stored
+ *    inline below (pre-`suwappu login` configs keep working).
+ *  - "claude" / "chatgpt": hand the prompt to the user's own installed
+ *    Claude Code / Codex CLI, which authenticates itself. Suwappu never sees
+ *    or stores a credential for these.
+ */
+export type AiBackend = "provider" | "router" | "claude" | "chatgpt";
 
 export interface AiConfig {
   backend: AiBackend;
-  /** router backend only — an OpenRouter (or OpenAI-compatible) API key. */
+  /** "provider" backend — a catalog id, e.g. "anthropic", "openai", "deepseek". */
+  provider?: string;
+  /** legacy "router" backend only — an OpenRouter (or OpenAI-compatible) API key. */
   apiKey?: string;
-  /** router backend only — defaults to https://openrouter.ai/api/v1. */
+  /** Endpoint override ("custom" provider, or legacy router). */
   baseUrl?: string;
-  /** router backend only — defaults to anthropic/claude-sonnet-5. */
+  /** Model id. Falls back to the provider's default when unset. */
   model?: string;
 }
 

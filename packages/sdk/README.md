@@ -305,33 +305,77 @@ suwappu chains -o json
 
 ### AI assistant
 
-`suwappu ai` asks an LLM with Suwappu CLI context baked into its system
-prompt (what the CLI does, and which commands exist). Pick one of three
-backends and configure it once:
+`suwappu ai` is an agent with live Suwappu tools: it can look up chains,
+tokens, prices, balances, quotes and markets, simulate a swap, and build an
+**unsigned** swap transaction for you to sign in your own wallet. Run it with
+no prompt for an interactive session.
 
 ```bash
-# 1. Router (OpenAI-compatible, e.g. OpenRouter) — driven by an API key you provide
-suwappu ai setup --backend router --api-key sk-or-v1-... \
-  [--base-url https://openrouter.ai/api/v1] [--model anthropic/claude-sonnet-5]
+suwappu login                 # pick a provider interactively
+suwappu login chatgpt         # Continue with ChatGPT — uses your ChatGPT plan
+suwappu login claude          # Claude Console API key
+suwappu login deepseek        # or: openai | openrouter | groq
+suwappu login custom --endpoint http://localhost:11434/v1 --model qwen3   # any OpenAI-compatible endpoint
 
-# 2. Claude — driven by your local Claude Code CLI / Claude subscription login
-suwappu ai setup --backend claude
+suwappu ai                    # interactive session (/help, /tools, /model, /compact)
+suwappu ai "cheapest route from USDC on base to ETH on arbitrum?"
+echo "summarize my portfolio" | suwappu ai
+suwappu ai -c                 # continue the most recent session
+suwappu ai --read-only ...    # no simulations, no transaction building
+suwappu ai -o json ...        # one JSON event per line
 
-# 3. ChatGPT — driven by your local Codex CLI / ChatGPT subscription login
-suwappu ai setup --backend chatgpt
-
-suwappu ai "what's the cheapest route from USDC on base to ETH on arbitrum?"
-suwappu ai journal    # local usage digest: totals, per-backend counts, failure rate, last 5 runs
-suwappu ai lessons    # print ~/.suwappu/harness/lessons.md, or --init to seed one
+suwappu ai status | providers | sessions
+suwappu logout [provider]
 ```
 
-The router backend's key is saved to `~/.config/suwappu/config.json` (0600
-perms, same file `suwappu auth` uses) and is never echoed back — `ai setup`
-only prints a masked form (`sk-...last4`). The `claude`/`chatgpt` backends
-store no secret at all; they shell out to a CLI already on your `PATH` that
-handles its own subscription auth. Every `ai` run — success or failure —
-appends one line to `~/.suwappu/harness/journal.jsonl` (backend, timing,
-ok/fail, first 120 chars of the prompt only).
+**Signing in**
+
+| Provider | How | Billed to |
+|---|---|---|
+| `chatgpt` | OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) plan-usage flow, in your browser | Your ChatGPT plan (manage at chatgpt.com/settings/usage) |
+| `claude` | A [Claude Console](https://console.anthropic.com/settings/keys) API key | Your Console account |
+| `openai`, `deepseek`, `openrouter`, `groq`, `custom` | API key | That provider |
+
+There is no "sign in with your Claude subscription". Anthropic
+[does not permit](https://code.claude.com/docs/en/legal-and-compliance)
+third-party apps to offer Claude.ai login or to route requests through
+Free/Pro/Max credentials, so `suwappu login claude` takes an API key.
+
+API keys are read from a hidden prompt, `--key-stdin`, or the provider's
+environment variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`,
+`OPENROUTER_API_KEY`, `GROQ_API_KEY`) — never from a flag. Saved credentials
+live in `~/.config/suwappu/credentials.json` (mode 0600), separate from
+`config.json`. Set `SUWAPPU_NO_BROWSER=1` to print the ChatGPT sign-in URL
+instead of opening a browser (the callback must still reach `127.0.0.1` on the
+machine running the CLI).
+
+**What the assistant can and cannot do**
+
+- *Read* tools (prices, quotes, balances, market data) run without asking.
+- *Simulate* and *execute* tools ask for approval every time, showing the exact
+  arguments. There is no "always allow". With no interactive terminal
+  (pipes, `-o json`) they are refused, not auto-approved.
+- The only execute tool is `build_swap_transaction`, which returns an unsigned
+  transaction. The CLI never signs or broadcasts.
+- Not available to the assistant at all: managed swap execution, key rotation,
+  account deactivation, top-ups, wallet and policy changes, billing, and
+  prediction-market orders.
+
+Approval prompts reduce mistakes; they are not a security boundary. Review
+every transaction in your wallet before signing.
+
+Sessions are saved as append-only logs under `~/.suwappu/harness/sessions/`
+(mode 0600), including every approval decision. `suwappu ai journal` and
+`suwappu ai lessons` work as before.
+
+**Local Claude Code / Codex CLI (legacy `ai setup`)**
+
+`suwappu ai setup --backend claude|chatgpt` hands a one-shot prompt to your own
+installed Claude Code or Codex CLI, which uses whatever login you configured in
+it. Suwappu never reads or stores those credentials, and this mode has no
+Suwappu tools or approvals. `suwappu ai setup --backend router` (inline
+OpenRouter-style key in `config.json`) also still works; `suwappu login` is the
+replacement.
 
 ### Structured errors
 

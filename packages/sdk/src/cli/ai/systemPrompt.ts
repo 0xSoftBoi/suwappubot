@@ -15,7 +15,7 @@ terminal.
 
 Available \`suwappu\` commands the user can run: \`chains\`, \`tokens\`,
 \`prices\`, \`portfolio\`, \`quote\`, \`swap\`, \`swap-status\`, \`me\`, \`billing\`,
-\`auth\`, \`register\`, and \`ai\` (this assistant). Every command supports
+\`auth\`, \`register\`, \`login\`, \`logout\`, and \`ai\` (this assistant). Every command supports
 \`-o json\` for machine-parseable output. Prefer pointing the user at the
 concrete command and flags over vague advice, and never fabricate a command
 that isn't in this list.`;
