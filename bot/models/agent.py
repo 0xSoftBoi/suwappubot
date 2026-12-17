@@ -25,3 +25,14 @@ class RegisteredAgent(Base):
     total_requests = Column(Integer, default=0)
     total_swaps = Column(Integer, default=0)
     updated_at = Column(DateTime, default=datetime.utcnow)
+
+    # Acquisition attribution (write-once) + self-reported client
+    first_touch_source = Column(String(64), nullable=True)
+    first_touch_utm_source = Column(String(100), nullable=True)
+    first_touch_utm_medium = Column(String(100), nullable=True)
+    first_touch_utm_campaign = Column(String(100), nullable=True)
+    first_touch_referrer = Column(String(255), nullable=True)
+    first_touch_landing = Column(String(255), nullable=True)
+    first_touch_at = Column(DateTime, nullable=True)
+    client_name = Column(String(100), nullable=True)
+    client_version = Column(String(50), nullable=True)

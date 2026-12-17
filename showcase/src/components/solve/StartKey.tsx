@@ -1,5 +1,6 @@
 'use client';
 
+import { firstTouchFields } from '@/lib/attribution';
 import { useRef, useState } from 'react';
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@ui-sdk/react/tabs';
 import { track } from '@/lib/analytics';
@@ -47,7 +48,7 @@ export default function StartKey({ bash, ts, python }: { bash: string; ts: strin
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'omit',
-        body: JSON.stringify({ name, ...(description.trim() ? { description: description.trim() } : {}) }),
+        body: JSON.stringify({ name, ...(description.trim() ? { description: description.trim() } : {}), ...firstTouchFields() }),
       });
       const data = await res.json().catch(() => null);
       if (res.ok && data?.agent?.api_key) {

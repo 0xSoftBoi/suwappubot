@@ -1081,6 +1081,9 @@ class Settings(BaseSettings):
     linear_team_id: Optional[str] = Field(
         default=None, description="Linear team ID (UUID) that support-ticket issues are filed under"
     )
+    support_group_chat_id: Optional[str] = Field(
+        default=None, description="Telegram chat ID of the support group (optional)"
+    )
 
     # Resend (transactional email — bot/services/waitlist_email.py)
     resend_api_key: str = Field(
@@ -1151,6 +1154,11 @@ class Settings(BaseSettings):
     )
     admin_telegram_ids: str = Field(
         default="", description="Comma-separated Telegram user IDs for admin access"
+    )
+    enterprise_lead_reminder_hours: float = Field(
+        default=4.0,
+        description="Hours before an unanswered enterprise lead is re-alerted to admins "
+        "(a second reminder always follows at 24h)",
     )
 
     # Natural-language trade intent parsing (Anthropic). OFF by default — NL

@@ -737,6 +737,7 @@ publicSwapRoutes.post('/execute', flexAuth(), async (c) => {
 				gasFee: parseFloat(quote.estimatedGasUsd) || null,
 				bridgeFee: parseFloat(quote.bridgeFeeUsd) || null,
 				idempotencyKey,
+				surface: 'terminal',
 			})
 
 			// Idempotency replay: this key already has a live (pending/completed)

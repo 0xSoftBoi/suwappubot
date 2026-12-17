@@ -369,6 +369,9 @@ async def provision_agent_wallet(
                 user = session.query(User).filter(User.telegram_id == agent_tg_id).first()
                 if not user:
                     user = User(telegram_id=agent_tg_id, username=name, first_name="Agent")
+                    from bot.services.attribution import record_first_touch
+
+                    record_first_touch(user, surface="agent_api", source="agent_backing")
                     session.add(user)
                     session.flush()
                     logger.info(f"Created agent user: id={user.id}, telegram_id={agent_tg_id}")

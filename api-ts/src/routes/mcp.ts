@@ -8,6 +8,7 @@
  * Auth: Bearer token (same agent API key as /v1/agent/*)
  */
 
+import { boundClient } from '../lib/attribution'
 import { fromAtomic, resolveNearAsset, toAtomic } from '../services/near/assets'
 import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
@@ -1747,14 +1748,37 @@ mcpRoutes.post('/', async (c) => {
 				instructions: MCP_INSTRUCTIONS,
 			}, { ttlMs: MCP_DISCOVERY_TTL_MS, cacheScope: 'public' })), 200)
 
-		case 'initialize':
+		case 'initialize': {
 			if (modern) return c.json(rpcErr(req.id, -32601, 'Unknown method: initialize', undefined, 'NOT_FOUND'), 404)
+			// Attribution: record the MCP client identity once (write-once; best-effort,
+			// never blocks the handshake). Only the bounded name/version are kept.
+			const clientInfo = (req.params || {}).clientInfo as { name?: unknown; version?: unknown } | undefined
+			const mcpClient = boundClient(clientInfo?.name, clientInfo?.version)
+			// initialize is a public method, so authenticate softly here: a bad or missing
+			// key must not change the handshake result, it just skips the write.
+			let initAgent: Agent | undefined = agent
+			if (!initAgent && mcpClient && hasAuthHeader) {
+				try {
+					await agentBearerAuth()(c, async () => {})
+					initAgent = c.get('agent')
+				} catch {
+					initAgent = undefined
+				}
+			}
+			if (initAgent && mcpClient && !initAgent.clientName) {
+				const agentId = initAgent.id
+				await runEffectEither(Effect.gen(function* () {
+					const agentService = yield* AgentService
+					yield* agentService.setClientIfUnset(agentId, mcpClient)
+				}))
+			}
 			return c.json(rpcOk(req.id, {
 				protocolVersion: negotiateProtocolVersion((req.params || {}).protocolVersion),
 				capabilities: { tools: {}, resources: {}, prompts: {} },
 				serverInfo: MCP_SERVER_INFO,
 				instructions: MCP_INSTRUCTIONS,
 			}), 200)
+		}
 
 		case 'tools/list':
 			return c.json(rpcOk(req.id, resultForMcpEra(

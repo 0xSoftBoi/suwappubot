@@ -408,6 +408,7 @@ swapRoutes.post('/execute', ipRateLimit(10), telegramAuth(), async (c) => {
 				gasFee: parseFloat(quote.estimatedGasUsd) || null,
 				bridgeFee: parseFloat(quote.bridgeFeeUsd) || null,
 				idempotencyKey,
+				surface: 'miniapp',
 			})
 
 			// Idempotency replay: this key already has a live (pending/completed)

@@ -27,12 +27,12 @@ class MetricsService:
             today = datetime.now(timezone.utc).date()
             active_today = (
                 session.query(User)
-                .filter(User.updated_at >= datetime(today.year, today.month, today.day))
+                .filter(User.last_active_at >= datetime(today.year, today.month, today.day))
                 .count()
             )
 
             week_ago = datetime.now(timezone.utc) - timedelta(days=7)
-            active_week = session.query(User).filter(User.updated_at >= week_ago).count()
+            active_week = session.query(User).filter(User.last_active_at >= week_ago).count()
 
             # Transaction counts
             total_swaps = session.query(SwapTransaction).count()

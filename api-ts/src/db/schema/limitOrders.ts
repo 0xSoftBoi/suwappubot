@@ -20,6 +20,8 @@ export const limitOrderStatusEnum = pgEnum('limit_order_status', [
 
 export const limitOrders = pgTable('limit_orders', {
 	id: serial('id').primaryKey(),
+	// Originating surface (additive/nullable; column added by Python runtime migration).
+	surface: varchar('surface', { length: 20 }),
 	userId: integer('user_id')
 		.notNull()
 		.references(() => users.id),

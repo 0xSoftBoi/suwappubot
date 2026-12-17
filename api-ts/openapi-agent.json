@@ -3843,6 +3843,36 @@
               "type": "string"
             },
             "additionalProperties": true
+          },
+          "utm_source": {
+            "type": "string",
+            "maxLength": 100,
+            "pattern": "^[\\x20-\\x7E]*$"
+          },
+          "utm_medium": {
+            "type": "string",
+            "maxLength": 100,
+            "pattern": "^[\\x20-\\x7E]*$"
+          },
+          "utm_campaign": {
+            "type": "string",
+            "maxLength": 100,
+            "pattern": "^[\\x20-\\x7E]*$"
+          },
+          "referrer": {
+            "type": "string",
+            "maxLength": 255,
+            "pattern": "^[\\x20-\\x7E]*$"
+          },
+          "landing": {
+            "type": "string",
+            "maxLength": 255,
+            "pattern": "^[\\x20-\\x7E]*$"
+          },
+          "source": {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[\\x20-\\x7E]*$"
           }
         },
         "required": [

@@ -687,6 +687,9 @@ async def _create_oauth_user(
         tos_accepted=True,  # OAuth implies acceptance
         tos_accepted_at=datetime.utcnow(),
     )
+    from bot.services.attribution import record_first_touch
+
+    record_first_touch(user, surface="web", source=f"oauth_{user_info.provider}")
     db.add(user)
     db.commit()
     db.refresh(user)

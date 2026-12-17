@@ -22,6 +22,8 @@ export const dcaOrderStatusEnum = pgEnum('dca_order_status', [
 
 export const dcaOrders = pgTable('dca_orders', {
 	id: serial('id').primaryKey(),
+	// Originating surface (additive/nullable; column added by Python runtime migration).
+	surface: varchar('surface', { length: 20 }),
 	userId: integer('user_id')
 		.notNull()
 		.references(() => users.id),

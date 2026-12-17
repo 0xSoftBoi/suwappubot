@@ -54,6 +54,20 @@ export const agents = pgTable('agents', {
 	// (see routes/agent.ts's 409 re-link guard) rather than a bare re-mint.
 	ownerUserId: integer('owner_user_id').references(() => users.id),
 
+	// First-touch attribution (additive/nullable). Columns added by Python's runtime
+	// migrations in database/db.py (ADR 0003) — declared here only, no migration to run.
+	firstTouchSource: varchar('first_touch_source', { length: 64 }),
+	firstTouchUtmSource: varchar('first_touch_utm_source', { length: 100 }),
+	firstTouchUtmMedium: varchar('first_touch_utm_medium', { length: 100 }),
+	firstTouchUtmCampaign: varchar('first_touch_utm_campaign', { length: 100 }),
+	firstTouchReferrer: varchar('first_touch_referrer', { length: 255 }),
+	firstTouchLanding: varchar('first_touch_landing', { length: 255 }),
+	firstTouchAt: timestamp('first_touch_at'),
+
+	// Client identity (write-once): X-Suwappu-Client header, parsed User-Agent, or MCP clientInfo.
+	clientName: varchar('client_name', { length: 100 }),
+	clientVersion: varchar('client_version', { length: 50 }),
+
 	// Crypto-native subscription overlay (set by POST /v1/agent/billing/subscribe).
 	// When subscriptionExpiresAt is in the future, the agent's *effective* tier is
 	// subscriptionTier (resolved at auth time — see middleware/auth.ts). This is a

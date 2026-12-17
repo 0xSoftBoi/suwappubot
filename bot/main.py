@@ -388,6 +388,12 @@ async def error_handler(update: Update, context) -> None:
 
 def add_handlers(application: Application) -> None:
     """Add all handlers to the application."""
+    # Attribution: stamp surface + bump users.last_active_at (throttled, never raises).
+    from telegram.ext import TypeHandler
+    from bot.services.attribution import track_telegram_activity
+
+    application.add_handler(TypeHandler(Update, track_telegram_activity, block=True), group=-1)
+
     # ============ AEGIS OBSERVE-MODE SCAN (group -1) ============
     # Runs before every group-0 handler below on EVERY update that carries
     # text/caption (free text, captions, forwarded messages all qualify —

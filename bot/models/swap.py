@@ -59,6 +59,7 @@ class SwapTransaction(Base):
 
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    surface = Column(String(20), nullable=True)  # attribution: which client created the row
 
     # Source details
     from_chain = Column(String(50), nullable=False)

@@ -370,6 +370,13 @@ export interface RegisterAgentArgs {
   description?: string;
   callbackUrl?: string;
   metadata?: Record<string, unknown>;
+  /** Optional first-touch attribution (printable ASCII, length-capped server-side). */
+  utmSource?: string;
+  utmMedium?: string;
+  utmCampaign?: string;
+  referrer?: string;
+  landing?: string;
+  source?: string;
 }
 
 export interface RegisterAgentResult {

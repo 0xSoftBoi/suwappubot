@@ -3,6 +3,7 @@
 import { useRef, useState } from 'react';
 import { Field, FieldControl, FieldLabel } from '@ui-sdk/react/field';
 import { track } from '@/lib/analytics';
+import { firstTouchFields } from '@/lib/attribution';
 import { callApi } from './api';
 import { KEY_RE, getKeyReady, maskKey, useApiKey } from './keyStore';
 import { useLiveSlug } from './ApiKeyProvider';
@@ -27,7 +28,7 @@ export default function KeyBar(_props: { compact?: boolean }) {
   async function create() {
     if (inflight.current) return;
     inflight.current = true; setBusy(true); setErr(null);
-    const r = await callApi({ method: 'POST', path: '/v1/agent/register', body: { name: `site-${rand()}` } });
+    const r = await callApi({ method: 'POST', path: '/v1/agent/register', body: { name: `site-${rand()}`, ...firstTouchFields() } });
     const d = r.data as { agent?: { api_key?: string } } | null;
     if (r.ok && d?.agent?.api_key && await getKeyReady()) {
       // A key appeared while registering (another tab/widget): never overwrite it silently.

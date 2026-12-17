@@ -95,6 +95,7 @@ class LimitOrder(Base):
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     wallet_id = Column(Integer, ForeignKey("wallets.id"), nullable=False)
+    surface = Column(String(20), nullable=True)  # attribution
 
     order_type = Column(String(20), nullable=False)  # limit_buy, limit_sell, stop_loss
     status = Column(String(20), default=OrderStatus.PENDING.value)
@@ -151,6 +152,7 @@ class DCAOrder(Base):
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     wallet_id = Column(Integer, ForeignKey("wallets.id"), nullable=False)
+    surface = Column(String(20), nullable=True)  # attribution
 
     status = Column(String(20), default=DCAStatus.ACTIVE.value)
 

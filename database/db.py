@@ -831,6 +831,9 @@ def _ensure_schema(db_engine) -> None:
     _create_onchain_rewards_tables(db_engine, inspector, is_sqlite)
     _create_agent_session_delegations(db_engine, inspector, is_sqlite)
 
+    # --- Acquisition attribution columns (additive, nullable) ---
+    _ensure_attribution_columns(db_engine, inspector, is_sqlite)
+
     # --- Token Intel / Dev Tracking: deployer_watches, deployer_watch_hits ---
     _create_token_intel_tables(db_engine, inspector, is_sqlite)
 
@@ -5380,6 +5383,56 @@ def _create_autopilot_tables(db_engine, inspector, is_sqlite: bool) -> None:
             "ON autopilot_journal(agent_id, created_at)",
         ):
             conn.execute(text(stmt))
+
+
+def _ensure_attribution_columns(db_engine, inspector, is_sqlite: bool) -> None:
+    """Add acquisition-attribution columns idempotently (additive, nullable only).
+
+    Mirrors the api-ts Drizzle schema (users/agents/swap_transactions/limit_orders/dca_orders).
+    """
+    ts = "DATETIME" if is_sqlite else "TIMESTAMP"
+    first_touch = [
+        ("first_touch_source", "VARCHAR(64)"),
+        ("first_touch_utm_source", "VARCHAR(100)"),
+        ("first_touch_utm_medium", "VARCHAR(100)"),
+        ("first_touch_utm_campaign", "VARCHAR(100)"),
+        ("first_touch_referrer", "VARCHAR(255)"),
+        ("first_touch_landing", "VARCHAR(255)"),
+        ("first_touch_at", ts),
+    ]
+    plan = {
+        "users": [("signup_surface", "VARCHAR(20)")] + first_touch,
+        "agents": first_touch + [("client_name", "VARCHAR(100)"), ("client_version", "VARCHAR(50)")],
+        "swap_transactions": [("surface", "VARCHAR(20)")],
+        "limit_orders": [("surface", "VARCHAR(20)")],
+        "dca_orders": [("surface", "VARCHAR(20)")],
+    }
+    try:
+        tables = set(inspector.get_table_names())
+    except Exception:
+        return
+    for table, columns in plan.items():
+        if table not in tables:
+            continue
+        try:
+            existing = {c["name"] for c in inspect(db_engine).get_columns(table)}
+        except Exception:
+            continue
+        for name, ddl_type in columns:
+            if name in existing:
+                continue
+            stmt = (
+                f"ALTER TABLE {table} ADD COLUMN {name} {ddl_type}"
+                if is_sqlite
+                else f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {ddl_type}"
+            )
+            try:
+                with db_engine.begin() as conn:
+                    conn.execute(text(stmt))
+            except Exception as e:
+                logger.warning(
+                    f"attribution column {table}.{name} failed ({type(e).__name__}): {e}"
+                )
 
 
 def _create_agent_session_delegations(db_engine, inspector, is_sqlite: bool) -> None:

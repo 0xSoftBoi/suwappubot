@@ -4,6 +4,8 @@ import { users } from './users'
 
 export const swapTransactions = pgTable('swap_transactions', {
 	id: serial('id').primaryKey(),
+	// Originating surface (additive/nullable; column added by Python runtime migration).
+	surface: varchar('surface', { length: 20 }),
 	userId: integer('user_id')
 		.notNull()
 		.references(() => users.id),

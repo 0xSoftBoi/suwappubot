@@ -3197,11 +3197,15 @@ async def create_terminal_limit_order(
     if body.expiresInHours is not None and body.expiresInHours <= 0:
         raise HTTPException(status_code=400, detail="Expiry must be greater than zero")
 
-    wallet = _default_terminal_wallet(db, user_id)
-    if not wallet:
-        raise HTTPException(status_code=400, detail="Connect Turnkey first to create a limit order")
-
     from_chain = body.fromChain.strip().lower()
+    from bot.services.orders import NO_SIGNING_WALLET_MESSAGE, pick_signing_wallet
+
+    wallet = pick_signing_wallet(db, user_id, from_chain)
+    if not wallet:
+        raise HTTPException(
+            status_code=400, detail=NO_SIGNING_WALLET_MESSAGE.format(chain=from_chain)
+        )
+
     to_chain = body.toChain.strip().lower()
     from_token = body.fromToken.strip().upper()
     to_token = body.toToken.strip().upper()
@@ -3302,9 +3306,13 @@ async def create_terminal_dca_order(
     if interval_hours is None:
         raise HTTPException(status_code=400, detail="Unsupported DCA frequency")
 
-    wallet = _default_terminal_wallet(db, user_id)
+    from bot.services.orders import NO_SIGNING_WALLET_MESSAGE, pick_signing_wallet
+
+    wallet = pick_signing_wallet(db, user_id, "ethereum")
     if not wallet:
-        raise HTTPException(status_code=400, detail="Connect Turnkey first to create a DCA order")
+        raise HTTPException(
+            status_code=400, detail=NO_SIGNING_WALLET_MESSAGE.format(chain="Ethereum")
+        )
 
     from bot.models.advanced import DCAOrder
 
@@ -4726,7 +4734,9 @@ async def get_my_wallets(
 
 @router.post("/wallets/default", response_model=WalletCreateResponse)
 async def get_or_create_wallet(
-    tg_user: TelegramUser = Depends(get_telegram_user), db: Session = Depends(get_db)
+    tg_user: TelegramUser = Depends(get_telegram_user),
+    db: Session = Depends(get_db),
+    x_telegram_init_data: Optional[str] = Header(None, alias="X-Telegram-Init-Data"),
 ):
     """
     Get the user's default wallet, or create one if none exists.
@@ -4746,6 +4756,11 @@ async def get_or_create_wallet(
             first_name=tg_user.first_name,
             last_name=tg_user.last_name,
             created_at=datetime.utcnow(),
+        )
+        from bot.services.attribution import init_data_start_param, record_first_touch
+
+        record_first_touch(
+            user, surface="miniapp", source=init_data_start_param(x_telegram_init_data)
         )
         db.add(user)
         db.commit()

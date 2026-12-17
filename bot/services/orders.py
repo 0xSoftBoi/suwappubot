@@ -220,6 +220,59 @@ def _unresolved_legacy_dca_attempt(session, order):
     )
 
 
+SERVER_SIGNING_PROVIDERS = ("local", "turnkey")
+
+NO_SIGNING_WALLET_MESSAGE = (
+    "Automated orders need a Suwappu wallet on {chain}. Connected wallets sign each "
+    "trade themselves, so they cannot run limit or DCA orders for you. Create a Suwappu "
+    "wallet for this network in the wallet section (or /w in the bot), fund it, then place "
+    "the order again."
+)
+
+
+def order_chain_family(chain: str) -> str:
+    normalized = (chain or "").strip().lower()
+    if normalized in {"solana", "tron", "starknet"}:
+        return normalized
+    return "evm"
+
+
+def wallet_can_sign_order(wallet, from_chain: str) -> Optional[str]:
+    """Return None when the server can sign for this wallet/chain, else the reason."""
+    provider = (getattr(wallet, "wallet_provider", None) or "local").lower()
+    if provider not in SERVER_SIGNING_PROVIDERS:
+        return (
+            "This order is bound to a connected (external) wallet, which signs each trade "
+            "itself, so the server cannot execute it. Place a new order from a Suwappu wallet."
+        )
+    if getattr(wallet, "chain_type", None) != order_chain_family(from_chain):
+        return (
+            f"This order's wallet is on a different network family than {from_chain}, so it "
+            f"cannot be signed. Place a new order from a Suwappu wallet on {from_chain}."
+        )
+    return None
+
+
+def pick_signing_wallet(db, user_id: int, from_chain: str):
+    """Active wallet the server can sign with on from_chain's family, default first."""
+    from bot.models.user import Wallet
+
+    return (
+        db.query(Wallet)
+        .filter(
+            Wallet.user_id == user_id,
+            Wallet.is_active == True,  # noqa: E712
+            Wallet.chain_type == order_chain_family(from_chain),
+            or_(
+                Wallet.wallet_provider.is_(None),
+                Wallet.wallet_provider.in_(SERVER_SIGNING_PROVIDERS),
+            ),
+        )
+        .order_by(Wallet.is_default.desc(), Wallet.id.asc())
+        .first()
+    )
+
+
 def _truncate_reason(reason: str) -> str:
     reason = " ".join(str(reason).split())
     if len(reason) <= _ERROR_MESSAGE_MAX:
@@ -883,6 +936,14 @@ class OrderService:
 
             if not wallet:
                 logger.error(f"Wallet {order.wallet_id} not found for Limit Order {order.id}")
+                return
+
+            unsignable = wallet_can_sign_order(wallet, order.from_chain)
+            if unsignable:
+                logger.error("Limit order %d cannot be signed: %s", order.id, unsignable)
+                changed = await run_in_db(lambda: self._fail_limit_order(order.id, unsignable))
+                if self._bot and changed:
+                    await self._notify_order_failed(order, unsignable, needs_verification=False)
                 return
 
             # 2. Get Quote
@@ -1625,6 +1686,15 @@ class OrderService:
             if db_order:
                 db_order.next_execution_at = datetime.utcnow() + delay
 
+    @staticmethod
+    def _pause_unsignable_dca(order_id: int, reason: str) -> None:
+        """Pause a DCA plan the server can never sign for (no error column; logged)."""
+        with get_session() as session:
+            db_order = session.query(DCAOrder).filter(DCAOrder.id == order_id).first()
+            if db_order and db_order.status == DCAStatus.ACTIVE.value:
+                db_order.status = DCAStatus.PAUSED.value
+                logger.warning("DCA order %d paused: %s", order_id, reason)
+
     async def _execute_dca_order(self, order: DCAOrder):
         """Execute a due DCA order using SwapEngine."""
         if not self._swap_engine:
@@ -1789,6 +1859,12 @@ class OrderService:
                 # self-healing, yet pausing the plan on a transient lookup
                 # failure would be worse, so back off rather than decide.
                 await run_in_db(lambda: self._delay_dca(order.id, _FAILED_RETRY_BACKOFF))
+                return
+
+            unsignable = wallet_can_sign_order(wallet, order.from_chain)
+            if unsignable:
+                logger.error("DCA order %d cannot be signed: %s", order.id, unsignable)
+                await run_in_db(lambda: self._pause_unsignable_dca(order.id, unsignable))
                 return
 
             # Convert amount for quote
