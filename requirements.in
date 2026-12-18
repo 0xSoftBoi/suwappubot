@@ -12,9 +12,9 @@
 # transitive past its parent's constraint (see the #459 breakage).
 
 # ---- Web framework / server ----
-fastapi==0.165.2
-uvicorn[standard]>=0.56.0,<1.0          # ASGI server — entrypoint
-uvloop>=0.23.0,<1.0                     # fast event loop (api/main.py)
+fastapi==0.168.1
+uvicorn[standard]>=0.57.0,<1.0          # ASGI server — entrypoint
+uvloop>=0.24.0,<1.0                     # fast event loop (api/main.py)
 
 # ---- Error tracking (optional; no-op unless SENTRY_DSN is set) ----
 sentry-sdk[fastapi]==2.66.1
@@ -35,7 +35,7 @@ websockets==15.0.1
 certifi>=2026.11.20
 # urllib3 is transitive, but floored deliberately to pull in the patched
 # decompression-bomb + cross-origin-redirect-header advisories.
-urllib3>=2.7.0
+urllib3>=2.8.1
 
 # ---- LLM (natural-language trade intent parsing, NL_TRADING_ENABLED) ----
 anthropic
@@ -61,20 +61,20 @@ python-dotenv>=1.2.4
 cryptography==50.0.0
 dnspython==2.9.2                      # DKIM TXT lookup for email social recovery
 PyJWT==2.15.1
-pyotp==2.12.4
+pyotp==2.12.5
 
 # ---- EVM / web3 ----
 web3==7.16.0
 eth-account==0.13.7
 eth-abi==5.2.0
 eth-utils==5.3.1
-x402[evm,httpx]==2.29.0                # official x402 v2 SDK (resource server + facilitator client)
+x402[evm,httpx]==2.31.0                # official x402 v2 SDK (resource server + facilitator client)
 pytempo==0.7.0                        # Tempo type-0x76 gasless fee-payer SDK
 
 # ---- Solana ----
 solana==0.40.1
 solders==0.28.0
-base58==2.1.1
+base58==2.2.0
 
 # ---- Tron ----
 tronpy>=0.5,<1.0
@@ -95,7 +95,7 @@ qrcode>=7.4,<9.0
 Pillow>=12.3.0                          # imported as PIL
 
 # ---- Cache ----
-redis==8.2.0
+redis==8.2.1
 
 # ---- Serialization / misc ----
 orjson>=3.13.0
