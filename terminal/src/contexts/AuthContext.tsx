@@ -22,12 +22,26 @@ const SESSION_PROBE_RETRIES = 2
 const SESSION_PROBE_BACKOFF_MS = 400
 import { getPhantom, isPhantomAvailable, siwsInputFromChallenge } from '../lib/phantom'
 import { api } from '../lib/api'
+import { track, trackOnce, errCode } from '../lib/track'
+import { identifyTerminalUser, resetTerminalIdentity } from '../lib/posthog'
+import { getFirstTouch } from '../lib/attribution'
 import { hasTradingProof } from '../lib/sessionProof'
 import {
   isExternalProvider,
   isLedgerConnectorId,
   resolveWalletProviderTag,
 } from '../lib/walletProvider'
+
+// Coarse, non-identifying wallet label for analytics (never the address).
+function walletProviderLabel(connectorId?: string | null): string {
+  const id = (connectorId ?? '').toLowerCase()
+  if (id.includes('metamask')) return 'metamask'
+  if (id.includes('walletconnect')) return 'walletconnect'
+  if (id.includes('ledger')) return 'ledger'
+  if (id.includes('coinbase')) return 'coinbase'
+  if (id.includes('phantom')) return 'phantom'
+  return id ? 'other' : 'unknown'
+}
 
 interface AuthContextType {
   isAuthenticated: boolean
@@ -161,6 +175,8 @@ function AuthInner({ children }: { children: ReactNode }) {
       // passkey/OAuth prompt. This runs BEFORE the passkey/cookie resume below.
       const tgInitData =
         typeof window !== 'undefined' ? window.Telegram?.WebApp?.initData : undefined
+      const ft = getFirstTouch()
+      trackOnce('app_opened', { e: 'app_opened', p: { telegram: !!tgInitData, ft_source: ft?.utm_source, ft_medium: ft?.utm_medium, ft_campaign: ft?.utm_campaign } })
       if (tgInitData) {
         try {
           window.Telegram?.WebApp?.ready()
@@ -168,6 +184,7 @@ function AuthInner({ children }: { children: ReactNode }) {
         } catch {
           // SDK methods are best-effort; ignore if unavailable.
         }
+        track({ e: 'auth_started', p: { method: 'telegram' } })
         try {
           const result = await api.telegramAuth(tgInitData)
           setAuthToken(result.token, result.expiresAt)
@@ -178,8 +195,10 @@ function AuthInner({ children }: { children: ReactNode }) {
           setIsAuthenticated(true)
           setIsTelegram(true)
           setIsLoading(false)
+          track({ e: 'auth_completed', p: { method: 'telegram' } })
           return
         } catch (err: unknown) {
+          track({ e: 'auth_failed', p: { method: 'telegram', reason: errCode(err) } })
           // Fall through to the standard passkey/cookie flow if Telegram auth fails.
           setError(errorDetail(err))
         }
@@ -210,6 +229,7 @@ function AuthInner({ children }: { children: ReactNode }) {
           : null
       if (authError) {
         setError(`Sign-in failed: ${authError.replace(/_/g, ' ')}`)
+        track({ e: 'auth_failed', p: { method: 'oauth', reason: authError.replace(/[^a-z0-9_]/gi, '').slice(0, 40) || 'unknown' } })
         const url = new URL(window.location.href)
         url.searchParams.delete('auth_error')
         window.history.replaceState({}, '', url.toString())
@@ -239,6 +259,7 @@ function AuthInner({ children }: { children: ReactNode }) {
           setWalletProvider(me.walletProvider)
           setSessionSource(me.sessionSource)
           setIsAuthenticated(true)
+          if (returningFromOAuth) track({ e: 'auth_completed', p: { method: 'oauth' } })
         } else if (shouldClearSession(lastErr)) {
           if (token) clearAuthToken()
         } else if (lastErr) {
@@ -413,6 +434,7 @@ function AuthInner({ children }: { children: ReactNode }) {
 
     signingOutRef.current = false
     const flowEpoch = authFlowEpoch.current
+    track({ e: 'auth_started', p: { method: 'passkey' } })
     try {
       setIsLoading(true)
       setError(null)
@@ -441,7 +463,10 @@ function AuthInner({ children }: { children: ReactNode }) {
       setWalletAddress(result.walletAddress)
       setSessionSource('passkey')
       setIsAuthenticated(true)
+      track({ e: 'auth_completed', p: { method: 'passkey' } })
+      track({ e: 'wallet_connected', p: { provider: 'turnkey' } })
     } catch (err: unknown) {
+      track({ e: 'auth_failed', p: { method: 'passkey', reason: /cancel|notallowed/i.test(errorDetail(err)) ? 'cancelled' : errCode(err) } })
       setError(errorDetail(err))
     } finally {
       setIsLoading(false)
@@ -456,6 +481,7 @@ function AuthInner({ children }: { children: ReactNode }) {
   const signInWithGoogle = useCallback(() => {
     if (typeof window === 'undefined') return
     setError(null)
+    track({ e: 'auth_started', p: { method: 'oauth' } })
     // OAuth completes with an HttpOnly cookie. Remove any old Bearer session
     // before leaving so it cannot override that cookie on the return request.
     clearAuthToken()
@@ -485,6 +511,7 @@ function AuthInner({ children }: { children: ReactNode }) {
       const flowEpoch = authFlowEpoch.current
       setIsWalletConnecting(true)
       const task = (async (): Promise<boolean> => {
+        track({ e: 'auth_started', p: { method: 'siwe' } })
         try {
           const { message, nonce } = await api.walletChallenge(address, connectedChainId)
           const signature = await signMessageAsync({ message })
@@ -503,8 +530,10 @@ function AuthInner({ children }: { children: ReactNode }) {
           setWalletProvider(providerTag)
           setSessionSource('siwe')
           setIsAuthenticated(true)
+          track({ e: 'auth_completed', p: { method: 'siwe' } })
           return true
         } catch (err: unknown) {
+          track({ e: 'auth_failed', p: { method: 'siwe', reason: /reject|denied|cancel|user rejected/i.test(errorDetail(err)) ? 'cancelled' : errCode(err) } })
           const status = errorStatus(err)
           if (status === 404 || status === 501) {
             setIsWalletAuthAvailable(false)
@@ -643,6 +672,7 @@ function AuthInner({ children }: { children: ReactNode }) {
       try {
         setIsLoading(true)
         setError(null)
+        track({ e: 'auth_started', p: { method: 'solana' } })
         const address = provider.publicKey?.toString() ?? (await provider.connect()).publicKey.toString()
         const { nonce, message } = await api.solanaChallenge(address)
 
@@ -668,7 +698,10 @@ function AuthInner({ children }: { children: ReactNode }) {
         setWalletProvider('external')
         setSessionSource('siwe')
         setIsAuthenticated(true)
+        track({ e: 'wallet_connected', p: { provider: 'phantom' } })
+        track({ e: 'auth_completed', p: { method: 'solana' } })
       } catch (err: unknown) {
+        track({ e: 'auth_failed', p: { method: 'solana', reason: /reject|denied|cancel|user rejected/i.test(errorDetail(err)) ? 'cancelled' : errCode(err) } })
         if (/reject|denied|cancel|user rejected/i.test(errorDetail(err))) {
           setError('Phantom sign-in was cancelled.')
         } else {
@@ -686,12 +719,25 @@ function AuthInner({ children }: { children: ReactNode }) {
     return task
   }, [])
 
+  // Link PostHog to an opaque internal id once the terminal knows the user (covers
+  // every sign-in path and resumed sessions). Never a username, email, address or telegram id.
+  useEffect(() => {
+    if (isAuthenticated && userId) identifyTerminalUser(`u_${userId}`)
+  }, [isAuthenticated, userId])
+
+  // External EVM wallet connected (independent of whether SIWE then succeeds).
+  const connectedConnectorId = isConnected ? connector?.id : undefined
+  useEffect(() => {
+    if (connectedConnectorId) track({ e: 'wallet_connected', p: { provider: walletProviderLabel(connectedConnectorId) } })
+  }, [connectedConnectorId])
+
   const signOut = useCallback(() => {
     signingOutRef.current = true
     authFlowEpoch.current += 1
     // Clear both access-token and HttpOnly-cookie sessions. The network call is
     // best-effort because local state should sign out immediately even offline.
     void api.logout().catch(() => {})
+    resetTerminalIdentity()
     clearAuthToken()
     setIsAuthenticated(false)
     setSessionSource(null)

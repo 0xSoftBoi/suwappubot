@@ -1122,6 +1122,7 @@ protectedWebapp.post('/limit-orders', requireTier('pro'), async (c) => {
 				slippage: body.slippage,
 				walletAddress: body.walletAddress,
 				expiresAt,
+				surface: 'miniapp',
 			})
 
 			return {

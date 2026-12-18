@@ -12,9 +12,10 @@ import { PairProvider } from './contexts/PairContext'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { App } from './App'
 import { initPostHog } from './lib/posthog'
-import { captureRef } from './lib/attribution'
+import { captureRef, captureFirstTouch } from './lib/attribution'
 import './index.css'
 
+captureFirstTouch() // before initPostHog so the super properties can read it
 initPostHog()
 // Remember a launch/micro-product ?ref= so the eventual swap record carries it.
 captureRef(window.location.search)

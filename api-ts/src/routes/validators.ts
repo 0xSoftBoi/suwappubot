@@ -1,3 +1,4 @@
+import { attributionFields } from '../lib/attribution'
 import { z } from 'zod'
 import { isPublicUrl } from './ssrfGuard'
 
@@ -100,6 +101,8 @@ export const RegisterAgentSchema = z.object({
 		.record(z.string(), z.unknown())
 		.optional()
 		.refine(rejectReservedMetadataKeys, { message: reservedMetadataMessage }),
+	// Optional first-touch attribution (printable ASCII, length-capped).
+	...attributionFields,
 })
 
 export const QuoteRequestSchema = z.object({

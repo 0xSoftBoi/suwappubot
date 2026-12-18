@@ -36,6 +36,7 @@ export function createCorsMiddleware(allowedOrigins: string) {
 			'X-Admin-Key',
 			'X-Telegram-Init-Data',
 			'X-Suwappu-Web',
+			'X-Suwappu-Client',
 			'X-Dev-User-Id',
 			'MCP-Protocol-Version',
 			'Mcp-Method',

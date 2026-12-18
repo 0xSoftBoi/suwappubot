@@ -5,6 +5,8 @@
  * cross-subdomain cookie keeps www.suwappu.bot -> terminal.suwappu.bot as one
  * anonymous journey; explicit content/creative IDs ride along as super props.
  */
+import { getFirstTouch } from './attribution'
+
 const PROJECT_TOKEN = import.meta.env.VITE_POSTHOG_KEY || "phc_mG2CgVbedj3MpkchVPdmWWPEdReKwcPDTmwXE6efXGYU"
 
 const POSTHOG_LOADER = "!function(t,e){var o,n,p,r;e.__SV||(window.posthog&&window.posthog.__loaded)||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(\".\");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement(\"script\")).type=\"text/javascript\",p.crossOrigin=\"anonymous\",p.async=!0,p.src=s.api_host.replace(\".i.posthog.com\",\"-assets.i.posthog.com\")+\"/static/array.js\",(r=t.getElementsByTagName(\"script\")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a=\"posthog\",u.people=u.people||[],u.toString=function(t){var e=\"posthog\";return\"posthog\"!==a&&(e+=\".\"+a),t||(e+=\" (stub)\"),e},u.people.toString=function(){return u.toString(1)+\".people (stub)\"},o=\"init capture register register_once register_for_session unregister unregister_for_session getFeatureFlag getFeatureFlagResult isFeatureEnabled reloadFeatureFlags updateEarlyAccessFeatureEnrollment getEarlyAccessFeatures on onFeatureFlags onSessionId getSurveys getActiveMatchingSurveys renderSurvey canRenderSurvey getNextSurveyStep identify setPersonProperties group resetGroups setPersonPropertiesForFlags resetPersonPropertiesForFlags setGroupPropertiesForFlags resetGroupPropertiesForFlags reset get_distinct_id getGroups get_session_id get_session_replay_url alias set_config startSessionRecording stopSessionRecording sessionRecordingStarted captureException loadToolbar get_property getSessionProperty createPersonProfile opt_in_capturing opt_out_capturing has_opted_in_capturing has_opted_out_capturing clear_opt_in_out_capturing debug\".split(\" \"),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);";
@@ -91,7 +93,11 @@ export function initPostHog() {
   // PRIVACY: bank/pay screens show balances, names, handles, invoice slugs. Nothing implicit may leave:
   // no autocapture/heatmaps/dead clicks/exceptions/replay, no automatic pageview/pageleave, and every event is URL-sanitised.
   ph.init(PROJECT_TOKEN, {
-    api_host: 'https://us.i.posthog.com',
+    // Production goes through the same-origin /ingest proxy in nginx.conf so
+    // tracker blockers don't drop events; the loader derives the assets URL
+    // (/ingest/static/array.js) from this. Dev has no proxy, so hit PostHog direct.
+    api_host: import.meta.env.VITE_POSTHOG_HOST || (import.meta.env.PROD ? '/ingest' : 'https://us.i.posthog.com'),
+    ui_host: 'https://us.posthog.com',
     defaults: '2026-05-30',
     cross_subdomain_cookie: true,
     cookie_persisted_properties: ['content_id', 'creative_variant_id'],
@@ -116,6 +122,9 @@ export function initPostHog() {
   const q = new URLSearchParams(window.location.search)
   const reg: Record<string, string> = {}
   for (const k of ['content_id', 'creative_variant_id']) { const v = q.get(k); if (v) reg[k] = v }
+  const ft = getFirstTouch() // campaign tags only, no PII
+  if (ft) for (const k of ['utm_source', 'utm_medium', 'utm_campaign'] as const) { if (ft[k]) reg[`ft_${k}`] = ft[k] as string }
+  if (ft?.referrer) reg.ft_referrer_host = ft.referrer
   if (Object.keys(reg).length) ph.register(reg)
   ph.capture('terminal_arrived', { surface: 'terminal' })
   capturePageview()
@@ -134,6 +143,8 @@ export function initPostHog() {
 
 type PostHogClient = {
   capture?: (event: string, properties?: Record<string, unknown>) => void
+  identify?: (distinctId: string, properties?: Record<string, unknown>) => void
+  reset?: (resetDeviceId?: boolean) => void
 }
 
 /** Low-volume product funnel events. Never pass wallet addresses or secrets. */
@@ -145,4 +156,18 @@ export function captureTerminalEvent(event: string, properties?: Record<string, 
   } catch {
     // Analytics should never block a Terminal action.
   }
+}
+
+/** Link this browser's PostHog journey to an opaque account id (never a username, email, address or telegram id). */
+export function identifyTerminalUser(distinctId: string) {
+  if (typeof window === 'undefined') return
+  const posthog = (window as Window & { posthog?: PostHogClient }).posthog
+  try { posthog?.identify?.(distinctId) } catch { /* analytics never blocks */ }
+}
+
+/** Forget the identified user on logout so the next sign-in on a shared browser is not merged. */
+export function resetTerminalIdentity() {
+  if (typeof window === 'undefined') return
+  const posthog = (window as Window & { posthog?: PostHogClient }).posthog
+  try { posthog?.reset?.() } catch { /* analytics never blocks */ }
 }

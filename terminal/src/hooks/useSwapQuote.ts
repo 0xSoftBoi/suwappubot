@@ -3,10 +3,13 @@ import { useMemo } from 'react'
 import { api } from '../lib/api'
 import { waitForIntent } from '../lib/intentDelay'
 import type { SwapQuoteRequest } from '../types/api'
+import { track, errCode, type SizeBucket } from '../lib/track'
 
 export function useSwapQuote(
   request: Partial<SwapQuoteRequest> | null,
-  enabled = true
+  enabled = true,
+  // Analytics only: pass the sizeBucket to emit quote_* funnel events. Omit for background price probes.
+  analytics?: { sizeBucket: SizeBucket }
 ) {
   const isValidRequest = useMemo(() => {
     if (!request) return false
@@ -35,7 +38,17 @@ export function useSwapQuote(
     queryKey,
     queryFn: async ({ signal }) => {
       await waitForIntent(signal)
-      return api.getSwapQuote(request as SwapQuoteRequest, signal)
+      const req = request as SwapQuoteRequest
+      const a = analytics && { chain: req.fromChain, crossChain: req.fromChain !== req.toChain, sizeBucket: analytics.sizeBucket }
+      if (a) track({ e: 'quote_requested', p: a })
+      try {
+        const q = await api.getSwapQuote(req, signal)
+        if (a) track({ e: 'quote_received', p: a })
+        return q
+      } catch (err) {
+        if (a && !signal?.aborted) track({ e: 'quote_failed', p: { ...a, code: errCode(err) } })
+        throw err
+      }
     },
     enabled: enabled && isValidRequest,
     staleTime: 10_000,

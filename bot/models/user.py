@@ -51,6 +51,16 @@ class User(Base):
     # not available to US users). None = unknown -> treated as restricted.
     region = Column(String(8), nullable=True)
 
+    # Acquisition attribution (write-once; see bot/services/attribution.py)
+    signup_surface = Column(String(20), nullable=True)
+    first_touch_source = Column(String(64), nullable=True)
+    first_touch_utm_source = Column(String(100), nullable=True)
+    first_touch_utm_medium = Column(String(100), nullable=True)
+    first_touch_utm_campaign = Column(String(100), nullable=True)
+    first_touch_referrer = Column(String(255), nullable=True)
+    first_touch_landing = Column(String(255), nullable=True)
+    first_touch_at = Column(DateTime, nullable=True)
+
     # Terms of Service
     tos_accepted = Column(Boolean, default=False)
     tos_accepted_at = Column(DateTime, nullable=True)

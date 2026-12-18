@@ -50,6 +50,7 @@ CAT_USER_REJECTED = "user_rejected"
 CAT_NO_ROUTE = "no_route"
 CAT_UNSUPPORTED = "unsupported"
 CAT_ALLOWLIST_GATED = "allowlist_gated"
+CAT_SIGNING_UNAVAILABLE = "signing_unavailable"
 CAT_UNKNOWN = "unknown"
 
 
@@ -219,6 +220,16 @@ _CATEGORY_COPY: dict[str, dict[str, Any]] = {
         "action_payload": {"retry": False},
         "is_fund_loss": False,
     },
+    CAT_SIGNING_UNAVAILABLE: {
+        "title": "Signing is temporarily unavailable",
+        "explanation": (
+            "Our wallet signing service is temporarily unavailable. This is a problem "
+            "on our side, not with your wallet or the trade. Your funds were not sent."
+        ),
+        "next_action": "Please try again in a little while. We are working on it.",
+        "action_payload": {"retry": True, "button_text": "🔄 Try again"},
+        "is_fund_loss": False,
+    },
     CAT_UNKNOWN: {
         "title": "We hit a snag completing your swap",
         "explanation": (
@@ -261,6 +272,16 @@ _CODE_TO_CATEGORY: dict[ErrorCode, str] = {
 # and "user rejected" must beat a generic revert rule.
 
 _SUBSTRING_RULES: list[tuple[str, tuple[str, ...]]] = [
+    # Our signing provider is down / over quota (Turnkey 429, missing backup key).
+    # Listed first: these messages can also contain words like "rejected".
+    (
+        CAT_SIGNING_UNAVAILABLE,
+        (
+            "signing is disabled",
+            "over its allotted quota",
+            "no backup key for wallet",
+        ),
+    ),
     # User explicitly declined / cancelled signing.
     (
         CAT_USER_REJECTED,

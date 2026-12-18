@@ -1,3 +1,4 @@
+import { buildFirstTouch, resolveClientIdentity } from '../lib/attribution'
 import { withX402Keyless } from '../middleware/x402Keyless'
 import crypto from 'crypto'
 import { randomBytes, createHash } from 'node:crypto'
@@ -405,6 +406,8 @@ agentRoutes.post('/register', ipRateLimit(5), async (c) => {
 	}
 
 	const { name, description, callback_url, metadata } = parsed.data
+	const firstTouch = buildFirstTouch(parsed.data)
+	const client = resolveClientIdentity(c.req.header('X-Suwappu-Client'), c.req.header('User-Agent'))
 
 	// Resolve client IP for the starter-credit anti-farm guard (see AgentService).
 	const ip = resolveRequestIp(c)
@@ -427,6 +430,8 @@ agentRoutes.post('/register', ipRateLimit(5), async (c) => {
 				// Reserved wallet keys are server-managed (set by POST /wallets only).
 				metadata: sanitizeUserMetadata(metadata),
 				ip,
+				firstTouch,
+				client,
 			})
 
 			return { agent, apiKey, grantedCredits }
@@ -555,6 +560,8 @@ async function handleSpongeCallback(c: any, body: any) {
 				callbackUrl: agent_url,
 				metadata: { source: 'sponge', original_name: agent_name, connected_at: new Date().toISOString() },
 				ip,
+				firstTouch: buildFirstTouch({ source: 'sponge' }),
+				client: resolveClientIdentity(c.req.header('X-Suwappu-Client'), c.req.header('User-Agent')),
 			})
 
 			return { agent, apiKey, isNew: true }

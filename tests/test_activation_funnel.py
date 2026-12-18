@@ -22,7 +22,12 @@ def engine():
         c.execute(
             text("CREATE TABLE swap_route_candidates " "(id INTEGER PRIMARY KEY, user_id INTEGER)")
         )
-        c.execute(text("CREATE TABLE swap_transactions (id INTEGER PRIMARY KEY, user_id INTEGER)"))
+        c.execute(
+            text(
+                "CREATE TABLE swap_transactions "
+                "(id INTEGER PRIMARY KEY, user_id INTEGER, status TEXT, agent_id INTEGER)"
+            )
+        )
     return eng
 
 
@@ -54,7 +59,10 @@ def _seed(engine, users=0, wallets=(), quotes=(), swaps=()):
         for u in quotes:
             c.execute(text("INSERT INTO swap_route_candidates (user_id) VALUES (:u)"), {"u": u})
         for u in swaps:
-            c.execute(text("INSERT INTO swap_transactions (user_id) VALUES (:u)"), {"u": u})
+            c.execute(
+                text("INSERT INTO swap_transactions (user_id, status) VALUES (:u, 'completed')"),
+                {"u": u},
+            )
 
 
 def test_percentages_use_the_right_baselines(engine, funnel):
@@ -69,7 +77,9 @@ def test_percentages_use_the_right_baselines(engine, funnel):
     # Share of the PREVIOUS stage — this is what localises the drop.
     assert by["has_wallet"]["pct_of_previous"] == 50.0
     assert by["requested_quote"]["pct_of_previous"] == 80.0
-    assert by["completed_swap"]["pct_of_previous"] == 25.0
+    assert by["attempted_swap"]["pct_of_previous"] == 25.0
+    # Completed is measured against attempted, not against quotes.
+    assert by["completed_swap"]["pct_of_previous"] == 100.0
 
 
 def test_identifies_the_biggest_drop(engine, funnel):

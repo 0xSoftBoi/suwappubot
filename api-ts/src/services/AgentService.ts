@@ -13,6 +13,7 @@ import {
 	webhookEvents,
 } from '../db'
 import { DatabaseError } from '../errors'
+import type { ClientIdentity, FirstTouch } from '../lib/attribution'
 import { logger } from '../lib/logger'
 import { auditLog } from './audit'
 
@@ -42,6 +43,10 @@ export interface RegisterAgentParams {
 	metadata?: Record<string, unknown> | undefined
 	/** Client IP, used only to rate-limit the starter-credit grant (anti-farm). */
 	ip?: string | undefined
+	/** First-touch attribution (see lib/attribution.ts). */
+	firstTouch?: FirstTouch | undefined
+	/** Client identity from X-Suwappu-Client / User-Agent (no raw UA stored). */
+	client?: ClientIdentity | null | undefined
 }
 
 export interface UpdateAgentParams {
@@ -101,6 +106,12 @@ export interface AgentServiceInterface {
 	readonly incrementAgentStats: (
 		agentId: number,
 		type: 'request' | 'swap',
+	) => Effect.Effect<void, DatabaseError, DrizzleService>
+
+	/** Write-once: sets client_name/version only while client_name IS NULL. */
+	readonly setClientIfUnset: (
+		agentId: number,
+		client: ClientIdentity,
 	) => Effect.Effect<void, DatabaseError, DrizzleService>
 
 	readonly rotateApiKey: (
@@ -164,6 +175,9 @@ export const AgentServiceLive = Layer.succeed(AgentService, {
 							apiKeyHash,
 							callbackUrl: params.callbackUrl || null,
 							metadata: params.metadata || null,
+							...(params.firstTouch ?? {}),
+							clientName: params.client?.name ?? null,
+							clientVersion: params.client?.version ?? null,
 						})
 						.returning(),
 				catch: (e) => {
@@ -434,6 +448,21 @@ export const AgentServiceLive = Layer.succeed(AgentService, {
 				try: () => db.update(agents).set(updates).where(eq(agents.id, agentId)),
 				catch: (e) =>
 					new DatabaseError({ message: `Failed to increment agent stats: ${e}`, cause: e }),
+			})
+		}),
+
+	setClientIfUnset: (agentId: number, client: ClientIdentity) =>
+		Effect.gen(function* () {
+			const db = yield* requireDb.pipe(
+				Effect.mapError((e) => new DatabaseError({ message: e.message })),
+			)
+			yield* Effect.tryPromise({
+				try: () =>
+					db
+						.update(agents)
+						.set({ clientName: client.name, clientVersion: client.version })
+						.where(and(eq(agents.id, agentId), sql`${agents.clientName} IS NULL`)),
+				catch: (e) => new DatabaseError({ message: `Failed to set agent client: ${e}`, cause: e }),
 			})
 		}),
 

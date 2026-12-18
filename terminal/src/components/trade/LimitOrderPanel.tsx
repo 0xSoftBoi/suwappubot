@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import toast from 'react-hot-toast'
+import { track, errCode, sizeBucketFor } from '../../lib/track'
 import { TokenInput } from '../swap/TokenInput'
 import { SlippageControl } from '../swap/SlippageControl'
 import { WalletConnect } from '../auth/WalletConnect'
@@ -160,11 +161,14 @@ export function LimitOrderPanel() {
       },
       {
         onSuccess: (order) => {
+          track({ e: 'limit_order_created', p: { orderType, sizeBucket: sizeBucketFor(fromToken, parsedAmount) } })
           toast.success(`${orderTypeLabel(order.orderType)} created`)
           setAmount('')
           setTargetPrice('')
         },
         onError: (err: unknown) => {
+          track({ e: 'limit_order_failed', p: { orderType, code: errCode(err) } })
+          track({ e: 'error_shown', p: { area: 'limit_order', code: errCode(err) } })
           const message = err && typeof err === 'object' && 'detail' in err
             ? (err as { detail: string }).detail
             : 'Limit order failed'

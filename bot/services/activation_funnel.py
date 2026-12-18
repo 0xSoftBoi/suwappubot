@@ -31,7 +31,26 @@ _STAGES = (
         "requested_quote",
         "SELECT COUNT(DISTINCT user_id) FROM swap_route_candidates " "WHERE user_id IS NOT NULL",
     ),
-    ("completed_swap", "SELECT COUNT(DISTINCT user_id) FROM swap_transactions"),
+    ("attempted_swap", "SELECT COUNT(DISTINCT user_id) FROM swap_transactions"),
+    (
+        "completed_swap",
+        "SELECT COUNT(DISTINCT user_id) FROM swap_transactions WHERE status = 'completed'",
+    ),
+)
+
+# Who completed swaps, split by actor. NOT funnel steps (they partition
+# completed_swap), so they stay out of the stage chain and the biggest-drop pick.
+_COMPLETED_BREAKDOWN = (
+    (
+        "human",
+        "SELECT COUNT(DISTINCT user_id) FROM swap_transactions "
+        "WHERE status = 'completed' AND agent_id IS NULL",
+    ),
+    (
+        "agent",
+        "SELECT COUNT(DISTINCT user_id) FROM swap_transactions "
+        "WHERE status = 'completed' AND agent_id IS NOT NULL",
+    ),
 )
 
 # Stages we cannot measure, and why. Surfaced in the payload so a zero is never
@@ -40,6 +59,12 @@ FUNNEL_GAPS = {
     "funded": (
         "Not instrumented. No table persists a wallet balance or deposit; "
         "balances are read live from chain. A funded count would be invented."
+    ),
+    "requested_quote": (
+        "Not instrumented. swap_route_candidates is written by api-ts "
+        "(lib/routeCapture.ts) and user_id is only set when the quote caller passes "
+        "userId to SwapService.getQuote; the swap/agent/a2a routes do not, so the "
+        "column is empty and a 0 here would mean 'unattributed', not 'nobody quoted'."
     ),
 }
 
@@ -58,6 +83,10 @@ class ActivationFunnel:
                 except Exception as e:  # a missing table must not 500 the endpoint
                     logger.warning(f"[activation_funnel] stage {name} failed: {e}")
                     stages.append({"stage": name, "users": None, "error": str(e)[:120]})
+                    continue
+
+                if count == 0 and name in FUNNEL_GAPS:
+                    stages.append({"stage": name, "users": None, "not_instrumented": True})
                     continue
 
                 if total is None:
@@ -81,6 +110,14 @@ class ActivationFunnel:
                     }
                 )
 
+            completed_breakdown: dict[str, Optional[int]] = {}
+            for actor, sql in _COMPLETED_BREAKDOWN:
+                try:
+                    completed_breakdown[actor] = session.execute(text(sql)).scalar() or 0
+                except Exception as e:  # e.g. agent_id column missing on an old schema
+                    logger.warning(f"[activation_funnel] breakdown {actor} failed: {e}")
+                    completed_breakdown[actor] = None
+
         biggest_drop = None
         measured = [s for s in stages if s.get("pct_of_previous") is not None]
         if measured:
@@ -90,6 +127,7 @@ class ActivationFunnel:
         return {
             "stages": stages,
             "biggest_drop": biggest_drop,
+            "completed_swap_by_actor": completed_breakdown,
             "not_instrumented": FUNNEL_GAPS,
         }
 

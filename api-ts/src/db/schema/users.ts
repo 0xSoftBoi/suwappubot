@@ -52,6 +52,18 @@ export const users = pgTable('users', {
 	// migration to run (shared DB, ADR 0003).
 	region: varchar('region', { length: 8 }),
 
+	// Surface the account was created from (telegram_bot, miniapp, terminal, web, agent_api, mcp, cli, whatsapp, discord, mobile).
+	signupSurface: varchar('signup_surface', { length: 20 }),
+	// First-touch attribution (additive/nullable). Columns added by Python's runtime
+	// migrations in database/db.py (ADR 0003) — declared here only, no migration to run.
+	firstTouchSource: varchar('first_touch_source', { length: 64 }),
+	firstTouchUtmSource: varchar('first_touch_utm_source', { length: 100 }),
+	firstTouchUtmMedium: varchar('first_touch_utm_medium', { length: 100 }),
+	firstTouchUtmCampaign: varchar('first_touch_utm_campaign', { length: 100 }),
+	firstTouchReferrer: varchar('first_touch_referrer', { length: 255 }),
+	firstTouchLanding: varchar('first_touch_landing', { length: 255 }),
+	firstTouchAt: timestamp('first_touch_at'),
+
 	// Account recovery (passkey recovery flow). unique() so two accounts can
 	// never claim the same recovery email — without it, an attacker who sets
 	// their own recovery_email to a victim's address could receive the

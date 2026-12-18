@@ -64,6 +64,9 @@ def _get_or_create_user(session, telegram_id: int) -> User:
     if user:
         return user
     user = User(telegram_id=telegram_id)
+    from bot.services.attribution import record_first_touch
+
+    record_first_touch(user, surface="telegram_bot", source="claim_agent")
     session.add(user)
     session.flush()  # populate user.id without a full commit yet
     return user

@@ -16,6 +16,7 @@ from bot.services.wallet import WalletService
 from bot.utils.templates import HELP_MESSAGE, TOS_KEYBOARD
 from bot.i18n import get_text, get_user_lang
 from bot.handlers.bank import handle_bank_start_payload
+from bot.services.attribution import record_first_touch
 
 logger = logging.getLogger(__name__)
 wallet_service = WalletService()
@@ -187,6 +188,28 @@ def _build_wallet_info(wallets: dict, show_deposit_hint: bool, lang: str = "en")
     return wallet_info
 
 
+async def _send_deposit_prompt(message: Message, wallets: dict) -> None:
+    """Follow-up to the welcome: where to send funds first. Never raises."""
+    try:
+        if not (wallets.get("solana") or wallets.get("evm")):
+            return
+        lines = ["💰 *Fund your wallet to start*", ""]
+        if wallets.get("solana"):
+            lines.append(f"Solana (SOL, USDC):\n`{wallets['solana']}`")
+        if wallets.get("evm"):
+            lines.append(f"EVM (Base, Ethereum, Arbitrum, etc.):\n`{wallets['evm']}`")
+        lines += ["", "Send about $5 or more to get started. Only send on the matching network."]
+        await message.reply_text(
+            "\n".join(lines),
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("👛 Open Wallets", callback_data="wallet_menu")]]
+            ),
+        )
+    except Exception:
+        logger.warning("Failed to send deposit prompt", exc_info=True)
+
+
 async def _provision_wallets_and_update(
     user_id: int,
     message: Message,
@@ -209,6 +232,7 @@ async def _provision_wallets_and_update(
             parse_mode="Markdown",
             reply_markup=reply_markup,
         )
+        await _send_deposit_prompt(message, wallets)
     except Exception:
         logger.exception(f"Background wallet provisioning failed for user {user_id}")
         try:
@@ -259,8 +283,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     # Check for referral code in deeplink arguments
     referral_code = None
-    if context.args and len(context.args) > 0:
-        referral_code = context.args[0].upper()
+    raw_payload = context.args[0] if context.args else None
+    if raw_payload and not raw_payload.lower().startswith("src_"):
+        # `src_<campaign>` links are attribution-only, never referral codes.
+        referral_code = raw_payload.upper()
 
     # Create or update user in database
     is_new_user = False
@@ -276,6 +302,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
                 first_name=user.first_name,
                 last_name=user.last_name,
             )
+            record_first_touch(db_user, surface="telegram_bot", source=raw_payload)
             session.add(db_user)
             session.commit()  # Commit to get db_user.id
         else:

@@ -65,6 +65,14 @@ from bot.services.alerts import alert_service  # noqa: E402
 from bot.services.market_data import market_data_service  # noqa: E402
 from bot.services.venue_data import venue_data_service  # noqa: E402
 from bot.services.orders import order_service  # noqa: E402
+from bot.services.attribution import (  # noqa: E402
+    ATTRIBUTION_FIELDS,
+    AttributionIn,
+    attribution_kwargs,
+    init_data_start_param,
+    record_first_touch,
+    surface_dependency,
+)
 from bot.services.swap_engine import SwapEngine  # noqa: E402
 from bot.services.tx_poller import tx_poller  # noqa: E402
 from bot.services.execution_scorer import execution_scorer  # noqa: E402
@@ -865,7 +873,7 @@ if _docs_portal_dir.is_dir():
 
 # Include webapp router for Telegram Mini App
 if webapp_router:
-    app.include_router(webapp_router)
+    app.include_router(webapp_router, dependencies=[Depends(surface_dependency("miniapp"))])
 
 # --- Import and register OAuth routes ---
 from api.routes.oauth import router as oauth_router  # noqa: E402
@@ -880,7 +888,7 @@ app.include_router(settings_router)
 # --- Import and register Phase 2 mobile feature routes ---
 from api.routes.mobile import router as mobile_router  # noqa: E402
 
-app.include_router(mobile_router)
+app.include_router(mobile_router, dependencies=[Depends(surface_dependency("mobile"))])
 
 # Jelly-native public discovery and wallet-backed creator claims (no third-party login).
 from api.routes.social import router as social_router  # noqa: E402
@@ -890,7 +898,7 @@ app.include_router(social_router)
 try:
     from api.routes.internal import router as internal_router
 
-    app.include_router(internal_router)
+    app.include_router(internal_router, dependencies=[Depends(surface_dependency("agent_api"))])
     print(f"✓ Internal router loaded ({len(internal_router.routes)} routes)")
 except Exception as e:
     import traceback
@@ -901,7 +909,7 @@ except Exception as e:
 try:
     from api.routes.terminal import router as terminal_router
 
-    app.include_router(terminal_router)
+    app.include_router(terminal_router, dependencies=[Depends(surface_dependency("terminal"))])
     print(f"✓ Terminal router loaded ({len(terminal_router.routes)} routes)")
 except Exception as e:
     import traceback
@@ -989,7 +997,7 @@ class AuthChallengeResponse(BaseModel):
     expiresAt: datetime
 
 
-class AuthVerifyRequest(BaseModel):
+class AuthVerifyRequest(AttributionIn):
     address: str
     signature: str
     nonce: str
@@ -1510,6 +1518,7 @@ def _resolve_proven_wallet_user(
     proof_chain_id: Optional[int],
     provider_tag: str,
     username_prefix: str,
+    attribution: Optional[Dict[str, Any]] = None,
 ):
     """Sign-in identity rule (SAME as api-ts walletAuth.resolveOrCreateWalletUser).
 
@@ -1579,6 +1588,7 @@ def _resolve_proven_wallet_user(
     if oq.first() is not None:
         raise HTTPException(status_code=409, detail="WALLET_PROOF_MISMATCH")
     user = User(telegram_id=None, username=f"{username_prefix}{address[:8]}", created_at=now)
+    record_first_touch(user, surface="web", **(attribution or {}))
     db.add(user)
     db.flush()  # assigns user.id; NOT committed yet so the advisory lock spans the wallet insert
     # NON-CUSTODIAL: no private key stored; the connected wallet signs client-side.
@@ -1636,7 +1646,14 @@ async def auth_verify(
     # Find or create the user. SECURITY: only a signature-PROVEN external row links to an existing user
     # (never watch/turnkey/local/imported rows); see _resolve_proven_wallet_user.
     user, wallet = _resolve_proven_wallet_user(
-        db, address, "evm", proof_kind or "eoa", proof_chain_id, provider_tag, "web_"
+        db,
+        address,
+        "evm",
+        proof_kind or "eoa",
+        proof_chain_id,
+        provider_tag,
+        "web_",
+        attribution_kwargs(request),
     )
 
     # Create JWT token
@@ -1720,7 +1737,7 @@ async def auth_solana_verify(
     # Find or create the user by this exact (case-sensitive) Solana address.
     # SECURITY: only a signature-proven external row links to an existing user.
     user, wallet = _resolve_proven_wallet_user(
-        db, address, "solana", "ed25519", None, "external", "sol_"
+        db, address, "solana", "ed25519", None, "external", "sol_", attribution_kwargs(request)
     )
 
     token = create_jwt_token(address, user.id, src="siwe")
@@ -1790,7 +1807,7 @@ async def auth_me(
 # ============ Telegram Mini App (initData) Authentication ============
 
 
-class TelegramAuthRequest(BaseModel):
+class TelegramAuthRequest(AttributionIn):
     """Request body for /auth/telegram. initData may also come from the
     X-Telegram-Init-Data header, so it is optional here."""
 
@@ -1804,7 +1821,12 @@ class TelegramAuthResponse(BaseModel):
     address: str
 
 
-async def _complete_telegram_login(tg_user: Dict[str, Any], response: Response, db: Session):
+async def _complete_telegram_login(
+    tg_user: Dict[str, Any],
+    response: Response,
+    db: Session,
+    attribution: Optional[Dict[str, Any]] = None,
+):
     """Resolve/create the user, ensure a wallet, mint the session JWT.
 
     Shared by BOTH Telegram entry points so they cannot drift:
@@ -1829,6 +1851,8 @@ async def _complete_telegram_login(tg_user: Dict[str, Any], response: Response, 
             last_name=tg_user.get("last_name"),
             created_at=datetime.utcnow(),
         )
+        _attr = dict(attribution or {})
+        record_first_touch(user, surface=_attr.pop("surface", "web"), **_attr)
         db.add(user)
     else:
         user.last_active_at = datetime.now(timezone.utc)
@@ -1905,7 +1929,7 @@ async def _complete_telegram_login(tg_user: Dict[str, Any], response: Response, 
     )
 
 
-class TelegramWidgetAuthRequest(BaseModel):
+class TelegramWidgetAuthRequest(AttributionIn):
     """Payload produced by Telegram's Login Widget (a browser, not a Mini App)."""
 
     id: int
@@ -1975,7 +1999,8 @@ async def auth_telegram_widget(
     _complete_telegram_login, so nothing about sessions, wallets or cookies
     diverges between entry points.
     """
-    payload = body.model_dump(exclude_none=True)
+    # Attribution fields are not part of Telegram's signed payload; keep them out of the hash.
+    payload = body.model_dump(exclude_none=True, exclude=set(ATTRIBUTION_FIELDS))
 
     if not _verify_telegram_widget(payload, settings.telegram_bot_token):
         # Never log the payload itself.
@@ -1988,7 +2013,7 @@ async def auth_telegram_widget(
         "first_name": body.first_name,
         "last_name": body.last_name,
     }
-    return await _complete_telegram_login(tg_user, response, db)
+    return await _complete_telegram_login(tg_user, response, db, attribution_kwargs(body))
 
 
 @app.post("/auth/telegram", response_model=TelegramAuthResponse, tags=["Auth"])
@@ -2019,7 +2044,11 @@ async def auth_telegram(
         logger.warning("auth/telegram: invalid or unverifiable initData")
         raise HTTPException(status_code=401, detail="Invalid Telegram initData")
 
-    return await _complete_telegram_login(tg_user, response, db)
+    attribution = attribution_kwargs(body) if body else {}
+    attribution["surface"] = "miniapp"
+    if not attribution.get("source"):
+        attribution["source"] = init_data_start_param(init_data)
+    return await _complete_telegram_login(tg_user, response, db, attribution)
 
 
 # --- Refresh tokens (H13): short-lived access JWT + rotating refresh token ---
@@ -2106,7 +2135,7 @@ async def auth_logout(request: Request, response: Response, body: Optional[Refre
 # ============ Passkey Authentication ============
 
 
-class PasskeyRegisterInitRequest(BaseModel):
+class PasskeyRegisterInitRequest(AttributionIn):
     email: Optional[str] = None
     displayName: Optional[str] = None
 
@@ -2120,7 +2149,7 @@ class PasskeyRegisterInitResponse(BaseModel):
     attestation: str
 
 
-class PasskeyRegisterCompleteRequest(BaseModel):
+class PasskeyRegisterCompleteRequest(AttributionIn):
     credentialId: str
     attestationObject: str
     clientDataJSON: str
@@ -2143,7 +2172,7 @@ class PasskeyAuthInitResponse(BaseModel):
     allowCredentials: Optional[List[Dict]] = None
 
 
-class PasskeyAuthCompleteRequest(BaseModel):
+class PasskeyAuthCompleteRequest(AttributionIn):
     credentialId: str
     authenticatorData: str
     clientDataJSON: str
@@ -2390,6 +2419,7 @@ async def passkey_register_complete(
         tos_accepted=True,
         tos_accepted_at=datetime.utcnow(),
     )
+    record_first_touch(user, surface="web", **attribution_kwargs(request))
     db.add(user)
     db.commit()
     db.refresh(user)

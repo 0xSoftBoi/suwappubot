@@ -1,5 +1,5 @@
 import { getAuthToken } from './auth'
-import { getRef } from './attribution'
+import { getRef, firstTouchFields } from './attribution'
 import type {
   BridgeBuildRequest,
   BridgeBuildResult,
@@ -220,7 +220,7 @@ export const api = {
       method: 'POST',
       // `provider` lets the client tag a hardware wallet ("ledger"); the backend
       // defaults to "external" when it's absent. Either way the wallet is keyless.
-      body: JSON.stringify({ address, signature, nonce, ...(provider ? { provider } : {}) }),
+      body: JSON.stringify({ address, signature, nonce, ...(provider ? { provider } : {}), ...firstTouchFields() }),
     })
     return { token: result.token, expiresAt: result.expiresAt, userId: result.user?.id ?? 0 }
   },
@@ -241,7 +241,7 @@ export const api = {
       user?: { id?: number }
     }>('/auth/solana/verify', {
       method: 'POST',
-      body: JSON.stringify({ address, signature, nonce }),
+      body: JSON.stringify({ address, signature, nonce, ...firstTouchFields() }),
     })
     return { token: result.token, expiresAt: result.expiresAt, userId: result.user?.id ?? 0 }
   },
@@ -284,7 +284,7 @@ export const api = {
     }>('/auth/telegram', {
       method: 'POST',
       headers: { 'X-Telegram-Init-Data': initData },
-      body: JSON.stringify({ initData }),
+      body: JSON.stringify({ initData, ...firstTouchFields() }),
     })
     return {
       token: result.token,
@@ -304,7 +304,7 @@ export const api = {
       attestation: string
     }>('/auth/passkey/register/init', {
       method: 'POST',
-      body: JSON.stringify({ displayName }),
+      body: JSON.stringify({ displayName, ...firstTouchFields() }),
     })
   },
 
@@ -324,7 +324,7 @@ export const api = {
       expiresAt: string
     }>('/auth/passkey/register/complete', {
       method: 'POST',
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, ...firstTouchFields() }),
     })
   },
 
@@ -332,7 +332,7 @@ export const api = {
   // the provider, so callers must do a full-page navigation to oauthStartUrl()
   // rather than fetch() it (XHR can't follow the cross-origin redirect).
   oauthStartUrl(provider: 'google' | 'twitter', redirectUrl: string) {
-    const params = new URLSearchParams({ redirect_url: redirectUrl })
+    const params = new URLSearchParams({ redirect_url: redirectUrl, ...firstTouchFields() })
     return `${BASE_URL}/auth/oauth/${provider}/authorize?${params}`
   },
 
@@ -362,7 +362,7 @@ export const api = {
   }) {
     return request<PasskeyAuthCompleteResponse>('/auth/passkey/authenticate/complete', {
       method: 'POST',
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, ...firstTouchFields() }),
     })
   },
 

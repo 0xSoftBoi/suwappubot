@@ -69,6 +69,12 @@ class UnifiedBotService:
                     user = User(discord_id=user_id)
                 else:
                     user = User(whatsapp_id=user_id)
+                from bot.services.attribution import record_first_touch
+
+                record_first_touch(
+                    user,
+                    surface="telegram_bot" if platform == "telegram" else platform,
+                )
                 session.add(user)
                 session.commit()
                 return UnifiedResponse(WELCOME_MESSAGE)

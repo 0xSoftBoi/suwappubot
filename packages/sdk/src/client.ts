@@ -92,6 +92,10 @@ import type {
   WebhookTestResult,
 } from "./types.js";
 import { BankNamespace } from "./bank.js";
+// Sent as X-Suwappu-Client so the API can tell which client made a request.
+// A literal (not read from package.json) so the SDK stays runnable in
+// browsers and edge runtimes; keep it in step with package.json "version".
+const SDK_CLIENT_ID = "suwappu-sdk-ts/0.6.0";
 
 export const DEFAULT_BASE_URL = "https://api.suwappu.bot";
 
@@ -219,7 +223,7 @@ export class Suwappu {
       if (qs) url += `?${qs}`;
     }
 
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const headers: Record<string, string> = { "Content-Type": "application/json", "X-Suwappu-Client": SDK_CLIENT_ID };
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
     Object.assign(headers, options.headers);
 
@@ -257,7 +261,7 @@ export class Suwappu {
       if (qs) url += `?${qs}`;
     }
 
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { "X-Suwappu-Client": SDK_CLIENT_ID };
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
     Object.assign(headers, options.headers);
 
@@ -494,6 +498,12 @@ export class Suwappu {
         name: args.name,
         description: args.description,
         callback_url: args.callbackUrl,
+        utm_source: args.utmSource,
+        utm_medium: args.utmMedium,
+        utm_campaign: args.utmCampaign,
+        referrer: args.referrer,
+        landing: args.landing,
+        source: args.source,
       },
     });
     const agent = data.agent ?? {};
@@ -1386,6 +1396,12 @@ class AgentNamespace {
         description: args.description,
         callback_url: args.callbackUrl,
         metadata: args.metadata,
+        utm_source: args.utmSource,
+        utm_medium: args.utmMedium,
+        utm_campaign: args.utmCampaign,
+        referrer: args.referrer,
+        landing: args.landing,
+        source: args.source,
       },
     });
     return {

@@ -28,6 +28,8 @@ export interface CreateLimitOrderParams {
 	slippage?: number | undefined
 	walletAddress: string
 	expiresAt?: Date | undefined
+	/** Originating surface (lib/attribution.ts SURFACES). */
+	surface?: string | undefined
 }
 
 export interface LimitOrderWithPrice extends LimitOrder {
@@ -151,6 +153,7 @@ export const LimitOrderServiceLive = Layer.succeed(LimitOrderService, {
 				slippage: params.slippage ?? 50,
 				walletAddress: params.walletAddress,
 				expiresAt: params.expiresAt,
+				surface: params.surface ?? null,
 				status: 'active',
 			}
 
