@@ -36,13 +36,18 @@ _STAGES = (
         "completed_swap",
         "SELECT COUNT(DISTINCT user_id) FROM swap_transactions WHERE status = 'completed'",
     ),
+)
+
+# Who completed swaps, split by actor. NOT funnel steps (they partition
+# completed_swap), so they stay out of the stage chain and the biggest-drop pick.
+_COMPLETED_BREAKDOWN = (
     (
-        "human_completed_swap",
+        "human",
         "SELECT COUNT(DISTINCT user_id) FROM swap_transactions "
         "WHERE status = 'completed' AND agent_id IS NULL",
     ),
     (
-        "agent_completed_swap",
+        "agent",
         "SELECT COUNT(DISTINCT user_id) FROM swap_transactions "
         "WHERE status = 'completed' AND agent_id IS NOT NULL",
     ),
@@ -105,6 +110,14 @@ class ActivationFunnel:
                     }
                 )
 
+            completed_breakdown: dict[str, Optional[int]] = {}
+            for actor, sql in _COMPLETED_BREAKDOWN:
+                try:
+                    completed_breakdown[actor] = session.execute(text(sql)).scalar() or 0
+                except Exception as e:  # e.g. agent_id column missing on an old schema
+                    logger.warning(f"[activation_funnel] breakdown {actor} failed: {e}")
+                    completed_breakdown[actor] = None
+
         biggest_drop = None
         measured = [s for s in stages if s.get("pct_of_previous") is not None]
         if measured:
@@ -114,6 +127,7 @@ class ActivationFunnel:
         return {
             "stages": stages,
             "biggest_drop": biggest_drop,
+            "completed_swap_by_actor": completed_breakdown,
             "not_instrumented": FUNNEL_GAPS,
         }
 
