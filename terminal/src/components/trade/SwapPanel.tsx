@@ -26,6 +26,7 @@ import { useQuery } from '@tanstack/react-query'
 import type { SwapToken, SwapQuoteRequest, SolanaPriorityTier } from '../../types/api'
 import { getSolanaPriorityFees } from '../../lib/helius'
 import toast from 'react-hot-toast'
+import { track, errCode, sizeBucketFor } from '../../lib/track'
 import { TerminalSkeletonText, TerminalStatusPill } from '../foundation'
 
 type OrderTab = 'swap' | 'limit' | 'dca'
@@ -121,7 +122,7 @@ export function SwapPanel() {
     isFetching: quoteFetching,
     error: quoteError,
     refetch: refetchQuote,
-  } = useSwapQuote(quoteRequest)
+  } = useSwapQuote(quoteRequest, true, { sizeBucket: sizeBucketFor(fromToken, amount) })
   const { mutate: executeSwap, isPending: executing } = useSwapExecute()
   const {
     mutate: executeExternalSwap,
@@ -222,6 +223,9 @@ export function SwapPanel() {
     // Non-custodial: the connected external wallet signs + broadcasts client-side.
     // We re-build a fresh unsigned tx (server holds no key) rather than reusing the
     // custodial quoteId path. Route by token chain, and guard wallet/chain mismatch.
+    const swapTrack = fromToken && toToken
+      ? { chain: fromToken.chain, crossChain: fromToken.chain !== toToken.chain, sizeBucket: sizeBucketFor(fromToken, amount) }
+      : null
     if (isExternalWallet) {
       if (!fromToken || !toToken || !amount) return
       const tokenIsSolana = fromToken.chain === 'solana'
@@ -247,7 +251,9 @@ export function SwapPanel() {
         return
       }
 
+      if (swapTrack) track({ e: 'swap_submitted', p: { ...swapTrack, custody: 'external' } })
       const onSuccess = (result: { txHash: string; status: string; success: boolean }) => {
+        track({ e: 'swap_result', p: { status: result.success ? result.status : 'failed', custody: 'external', chain: fromToken.chain } })
         // A wallet tx hash proves submission, not settlement. Stay neutral
         // unless the authoritative record explicitly says completed.
         if (result.success && result.status === 'completed') {
@@ -262,6 +268,8 @@ export function SwapPanel() {
         setAmount('')
       }
       const onError = (err: unknown) => {
+        track({ e: 'swap_result', p: { status: 'error', custody: 'external', chain: fromToken.chain } })
+        track({ e: 'error_shown', p: { area: 'swap', code: errCode(err) } })
         // Mutation errors can include an outcome-ambiguous transport failure after
         // broadcast. Keep the tactile signal neutral; only authoritative failed
         // states below use Telegram's error notification haptic.
@@ -303,10 +311,12 @@ export function SwapPanel() {
     }
 
     if (!quote) return
+    if (swapTrack) track({ e: 'swap_submitted', p: { ...swapTrack, custody: 'custodial' } })
     executeSwap(
       { quoteId: quote.id },
       {
         onSuccess: (result) => {
+          track({ e: 'swap_result', p: { status: result.success ? result.status : 'failed', custody: 'custodial', chain: fromToken?.chain ?? 'unknown' } })
           const message = `Swap ${result.status}: ${result.swap.fromAmount} ${result.swap.fromToken} → ${result.swap.expectedToAmount} ${result.swap.toToken}`
           if (result.success && result.status === 'completed') {
             telegramSuccessHaptic()
@@ -321,6 +331,8 @@ export function SwapPanel() {
           setAmount('')
         },
         onError: (err: unknown) => {
+          track({ e: 'swap_result', p: { status: 'error', custody: 'custodial', chain: fromToken?.chain ?? 'unknown' } })
+          track({ e: 'error_shown', p: { area: 'swap', code: errCode(err) } })
           // A lost response does not prove the swap failed. The visible error copy
           // can guide recovery without a tactile signal that invites a duplicate tap.
           toast.error(swapErrorCopy(err))

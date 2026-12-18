@@ -93,7 +93,11 @@ export function initPostHog() {
   // PRIVACY: bank/pay screens show balances, names, handles, invoice slugs. Nothing implicit may leave:
   // no autocapture/heatmaps/dead clicks/exceptions/replay, no automatic pageview/pageleave, and every event is URL-sanitised.
   ph.init(PROJECT_TOKEN, {
-    api_host: 'https://us.i.posthog.com',
+    // Production goes through the same-origin /ingest proxy in nginx.conf so
+    // tracker blockers don't drop events; the loader derives the assets URL
+    // (/ingest/static/array.js) from this. Dev has no proxy, so hit PostHog direct.
+    api_host: import.meta.env.VITE_POSTHOG_HOST || (import.meta.env.PROD ? '/ingest' : 'https://us.i.posthog.com'),
+    ui_host: 'https://us.posthog.com',
     defaults: '2026-05-30',
     cross_subdomain_cookie: true,
     cookie_persisted_properties: ['content_id', 'creative_variant_id'],
@@ -139,6 +143,8 @@ export function initPostHog() {
 
 type PostHogClient = {
   capture?: (event: string, properties?: Record<string, unknown>) => void
+  identify?: (distinctId: string, properties?: Record<string, unknown>) => void
+  reset?: (resetDeviceId?: boolean) => void
 }
 
 /** Low-volume product funnel events. Never pass wallet addresses or secrets. */
@@ -150,4 +156,18 @@ export function captureTerminalEvent(event: string, properties?: Record<string, 
   } catch {
     // Analytics should never block a Terminal action.
   }
+}
+
+/** Link this browser's PostHog journey to an opaque account id (never a username, email, address or telegram id). */
+export function identifyTerminalUser(distinctId: string) {
+  if (typeof window === 'undefined') return
+  const posthog = (window as Window & { posthog?: PostHogClient }).posthog
+  try { posthog?.identify?.(distinctId) } catch { /* analytics never blocks */ }
+}
+
+/** Forget the identified user on logout so the next sign-in on a shared browser is not merged. */
+export function resetTerminalIdentity() {
+  if (typeof window === 'undefined') return
+  const posthog = (window as Window & { posthog?: PostHogClient }).posthog
+  try { posthog?.reset?.() } catch { /* analytics never blocks */ }
 }

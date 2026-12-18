@@ -3,6 +3,7 @@ import { api } from '../lib/api'
 import { useAuth } from '../contexts/AuthContext'
 import { optimisticRemoveById } from '../lib/optimistic'
 import type { CreateDCAParams } from '../types/api'
+import { track } from '../lib/track'
 
 export function useDCA() {
   const queryClient = useQueryClient()
@@ -19,6 +20,7 @@ export function useDCA() {
   const createOrder = useMutation({
     mutationFn: (params: CreateDCAParams) => api.createDCAOrder(params),
     onSuccess: () => {
+      track({ e: 'dca_created' })
       queryClient.invalidateQueries({ queryKey: ['dca-orders'] })
     },
   })

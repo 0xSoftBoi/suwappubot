@@ -6,6 +6,7 @@ import { useAuth } from '../../contexts/AuthContext'
 import { useWalletSummary, useWithdraw } from '../../hooks/useWallet'
 import { TerminalSkeleton } from '../foundation'
 import type { WalletBalance } from '../../types/api'
+import { track, errCode, sizeBucketFor } from '../../lib/track'
 
 type Tab = 'deposit' | 'withdraw'
 
@@ -77,13 +78,14 @@ function usePrefersReducedMotion(): boolean {
   return reduced
 }
 
-function CopyButton({ value, label = 'Copy' }: { value: string; label?: string }) {
+function CopyButton({ value, label = 'Copy', onCopied }: { value: string; label?: string; onCopied?: () => void }) {
   const [copied, setCopied] = useState(false)
   return (
     <button
       onClick={async () => {
         try {
           await navigator.clipboard.writeText(value)
+          onCopied?.()
           setCopied(true)
           setTimeout(() => setCopied(false), 1500)
         } catch {
@@ -459,7 +461,7 @@ function DepositView({
               <span className="min-w-0 flex-1 break-all font-mono text-[11px] text-terminal-text">
                 {address}
               </span>
-              <CopyButton value={address} />
+              <CopyButton value={address} onCopied={() => track({ e: 'deposit_address_copied', p: { chain: familyId } })} />
             </div>
           </div>
 
@@ -583,6 +585,7 @@ function WithdrawView({
 
   const submit = useCallback(async () => {
     if (!selected) return
+    track({ e: 'withdraw_submitted', p: { chain: selected.chain, token: selected.token, sizeBucket: sizeBucketFor({ symbol: selected.token }, amountNum) } })
     try {
       const res = await withdraw.mutateAsync({
         chain: selected.chain,
@@ -590,13 +593,17 @@ function WithdrawView({
         amount: amountNum,
         toAddress: toAddress.trim(),
       })
+      track({ e: 'withdraw_result', p: { chain: selected.chain, ok: !!res.ok } })
       if (res.ok) {
         setDone({ txHash: res.txHash, chain: selected.chain })
         toast.success('Withdrawal submitted')
       } else {
+        track({ e: 'error_shown', p: { area: 'withdraw', code: 'rejected' } })
         toast.error('Withdrawal could not be submitted')
       }
     } catch (e) {
+      track({ e: 'withdraw_result', p: { chain: selected.chain, ok: false } })
+      track({ e: 'error_shown', p: { area: 'withdraw', code: errCode(e) } })
       toast.error((e as { detail?: string })?.detail || 'Withdrawal failed. Your balance is unchanged.')
       setReview(false)
     }
@@ -833,6 +840,10 @@ export function WalletModal({
   useEffect(() => {
     if (open) setTab(initialTab)
   }, [open, initialTab])
+
+  useEffect(() => {
+    if (open && tab === 'deposit') track({ e: 'deposit_viewed' })
+  }, [open, tab])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose()
