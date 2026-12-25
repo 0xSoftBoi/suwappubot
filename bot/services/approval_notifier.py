@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import text, bindparam
 from sqlalchemy.exc import SQLAlchemyError
+from telegram.error import BadRequest, NetworkError, RetryAfter
 
 from bot.config.settings import settings
 from bot.services.approval_webhook import notify_approval_decided
@@ -36,6 +37,7 @@ from database.db import get_session
 logger = logging.getLogger(__name__)
 
 CHECK_INTERVAL_SECONDS = 15
+MAX_SEND_ATTEMPTS = 3
 
 
 def _is_postgres() -> bool:
@@ -140,6 +142,9 @@ class ApprovalNotifier:
         self._task = None
         self._bot = None
         self._table_missing_logged = False
+        # Failed sends per approval id. In memory only: a restart starts over,
+        # and expiry bounds the retries anyway.
+        self._send_attempts: dict = {}
 
     async def start(self, bot=None) -> None:
         if not settings.agent_approvals_enabled:
@@ -278,6 +283,11 @@ class ApprovalNotifier:
             logger.error("Failed to poll approval_requests: %s", e)
             return
 
+        # A released row is read again on the next pass, so an id that is no
+        # longer here was decided or has expired.
+        due = {r[0] for r in result}
+        self._send_attempts = {k: v for k, v in self._send_attempts.items() if k in due}
+
         for r in result:
             row = {
                 "id": r[0],
@@ -290,23 +300,80 @@ class ApprovalNotifier:
             }
             await self._notify_one(row)
 
+    def _release_claim(self, approval_id) -> None:
+        """Hand an undelivered notice back so that the next pass, or the next worker, sends it."""
+        try:
+            with get_session() as session:
+                session.execute(
+                    text(
+                        "UPDATE approval_requests SET notified_at = NULL "
+                        "WHERE id = :id AND status = 'pending' AND notify_message_id IS NULL"
+                    ),
+                    {"id": approval_id},
+                )
+                session.commit()
+        except SQLAlchemyError as e:
+            logger.error("Failed to release approval %s for another try: %s", approval_id, e)
+
+    async def _send_prompt(self, row: dict, telegram_id):
+        message = _build_message(row)
+        keyboard = _build_keyboard(row["id"])
+        try:
+            return await self._bot.send_message(
+                chat_id=telegram_id, text=message, parse_mode="Markdown", reply_markup=keyboard
+            )
+        except BadRequest:
+            # Usually an agent name or token that breaks the Markdown.
+            return await self._bot.send_message(
+                chat_id=telegram_id,
+                text=message.replace("*", "").replace("`", ""),
+                reply_markup=keyboard,
+            )
+
     async def _notify_one(self, row: dict) -> None:
         approval_id = row["id"]
         telegram_id = row.get("user_telegram_id")
+
+        # Claim before sending: old and new workers overlap during a deploy and
+        # both read the same un-notified row.
+        try:
+            with get_session() as session:
+                claimed = session.execute(
+                    text(
+                        "UPDATE approval_requests SET notified_at = CURRENT_TIMESTAMP "
+                        "WHERE id = :id AND status = 'pending' AND notified_at IS NULL"
+                    ),
+                    {"id": approval_id},
+                ).rowcount
+                session.commit()
+        except SQLAlchemyError as e:
+            logger.error("Failed to claim approval %s for notification: %s", approval_id, e)
+            return
+        if not claimed:
+            return
 
         chat_id = None
         message_id = None
         if self._bot is not None and telegram_id:
             try:
-                sent = await self._bot.send_message(
-                    chat_id=telegram_id,
-                    text=_build_message(row),
-                    parse_mode="Markdown",
-                    reply_markup=_build_keyboard(approval_id),
-                )
+                sent = await self._send_prompt(row, telegram_id)
                 chat_id = sent.chat_id
                 message_id = sent.message_id
+            except asyncio.CancelledError:
+                # The worker is stopping. The prompt may have gone out already, but
+                # a second one is harmless and a missing one is not.
+                self._release_claim(approval_id)
+                raise
             except Exception as e:  # noqa: BLE001 — never block on one bad DM target
+                # BadRequest is a NetworkError in this library, but like Forbidden
+                # it will not go away on a retry: keep the claim.
+                transient = isinstance(e, (NetworkError, RetryAfter)) and not isinstance(
+                    e, BadRequest
+                )
+                attempts = self._send_attempts.get(approval_id, 0) + 1
+                if transient and attempts < MAX_SEND_ATTEMPTS:
+                    self._send_attempts[approval_id] = attempts
+                    self._release_claim(approval_id)
                 logger.warning(
                     "Failed to DM agent approval %s to telegram_id=%s: %s",
                     approval_id,
@@ -320,11 +387,13 @@ class ApprovalNotifier:
                 approval_id,
             )
 
+        if message_id is None:
+            return
         try:
             with get_session() as session:
                 session.execute(
                     text(
-                        "UPDATE approval_requests SET notified_at = CURRENT_TIMESTAMP, "
+                        "UPDATE approval_requests SET "
                         "notify_chat_id = :chat_id, notify_message_id = :message_id "
                         "WHERE id = :id"
                     ),
@@ -332,7 +401,9 @@ class ApprovalNotifier:
                 )
                 session.commit()
         except SQLAlchemyError as e:
-            logger.error("Failed to stamp notified_at for approval %s: %s", approval_id, e)
+            logger.error(
+                "Failed to record the notification message for approval %s: %s", approval_id, e
+            )
 
 
 # Module-level singleton (mirrors support_notifier / alert_service).

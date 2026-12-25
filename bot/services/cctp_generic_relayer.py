@@ -377,13 +377,33 @@ class CctpGenericRelayer:
             # for an unreasonably long time, the tx may have been dropped
             # (never actually propagated) -- surface it; we cannot rebroadcast.
             created = _aware(row["created_at"]) if row["created_at"] else datetime.now(timezone.utc)
-            if datetime.now(timezone.utc) - created > timedelta(hours=1):
+            overdue = datetime.now(timezone.utc) - created > timedelta(hours=1)
+            if overdue and self._claim_no_receipt_alert(row["id"]):
                 await self._alert_admins(
                     f"CCTP generic-rail deposit #{row['id']}: burn tx {row['burn_tx_hash']} on "
                     f"{row['from_chain']} has had no receipt for over an hour -- may have been "
                     "dropped before propagating, or the RPC is behind. Investigate; if genuinely "
                     "dropped, the user's USDC was never burned and they can retry the swap."
                 )
+
+    @staticmethod
+    def _claim_no_receipt_alert(dep_id: int) -> bool:
+        """True once per deposit. The row stays `pending_broadcast` while its
+        receipt is missing, so without a durable marker the alert (and the
+        support ticket it opens) would repeat on every pass."""
+        with get_session() as session:
+            return bool(
+                session.query(CctpGenericDeposit)
+                .filter(
+                    CctpGenericDeposit.id == dep_id,
+                    CctpGenericDeposit.status == "pending_broadcast",
+                    CctpGenericDeposit.last_error.is_(None),
+                )
+                .update(
+                    {CctpGenericDeposit.last_error: "no source receipt after 1h; admins alerted"},
+                    synchronize_session=False,
+                )
+            )
 
     async def _advance(self, dep: dict):
         if dep["status"] not in ("burned", "attested"):

@@ -217,27 +217,46 @@ FAILED_STARTUP_EXIT_SECONDS = 30.0
 # --- Lifespan Manager ---
 
 
-async def _admin_notice_bot():
-    """A send-only Telegram client for admin notices in worker mode.
+async def _send_only_bot():
+    """The Telegram client background services share when no bot Application runs.
 
-    The worker runs with RUN_TELEGRAM_BOT=false, so there is no bot Application and
-    services started with ``bot=None`` stay silent. This client never polls or takes
-    webhooks (that stays with python-api); it only calls send_message, which is safe
-    alongside the main bot on the same token. Returns None if it cannot initialise,
-    so the caller degrades to log-only rather than failing startup.
+    The worker runs with RUN_TELEGRAM_BOT=false, and every service started with
+    ``bot=None`` drops its messages without a trace. This client only ever sends:
+    it never polls and never touches the webhook, which stay with python-api, so
+    it is safe beside the main bot on the same token. Returns None when there is
+    no usable token; a Telegram problem must never stop the worker from booting.
     """
-    from telegram import Bot
+    from telegram.error import InvalidToken, TelegramError
+    from telegram.ext import ExtBot
 
-    token = getattr(settings, "telegram_bot_token", None)
-    if not token:
+    name = "telegram_notifications"
+    token = settings.telegram_bot_token
+    if not token or token == "123456789:ABCDEF":
+        logger.warning("⚠️ No Telegram token: background service notifications are off")
+        _mark_degraded(name, RuntimeError("no Telegram bot token configured"))
         return None
+    # The exception text for a rejected token contains the token itself, so only
+    # exception types are logged here.
     try:
-        notice_bot = Bot(token)
-        await notice_bot.initialize()
-        return notice_bot
-    except Exception as exc:  # noqa: BLE001 - notices are optional
-        logger.warning("Admin notice bot unavailable, ledger alerts will be log-only: %s", exc)
+        bot = ExtBot(token, rate_limiter=AIORateLimiter(max_retries=3))
+        await bot.initialize()
+    except InvalidToken:
+        logger.error("Telegram rejected the bot token: background service notifications are off")
+        _mark_degraded(name, RuntimeError("Telegram rejected the bot token"))
         return None
+    except TelegramError as e:
+        # initialize() ends with a getMe call. If Telegram is only unreachable
+        # right now, keep the client: sending does not depend on getMe, and
+        # giving up would silence every notification until the next deploy.
+        logger.warning("Telegram getMe failed at startup (%s); will still send", type(e).__name__)
+    except Exception as e:  # noqa: BLE001 - notifications are optional
+        logger.error("Send-only Telegram client unavailable: %s", type(e).__name__)
+        _mark_degraded(name, RuntimeError(f"client unavailable: {type(e).__name__}"))
+        return None
+    else:
+        logger.info("✓ Send-only Telegram client ready for background services")
+    _clear_degraded(name)
+    return bot
 
 
 @asynccontextmanager
@@ -637,6 +656,13 @@ async def _start_db_dependents(app: FastAPI, rt: _Runtime) -> None:
         except Exception as e:
             logger.warning(f"Could not publish worker fingerprint: {e}")
 
+        # Every service below sends through this one client: the running bot, or
+        # in worker mode a send-only one.
+        if bot_initialized:
+            notify_bot = bot_app.bot
+        else:
+            notify_bot = rt.send_only_bot = await _send_only_bot()
+
         # Stagger service starts to avoid thundering herd on DB
         await fee_sweeper.start()
         await asyncio.sleep(2)
@@ -649,7 +675,7 @@ async def _start_db_dependents(app: FastAPI, rt: _Runtime) -> None:
 
             await deposit_watcher.start()
         await asyncio.sleep(2)
-        await alert_service.start(bot=bot_app.bot if bot_initialized else None)
+        await alert_service.start(bot=notify_bot)
         await asyncio.sleep(2)
         # Nightly money-path reconciliation: replays the canonical event stream against
         # the aggregates we maintain incrementally and alerts admins on divergence past
@@ -658,9 +684,7 @@ async def _start_db_dependents(app: FastAPI, rt: _Runtime) -> None:
         with _track_degraded("ledger_reconciler", "⚠️ Ledger reconciler failed to start"):
             from bot.services.ledger_reconciler import ledger_reconciler
 
-            if not bot_initialized:
-                rt.send_only_bot = await _admin_notice_bot()
-            await ledger_reconciler.start(bot=bot_app.bot if bot_initialized else rt.send_only_bot)
+            await ledger_reconciler.start(bot=notify_bot)
         await asyncio.sleep(2)
         # Market data capture (candles for the Historical API). No-op unless
         # market_data_capture_enabled (default True).
@@ -670,11 +694,9 @@ async def _start_db_dependents(app: FastAPI, rt: _Runtime) -> None:
         # venue_data_capture_enabled (default True).
         await venue_data_service.start()
         await asyncio.sleep(2)
-        await order_service.start(
-            bot=bot_app.bot if bot_initialized else None, swap_engine=SwapEngine()
-        )
+        await order_service.start(bot=notify_bot, swap_engine=SwapEngine())
         await asyncio.sleep(2)
-        await tx_poller.start(bot=bot_app.bot if bot_initialized else None)
+        await tx_poller.start(bot=notify_bot)
         await asyncio.sleep(2)
         # Resolves PENDING custodial withdrawal placeholders left behind by
         # crashes or ambiguous post-broadcast send failures (see
@@ -682,9 +704,7 @@ async def _start_db_dependents(app: FastAPI, rt: _Runtime) -> None:
         # hot_wallet.py).
         await withdraw_reconciler.start()
         await asyncio.sleep(2)
-        await health_monitor.start(
-            bot=bot_app.bot if bot_initialized else None, admin_ids=admin_ids
-        )
+        await health_monitor.start(bot=notify_bot, admin_ids=admin_ids)
         await asyncio.sleep(2)
         await balance_refresher.start()
         await asyncio.sleep(2)
@@ -694,7 +714,7 @@ async def _start_db_dependents(app: FastAPI, rt: _Runtime) -> None:
         # Agent control-plane approval notifier: DMs the owning Telegram user
         # for pending api-ts approval_requests rows (gated on
         # AGENT_APPROVALS_ENABLED, no-op otherwise).
-        await approval_notifier.start(bot=bot_app.bot if bot_initialized else None)
+        await approval_notifier.start(bot=notify_bot)
         await asyncio.sleep(2)
         # Durable retry + dead-letter for approval-decision webhooks enqueued
         # by approval_webhook.notify_approval_decided. Same feature flag as
@@ -708,13 +728,13 @@ async def _start_db_dependents(app: FastAPI, rt: _Runtime) -> None:
         await execution_scorer.start()
         await asyncio.sleep(2)
         # Perps position-sync loop (#248): previously implemented but never started.
-        await perps_monitor.start(bot=bot_app.bot if bot_initialized else None)
+        await perps_monitor.start(bot=notify_bot)
         await asyncio.sleep(2)
         # HyperLiquid ecosystem loop: TWAP completion, unstake unlocks, vault PnL.
-        await hl_ecosystem_monitor.start(bot=bot_app.bot if bot_initialized else None)
+        await hl_ecosystem_monitor.start(bot=notify_bot)
         await asyncio.sleep(2)
         # Prediction-market loop: live PnL refresh + market-resolution settlement.
-        await predict_monitor.start(bot=bot_app.bot if bot_initialized else None)
+        await predict_monitor.start(bot=notify_bot)
         await asyncio.sleep(2)
         # Wire the native P2P escrow executor to the on-chain USDC settlement path.
         if getattr(settings, "p2p_enabled", True):
@@ -723,27 +743,27 @@ async def _start_db_dependents(app: FastAPI, rt: _Runtime) -> None:
 
                 wire_p2p_escrow()
         # Real-time HyperLiquid WS alert feed (no-op unless hl_ws/whale flags on).
-        await hl_ws_alerts.start(bot=bot_app.bot if bot_initialized else None)
+        await hl_ws_alerts.start(bot=notify_bot)
         await asyncio.sleep(2)
         # CCTP -> HyperCore deposit relayer (no-op unless cctp_relayer_enabled).
-        await cctp_relayer.start(bot=bot_app.bot if bot_initialized else None)
+        await cctp_relayer.start(bot=notify_bot)
         await asyncio.sleep(2)
         # CCTP generic-rail completion relayer (no-op unless
         # cctp_generic_relayer_enabled; independent of cctp_generic_rail_enabled).
-        await cctp_generic_relayer.start(bot=bot_app.bot if bot_initialized else None)
+        await cctp_generic_relayer.start(bot=notify_bot)
         await asyncio.sleep(2)
-        await digest_service.start(bot=bot_app.bot if bot_initialized else None)
+        await digest_service.start(bot=notify_bot)
         if getattr(settings, "starknet_btc_bridge_enabled", False):
             await asyncio.sleep(2)
             from bot.services.btc_bridge_poller import btc_bridge_poller
 
-            await btc_bridge_poller.start(bot=bot_app.bot if bot_initialized else None)
+            await btc_bridge_poller.start(bot=notify_bot)
 
         if getattr(settings, "morpho_enabled", False):
             await asyncio.sleep(2)
             from bot.services.morpho_monitor import morpho_monitor
 
-            await morpho_monitor.start(bot=bot_app.bot if bot_initialized else None)
+            await morpho_monitor.start(bot=notify_bot)
 
         # Start Discord alert service if Discord bot is available
         if discord_bot:
@@ -795,8 +815,6 @@ async def _start_integrations(rt: _Runtime) -> None:
 async def _shutdown(rt: _Runtime) -> None:
     """Stop what startup recorded in `rt`."""
     from bot.utils.redis_cache import redis_cache
-
-    send_only_bot = rt.send_only_bot
 
     logger.info("🛑 Shutting down Suwappu Monolith...")
     # First, so a late startup cannot start services while they are being stopped.
@@ -854,11 +872,6 @@ async def _shutdown(rt: _Runtime) -> None:
             await ledger_reconciler.stop()
         except Exception as e:  # noqa: BLE001 - shutdown must not raise
             logger.warning(f"Ledger reconciler stop failed: {e}")
-        if send_only_bot is not None:
-            try:
-                await send_only_bot.shutdown()
-            except Exception as e:  # noqa: BLE001 - shutdown must not raise
-                logger.warning(f"Send-only Telegram client close failed: {e}")
         await health_monitor.stop()
         await balance_refresher.stop()
         await portfolio_snapshotter.stop()
@@ -885,6 +898,13 @@ async def _shutdown(rt: _Runtime) -> None:
             from bot.services.morpho_monitor import morpho_monitor
 
             await morpho_monitor.stop()
+
+    # After the services, so nothing is still sending through it.
+    if rt.send_only_bot is not None:
+        try:
+            await rt.send_only_bot.shutdown()
+        except Exception as e:  # noqa: BLE001 - shutdown must not raise
+            logger.warning("Send-only Telegram client shutdown failed: %s", type(e).__name__)
 
     # Stop auth challenge cleanup
     if rt.auth_cleanup_task:

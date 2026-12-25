@@ -93,7 +93,17 @@ class PerpsMonitor:
 
         # Get live positions from HyperLiquid
         hl_positions = await hyperliquid_client.get_open_positions(hl_address)
+        if not hl_positions:
+            # get_open_positions also returns [] when the API call fails. Confirm
+            # the account really is flat before telling the user a position was
+            # liquidated because of a network error.
+            state = await hyperliquid_client.get_account_state(hl_address)
+            if state is None or state.get("positions"):
+                return
 
+        # Sent after the session commits, so a rolled-back update cannot repeat
+        # the message on the next tick.
+        notes = []
         with get_session() as session:
             local_positions = (
                 session.query(PerpPosition).filter_by(user_id=user_id, status="open").all()
@@ -110,7 +120,9 @@ class PerpsMonitor:
                 )
 
                 if hl_match:
-                    # Update local position with live data
+                    # Update local position with live data. TP/SL need no check
+                    # here: they are only stored once HyperLiquid has accepted
+                    # them as orders, so a hit shows up as the close below.
                     old_pnl = float(local_pos.unrealized_pnl or 0)  # noqa: F841
                     new_pnl = float(hl_match.get("unrealized_pnl", 0))
 
@@ -119,39 +131,17 @@ class PerpsMonitor:
                     local_pos.liquidation_price = Decimal(str(hl_match.get("liquidation_price", 0)))
                     local_pos.size = Decimal(str(hl_match.get("size", float(local_pos.size))))
 
-                    # Check TP/SL triggers (if not handled by exchange)
-                    mark = float(local_pos.mark_price or 0)
-                    if local_pos.tp_price and mark > 0:
-                        tp = float(local_pos.tp_price)
-                        if (local_pos.side == "long" and mark >= tp) or (
-                            local_pos.side == "short" and mark <= tp
-                        ):
-                            await self._notify_user(
-                                user_id,
-                                f"Take profit triggered for {local_pos.market} {local_pos.side}! "
-                                f"Mark: ${mark:,.2f}, TP: ${tp:,.2f}",
-                            )
-
-                    if local_pos.sl_price and mark > 0:
-                        sl = float(local_pos.sl_price)
-                        if (local_pos.side == "long" and mark <= sl) or (
-                            local_pos.side == "short" and mark >= sl
-                        ):
-                            await self._notify_user(
-                                user_id,
-                                f"Stop loss triggered for {local_pos.market} {local_pos.side}! "
-                                f"Mark: ${mark:,.2f}, SL: ${sl:,.2f}",
-                            )
-
                 else:
                     # Position closed/liquidated on exchange
                     local_pos.status = "liquidated"
                     local_pos.closed_at = datetime.now(timezone.utc)
 
-                    await self._notify_user(
-                        user_id,
-                        f"Position {local_pos.market} {local_pos.side} has been liquidated/closed on HyperLiquid.",
+                    notes.append(
+                        f"Position {local_pos.market} {local_pos.side} has been liquidated/closed on HyperLiquid."
                     )
+
+        for note in notes:
+            await self._notify_user(user_id, note)
 
     async def _notify_user(self, user_id: int, message: str):
         """Send notification to user via Telegram."""

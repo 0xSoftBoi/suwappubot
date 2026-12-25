@@ -9,6 +9,7 @@ import logging
 import threading
 import time
 import uuid
+from contextvars import ContextVar
 import weakref
 from typing import Optional
 from web3 import Web3
@@ -81,6 +82,18 @@ def _solana_rpc_semaphore() -> asyncio.Semaphore:
 # have one, and asking every contract again on each refresh would use up TronGrid's quota.
 _TRON_EMPTY_UNTIL: dict[str, float] = {}
 _TRON_EMPTY_TTL_SECONDS = 300.0
+
+# Chains that failed during one get_complete_balances call. The balance readers
+# below report a failed read as 0.0, so this is how that call tells "empty" from
+# "unread". Unset (the default) for every other caller, where it does nothing.
+_unread_chains: ContextVar[Optional[set[str]]] = ContextVar("unread_chains", default=None)
+
+
+def _note_unread(chain_name: str) -> None:
+    unread = _unread_chains.get()
+    if unread is not None:
+        unread.add(chain_name)
+
 
 # Solana token program ids — one getTokenAccountsByOwner per program returns
 # every token account the owner has, so a portfolio fetch is 3 RPC calls
@@ -1072,6 +1085,10 @@ class WalletService:
                 raise NoBalanceError(f"{token_symbol} balanceOf reverted on {chain_name}") from e
             if strict:
                 raise BalanceUnavailableError(f"{chain_name} RPC unavailable: {e}") from e
+            if not str(e).startswith("rpc_error"):
+                # An rpc_error is an answer from a live endpoint: balanceOf
+                # reverts on a token that is misconfigured for this chain.
+                _note_unread(chain_name)
             return 0.0
 
     async def get_evm_native_balance(
@@ -1107,6 +1124,7 @@ class WalletService:
             if not result or not str(result).startswith("0x"):
                 if strict:
                     raise BalanceUnavailableError(f"empty eth_getBalance result on {chain_name}")
+                _note_unread(chain_name)
                 return 0.0
             return int(result, 16) / (10**chain.native_decimals)
         except BalanceUnavailableError:
@@ -1114,6 +1132,7 @@ class WalletService:
         except Exception as e:
             if strict:
                 raise BalanceUnavailableError(f"{chain_name} RPC unavailable: {e}") from e
+            _note_unread(chain_name)
             return 0.0
 
     async def _solana_rpc_post(
@@ -1366,9 +1385,12 @@ class WalletService:
                     if "data" in result and result["data"]:
                         balance = result["data"][0].get("balance", 0)
                         return balance / 1e6
+                    if "data" not in result:  # an error body, e.g. rate limited
+                        _note_unread("tron")
             return 0.0
         except Exception as e:
             logger.warning(f"Failed to fetch TRX balance for {address[:8]}...: {e}")
+            _note_unread("tron")
             return 0.0
 
     async def get_tron_token_balance(self, token_symbol: str, address: str) -> float:
@@ -1392,6 +1414,7 @@ class WalletService:
             return 0.0
         except Exception as e:
             logger.warning(f"Failed to fetch TRC20 token balance for {address[:8]}...: {e}")
+            _note_unread("tron")
             return 0.0
 
     async def get_tron_all_balances(self, address: str) -> dict[str, float]:
@@ -1603,6 +1626,7 @@ class WalletService:
             if strict:
                 raise ConnectionError(f"Starknet {token_symbol} balance unreadable: {e}") from e
             logger.warning(f"Failed to fetch Starknet {token_symbol} balance: {e}")
+            _note_unread("starknet")
             return 0
 
     async def get_starknet_token_balance(
@@ -1977,6 +2001,30 @@ class WalletService:
 
         return balances
 
+    async def get_complete_balances(
+        self, address: str, chain_type: str
+    ) -> dict[str, dict[str, float]]:
+        """Live balances for an address, or BalanceUnavailableError if any chain
+        could not be read.
+
+        get_balances_by_address reports an unreadable chain as empty, which is
+        fine for a screen the user can refresh but not for a stored or pushed
+        total. Not cached: a cached entry does not say whether it was complete.
+        """
+        unread: set[str] = set()
+        token = _unread_chains.set(unread)
+        try:
+            balances = await self._fetch_balances_live(address, chain_type)
+        finally:
+            _unread_chains.reset(token)
+        if balances.pop("_solana_rpc_failed", False):
+            unread.add("solana")
+        if balances.pop("_rpc_failed", False) and not unread:
+            unread.add(chain_type)
+        if unread:
+            raise BalanceUnavailableError(f"could not read: {', '.join(sorted(unread))}")
+        return balances
+
     async def _fetch_balances_live(
         self, address: str, chain_type: str
     ) -> dict[str, dict[str, float]]:
@@ -1992,11 +2040,14 @@ class WalletService:
         def _note_reading(chain_name: str, held: dict[str, float], results: dict) -> None:
             """Keep a token-by-token read, unless every call in it failed."""
             unread = [sym for sym, res in results.items() if not isinstance(res, (int, float))]
+            if unread:
+                _note_unread(chain_name)
             if len(unread) < len(results):
                 readings[chain_name] = ChainReading(time.time(), held, unread)
 
         async def _safe_call(coro, default=0.0, label: str = ""):
             """Wrap an RPC call with a timeout. Returns None on RPC errors (not 0.0)."""
+            chain_label = label.split(":")[0] or chain_type
             try:
                 # Bounded: the timeout starts once a slot is held, so queueing
                 # behind other wallets' calls isn't counted as an RPC timeout.
@@ -2004,12 +2055,15 @@ class WalletService:
                     return await asyncio.wait_for(coro, timeout=CALL_TIMEOUT)
             except asyncio.TimeoutError:
                 logger.warning(f"RPC call timed out{f' ({label})' if label else ''}")
+                _note_unread(chain_label)
                 return None  # Distinguish timeout from zero balance
             except ConnectionError as e:
                 logger.warning(f"RPC connection error: {e}")
+                _note_unread(chain_label)
                 return None  # RPC failed — don't report as zero
             except Exception as e:
                 logger.warning(f"Unexpected RPC error: {e}")
+                _note_unread(chain_label)
                 return default
 
         async def _fetch_evm_chain_alchemy(chain_name, chain):
@@ -2069,11 +2123,14 @@ class WalletService:
                     chain_name, chain, address, timeout=CALL_TIMEOUT
                 )
                 readings[chain_name] = reading
+                if reading.unread:
+                    _note_unread(chain_name)
                 return chain_name, reading.balances
             except asyncio.TimeoutError:
                 # The chain's endpoint is slow: fanning out one call per token to
                 # it only multiplies load (this is what saturated the worker —
                 # ~94 concurrent calls per wallet). Report nothing for this chain.
+                _note_unread(chain_name)
                 return chain_name, None
             except Exception as e:
                 logger.debug(
