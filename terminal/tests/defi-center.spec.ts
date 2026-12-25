@@ -8,31 +8,10 @@ test.describe('DeFi Command Center', () => {
   })
 
   test.describe('Alerts Panel', () => {
-    test('alerts panel renders with create form', async ({ page }) => {
-      await expect(page.getByRole('heading', { name: 'Alerts' })).toBeVisible()
-
-      const createButton = page.getByRole('button', { name: 'Create Alert' })
-      await expect(createButton).toBeVisible()
-
-      // Verify inputs exist within the alerts section
-      const tokenInput = page.getByPlaceholder('ETH').first()
-      const targetInput = page.getByPlaceholder('0.00').first()
-      await expect(tokenInput).toBeVisible()
-      await expect(targetInput).toBeVisible()
-    })
-
-    test('alert form has type selector', async ({ page }) => {
-      const priceAbove = page.getByRole('button', { name: 'Price Above' })
-      const priceBelow = page.getByRole('button', { name: 'Price Below' })
-      const volumeSpike = page.getByRole('button', { name: 'Volume Spike' })
-
-      await expect(priceAbove).toBeVisible()
-      await expect(priceBelow).toBeVisible()
-      await expect(volumeSpike).toBeVisible()
-
-      // Click Price Below to switch type
-      await priceBelow.click()
-      await expect(priceBelow).toHaveClass(/sakura/)
+    test('alerts panel asks a signed-out visitor to sign in', async ({ page }) => {
+      await expect(page.getByRole('heading', { name: 'Alerts', exact: true })).toBeVisible()
+      await expect(page.getByText('Sign in to set price alerts')).toBeVisible()
+      await expect(page.getByRole('button', { name: 'Create Alert' })).toHaveCount(0)
     })
   })
 

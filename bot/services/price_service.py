@@ -49,6 +49,9 @@ TOKEN_TO_COINGECKO = {
     "SHIB": "shiba-inu",
 }
 
+# Priced at exactly $1 without asking the feed.
+USD_PINNED_TOKENS = ("USDT", "USDC", "DAI", "BUSD", "TUSD", "PYUSD", "USDP", "FDUSD")
+
 
 class PriceService:
     """Service for fetching token prices."""
@@ -75,7 +78,7 @@ class PriceService:
             return cached_price
 
         # Stablecoins - assume $1
-        if token.upper() in ["USDT", "USDC", "DAI", "BUSD", "TUSD", "PYUSD", "USDP", "FDUSD"]:
+        if token.upper() in USD_PINNED_TOKENS:
             await price_cache.set(cache_key, 1.0)
             return 1.0
 
@@ -105,7 +108,7 @@ class PriceService:
 
             if cached_price is not None:
                 results[token_upper] = cached_price
-            elif token_upper in ["USDT", "USDC", "DAI", "BUSD", "TUSD", "PYUSD", "USDP", "FDUSD"]:
+            elif token_upper in USD_PINNED_TOKENS:
                 results[token_upper] = 1.0
                 await price_cache.set(cache_key, 1.0)
             else:

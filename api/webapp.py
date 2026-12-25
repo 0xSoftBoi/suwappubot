@@ -5,6 +5,7 @@ This module handles Telegram Mini App initData validation
 per https://core.telegram.org/bots/webapps#validating-data
 """
 
+import asyncio
 import hmac
 import hashlib
 import json
@@ -14,7 +15,7 @@ import re
 import time
 import uuid
 from urllib.parse import parse_qs, unquote
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional, Dict, List, Any, Literal
 
@@ -26,8 +27,14 @@ import jwt
 import httpx
 
 from api.authz import require_proof_of_possession
-from bot.config.chains import CHAINS, ChainType
-from bot.config.tokens import TOKENS, NATIVE_TOKEN_ADDRESS, get_token_by_symbol, get_token_decimals
+from bot.config.chains import CHAINS, ChainType, resolve_chain_name
+from bot.config.tokens import (
+    TOKENS,
+    NATIVE_TOKEN_ADDRESS,
+    get_token_address,
+    get_token_by_symbol,
+    get_token_decimals,
+)
 from bot.config.settings import settings
 from bot.utils.tx_hash import canonical_tx_hash, tx_hash_variants
 from bot.models.user import User, Wallet
@@ -658,8 +665,8 @@ class WebAppFollowSettings(BaseModel):
 class WebAppCreateAlertRequest(BaseModel):
     tokenSymbol: str
     tokenAddress: Optional[str] = None
-    chain: Optional[str] = "ethereum"
-    alertType: str
+    chain: Optional[str] = None
+    alertType: Literal["price_above", "price_below"]
     targetValue: float
 
 
@@ -1399,7 +1406,61 @@ def _public_trader_trade(trade) -> Dict[str, Any]:
     }
 
 
+# Open alerts one user may have. The evaluator reads every open alert each minute.
+_MAX_ACTIVE_ALERTS = 25
+
+# Where the "Review & Sign" link in a triggered alert opens the swap when the
+# client names no chain. Alerts themselves use one USD price for all chains.
+_ALERT_HOME_CHAINS = {
+    "SOL": "solana",
+    "BNB": "bsc",
+    "WBNB": "bsc",
+    "MATIC": "polygon",
+    "WMATIC": "polygon",
+    "ARB": "arbitrum",
+    "OP": "optimism",
+}
+
+
+def _alert_chain(symbol: str, requested: Optional[str]) -> str:
+    """The chain to store on an alert; 400 when the client named a wrong one."""
+    if not (requested or "").strip():
+        return _ALERT_HOME_CHAINS.get(symbol, "ethereum")
+    chain = resolve_chain_name(requested)
+    if not chain:
+        raise HTTPException(status_code=400, detail="Unknown chain")
+    if not get_token_address(symbol, chain):
+        raise HTTPException(status_code=400, detail=f"{symbol} is not available on {chain}")
+    return chain
+
+
+def _usd_price_text(price: float) -> str:
+    if price >= 1:
+        return f"${price:,.2f}"
+    return "$" + f"{price:.10f}".rstrip("0").rstrip(".")
+
+
+async def _alert_prices(symbols: List[str]) -> Dict[str, Optional[float]]:
+    """Prices from the feed the evaluator uses; empty when it does not answer."""
+    from bot.services.price_service import price_service
+
+    try:
+        return await asyncio.wait_for(price_service.get_prices(symbols), timeout=5)
+    except Exception as exc:  # noqa: BLE001 - a price is a nicety on these screens
+        logger.warning("Alert price lookup failed: %s", type(exc).__name__)
+        return {}
+
+
+def _utc_iso(value: Optional[datetime]) -> Optional[str]:
+    """ISO time with an explicit UTC offset; browsers read a bare one as local time."""
+    if value is None:
+        return None
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
+
+
 def _alert_response(alert) -> Dict[str, Any]:
+    from bot.services.alerts import EVALUATED_ALERT_TYPES, alertable_tokens
+
     status = "triggered" if alert.is_triggered else ("active" if alert.is_active else "inactive")
     return {
         "id": str(alert.id),
@@ -1407,10 +1468,14 @@ def _alert_response(alert) -> Dict[str, Any]:
         "chain": alert.chain,
         "alertType": alert.alert_type,
         "targetValue": float(alert.target_price or alert.percent_threshold or 0),
-        "currentPrice": alert.triggered_price,
+        "triggeredPrice": alert.triggered_price,
         "status": status,
-        "createdAt": alert.created_at.isoformat() if alert.created_at else "",
-        "triggeredAt": alert.triggered_at.isoformat() if alert.triggered_at else None,
+        # False for alerts made elsewhere that the evaluator can never fire.
+        "monitored": (
+            alert.alert_type in EVALUATED_ALERT_TYPES and alert.token_symbol in alertable_tokens()
+        ),
+        "createdAt": _utc_iso(alert.created_at) or "",
+        "triggeredAt": _utc_iso(alert.triggered_at),
     }
 
 
@@ -2781,6 +2846,26 @@ async def get_terminal_alerts(
     return [_alert_response(alert) for alert in alerts]
 
 
+@router.get("/alerts/config")
+async def get_terminal_alerts_config(
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    """What the alert form may offer, and where a triggered alert is delivered."""
+    user_id = _require_terminal_user(auth_payload)
+    from bot.services.alerts import EVALUATED_ALERT_TYPES, alertable_tokens
+
+    telegram_id = db.query(User.telegram_id).filter(User.id == user_id).scalar()
+    symbols = alertable_tokens()
+    prices = await _alert_prices(symbols)
+    return {
+        "alertTypes": list(EVALUATED_ALERT_TYPES),
+        "tokens": [{"symbol": symbol, "price": prices.get(symbol)} for symbol in symbols],
+        "maxActive": _MAX_ACTIVE_ALERTS,
+        "telegramLinked": telegram_id is not None,
+    }
+
+
 @router.post("/alerts")
 async def create_terminal_alert(
     body: WebAppCreateAlertRequest,
@@ -2788,15 +2873,57 @@ async def create_terminal_alert(
     db: Session = Depends(get_db),
 ):
     user_id = _require_terminal_user(auth_payload)
-    if body.targetValue <= 0:
-        raise HTTPException(status_code=400, detail="Target value must be greater than zero")
+    # NaN and infinity both parse as floats and slip past a plain comparison.
+    if not math.isfinite(body.targetValue) or not 0 < body.targetValue <= 1e9:
+        raise HTTPException(status_code=400, detail="Enter a target price above $0")
 
     from bot.models.advanced import AdvancedPriceAlert
+    from bot.services.alerts import alertable_tokens
+
+    symbol = body.tokenSymbol.strip().upper()
+    if symbol not in alertable_tokens():
+        raise HTTPException(status_code=400, detail="Price alerts do not cover this token yet")
+    chain = _alert_chain(symbol, body.chain)
+
+    above = body.alertType == "price_above"
+    price = (await _alert_prices([symbol])).get(symbol)
+    if price and (price >= body.targetValue if above else price <= body.targetValue):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{symbol} is already {'above' if above else 'below'} that price "
+                f"(now {_usd_price_text(price)}). Pick a target it has not reached."
+            ),
+        )
+
+    # Serialize one user's creates, so parallel requests cannot pass the cap.
+    db.query(User.id).filter(User.id == user_id).with_for_update().first()
+    active = (
+        db.query(AdvancedPriceAlert)
+        .filter(
+            AdvancedPriceAlert.user_id == user_id,
+            AdvancedPriceAlert.is_active == True,  # noqa: E712
+            AdvancedPriceAlert.is_triggered == False,  # noqa: E712
+        )
+        .all()
+    )
+    for existing in active:
+        if (
+            existing.token_symbol == symbol
+            and existing.alert_type == body.alertType
+            and existing.target_price == body.targetValue
+        ):
+            return _alert_response(existing)
+    if len(active) >= _MAX_ACTIVE_ALERTS:
+        raise HTTPException(
+            status_code=409,
+            detail=f"You have {_MAX_ACTIVE_ALERTS} active alerts. Delete one to add another.",
+        )
 
     alert = AdvancedPriceAlert(
         user_id=user_id,
-        token_symbol=body.tokenSymbol.strip().upper(),
-        chain=(body.chain or "ethereum").strip().lower(),
+        token_symbol=symbol,
+        chain=chain,
         alert_type=body.alertType,
         target_price=body.targetValue,
         is_active=True,
@@ -3639,7 +3766,7 @@ async def terminal_copilot_command(
     if any(word in lowered for word in ["alert", "notify", "watch"]):
         raise HTTPException(
             status_code=501,
-            detail="Price alert creation is not wired to the terminal backend yet.",
+            detail="I can't set alerts from chat yet. Open DeFi, then Alerts, to create one.",
         )
 
     return WebAppCopilotResponse(
