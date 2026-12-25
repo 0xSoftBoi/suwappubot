@@ -2,12 +2,25 @@ import crypto from 'crypto'
 import { eq } from 'drizzle-orm'
 import { Context, Effect, Layer } from 'effect'
 import { EnvService } from '../config/EnvService'
-import { type DrizzleService, requireDb, polymarketAccounts } from '../db'
+import { type DrizzleService, type PolymarketAccount, requireDb, polymarketAccounts } from '../db'
 import type { ClobApiCredentials } from './PolymarketService'
 
 const ALGORITHM = 'aes-256-gcm'
 const IV_LENGTH = 12
 const AUTH_TAG_LENGTH = 16
+const KEY_LENGTH = 32
+const SALT_LENGTH = 32
+const HKDF_INFO = 'suwappu-polymarket-credential-key-v1'
+
+// Values of `polymarket_accounts.encryption_scheme`. The cipher is AES-256-GCM in
+// both; the scheme selects how the key is derived from POLYMARKET_CREDENTIAL_KEY.
+// Neither string, nor HKDF_INFO, may change while a row written with it exists.
+//   legacy: SHA-256(secret), one key for every row. Read-only: never written now.
+//   hkdf:   HKDF-SHA256 with a random salt per write, one key per row.
+//           `api_key_encrypted` holds "<base64 salt>.<base64 ciphertext+tag>".
+const SCHEME_LEGACY_SHA256 = 'aes-256-gcm'
+const SCHEME_HKDF_SHA256 = 'aes-256-gcm-hkdf-sha256'
+const SALT_SEPARATOR = '.' // not in the base64 alphabet
 
 function encrypt(plaintext: string, key: Buffer): { encrypted: string; nonce: string } {
 	const iv = crypto.randomBytes(IV_LENGTH)
@@ -30,8 +43,55 @@ function decrypt(ciphertext: string, nonce: string, key: Buffer): string {
 	return decipher.update(encrypted) + decipher.final('utf8')
 }
 
-function deriveKey(secret: string): Buffer {
+function deriveLegacyKey(secret: string): Buffer {
 	return crypto.createHash('sha256').update(secret).digest()
+}
+
+function deriveHkdfKey(secret: string, salt: Buffer): Buffer {
+	return Buffer.from(crypto.hkdfSync('sha256', secret, salt, HKDF_INFO, KEY_LENGTH))
+}
+
+function encryptWithHkdf(plaintext: string, secret: string): { encrypted: string; nonce: string } {
+	const salt = crypto.randomBytes(SALT_LENGTH)
+	const enc = encrypt(plaintext, deriveHkdfKey(secret, salt))
+	return { encrypted: `${salt.toString('base64')}${SALT_SEPARATOR}${enc.encrypted}`, nonce: enc.nonce }
+}
+
+function decryptWithHkdf(packed: string, nonce: string, secret: string): string {
+	const [saltB64, ciphertext, ...rest] = packed.split(SALT_SEPARATOR)
+	const salt = Buffer.from(saltB64 ?? '', 'base64')
+	if (!ciphertext || rest.length > 0 || salt.length !== SALT_LENGTH) {
+		throw new Error('Malformed polymarket credential row')
+	}
+	return decrypt(ciphertext, nonce, deriveHkdfKey(secret, salt))
+}
+
+function decryptRow(row: PolymarketAccount, secret: string): ClobApiCredentials {
+	const nonce = row.aesgcmNonce || ''
+	const scheme = row.encryptionScheme ?? SCHEME_LEGACY_SHA256
+
+	switch (scheme) {
+		case SCHEME_HKDF_SHA256:
+			return JSON.parse(decryptWithHkdf(row.apiKeyEncrypted, nonce, secret)) as ClobApiCredentials
+
+		case SCHEME_LEGACY_SHA256: {
+			const key = deriveLegacyKey(secret)
+			// Single encrypted JSON blob (sentinel __BLOB__ in other columns)
+			if (row.apiSecretEncrypted === '__BLOB__') {
+				return JSON.parse(decrypt(row.apiKeyEncrypted, nonce, key)) as ClobApiCredentials
+			}
+			// Per-field decryption (should not exist in practice)
+			return {
+				apiKey: decrypt(row.apiKeyEncrypted, nonce, key),
+				secret: decrypt(row.apiSecretEncrypted, nonce, key),
+				passphrase: decrypt(row.passphraseEncrypted, nonce, key),
+			}
+		}
+
+		default:
+			// Never guess a derivation: the row was written by code this build lacks.
+			throw new Error(`Unknown polymarket credential encryption scheme: ${scheme}`)
+	}
 }
 
 export interface PolymarketCredentialServiceInterface {
@@ -50,10 +110,10 @@ export const PolymarketCredentialServiceLive = Layer.effect(
 	Effect.gen(function* () {
 		const env = yield* EnvService
 
-		const getEncryptionKey = () => {
+		const getKeyMaterial = () => {
 			const keyMaterial = env.POLYMARKET_CREDENTIAL_KEY
 			if (!keyMaterial) throw new Error('POLYMARKET_CREDENTIAL_KEY not configured')
-			return deriveKey(keyMaterial)
+			return keyMaterial
 		}
 
 		// `expectedWallet` is the agent's server-provisioned managed wallet. Stored
@@ -78,31 +138,16 @@ export const PolymarketCredentialServiceLive = Layer.effect(
 				// No account yet: nothing to decrypt, so don't require the key.
 				if (!row || !row.isActive) return null
 				if (!expectedWallet || (row.walletAddress ?? '').toLowerCase() !== expectedWallet.toLowerCase()) return null
-				const key = yield* Effect.try({
-					try: () => getEncryptionKey(),
+				return yield* Effect.try({
+					try: () => decryptRow(row, getKeyMaterial()),
 					catch: (e) => (e instanceof Error ? e : new Error(String(e))),
 				})
-
-				const nonce = row.aesgcmNonce || ''
-
-				// New scheme: single encrypted JSON blob (sentinel __BLOB__ in other columns)
-				if (row.apiSecretEncrypted === '__BLOB__') {
-					const blob = decrypt(row.apiKeyEncrypted, nonce, key)
-					return JSON.parse(blob) as ClobApiCredentials
-				}
-
-				// Legacy per-field decryption (should not exist in practice)
-				return {
-					apiKey: decrypt(row.apiKeyEncrypted, nonce, key),
-					secret: decrypt(row.apiSecretEncrypted, nonce, key),
-					passphrase: decrypt(row.passphraseEncrypted, nonce, key),
-				}
 			})
 
 		const storeCredentials = (agentId: string, walletAddress: string, credentials: ClobApiCredentials) =>
 			Effect.gen(function* () {
 				const db = yield* requireDb
-				const key = getEncryptionKey()
+				const keyMaterial = getKeyMaterial()
 
 				// Encrypt as single JSON blob to avoid AES-GCM nonce reuse
 				const blob = JSON.stringify({
@@ -110,7 +155,7 @@ export const PolymarketCredentialServiceLive = Layer.effect(
 					secret: credentials.secret,
 					passphrase: credentials.passphrase,
 				})
-				const enc = encrypt(blob, key)
+				const enc = encryptWithHkdf(blob, keyMaterial)
 
 				yield* Effect.tryPromise({
 					try: () =>
@@ -122,7 +167,7 @@ export const PolymarketCredentialServiceLive = Layer.effect(
 								apiKeyEncrypted: enc.encrypted,
 								apiSecretEncrypted: '__BLOB__',
 								passphraseEncrypted: '__BLOB__',
-								encryptionScheme: ALGORITHM,
+								encryptionScheme: SCHEME_HKDF_SHA256,
 								aesgcmNonce: enc.nonce,
 								isActive: true,
 								updatedAt: new Date(),
@@ -134,7 +179,7 @@ export const PolymarketCredentialServiceLive = Layer.effect(
 									apiKeyEncrypted: enc.encrypted,
 									apiSecretEncrypted: '__BLOB__',
 									passphraseEncrypted: '__BLOB__',
-									encryptionScheme: ALGORITHM,
+									encryptionScheme: SCHEME_HKDF_SHA256,
 									aesgcmNonce: enc.nonce,
 									isActive: true,
 									updatedAt: new Date(),
