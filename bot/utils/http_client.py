@@ -2,7 +2,7 @@
 
 import aiohttp
 import logging
-from typing import Optional, Callable, TypeVar, Any
+from typing import Any, AsyncGenerator, Callable, Dict, Tuple, TypeVar
 import asyncio
 
 logger = logging.getLogger(__name__)
@@ -25,51 +25,83 @@ except ImportError:
     _json_deserialize = json.loads
     HAS_ORJSON = False
 
-# Global session for connection reuse
-_session: Optional[aiohttp.ClientSession] = None
-_lock = asyncio.Lock()
+# One pooled session per running event loop. An aiohttp session only works on the
+# loop that created it, and signing helpers (savings, vault, morpho, polymarket)
+# call into this module from a short-lived asyncio.run() loop on a worker thread.
+# Sharing across loops breaks those calls, and a session created on a temporary
+# loop would be unusable for every later caller. Long-lived loops keep one pool.
+_sessions: Dict[asyncio.AbstractEventLoop, Tuple[AsyncGenerator, aiohttp.ClientSession]] = {}
+
+
+def _new_session() -> aiohttp.ClientSession:
+    # Configure aggressive connection pool
+    connector = aiohttp.TCPConnector(
+        limit=200,  # Max connections (increased)
+        limit_per_host=50,  # Max per host (increased)
+        ttl_dns_cache=600,  # DNS cache for 10 min
+        keepalive_timeout=120,  # Keep connections alive longer
+        enable_cleanup_closed=True,
+        force_close=False,  # Reuse connections
+        use_dns_cache=True,
+    )
+
+    timeout = aiohttp.ClientTimeout(
+        total=20,  # Reduced total timeout
+        connect=3,  # Faster connection timeout
+        sock_read=15,  # Faster read timeout
+    )
+
+    return aiohttp.ClientSession(
+        connector=connector,
+        timeout=timeout,
+        raise_for_status=False,
+        json_serialize=_json_serialize if HAS_ORJSON else None,
+        # Unrelated callers and users share this session, so a cookie set in one
+        # response must never be replayed on someone else's request.
+        cookie_jar=aiohttp.DummyCookieJar(),
+    )
+
+
+async def _session_scope() -> AsyncGenerator[aiohttp.ClientSession, None]:
+    """Own a session for the lifetime of the running loop.
+
+    An async generator because asyncio.run() finalizes those (shutdown_asyncgens)
+    before closing the loop, which is the only hook that lets a temporary loop
+    close its sockets without every caller having to remember to.
+    """
+    session = _new_session()
+    try:
+        yield session
+    finally:
+        await session.close()
 
 
 async def get_session() -> aiohttp.ClientSession:
-    """Get or create a shared aiohttp session with connection pooling."""
-    global _session
+    """Get or create the running loop's shared session with connection pooling.
 
-    if _session is None or _session.closed:
-        async with _lock:
-            if _session is None or _session.closed:
-                # Configure aggressive connection pool
-                connector = aiohttp.TCPConnector(
-                    limit=200,  # Max connections (increased)
-                    limit_per_host=50,  # Max per host (increased)
-                    ttl_dns_cache=600,  # DNS cache for 10 min
-                    keepalive_timeout=120,  # Keep connections alive longer
-                    enable_cleanup_closed=True,
-                    force_close=False,  # Reuse connections
-                    use_dns_cache=True,
-                )
+    Callers must not close it, and should pass per-request ``timeout``/``headers``.
+    """
+    loop = asyncio.get_running_loop()
+    entry = _sessions.get(loop)
+    if entry is not None and not entry[1].closed:
+        return entry[1]
 
-                timeout = aiohttp.ClientTimeout(
-                    total=20,  # Reduced total timeout
-                    connect=3,  # Faster connection timeout
-                    sock_read=15,  # Faster read timeout
-                )
+    # Drop loops that have ended (their sessions were closed with them).
+    for stale in [known for known in list(_sessions) if known.is_closed()]:
+        _sessions.pop(stale, None)
 
-                _session = aiohttp.ClientSession(
-                    connector=connector,
-                    timeout=timeout,
-                    raise_for_status=False,
-                    json_serialize=_json_serialize if HAS_ORJSON else None,
-                )
-
-    return _session
+    # Runs to the yield without suspending, so concurrent tasks cannot race here.
+    scope = _session_scope()
+    session = await anext(scope)
+    _sessions[loop] = (scope, session)
+    return session
 
 
 async def close_session():
-    """Close the shared session (call on shutdown)."""
-    global _session
-    if _session and not _session.closed:
-        await _session.close()
-        _session = None
+    """Close the running loop's shared session (call on shutdown)."""
+    entry = _sessions.pop(asyncio.get_running_loop(), None)
+    if entry is not None:
+        await entry[0].aclose()
 
 
 async def fetch_json(url: str, **kwargs) -> dict:
