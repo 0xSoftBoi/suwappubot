@@ -1544,8 +1544,10 @@ class HotWalletService:
 
         amount_wei = int(amount * Decimal(10**18))
 
-        # Decrypt before reading the nonce: for a local key nothing below awaits, so
-        # concurrent sends from this wallet cannot pick up the same nonce.
+        # Decrypt before reading the nonce: with a local key nothing below awaits, so no
+        # other send in this event loop can run between that read and the broadcast.
+        # This does not reserve the nonce. The read ignores unmined transactions, so a
+        # send right after this one, or from another process, can still get the same one.
         private_key = await self._local_evm_key(wallet)
 
         # Build transaction
