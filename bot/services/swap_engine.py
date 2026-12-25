@@ -23,6 +23,7 @@ import logging
 from typing import Optional, List
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from solders.transaction import VersionedTransaction
 from web3 import Web3
 from sqlalchemy.exc import IntegrityError
 import aiohttp
@@ -5638,8 +5639,26 @@ class SwapEngine:
         tx_bytes = base64.b64decode(swap_tx.swap_transaction)
         signed_tx = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
 
-        # Submit to Solana
-        session = await get_http_session()
+        return await self._send_signed_solana_tx(signed_tx)
+
+    # JSON-RPC codes with which a Solana node refuses sendTransaction before
+    # forwarding it: malformed request (-3260x), failed preflight simulation,
+    # bad signature, unhealthy node, unsupported transaction version, lagging slot.
+    _SOLANA_REFUSED_CODES = frozenset(
+        {-32600, -32601, -32602, -32002, -32003, -32005, -32013, -32015, -32016}
+    )
+
+    async def _send_signed_solana_tx(self, signed_tx: bytes) -> str:
+        """Broadcast a signed Solana transaction and return its signature. [MONEY-PATH]
+
+        The signature is read from the signed bytes first, so it is known even if
+        the node's reply is lost. Raises a plain ``SwapError`` only when the node
+        refused the transaction. Any other outcome may have reached the network and
+        raises ``SwapBroadcastUnknown``: reported as a plain failure it would be
+        refunded and could be sent a second time.
+        """
+        # Unreadable bytes raise here, before anything is sent.
+        signature = str(VersionedTransaction.from_bytes(signed_tx).signatures[0])
         payload = {
             "jsonrpc": "2.0",
             "id": 1,
@@ -5649,11 +5668,35 @@ class SwapEngine:
                 {"encoding": "base64", "skipPreflight": False},
             ],
         }
-        async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
-            result = await resp.json()
-            if "error" in result:
-                raise SwapError(f"Transaction failed: {result['error']}")
-            return result["result"]
+        session = await get_http_session()
+        try:
+            async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
+                status = resp.status
+                # The gateway turned the request away (auth, rate limit).
+                refused = status in (401, 403, 429)
+                result = {} if refused else await resp.json()
+        except Exception as e:
+            # Type only: aiohttp messages can carry the RPC URL and its key.
+            reason = f"No readable reply ({type(e).__name__})"
+            logger.error("Solana broadcast outcome unknown: %s: %s", signature, reason)
+            raise SwapBroadcastUnknown(signature, reason) from e
+
+        if refused:
+            raise SwapError(f"Transaction failed: Solana RPC refused the request (HTTP {status})")
+        error = result.get("error") if isinstance(result, dict) else None
+        if status < 500 and isinstance(result, dict) and not error and result.get("result"):
+            return signature
+        if (
+            status < 500
+            and isinstance(error, dict)
+            and error.get("code") in self._SOLANA_REFUSED_CODES
+            # "Already processed" is a preflight failure too, but it means that
+            # these very bytes are on-chain.
+            and "already been processed" not in str(error).lower()
+        ):
+            raise SwapError(f"Transaction failed: {error}")
+        logger.error("Solana broadcast outcome unknown: %s (HTTP %s)", signature, status)
+        raise SwapBroadcastUnknown(signature, f"HTTP {status}, error: {str(error)[:200]}")
 
     async def _execute_cow_swap(self, quote: SwapQuote, wallet_data: dict) -> str:
         """Execute a swap via CoW Protocol (MEV-protected batch auction).

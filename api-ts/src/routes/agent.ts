@@ -55,8 +55,8 @@ import { logger } from '../lib/logger'
 import { findActiveSessionDelegation, parseSignedDelegation } from '../lib/agentSessionLookup'
 import { buildRedeemSwapTx, delegationExpiry, SessionDelegationError } from '../lib/sessionDelegation'
 import type { AgentSessionDelegation } from '../db/schema/agentSessionDelegations'
-import { cacheAgentQuote, getCachedQuote } from '../lib/quoteCache'
-import { fetchTokenPrices, SUPPORTED_PRICE_SYMBOLS } from '../lib/prices'
+import { type CachedQuote, cacheAgentQuote, getCachedQuote } from '../lib/quoteCache'
+import { fetchTokenPrices, solanaMintUsdValue, SUPPORTED_PRICE_SYMBOLS } from '../lib/prices'
 import { buildEvmSimulationReport, buildSolanaSimulationReport } from '../lib/swapSimulation'
 import { verifyAuditChain, writeAuditLog } from '../services/audit'
 import type { PolicyIntent } from '../services'
@@ -1502,15 +1502,18 @@ export async function enforcePolicyGateForFreshQuote(
 	let policyIntent: PolicyIntent
 	if (isSolana) {
 		const jq = quote as JupiterQuote
+		const solanaValueUsd = await solanaMintUsdValue(jq.inputMint, jq.inAmount)
 		policyIntent = {
 			organizationId: orgId,
 			agentId: agentIdentifier,
 			chain: 'solana',
 			fromToken: jq.inputMint ?? null,
 			toToken: jq.outputMint ?? null,
-			// TODO: Solana quote carries no USD value; USD-based caps are
-			// skipped until we price the input mint. Chain/token rules apply.
-			valueUsd: 0,
+			// Jupiter quotes carry no USD value, so the input leg is priced here.
+			// Without a price, any policy with a USD limit blocks the trade; an
+			// agent with no USD limit is unaffected.
+			valueUsd: solanaValueUsd ?? 0,
+			valueUnpriced: solanaValueUsd == null,
 		}
 	} else {
 		const evmQuote = quote as SwapQuote
@@ -1592,9 +1595,9 @@ export async function enforcePolicyGateForFreshQuote(
 	})
 
 	if (decision === 'require_approval') {
-		// Solana quotes carry no USD value at this layer (termsFromSolanaQuote
-		// hard-codes valueUsd=0), so an approved Solana trade would silently
-		// bypass daily/session USD caps. Refuse rather than write a $0 cap row.
+		// The approval record and its resubmit do not price Solana trades yet
+		// (termsFromSolanaQuote hard-codes valueUsd=0), so an approved one could
+		// not be counted against daily/session USD caps. Refuse it.
 		if (isSolana) {
 			writeAuditLog({
 				userId: 0,
@@ -1608,7 +1611,7 @@ export async function enforcePolicyGateForFreshQuote(
 					success: false,
 					status: 'block',
 					error:
-						'This trade requires org approval, but Solana approvals are not yet supported (no USD pricing at this layer) — blocking rather than silently bypassing USD caps.',
+						'This trade requires org approval, but Solana approvals are not yet supported (the approval record carries no USD value) — blocking rather than silently bypassing USD caps.',
 					reason: reason ?? null,
 				},
 				403,
@@ -1920,6 +1923,8 @@ async function resolveApprovalResubmit(
 			fromToken: freshTerms.fromToken,
 			toToken: freshTerms.toToken,
 			valueUsd: freshTerms.valueUsd,
+			// termsFromSolanaQuote carries no USD value, so USD limits must fail closed.
+			valueUnpriced: isSolana,
 			gasUsd: freshGasUsd,
 			// The router/contract this trade would actually call. Without it an
 			// operator's allowedContracts allowlist can never match on resubmit —
@@ -2091,7 +2096,7 @@ agentRoutes.post('/swap', async (c) => {
 	// re-run PolicyService.evaluate() — a valid approval only satisfies a
 	// require_approval verdict; a block (incl. kill switches) still 403s.
 	if (approval_id) {
-		const orgId = apiKeyCtx?.orgId ?? null
+		const orgId = apiKeyCtx?.orgId ?? agent.organizationId ?? null
 
 		const outcome = await resolveApprovalResubmit(c, agent, agentIdentifier, orgId, approval_id, wallet_address)
 		if (outcome.kind === 'response') return outcome.response
@@ -2177,15 +2182,16 @@ agentRoutes.post('/swap', async (c) => {
 		// --- Institutional policy gate ---
 		// Evaluate the trade intent against the org's policy rules + this agent's
 		// spend profile + kill switches BEFORE returning a signable tx. Org context
-		// comes from the API-key auth (apiKeyAuth sets orgId); plain agent-token
-		// requests are un-orged and pass through (PolicyService allows when no org).
+		// comes from the API key when one is used, else from the agent's own org link
+		// (agents.organizationId, as in MCP execute_swap); an agent with neither is
+		// checked against its own org-less policy rows only.
 		// Enforcement is hard for Suwappu-issued-key / custodial flows; advisory for
 		// a self-signing EOA that could bypass this API entirely. Shared with
 		// POST /swap/execute — see enforcePolicyGateForFreshQuote.
 		const gateResponse = await enforcePolicyGateForFreshQuote(
 			c,
 			agentIdentifier,
-			apiKeyCtx?.orgId ?? null,
+			apiKeyCtx?.orgId ?? agent.organizationId ?? null,
 			quote,
 			!!cached.isSolana,
 			wallet_address,
@@ -3300,12 +3306,22 @@ async function maybeSessionExecution(a: {
 	}
 }
 
+/**
+ * Token name for the Python pipeline. Its balance guard reads the native SOL
+ * balance only for the symbol "SOL"; given the wrapped-SOL mint it reads an SPL
+ * token account, which a wallet holding plain SOL does not have. Jupiter wraps
+ * SOL itself, so native is the balance that gets spent. Other mints pass through.
+ */
+function solanaPipelineToken(mint: string): string {
+	return mint === SOLANA_TOKENS.SOL?.address ? 'SOL' : mint
+}
+
 // POST /v1/agent/swap/execute - Managed swap execution via Python pipeline
 agentRoutes.post('/swap/execute', async (c) => {
 	const agent = c.get('agent')
 	const agentIdentifier = agentIdentifierOf(agent)
 	const apiKeyCtx = c.get('apiKeyAuth') as { orgId: string } | undefined
-	const orgId = apiKeyCtx?.orgId ?? null
+	const orgId = apiKeyCtx?.orgId ?? agent.organizationId ?? null
 
 	let body: unknown
 	try {
@@ -3331,16 +3347,44 @@ agentRoutes.post('/swap/execute', async (c) => {
 
 	const { quote_id, approval_id } = parsed.data
 
-	// Check agent has a Turnkey wallet with internal IDs
+	// Resolve the quote first: its chain decides which managed wallet signs.
+	let cachedQuote: CachedQuote | null = null
+	if (!approval_id) {
+		if (!quote_id) {
+			await refundSwapExecuteCharge(c, agent, 'quote_id or approval_id required')
+			return agentError(c, 400, 'VALIDATION_ERROR', 'quote_id or approval_id required', {
+				hint: 'First get a quote using POST /v1/agent/quote, then pass the quote_id here — or resubmit with approval_id after a require_approval response.',
+			})
+		}
+
+		// Look up cached quote (getCachedQuote returns null once the TTL has elapsed).
+		// Reject a missing/expired quote OR one created by a different agent — same generic
+		// message so cross-agent quote hijacking can't be probed.
+		cachedQuote = getCachedQuote(quote_id)
+		if (!cachedQuote || cachedQuote.agentId !== agent.id) {
+			await refundSwapExecuteCharge(c, agent, 'QUOTE_NOT_FOUND')
+			return agentError(c, 400, 'QUOTE_NOT_FOUND', 'Quote expired or not found', {
+				hint: 'Request a new quote using POST /v1/agent/quote',
+			})
+		}
+	}
+
+	// Check the agent has a Turnkey wallet with internal IDs on the quote's chain.
+	// Must stay ahead of the approval lookup and the policy gate, which both take
+	// walletAddress. An approval_id is always an EVM trade: the policy gate refuses
+	// Solana approvals, and resolveApprovalResubmit rejects a wallet that does not
+	// match the stored terms.
+	const walletChain: WalletChainType = cachedQuote?.isSolana ? 'solana' : 'evm'
+	const walletCfg = WALLET_CHAIN_CONFIG[walletChain]
 	const metadata = (agent.metadata as Record<string, unknown>) || {}
-	const internalUserId = metadata.internal_user_id as number | undefined
-	const internalWalletId = metadata.internal_wallet_id as number | undefined
-	const walletAddress = metadata.wallet_address as string | undefined
+	const internalUserId = metadata[walletCfg.internalUserKey] as number | undefined
+	const internalWalletId = metadata[walletCfg.internalWalletKey] as number | undefined
+	const walletAddress = metadata[walletCfg.addressKey] as string | undefined
 
 	if (!internalUserId || !internalWalletId || !walletAddress) {
 		await refundSwapExecuteCharge(c, agent, 'WALLET_NOT_FOUND')
-		return agentError(c, 400, 'WALLET_NOT_FOUND', 'No managed wallet found', {
-			hint: 'Create a wallet first using POST /v1/agent/wallets',
+		return agentError(c, 400, 'WALLET_NOT_FOUND', `No managed ${walletChain === 'solana' ? 'Solana' : 'EVM'} wallet found`, {
+			hint: `Create a wallet first using POST /v1/agent/wallets with {"chain_type":"${walletChain}"}`,
 		})
 	}
 
@@ -3433,23 +3477,7 @@ agentRoutes.post('/swap/execute', async (c) => {
 		approvalToFinalize = { id: approval_id, reserve: outcome.reserve }
 		;({ fromDecimals, toDecimals } = resolveSwapExecuteDecimals({ quote, isSolana }))
 	} else {
-		if (!quote_id) {
-			await refundSwapExecuteCharge(c, agent, 'quote_id or approval_id required')
-			return agentError(c, 400, 'VALIDATION_ERROR', 'quote_id or approval_id required', {
-				hint: 'First get a quote using POST /v1/agent/quote, then pass the quote_id here — or resubmit with approval_id after a require_approval response.',
-			})
-		}
-
-		// Look up cached quote (getCachedQuote returns null once the TTL has elapsed).
-		// Reject a missing/expired quote OR one created by a different agent — same generic
-		// message so cross-agent quote hijacking can't be probed.
-		const cached = getCachedQuote(quote_id)
-		if (!cached || cached.agentId !== agent.id) {
-			await refundSwapExecuteCharge(c, agent, 'QUOTE_NOT_FOUND')
-			return agentError(c, 400, 'QUOTE_NOT_FOUND', 'Quote expired or not found', {
-				hint: 'Request a new quote using POST /v1/agent/quote',
-			})
-		}
+		const cached = cachedQuote as CachedQuote // resolved above when approval_id is absent
 
 		if (!cached.isSolana && !managedQuoteRecipientOk(cached.quote as SwapQuote, metadata)) {
 			await refundSwapExecuteCharge(c, agent, 'quote recipient is not the managed wallet')
@@ -3541,8 +3569,8 @@ agentRoutes.post('/swap/execute', async (c) => {
 				provider: 'jupiter',
 				from_chain: 'solana',
 				to_chain: 'solana',
-				from_token: quote.inputMint,
-				to_token: quote.outputMint,
+				from_token: solanaPipelineToken(quote.inputMint),
+				to_token: solanaPipelineToken(quote.outputMint),
 				from_amount: quote.inAmount,
 				from_amount_human: parseFloat(quote.inAmount) / 10 ** fromDecimals,
 				to_amount: quote.outAmount,
