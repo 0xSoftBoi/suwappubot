@@ -227,6 +227,35 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
         # canonical source ID are stored; source media remains at JellyJelly.
         from bot.models.social import JellyAccountClaim
 
+        # Social trading feed: sharing consent and the append-only event stream.
+        from bot.models.social_feed import (
+            SocialFollow,
+            SocialPreference,
+            SocialSignal,
+            SocialTradeEvent,
+        )
+        from bot.models.social_notifications import (
+            SocialFollowPreference,
+            SocialNotification,
+            SocialNotificationAttempt,
+            SocialNotificationCursor,
+            SocialNotificationSettings,
+            SocialTokenFollow,
+        )
+
+        # Social feed safety: blocks, reports, moderation, kill switch, launch gates.
+        from bot.models.social_safety import (
+            SocialBlock,
+            SocialGateRecord,
+            SocialHiddenEvent,
+            SocialModerationAction,
+            SocialPublicName,
+            SocialReport,
+            SocialReportState,
+            SocialSuspension,
+            SocialSwitch,
+        )
+
         # Agent registration models
         from bot.models.agent import RegisteredAgent
 
