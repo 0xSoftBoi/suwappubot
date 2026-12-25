@@ -1,26 +1,22 @@
-"""Seed list of OFAC-sanctioned EVM/TRON addresses + optional file loader.
+"""OFAC sanctions address loading for the compliance gate.
 
-This is a *seed* subset of well-documented OFAC SDN-designated Ethereum
-addresses (Tornado Cash mixer contracts and related, designated Aug 2022),
-not an exhaustive sanctions list. It exists so the compliance gate has a
-meaningful default blocklist with zero external dependencies — the UBS ×
-Nethermind PoC equivalent of "block these addresses".
+The bundled default blocklist is **empty by design** — see
+``_SEED_OFAC_ADDRESSES`` below. It previously shipped 15 Tornado Cash
+addresses that OFAC delisted on 2025-03-21, which meant the gate blocked
+unsanctioned addresses while missing every currently-designated one.
 
-For production, extend it from a maintained feed:
-  - Point ``COMPLIANCE_OFAC_LIST_PATH`` at a newline-delimited file of
-    addresses (refreshed from the OFAC SDN crypto list), or
-  - Add addresses via ``COMPLIANCE_BLOCKLIST`` in settings, or
-  - Swap in a commercial screening API (Chainalysis / TRM) behind the same
-    ``AddressComplianceService.screen_*`` interface.
+Coverage comes from:
 
-# TODO(compliance): the file/env lists loaded here are static — there is no
-# scheduled refresh job pulling the live OFAC SDN feed, so a list on disk
-# silently goes stale. There is also no screening on bulk_pay transfers or
-# CCTP bridge legs (SwapEngine.execute_swap, the withdrawal path in
-# hot_wallet.py, and P2P escrow release/refund — which settles via
-# hot_wallet.py's send_token — all call into AddressComplianceService today)
-# — those two remaining surfaces can move funds unscreened. Both are tracked
-# as known gaps, not implemented here.
+  - ``sdn_feed.py``: the live OFAC SDN digital-currency lists, refreshed on a
+    timer (``COMPLIANCE_SDN_FEED_ENABLED``). The intended production source.
+  - ``chainalysis_oracle.py``: the free on-chain oracle, per EVM recipient.
+  - ``COMPLIANCE_OFAC_LIST_PATH`` (newline-delimited file, static) and
+    ``COMPLIANCE_BLOCKLIST`` (settings CSV), merged on top.
+
+# TODO(compliance): there is no screening on bulk_pay transfers or CCTP bridge
+# legs. Those two surfaces can move funds unscreened. (SwapEngine.execute_swap,
+# the withdrawal path in hot_wallet.py and P2P escrow release/refund, which
+# settles via hot_wallet.py's send_token, are all screened.)
 
 Address-shape helpers live here (rather than duplicated per-caller) so the
 list loader and ``AddressComplianceService`` always agree on what counts as
@@ -41,25 +37,13 @@ import base58
 logger = logging.getLogger(__name__)
 
 
-# Documented OFAC SDN-designated Ethereum addresses (Tornado Cash et al.).
-# Lowercased. This is a curated seed subset — see module docstring.
-_SEED_OFAC_ADDRESSES: tuple[str, ...] = (
-    "0x8589427373d6d84e98730d7795d8f6f8731fda16",  # Tornado.Cash: Donation
-    "0x722122df12d4e14e13ac3b6895a86e84145b6967",  # Tornado.Cash: Router / proxy
-    "0xdd4c48c0b24039969fc16d1cdf626eab821d3384",  # Tornado.Cash pool
-    "0xd96f2b1c14db8458374d9aca76e26c3d18364307",  # Tornado.Cash pool
-    "0x4736dcf1b7a3d580672cce6e7c65cd5cc9cfba9d",  # Tornado.Cash pool
-    "0xd4b88df4d29f5cedd6857912842cff3b20c8cfa3",  # Tornado.Cash: 100 ETH
-    "0x910cbd523d972eb0a6f4cae4618ad62622b39dbf",  # Tornado.Cash: 10 ETH
-    "0xa160cdab225685da1d56aa342ad8841c3b53f291",  # Tornado.Cash: 100 ETH
-    "0xfd8610d20aa15b7b2e3be39b396a1bc3516c7144",  # Tornado.Cash
-    "0x07687e702b410fa43f4cb4af7fa097918ffd2730",  # Tornado.Cash
-    "0x23773e65ed146a459791799d01336db287f25334",  # Tornado.Cash
-    "0x8281aa6795ade17c8973e1aedca380b7c8e7c1a6",  # Tornado.Cash
-    "0x178169b423a011fff22b9e3f3abea13414ddd0f1",  # Tornado.Cash
-    "0x610b717796ad172b316836ac95a2ffad065ceab4",  # Tornado.Cash
-    "0xbb93e510bbcd0b7beb5a853875f9ec60275cf498",  # Tornado.Cash
-)
+# Deliberately EMPTY. This used to carry 15 Tornado Cash addresses that OFAC
+# removed from the SDN list on 2025-03-21
+# (https://ofac.treasury.gov/recent-actions/20250321), so the gate refused
+# addresses that are not sanctioned while missing every one that is. A list
+# hardcoded in git goes stale silently; the current sources are in the module
+# docstring. Do not add addresses here.
+_SEED_OFAC_ADDRESSES: tuple[str, ...] = ()
 
 
 def seed_ofac_addresses() -> Set[str]:

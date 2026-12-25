@@ -94,6 +94,8 @@ class APIRateLimiter:
             "coingecko": (1, 5),  # 1 req/sec, burst 5 (free tier)
             "sunswap": (10, 20),  # 10 req/sec, burst 20 (shares TronGrid)
             "okx_dex": (5, 10),  # 5 req/sec, burst 10
+            "relay": (50 / 60, 5),  # quotes: a default API key gets 50 req/min
+            "relay_status": (2, 10),  # own bucket, so status polls never starve quotes
             "rpc": (20, 50),  # 20 req/sec per RPC
         }
 
@@ -115,6 +117,9 @@ class APIRateLimiter:
         return await limiter.wait_and_acquire()
 
 
+_MAX_TRACKED_KEYS = 10_000
+
+
 class UserRateLimiter:
     """Per-user rate limiter for bot commands."""
 
@@ -134,6 +139,7 @@ class UserRateLimiter:
         self.window_seconds = window_seconds
         # Key can be Telegram ID (int), WhatsApp number (str), etc.
         self._user_requests: Dict[Hashable, list] = defaultdict(list)
+        self._next_sweep = datetime.min.replace(tzinfo=timezone.utc)
         self._lock = asyncio.Lock()
 
     async def check(self, user_id: Hashable) -> bool:
@@ -149,6 +155,16 @@ class UserRateLimiter:
         async with self._lock:
             now = datetime.now(timezone.utc)
             cutoff = now - timedelta(seconds=self.window_seconds)
+
+            # Forget callers with nothing left in the window, so a limiter keyed by
+            # IP address does not grow for as long as the process lives. At most once
+            # per window: a flood of live keys must not trigger a full scan per call.
+            if len(self._user_requests) > _MAX_TRACKED_KEYS and now >= self._next_sweep:
+                self._next_sweep = now + timedelta(seconds=self.window_seconds)
+                for key in [
+                    k for k, seen in self._user_requests.items() if not seen or seen[-1] <= cutoff
+                ]:
+                    del self._user_requests[key]
 
             # Clean old requests
             self._user_requests[user_id] = [

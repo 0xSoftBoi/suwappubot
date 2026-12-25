@@ -29,6 +29,7 @@ from bot.services.error_guidance import user_facing_error
 from bot.services.vault_service import VaultError, vault_service
 from bot.services.wallet import WalletService
 from bot.utils.formatters import escape_markdown, format_tx_link
+from bot.utils.telegram_safe import show_progress
 from bot.utils.tos_utils import enforce_tos
 from bot.utils.validators import validate_amount
 from database.db import get_session
@@ -516,7 +517,8 @@ async def earn_execute_callback(update: Update, context: ContextTypes.DEFAULT_TY
             return ConversationHandler.END
         session.expunge(wallet)
 
-    await query.edit_message_text(
+    await show_progress(
+        query.edit_message_text,
         f"⏳ Submitting {escape_markdown(action)}... this can take a moment.",
         parse_mode="Markdown",
     )
@@ -593,7 +595,8 @@ async def earn_execute_callback(update: Update, context: ContextTypes.DEFAULT_TY
     except Exception as e:
         logger.error(f"Earn {action} unexpected error for user {user_id}: {e}", exc_info=True)
         await query.edit_message_text(
-            "❌ Something went wrong. Your funds were not moved. Please try again.",
+            "❌ Something went wrong. Check your wallet before trying again: "
+            "the transaction may already have gone through.",
             reply_markup=back_keyboard,
         )
     return EARN_MENU

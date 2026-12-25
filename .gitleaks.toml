@@ -1,0 +1,53 @@
+# gitleaks settings for .github/workflows/secret-scan.yml.
+# A new allowlist entry must be a class of value that can never be a secret. For a
+# single false positive, put "gitleaks:allow" in a comment on that line instead.
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "suwappu-agent-key"
+description = "Suwappu agent API key"
+# generateApiKey() in api-ts/src/services/AgentService.ts: 32 random bytes, base64url.
+regex = '''\bsuwappu_sk_[A-Za-z0-9_-]{43}(?:[^A-Za-z0-9_-]|$)'''
+keywords = ["suwappu_sk_"]
+
+# Tests and docs are full of made-up keys, so the three rules below skip them. Rules
+# for known token formats still apply there.
+[[rules]]
+id = "generic-api-key"
+[[rules.allowlists]]
+paths = ['''(^|/)(tests|__tests__)/''', '''^(gitbook|docs)/''', '''^showcase/public/llms-full\.txt$''', '''^api-ts/openapi-agent\.json$''']
+
+[[rules]]
+id = "curl-auth-header"
+[[rules.allowlists]]
+paths = ['''(^|/)(tests|__tests__)/''', '''^(gitbook|docs)/''', '''^showcase/public/llms-full\.txt$''', '''^api-ts/openapi-agent\.json$''']
+
+[[rules]]
+id = "jwt"
+[[rules.allowlists]]
+paths = ['''(^|/)(tests|__tests__)/''', '''^(gitbook|docs)/''', '''^showcase/public/llms-full\.txt$''', '''^api-ts/openapi-agent\.json$''']
+
+# Stripe: only test-mode keys are fine there. A live key is refused everywhere.
+[[rules]]
+id = "stripe-access-token"
+[[rules.allowlists]]
+condition = "AND"
+regexes = ['''^(sk|rk)_test_''']
+paths = ['''(^|/)(tests|__tests__)/''', '''^(gitbook|docs)/''', '''^showcase/public/llms-full\.txt$''', '''^api-ts/openapi-agent\.json$''']
+
+[[allowlists]]
+description = "Vendored third-party code"
+paths = ['''(^|/)(contracts/lib|vendor)/''']
+
+[[allowlists]]
+description = "Values that are public by design"
+regexes = [
+  # EVM addresses. A private key is 64 hex characters and is still flagged.
+  '''^0x[a-fA-F0-9]{40}$''',
+  # Placeholders in our own docs.
+  '''^suwappu_sk_(YOUR_[A-Z_]+|\.\.\.)$''',
+  # AWS's documented example key.
+  '''^AKIAIOSFODNN7EXAMPLE$''',
+]

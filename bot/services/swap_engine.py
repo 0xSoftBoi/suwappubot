@@ -13,6 +13,7 @@ Providers:
 - Socket: Super-aggregated cross-chain routing
 - Circle CCTP: Native USDC bridging
 - Across Protocol: Fast EVM bridges
+- Relay: Solver-network cross-chain swaps (off by default)
 - Wormhole: Solana <-> EVM bridging
 - Chainlink CCIP: Cross-chain messaging
 """
@@ -24,7 +25,9 @@ from typing import Optional, List
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from web3 import Web3
+from web3.exceptions import TransactionNotFound
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func
 import aiohttp
 import base64
 
@@ -44,6 +47,16 @@ from bot.services.ccip_api import ChainlinkCCIPAPI
 from bot.services.cctp_api import CircleCCTPAPI
 from bot.services.bridge.usdt0_api import usdt0_api
 from bot.services.across_api import AcrossAPI
+from bot.services.relay_api import (
+    APPROVE_SELECTOR,
+    RELAY_DEPOSITORIES,
+    RelayAPI,
+    RelayError,
+    open_order,
+    relay_ready,
+    seal_order,
+    validate_order_steps,
+)
 from bot.services.wormhole_api import WormholeAPI
 from bot.services.cow_api import cow_api
 from bot.services.socket_api import socket_api, SocketError
@@ -72,7 +85,7 @@ from bot.models.subscription import SubscriptionTier
 from bot.models.user import Wallet
 from bot.models.swap import SwapTransaction, SwapStatus
 from bot.utils.quote_validator import quote_validator
-from bot.utils.exceptions import SwapError, SwapBroadcastUnknown
+from bot.utils.exceptions import ScreeningUnavailableError, SwapError, SwapBroadcastUnknown
 from bot.services.event_bus import event_bus
 from database.db import get_session, run_in_db
 from bot.services.swap_nonce import (
@@ -108,6 +121,12 @@ SESSION_DELEGATION_MANAGERS = {
     8453: "0xdb9B1e94B5b69Df7e401DDbedE43491141047dB3",
 }
 
+# How long a quoted Relay order may be executed as quoted. Relay keeps an order
+# fillable for much longer, but past this age we re-quote so that a stale price
+# is never sent. Measured from the signed quote time, not from
+# SwapQuote.timestamp, which the agent API path sets to "now".
+RELAY_ORDER_MAX_AGE_SEC = 90
+
 EXECUTABLE_PROVIDERS = frozenset(
     {
         "usdt0",
@@ -120,6 +139,7 @@ EXECUTABLE_PROVIDERS = frozenset(
         "layerzero",
         "cctp",
         "across",
+        "relay",
         "wormhole",
         "sunswap",
         "okx_dex",
@@ -796,6 +816,12 @@ class SwapEngine:
         self.ccip = ChainlinkCCIPAPI()
         self.cctp = CircleCCTPAPI()
         self.across = AcrossAPI()
+        self.relay = RelayAPI()
+        if settings.relay_enabled and not relay_ready():
+            logger.error(
+                "RELAY_ENABLED is true but RELAY_API_KEY is not set: Relay requires a key for "
+                "every quote, so the Relay provider stays OFF"
+            )
         self.wormhole = WormholeAPI()
         self.sunswap = SunSwapAPI()
         self.okx_dex = OKXDEXAPI()
@@ -985,6 +1011,12 @@ class SwapEngine:
         if from_token != to_token:
             return False
         return self.across.is_supported_route(from_chain, to_chain, from_token)
+
+    def _is_relay_route(self, from_chain: str, to_chain: str) -> bool:
+        """Relay: solver-network cross-chain swaps, any token pair. Off by default."""
+        if not relay_ready():
+            return False
+        return self.relay.is_supported_route(from_chain, to_chain)
 
     def _is_0x_robinhood_cross_chain_route(self, from_chain: str, to_chain: str) -> bool:
         """0x bridge+swap fallback for Robinhood funding, scoped deliberately.
@@ -1233,6 +1265,7 @@ class SwapEngine:
         gas_price: int,
         nonce: int,
         wallet,
+        always_exact: bool = False,
     ) -> int:
         """For USDT-style reset-required tokens in 'exact' mode, approve 0 first.
 
@@ -1241,8 +1274,14 @@ class SwapEngine:
         'exact' mode, where a re-approval can start from a leftover non-zero
         allowance. Sends a 0-approval tx (waiting for the receipt) and returns
         the next nonce to use. No-op (returns the same nonce) otherwise.
+
+        ``always_exact`` is for executors that approve exact amounts whatever
+        approval_mode says.
         """
-        if str(getattr(settings, "approval_mode", "unlimited")).lower() != "exact":
+        if (
+            not always_exact
+            and str(getattr(settings, "approval_mode", "unlimited")).lower() != "exact"
+        ):
             return nonce
         if current_allowance <= 0:
             return nonce
@@ -1887,6 +1926,22 @@ class SwapEngine:
                         amount_raw,
                         from_address,
                         to_address,
+                    )
+                )
+            # Relay: solver-network cross-chain, not limited to same-token routes.
+            if self._is_relay_route(from_chain, to_chain):
+                tasks.append(
+                    self._get_relay_quote(
+                        from_chain,
+                        to_chain,
+                        from_token,
+                        to_token,
+                        amount,
+                        amount_raw,
+                        from_address,
+                        to_address,
+                        slippage,
+                        platform_fee_bps=platform_fee_bps,
                     )
                 )
             # Wormhole: cross-chain incl. EVM->Solana (Solana->EVM gated, see #250).
@@ -3740,6 +3795,103 @@ class SwapEngine:
             time_trusted=True,  # real estimatedFillTimeSec from Across's own API
         )
 
+    async def _get_relay_quote(
+        self,
+        from_chain: str,
+        to_chain: str,
+        from_token: str,
+        to_token: str,
+        amount: float,
+        amount_raw: str,
+        from_address: str,
+        to_address: Optional[str],
+        slippage: float,
+        platform_fee_bps: Optional[int] = None,
+    ) -> SwapQuote:
+        """Relay (relay.link) quote: solver-network cross-chain swap or bridge."""
+        from_token_address = get_token_address(from_token, from_chain)
+        to_token_address = get_token_address(to_token, to_chain)
+        if not from_token_address or not to_token_address:
+            raise SwapError(
+                f"Token not supported: {from_token} on {from_chain} or {to_token} on {to_chain}"
+            )
+
+        recipient = to_address or from_address
+        # Checked here as well as before signing, so a quote that execution
+        # would refuse never wins the race.
+        await self._assert_relay_recipient_is_own(from_address, recipient, to_chain)
+
+        # Our fee is taken once, by Relay, inside the order (to_amount is already
+        # net of it). Record the rate that was really applied, so a re-quote at
+        # execution asks for the same fee.
+        fee_bps = platform_fee_bps if self.relay.fee_recipient() else None
+        slippage_bps = int(round(slippage * 100))
+        relay_quote = await self.relay.get_quote(
+            from_chain=from_chain,
+            to_chain=to_chain,
+            from_token_address=from_token_address,
+            to_token_address=to_token_address,
+            amount_raw=amount_raw,
+            from_address=from_address,
+            to_address=recipient,
+            slippage_bps=slippage_bps,
+            app_fee_bps=fee_bps,
+        )
+
+        # Same decimals source as every other provider, so ranking compares like
+        # with like and _correct_destination_decimals can fix them all alike.
+        to_amount_human = self._get_token_amount_human(relay_quote.to_amount, to_token, to_chain)
+        sealed = seal_order(
+            {
+                "request_id": relay_quote.request_id,
+                "steps": relay_quote.steps,
+                "from_chain": from_chain.lower(),
+                "to_chain": to_chain.lower(),
+                "from_token": from_token_address,
+                "to_token": to_token_address,
+                "amount": relay_quote.from_amount,
+                "to_amount_min": relay_quote.to_amount_min,
+                "sender": from_address,
+                "recipient": recipient,
+                "quoted_at": datetime.now(timezone.utc).timestamp(),
+            }
+        )
+        return SwapQuote(
+            provider="relay",
+            from_chain=from_chain,
+            to_chain=to_chain,
+            from_token=from_token,
+            to_token=to_token,
+            from_amount=relay_quote.from_amount,
+            from_amount_human=amount,
+            to_amount=relay_quote.to_amount,
+            to_amount_human=to_amount_human,
+            to_amount_min=relay_quote.to_amount_min,
+            gas_cost_usd=relay_quote.gas_cost_usd,
+            # originGas.amountUsd is Relay's own figure, when it has one.
+            gas_cost_trusted=relay_quote.gas_cost_known,
+            # Shown as "Bridge fee" next to our platform fee, so without app_fee_usd.
+            fee_cost_usd=relay_quote.relayer_fee_usd,
+            total_cost_usd=relay_quote.total_cost_usd,
+            estimated_time=relay_quote.estimated_fill_time,
+            time_trusted=True,  # real details.timeEstimate from Relay's own API
+            # Relay reports totalImpact.percent as a signed cost (e.g. "-0.40");
+            # the engine treats price_impact as a magnitude.
+            price_impact=abs(relay_quote.price_impact_pct),
+            exchange_rate=self._rate(to_amount_human, amount),
+            platform_fee_bps=fee_bps,
+            raw_quote={
+                **sealed,
+                # Only an explicit other recipient is carried. Otherwise the payout
+                # follows the signing wallet, also when one quote is reused for
+                # several wallets of a batch.
+                **({"recipient": recipient} if recipient != from_address else {}),
+                "slippage_bps": slippage_bps,
+                # Read by the compliance screen in execute_swap.
+                "router_address": RELAY_DEPOSITORIES[from_chain.lower()],
+            },
+        )
+
     async def _get_wormhole_quote(
         self,
         from_chain: str,
@@ -3965,6 +4117,22 @@ class SwapEngine:
                 )
             )
 
+        # Relay — solver-network cross-chain, not limited to same-token routes
+        if self._is_relay_route(from_chain, to_chain):
+            tasks.append(
+                self._get_relay_quote(
+                    from_chain,
+                    to_chain,
+                    from_token,
+                    to_token,
+                    amount,
+                    amount_raw,
+                    from_address,
+                    to_address,
+                    slippage,
+                )
+            )
+
         # Wormhole — cross-chain incl. EVM->Solana (Solana->EVM gated, #250)
         if self._is_wormhole_route(from_chain, to_chain, from_token, to_token):
             tasks.append(
@@ -4143,7 +4311,10 @@ class SwapEngine:
         # silently mis-executed our own quote-only bridge providers
         # (near_intents / allbridge / symbiosis / arbitrum_native / usdt0).
         # Rejected here, before locks, DB rows or any fund movement.
-        if quote.provider not in EXECUTABLE_PROVIDERS:
+        # Relay has an executor only while it is switched on.
+        if quote.provider not in EXECUTABLE_PROVIDERS or (
+            quote.provider == "relay" and not relay_ready()
+        ):
             raise SwapError(
                 f"No executor is wired for provider '{quote.provider}' -- refusing to execute. "
                 "Executing it through another provider's executor would sign a transaction "
@@ -4195,45 +4366,57 @@ class SwapEngine:
                     del self._wallet_locks[k]
             self._wallet_locks[wallet_id] = asyncio.Lock()
 
-        async with self._wallet_locks[wallet_id]:
+        def _check_idempotency():
+            with get_session() as session:
+                existing = (
+                    session.query(SwapTransaction)
+                    .filter(SwapTransaction.idempotency_key == idempotency_key)
+                    .first()
+                )
+                # Retry is permitted ONLY when we can see that nothing
+                # left the wallet: a FAILED or CANCELLED row whose
+                # tx_hash is still NULL. Status alone is not enough —
+                # a FAILED row WITH a tx_hash means the origin leg was
+                # broadcast and may well have mined (tx_poller writes
+                # exactly that for a mined origin with an unsettled
+                # bridge), so retrying it would send the funds twice.
+                #
+                # Everything else, UNKNOWN included, returns the
+                # existing row. Keep this shape a denylist so a status
+                # added later is non-retryable by default, and never
+                # make UNKNOWN retryable: it means "may have
+                # broadcast, outcome unverified".
+                #
+                # Callers must also keep the key stable across retries
+                # (no time bucket), or the lookup misses and this guard
+                # never runs at all.
+                if existing and not (
+                    existing.status
+                    in (
+                        SwapStatus.FAILED.value,
+                        SwapStatus.CANCELLED.value,
+                    )
+                    and existing.tx_hash is None
+                ):
+                    return existing
+                return None
+
+        # A duplicate of an attempt that is still executing (double click, client
+        # retry) must not queue behind it: its row already exists, so answer with
+        # that. Checked again below, under the lock. Automated orders keep waiting:
+        # their next step is chosen from the finished swap's status.
+        wallet_lock = self._wallet_locks[wallet_id]
+        if idempotency_key and not automated and wallet_lock.locked():
+            existing = await run_in_db(_check_idempotency)
+            if existing:
+                return existing
+            # The lookup yielded, so the eviction above may have dropped this lock.
+            # Re-register it, or two swaps could hold different locks for one wallet.
+            wallet_lock = self._wallet_locks.setdefault(wallet_id, wallet_lock)
+
+        async with wallet_lock:
             # Idempotency: if we already created/submitted this attempt, return it
             if idempotency_key:
-
-                def _check_idempotency():
-                    with get_session() as session:
-                        existing = (
-                            session.query(SwapTransaction)
-                            .filter(SwapTransaction.idempotency_key == idempotency_key)
-                            .first()
-                        )
-                        # Retry is permitted ONLY when we can see that nothing
-                        # left the wallet: a FAILED or CANCELLED row whose
-                        # tx_hash is still NULL. Status alone is not enough —
-                        # a FAILED row WITH a tx_hash means the origin leg was
-                        # broadcast and may well have mined (tx_poller writes
-                        # exactly that for a mined origin with an unsettled
-                        # bridge), so retrying it would send the funds twice.
-                        #
-                        # Everything else, UNKNOWN included, returns the
-                        # existing row. Keep this shape a denylist so a status
-                        # added later is non-retryable by default, and never
-                        # make UNKNOWN retryable: it means "may have
-                        # broadcast, outcome unverified".
-                        #
-                        # Callers must also keep the key stable across retries
-                        # (no time bucket), or the lookup misses and this guard
-                        # never runs at all.
-                        if existing and not (
-                            existing.status
-                            in (
-                                SwapStatus.FAILED.value,
-                                SwapStatus.CANCELLED.value,
-                            )
-                            and existing.tx_hash is None
-                        ):
-                            return existing
-                        return None
-
                 existing = await run_in_db(_check_idempotency)
                 if existing:
                     return existing
@@ -4329,8 +4512,18 @@ class SwapEngine:
                     tokens=[quote.from_token, quote.to_token],
                     chain=quote.from_chain,
                 )
+                if compliance_result.unavailable:
+                    raise ScreeningUnavailableError()
                 if not compliance_result.allowed:
                     raise SwapError(f"🚫 {compliance_result.reason}")
+
+                # On-chain sanctions oracle, recipient only. Fails open, and is
+                # bounded to a few seconds, so an RPC outage cannot block a swap.
+                remote_result = await compliance_service.screen_recipient_remote(
+                    recipient, chain=quote.from_chain, to_chain=quote.to_chain
+                )
+                if not remote_result.allowed:
+                    raise SwapError(f"🚫 {remote_result.reason}")
 
             # Validate balance
             await quote_validator.validate_balance(
@@ -4573,6 +4766,8 @@ class SwapEngine:
                     tx_hash = await self._execute_cctp_swap(quote, wallet)
                 elif quote.provider == "across":
                     tx_hash = await self._execute_across_swap(quote, wallet)
+                elif quote.provider == "relay":
+                    tx_hash = await self._execute_relay_swap(quote, wallet, swap_id=swap_id)
                 elif quote.provider == "wormhole":
                     tx_hash = await self._execute_wormhole_swap(quote, wallet)
                 elif quote.provider == "sunswap":
@@ -7141,6 +7336,372 @@ class SwapEngine:
         logger.info(f"Across deposit tx: {deposit_hash.hex()}")
         return deposit_hash.hex()
 
+    async def _assert_relay_recipient_is_own(
+        self, sender: str, recipient: str, to_chain: str, user_id: Optional[int] = None
+    ) -> None:
+        """The payout must go to the user: the signing wallet itself, or another
+        wallet of the same user that we custody or that they proved they own.
+        Imported watch-only addresses do not count.
+        """
+        destination = get_chain_by_name(to_chain)
+        wants_evm = destination is not None and destination.chain_type == ChainType.EVM
+        if wants_evm != str(recipient).lower().startswith("0x"):
+            raise SwapError(f"Relay: {to_chain} needs a recipient address in its own format")
+        if wants_evm and recipient.lower() == sender.lower():
+            return
+
+        def _work() -> bool:
+            with get_session() as session:
+                wallets = session.query(Wallet).filter(Wallet.is_active.is_(True))
+                if user_id is not None:
+                    owners = {user_id}
+                else:
+                    owners = {
+                        w.user_id
+                        for w in wallets.filter(func.lower(Wallet.address) == sender.lower())
+                    }
+                if not owners:
+                    return False
+                for w in wallets.filter(Wallet.user_id.in_(owners)):
+                    same = (
+                        w.address.lower() == recipient.lower()
+                        if wants_evm
+                        else w.address == recipient
+                    )
+                    custodied = (w.wallet_provider or "local") in ("local", "turnkey")
+                    if same and (custodied or w.ownership_proof):
+                        return True
+                return False
+
+        if not await run_in_db(_work):
+            raise SwapError("Relay: the recipient is not one of your own wallets")
+
+    async def _relay_order_already_used(self, request_id: str, swap_id: Optional[int]) -> bool:
+        """True if another swap row already deposited (or tried to) for this order.
+
+        The 15s quote cache can hand the same quote to two confirmations. Relay
+        treats a second deposit with the same order id as a refund case, so the
+        second swap must take a new order instead.
+        """
+        if not swap_id:
+            return False
+
+        def _work() -> bool:
+            with get_session() as session:
+                return (
+                    session.query(SwapTransaction.id)
+                    .filter(
+                        SwapTransaction.route_provider == "relay",
+                        SwapTransaction.id != swap_id,
+                        SwapTransaction.created_at
+                        >= datetime.now(timezone.utc) - timedelta(days=1),
+                        SwapTransaction.route_data.contains(request_id, autoescape=True),
+                    )
+                    .first()
+                    is not None
+                )
+
+        return await run_in_db(_work)
+
+    async def _persist_relay_request_id(self, swap_id: Optional[int], request_id: str) -> None:
+        """Write the Relay request id to the swap row BEFORE the deposit is sent.
+
+        It is the only key Relay's status API accepts, so a broadcast deposit
+        without it could never be resolved to filled or refunded. Unlike the
+        nonce and hash recording this one may raise: nothing has been sent yet,
+        and not sending is better than sending something we cannot track.
+        """
+        if not swap_id:
+            return
+
+        def _work():
+            with get_session() as session:
+                db_tx = session.query(SwapTransaction).filter(SwapTransaction.id == swap_id).first()
+                if not db_tx:
+                    raise SwapError("Relay: swap record not found, refusing to send")
+                try:
+                    existing = json.loads(db_tx.route_data or "{}")
+                except (TypeError, ValueError):
+                    existing = {}
+                existing["request_id"] = request_id
+                db_tx.route_data = json.dumps(existing)
+
+        await run_in_db(_work)
+
+    async def _usable_relay_order(
+        self,
+        quote: SwapQuote,
+        *,
+        from_token_address: str,
+        to_token_address: str,
+        sender: str,
+        recipient: str,
+        approved_min: int,
+        swap_id: Optional[int],
+    ) -> Optional[dict]:
+        """The order the user approved, if it may be executed as quoted.
+
+        A Relay quote is an order: its deposit names an order id, and the solver
+        either pays at least the quoted minimum or the deposit is refunded. So a
+        fresh order is executed as it stands. Re-quoting every time does not
+        work, because Relay's price moves each second and the min-out guard then
+        refuses on a difference of a few parts per billion.
+
+        Returns None when the order is not one we signed, does not match the
+        quote being executed, is too old, or was already used. The caller then
+        re-quotes under the strict min-out guard.
+        """
+        order = open_order(quote.raw_quote or {})
+        if order is None:
+            return None
+        matches = (
+            order["from_chain"] == quote.from_chain.lower()
+            and order["to_chain"] == quote.to_chain.lower()
+            and order["from_token"].lower() == from_token_address.lower()
+            and order["to_token"] == to_token_address
+            and order["amount"] == str(quote.from_amount)
+            and order["sender"].lower() == sender.lower()
+            and order["recipient"].lower() == recipient.lower()
+            and int(order["to_amount_min"]) >= approved_min
+        )
+        age = datetime.now(timezone.utc).timestamp() - float(order["quoted_at"])
+        if not matches or not 0 <= age <= RELAY_ORDER_MAX_AGE_SEC:
+            return None
+        if await self._relay_order_already_used(order["request_id"], swap_id):
+            return None
+        return order
+
+    async def _execute_relay_swap(
+        self, quote: SwapQuote, wallet_data: dict, swap_id: Optional[int] = None
+    ) -> str:
+        """Execute a cross-chain swap via Relay (solver-network intents).
+
+        Sends at most: a zero-approval (USDT-style tokens), an approval for
+        exactly the input amount, and the deposit. The deposit is the swap leg
+        and goes through _send_raw_swap_tx; the row completes only when tx_poller
+        sees Relay report the destination fill.
+        """
+        if not relay_ready():
+            # execute_swap refuses this earlier; kept for any other caller.
+            raise SwapError("Relay swaps are not enabled")
+
+        wallet = await self._get_wallet_for_signing(wallet_data)
+        if not wallet:
+            raise SwapError("Wallet not found for signing")
+
+        chain = get_chain_by_name(quote.from_chain)
+        if chain is None or not self.relay.is_supported_route(quote.from_chain, quote.to_chain):
+            raise SwapError(f"Relay does not support {quote.from_chain} -> {quote.to_chain}")
+        depository = Web3.to_checksum_address(RELAY_DEPOSITORIES[quote.from_chain.lower()])
+        sender = wallet_data["address"]
+        raw = quote.raw_quote or {}
+
+        recipient = raw.get("recipient") or sender
+        await self._assert_relay_recipient_is_own(
+            sender, recipient, quote.to_chain, user_id=wallet_data.get("user_id")
+        )
+
+        from_token_address = get_token_address(quote.from_token, quote.from_chain)
+        to_token_address = get_token_address(quote.to_token, quote.to_chain)
+        if not from_token_address or not to_token_address:
+            raise SwapError(
+                f"Token not supported: {quote.from_token} on {quote.from_chain} or "
+                f"{quote.to_token} on {quote.to_chain}"
+            )
+        is_native = from_token_address.lower() == NATIVE_TOKEN_ADDRESS.lower()
+
+        try:
+            input_amount = int(quote.from_amount)
+            approved_min = int(quote.to_amount_min)
+        except (TypeError, ValueError):
+            raise SwapError("Relay: the quote has no valid amounts; please re-quote")
+        if input_amount <= 0:
+            raise SwapError("Relay: input amount must be positive")
+        if approved_min <= 0:
+            raise SwapError("Relay: the quote carries no minimum output; please re-quote")
+
+        order = await self._usable_relay_order(
+            quote,
+            from_token_address=from_token_address,
+            to_token_address=to_token_address,
+            sender=sender,
+            recipient=recipient,
+            approved_min=approved_min,
+            swap_id=swap_id,
+        )
+        if order is not None:
+            steps, request_id = order["steps"], order["request_id"]
+        else:
+            # A quote that lost its slippage falls back to our default, not to
+            # Relay's own. The guard below holds either way.
+            slippage_bps = raw.get("slippage_bps")
+            if slippage_bps is None:
+                slippage_bps = round(float(getattr(settings, "default_slippage", 0.5)) * 100)
+            fresh = await self.relay.get_quote(
+                from_chain=quote.from_chain,
+                to_chain=quote.to_chain,
+                from_token_address=from_token_address,
+                to_token_address=to_token_address,
+                amount_raw=str(input_amount),
+                from_address=sender,
+                to_address=recipient,
+                slippage_bps=int(slippage_bps),
+                app_fee_bps=quote.platform_fee_bps,
+            )
+            self._assert_fresh_min_out_acceptable(quote, fresh.to_amount_min, "Relay")
+            steps, request_id = fresh.steps, fresh.request_id
+
+        # Last check before anything is signed, on whichever steps were chosen.
+        try:
+            validate_order_steps(
+                steps,
+                origin_chain=quote.from_chain,
+                from_token_address=from_token_address,
+                amount=input_amount,
+                sender=sender,
+            )
+        except RelayError as exc:
+            raise SwapError(f"Relay: refusing to sign, {exc}") from exc
+        deposit = steps[-1]
+
+        web3 = rpc_manager.get_web3(quote.from_chain)
+        gas_price = apply_min_gas_price(
+            quote.from_chain, await asyncio.to_thread(lambda: web3.eth.gas_price)
+        )
+
+        token_contract = None
+        allowance = 0
+        needs_approval = False
+        if not is_native:
+            token_contract = web3.eth.contract(
+                address=Web3.to_checksum_address(from_token_address),
+                abi=[
+                    {
+                        "inputs": [
+                            {"name": "owner", "type": "address"},
+                            {"name": "spender", "type": "address"},
+                        ],
+                        "name": "allowance",
+                        "outputs": [{"name": "", "type": "uint256"}],
+                        "type": "function",
+                        "stateMutability": "view",
+                    },
+                    {
+                        "inputs": [
+                            {"name": "spender", "type": "address"},
+                            {"name": "amount", "type": "uint256"},
+                        ],
+                        "name": "approve",
+                        "outputs": [{"name": "", "type": "bool"}],
+                        "type": "function",
+                        "stateMutability": "nonpayable",
+                    },
+                ],
+            )
+            allowance = int(
+                await asyncio.to_thread(
+                    lambda: token_contract.functions.allowance(
+                        Web3.to_checksum_address(sender), depository
+                    ).call()
+                )
+            )
+            needs_approval = allowance < input_amount
+
+        # Relay's per-step gas is a quote-time estimate; buffer it by 25%.
+        approve_gas = 0
+        if needs_approval:
+            quoted_gas = max((int(s.get("gas") or 0) for s in steps[:-1]), default=0)
+            approve_gas = int((quoted_gas or 100_000) * 1.25)
+        deposit_gas = int(int(deposit.get("gas") or 240_000) * 1.25)
+
+        # Gas for every leg plus the deposit value must be there up front, or the
+        # approval lands and the deposit cannot follow.
+        planned_gas = deposit_gas + approve_gas
+        if needs_approval and allowance > 0:
+            planned_gas += 100_000  # possible zero-approval, see below
+        required_wei = gas_price * planned_gas + int(deposit.get("value") or 0)
+        native_balance = await asyncio.to_thread(lambda: web3.eth.get_balance(sender))
+        if native_balance < required_wei:
+            raise SwapError(
+                f"Insufficient native balance for a Relay swap on {quote.from_chain}: need about "
+                f"{required_wei / 1e18:.6f}, have {native_balance / 1e18:.6f}"
+            )
+
+        nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+        if needs_approval:
+            await record_intended_nonce(nonce, sender)
+            nonce = await self._send_reset_approval_if_needed(
+                web3=web3,
+                token_contract=token_contract,
+                token_addr=Web3.to_checksum_address(from_token_address),
+                spender=depository,
+                current_allowance=allowance,
+                sender=sender,
+                chain_id=int(chain.chain_id),
+                gas_price=gas_price,
+                nonce=nonce,
+                wallet=wallet,
+                always_exact=True,
+            )
+            await record_intended_nonce(nonce, sender)
+            approve_tx = {
+                "to": Web3.to_checksum_address(from_token_address),
+                # Always exactly the input amount, whatever approval_mode says:
+                # the depository must never hold a standing allowance.
+                "data": APPROVE_SELECTOR
+                + depository[2:].lower().rjust(64, "0")
+                + format(input_amount, "064x"),
+                "value": 0,
+                "nonce": nonce,
+                "chainId": int(chain.chain_id),
+                "gas": approve_gas,
+                "gasPrice": gas_price,
+            }
+            signed_approve = await self.wallet_service.sign_evm_transaction(wallet, approve_tx)
+            await record_intended_hash(signed_approve, leg=PREP_LEG)
+            approve_hash = await asyncio.to_thread(
+                lambda: web3.eth.send_raw_transaction(
+                    bytes.fromhex(signed_approve.replace("0x", ""))
+                )
+            )
+            logger.info("Relay approval tx: %s", approve_hash.hex())
+            receipt = await asyncio.to_thread(
+                lambda: web3.eth.wait_for_transaction_receipt(approve_hash, timeout=120)
+            )
+            if not receipt or int(receipt.get("status", 0)) != 1:
+                raise SwapError(f"Relay approval reverted: {approve_hash.hex()}")
+            # A lagging RPC may still report the pre-approval count. Reusing that
+            # nonce would make the deposit's outcome look unknown.
+            nonce = max(
+                nonce + 1,
+                await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender)),
+            )
+            # Blocks have passed since the first read; do not underprice the deposit.
+            gas_price = max(
+                gas_price,
+                apply_min_gas_price(
+                    quote.from_chain, await asyncio.to_thread(lambda: web3.eth.gas_price)
+                ),
+            )
+
+        await record_intended_nonce(nonce, sender)
+        deposit_tx = {
+            "to": depository,
+            "data": deposit["data"],
+            "value": int(deposit.get("value") or 0),
+            "nonce": nonce,
+            "chainId": int(chain.chain_id),
+            "gas": deposit_gas,
+            "gasPrice": gas_price,
+        }
+        signed_deposit = await self.wallet_service.sign_evm_transaction(wallet, deposit_tx)
+        await self._persist_relay_request_id(swap_id, request_id)
+        await record_intended_hash(signed_deposit, leg=SWAP_LEG)
+        deposit_hash = await self._send_raw_swap_tx(web3, signed_deposit)
+
+        logger.info("Relay deposit tx: %s (request %s)", deposit_hash.hex(), request_id)
+        return deposit_hash.hex()
+
     async def _execute_wormhole_swap(self, quote: SwapQuote, wallet_data: dict) -> str:
         """Execute a bridge via Wormhole (Solana <-> EVM)."""
         is_solana_source = quote.from_chain.lower() == "solana"
@@ -8850,15 +9411,41 @@ class SwapEngine:
 
         await run_in_db(_work)
 
-    async def check_status(self, swap_tx: SwapTransaction) -> SwapTransaction:
-        """
-        Check the status of a swap transaction.
+    # Outcomes that are final. A manual refresh may write one of these onto an
+    # open row, and may never replace one.
+    _SETTLED_STATUSES = (
+        SwapStatus.COMPLETED.value,
+        SwapStatus.FAILED.value,
+        SwapStatus.CANCELLED.value,
+    )
 
-        Updates the SwapTransaction record and returns it.
+    async def check_status(
+        self, swap_tx: SwapTransaction, *, user_id: Optional[int] = None
+    ) -> SwapTransaction:
         """
-        if not swap_tx.tx_hash:
+        Look a swap up on chain (or at its bridge) and record a final outcome.
+
+        Pass ``user_id`` (``users.id``) whenever the check runs on behalf of a
+        user: a swap that belongs to someone else raises ``SwapError`` before
+        anything is read from a provider or written. Internal callers that act
+        for the system itself leave it out.
+
+        Only a final outcome is written, and only onto a row that has none.
+        "Not settled yet" is not news: tx_poller owns the in-flight statuses,
+        and overwriting one here could park a row in a status the poller does
+        not select again. A cross-chain Li.Fi swap the poller is still watching
+        is left to it entirely (see ``_poller_settles``).
+        """
+        if user_id is not None and swap_tx.user_id != user_id:
+            raise SwapError("Swap not found")
+
+        if not swap_tx.tx_hash or swap_tx.status in self._SETTLED_STATUSES:
             return swap_tx
 
+        if self._poller_settles(swap_tx):
+            return swap_tx
+
+        known_error = swap_tx.error_message
         if swap_tx.route_provider == "jupiter":
             # Check Solana transaction status
             status = await self._check_solana_tx_status(swap_tx.tx_hash)
@@ -8867,6 +9454,11 @@ class SwapEngine:
             status = await self._check_tron_tx_status(swap_tx.tx_hash)
         elif swap_tx.route_provider == "0x_crosschain":
             status = await self._check_0x_cross_chain_status(swap_tx)
+        elif swap_tx.route_provider == "relay":
+            # tx_poller owns Relay outcomes: only it asks Relay about the fill or
+            # refund. Falling through would ask Li.Fi, which never saw this
+            # transfer, and overwrite the row with whatever it answered.
+            return swap_tx
         else:
             # Check via Li.Fi status API
             if swap_tx.from_chain != swap_tx.to_chain:
@@ -8875,20 +9467,61 @@ class SwapEngine:
                 # Same-chain EVM swap
                 status = await self._check_evm_tx_status(swap_tx)
 
-        # Update database
-        def _update_status():
+        if status not in (SwapStatus.COMPLETED.value, SwapStatus.FAILED.value):
+            return swap_tx
+
+        # Row lock for the same reason as TransactionPoller._apply_status_update:
+        # both can settle the same row, and the first outcome must stand.
+        def _settle() -> Optional[str]:
             with get_session() as session:
-                tx = session.query(SwapTransaction).filter(SwapTransaction.id == swap_tx.id).first()
-                tx.status = status
-                if status == SwapStatus.COMPLETED.value:
-                    from datetime import datetime, timezone
+                tx = (
+                    session.query(SwapTransaction)
+                    .filter(SwapTransaction.id == swap_tx.id)
+                    .with_for_update()
+                    .first()
+                )
+                if not tx:
+                    return None
+                if tx.status not in self._SETTLED_STATUSES:
+                    tx.status = status
+                    if status == SwapStatus.COMPLETED.value:
+                        tx.completed_at = datetime.now(timezone.utc)
+                    elif swap_tx.error_message != known_error:
+                        # The check itself gave a reason (a Li.Fi refund).
+                        tx.error_message = swap_tx.error_message
+                return tx.status
 
-                    tx.completed_at = datetime.now(timezone.utc)
-
-        await run_in_db(_update_status)
-
-        swap_tx.status = status
+        settled = await run_in_db(_settle)
+        if settled:
+            swap_tx.status = settled
         return swap_tx
+
+    @staticmethod
+    def _poller_settles(swap_tx: SwapTransaction) -> bool:
+        """True while tx_poller will settle this cross-chain Li.Fi swap itself.
+
+        The poller's settlement does more than flip a status: it stores the
+        realized amount (or the refund reason), projects the swap into the
+        execution ledger and messages the user, all behind its guard that the
+        row is not settled yet. A refresh that settles the row first makes the
+        poller skip all of that for good, and the poller gets here within
+        seconds anyway.
+
+        Past its age limit the poller no longer selects the row, so a refresh
+        is then the only thing left that can settle it. Mirrors the filter in
+        ``TransactionPoller._check_pending_transactions``.
+        """
+        from bot.services.tx_poller import tx_poller
+
+        if swap_tx.route_provider != "lifi" or swap_tx.from_chain == swap_tx.to_chain:
+            return False
+        created_at = swap_tx.created_at
+        if created_at is None:
+            return False
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        age = datetime.now(timezone.utc) - created_at
+        return age < timedelta(hours=tx_poller._max_age_hours)
 
     async def _check_solana_tx_status(self, tx_hash: str) -> str:
         """Check Solana transaction status."""
@@ -8950,7 +9583,7 @@ class SwapEngine:
             return SwapStatus.PENDING.value
         except Exception as e:
             logger.error(f"TRON status check failed for {tx_hash}: {e}")
-            return SwapStatus.FAILED.value
+            return SwapStatus.PENDING.value
 
     async def _check_evm_tx_status(self, swap_tx: SwapTransaction) -> str:
         """Check EVM transaction status."""
@@ -8958,9 +9591,7 @@ class SwapEngine:
             web3 = self.wallet_service._get_web3(swap_tx.from_chain)
             # web3.py normalizes a bare hex string itself (verified live: both
             # spellings return the same receipt), so this is defensive rather
-            # than a live break. It matters because the bare `except Exception`
-            # below returns FAILED -- any future raise on a malformed hash
-            # would mark a real, mined swap as failed.
+            # than a live break.
             receipt = await asyncio.to_thread(
                 lambda: web3.eth.get_transaction_receipt(rpc_tx_hash(swap_tx.tx_hash))
             )
@@ -8975,9 +9606,15 @@ class SwapEngine:
         except (ConnectionError, TimeoutError, OSError) as e:
             logger.debug(f"EVM status check transient error for {swap_tx.tx_hash}: {e}")
             return SwapStatus.PENDING.value
+        except TransactionNotFound:
+            # web3 raises this instead of returning None while a transaction
+            # has no receipt yet, so it means "not mined", not "failed".
+            return SwapStatus.PENDING.value
         except Exception as e:
+            # Only a receipt with status 0 proves a revert. A check that could
+            # not run proves nothing.
             logger.error(f"EVM status check failed for {swap_tx.tx_hash}: {e}")
-            return SwapStatus.FAILED.value
+            return SwapStatus.PENDING.value
 
     async def _check_lifi_status(self, swap_tx: SwapTransaction) -> str:
         """Check cross-chain swap status via Li.Fi."""
@@ -8989,6 +9626,15 @@ class SwapEngine:
                 from_chain=swap_tx.from_chain,
                 to_chain=swap_tx.to_chain,
             )
+
+            if status.status == "DONE" and (status.substatus or "").upper() == "REFUNDED":
+                # The funds came back on the origin chain, so this swap did not
+                # complete. Same verdict and reason as tx_poller; check_status
+                # stores the reason with the status.
+                from bot.services.tx_poller import TransactionPoller
+
+                swap_tx.error_message = TransactionPoller.LIFI_REFUNDED_REASON
+                return SwapStatus.FAILED.value
 
             if status.status == "DONE":
                 # Update destination tx hash
@@ -9020,7 +9666,7 @@ class SwapEngine:
             return SwapStatus.CONFIRMING.value
         except Exception as e:
             logger.error(f"Li.Fi status check failed for {swap_tx.tx_hash}: {e}")
-            return SwapStatus.FAILED.value
+            return SwapStatus.CONFIRMING.value
 
     async def _check_0x_cross_chain_status(self, swap_tx: SwapTransaction) -> str:
         """Check a 0x Cross-Chain route through destination settlement."""
@@ -9093,7 +9739,10 @@ class SwapEngine:
         """0x's status API errored or returned an unrecognized status.
 
         A reverted origin tx is a definitive FAILED regardless of what the
-        status API said. Otherwise this is a read-only, time-based check
+        status API said. A receipt that is mined, missing or unreadable is not
+        evidence of failure, so the swap stays CONFIRMING: tx_poller applies
+        the time bound to those, with a reason that says where the funds are,
+        which this path cannot. Otherwise this is a read-only, time-based check
         against the row's created_at -- NOT a consecutive-poll counter. This
         method backs the *manual* refresh path (user-triggered "check
         status"), so it must be side-effect-free with respect to the
@@ -9105,8 +9754,11 @@ class SwapEngine:
             origin_receipt_status = await self._check_evm_tx_status(swap_tx)
             if origin_receipt_status == SwapStatus.FAILED.value:
                 return SwapStatus.FAILED.value
+            if origin_receipt_status in (SwapStatus.PENDING.value, SwapStatus.COMPLETED.value):
+                return SwapStatus.CONFIRMING.value
         except Exception as receipt_err:
             logger.debug(f"0x Cross-Chain origin receipt fallback failed: {receipt_err}")
+            return SwapStatus.CONFIRMING.value
 
         created_at = swap_tx.created_at
         if created_at is None:

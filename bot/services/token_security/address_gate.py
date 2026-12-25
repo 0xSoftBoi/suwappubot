@@ -68,6 +68,11 @@ async def check_address_gate(address: str, chain: Optional[str] = None) -> Addre
     try:
         compliance_service.assert_compliant(tokens=[address], chain=chain)
     except ComplianceError as e:
+        if e.result.unavailable:
+            return AddressGateResult(
+                blocked=True,
+                reason="Sanctions screening is temporarily unavailable, try again soon",
+            )
         return AddressGateResult(blocked=True, reason=f"Sanctioned — {e.result.reason}")
 
     return AddressGateResult(blocked=False)

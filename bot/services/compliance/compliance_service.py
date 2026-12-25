@@ -14,8 +14,8 @@ screened *before* it is signed or broadcast. Two complementary policies:
 
   * **Allowlist** — the UBS "pre-approved addresses" model. When enabled, a
     transaction may only touch addresses on the allowlist.
-  * **Blocklist** — refuse interaction with OFAC-sanctioned addresses (seeded
-    from ``ofac_list``) or operator-configured blocked addresses.
+  * **Blocklist** — refuse interaction with OFAC-sanctioned addresses (kept current
+    by the live SDN feed) or operator-configured blocked addresses.
 
 Application-layer screening covers every transaction *Suwappu originates*,
 which is what matters for a custodial bot flow. It does **not** replace
@@ -36,10 +36,12 @@ governed by ``ComplianceMode``:
 # today: bulk_pay and CCTP bridge legs — neither calls into
 # AddressComplianceService. (P2P escrow release/refund IS screened now — it
 # settles via ``HotWalletService.send_token``, same as custodial withdrawals,
-# so it goes through ``_assert_recipient_compliant``.) The OFAC list itself
-# is also static (no scheduled refresh job pulls the live SDN feed); see
-# ``ofac_list`` module docstring. Do not assume "compliance is on" means
-# every surface is covered.
+# so it goes through ``_assert_recipient_compliant``.) Do not assume
+# "compliance is on" means every surface is covered.
+#
+# Where the sanctions data comes from: nothing is bundled (``ofac_list``). It is
+# the live SDN feed (``sdn_feed``, opt-in), the on-chain oracle for recipients
+# (``chainalysis_oracle``) and whatever file/CSV the operator supplies.
 """
 
 from __future__ import annotations
@@ -122,6 +124,13 @@ class ComplianceResult:
     policy: ScreeningPolicy
     verdicts: List[AddressVerdict] = field(default_factory=list)
     blocked: List[AddressVerdict] = field(default_factory=list)
+
+    @property
+    def unavailable(self) -> bool:
+        """True when it was blocked because the sanctions list could not be
+        vouched for, not because of any address in it. Safe to retry later.
+        """
+        return not self.allowed and any(v.source == "degraded_list" for v in self.blocked)
 
     @property
     def reason(self) -> str:
@@ -304,21 +313,29 @@ class AddressComplianceService:
         self._blocklist: Set[str] = set()
         self._allowlist: Set[str] = set()
         self._ofac: Set[str] = set()
+        # The three sets screening reads are rebuilt from two layers: what the
+        # operator configured (file + CSV) and the live SDN feed. The feed layer
+        # is replaced as a whole, so a delisted address is released again.
+        self._file_ofac: Set[str] = set()
+        self._operator_block: Set[str] = set()
+        self._feed_blocklist: Set[str] = set()
         self._list_degraded: bool = False
         self.reload()
 
     # --- configuration -------------------------------------------------
 
     def reload(self) -> None:
-        """(Re)load allow/block lists from settings + the OFAC seed/file."""
-        self._ofac = load_ofac_addresses(getattr(settings, "compliance_ofac_list_path", "") or None)
+        """(Re)load allow/block lists from settings + the optional OFAC file."""
+        self._file_ofac = load_ofac_addresses(
+            getattr(settings, "compliance_ofac_list_path", "") or None
+        )
         # ofac_list.reload() (called inside load_ofac_addresses) sets
         # ofac_list.degraded when an extra_path was configured but failed to
         # load/parse. Mirror it here so screen() can fail closed on it.
         self._list_degraded = ofac_list.degraded
 
-        operator_block = _parse_csv_addresses(getattr(settings, "compliance_blocklist", ""))
-        self._blocklist = self._ofac | operator_block
+        self._operator_block = _parse_csv_addresses(getattr(settings, "compliance_blocklist", ""))
+        self._rebuild_blocklist()
         self._allowlist = _parse_csv_addresses(getattr(settings, "compliance_allowlist", ""))
 
         logger.info(
@@ -330,6 +347,34 @@ class AddressComplianceService:
             len(self._allowlist),
             self._list_degraded,
         )
+        if (
+            self.mode is ComplianceMode.ENFORCE
+            and not self._blocklist
+            and not getattr(settings, "compliance_sdn_feed_enabled", False)
+        ):
+            logger.error(
+                "COMPLIANCE_MODE=enforce but no sanctions list is configured: only the "
+                "best-effort on-chain oracle can match anything. Set "
+                "COMPLIANCE_SDN_FEED_ENABLED=true or COMPLIANCE_OFAC_LIST_PATH."
+            )
+
+    def _rebuild_blocklist(self) -> None:
+        # Whole-set assignment: a concurrent screen() sees the old or new set,
+        # never a partial one. _ofac only labels a hit, so it goes first.
+        self._ofac = self._file_ofac | self._feed_blocklist
+        self._blocklist = self._ofac | self._operator_block
+
+    def set_feed_blocklist(self, addresses: Iterable[str]) -> None:
+        """Replace the live SDN-feed layer with ``addresses`` (already normalized)."""
+        self._feed_blocklist = set(addresses)
+        self._rebuild_blocklist()
+
+    @staticmethod
+    def _sdn_feed_degraded() -> bool:
+        # Lazy: sdn_feed imports this module.
+        from bot.services.compliance.sdn_feed import sdn_feed
+
+        return sdn_feed.degraded
 
     @property
     def mode(self) -> ComplianceMode:
@@ -353,10 +398,20 @@ class AddressComplianceService:
     def enabled(self) -> bool:
         return self.mode is not ComplianceMode.DISABLED
 
+    @property
+    def degraded(self) -> bool:
+        """True when a configured sanctions list failed to load or is too old."""
+        return self._list_degraded or self._sdn_feed_degraded()
+
+    @property
+    def screening_unavailable(self) -> bool:
+        """True while ``screen`` would refuse everything because of ``degraded``."""
+        return self.mode is ComplianceMode.ENFORCE and self.degraded
+
     # --- screening -----------------------------------------------------
 
     def is_sanctioned(self, address: Optional[str]) -> bool:
-        """True if ``address`` is on the blocklist (OFAC seed + operator)."""
+        """True if ``address`` is on the blocklist (OFAC lists + operator)."""
         if not _is_recognized_address_family(address):
             return False
         return _normalize_address(address) in self._blocklist
@@ -448,12 +503,13 @@ class AddressComplianceService:
         if mode is ComplianceMode.DISABLED:
             return result
 
-        if self._list_degraded:
-            # The sanctions list provider (ofac_list) failed to load/parse an
-            # operator-configured extra_path on the last reload. We cannot
-            # claim to have screened against the real list, so ENFORCE must
-            # not present a false "clean" verdict — fail closed regardless of
-            # what's being screened. MONITOR just logs it (shadow mode).
+        if self.degraded:
+            # Either the operator-configured extra_path failed to load/parse on
+            # the last reload, or the live SDN feed is on but has never fully
+            # loaded / has gone stale. We cannot claim to have screened against
+            # the real list, so ENFORCE must not present a false "clean" verdict
+            # — fail closed regardless of what's being screened. MONITOR just
+            # logs it (shadow mode).
             verdict = AddressVerdict(
                 "",
                 allowed=False,
@@ -537,6 +593,67 @@ class AddressComplianceService:
         result = self.screen(**kwargs)
         if not result.allowed:
             raise ComplianceError(result.reason, result)
+        return result
+
+    async def screen_recipient_remote(
+        self,
+        address: Optional[str],
+        chain: Optional[str] = None,
+        to_chain: Optional[str] = None,
+    ) -> ComplianceResult:
+        """Ask the on-chain sanctions oracle about a *recipient*, on top of what
+        the local-list :meth:`screen` already decided.
+
+        Separate from :meth:`screen` because this is network I/O and ``screen``
+        has many sync callers. Recipient-only: the router and tokens never
+        receive the funds, and each lookup costs an RPC call.
+
+        FAIL-OPEN in every mode: "no answer" is not a verdict, so an RPC outage
+        never blocks a transaction here. The local list is the layer that fails
+        closed.
+        """
+        mode = self.mode
+        result = ComplianceResult(allowed=True, mode=mode, policy=self.policy)
+        if (
+            mode is ComplianceMode.DISABLED
+            or not getattr(settings, "compliance_oracle_enabled", True)
+            or not _is_evm_address(address)
+        ):
+            return result
+
+        from bot.services.compliance.chainalysis_oracle import chainalysis_oracle
+
+        addr = _normalize_address(address)
+        # The oracle's list is the same on every chain it is deployed to, so any
+        # of them can answer for an EVM address on an uncovered chain (Base).
+        oracle_chain = next(
+            (c.strip().lower() for c in (to_chain, chain) if chainalysis_oracle.supports(c)),
+            "ethereum",
+        )
+        try:
+            sanctioned = await chainalysis_oracle.is_sanctioned(addr, oracle_chain)
+        except Exception as exc:  # fail open, see docstring
+            logger.warning("Sanctions oracle errored (chain=%s): %s", chain, type(exc).__name__)
+            return result
+        if not sanctioned:
+            return result
+
+        verdict = AddressVerdict(
+            addr,
+            allowed=False,
+            source="chainalysis_oracle",
+            reason="sanctioned recipient",
+            role="recipient",
+        )
+        result.verdicts.append(verdict)
+        result.blocked.append(verdict)
+        result.allowed = mode is not ComplianceMode.ENFORCE
+        logger.warning(
+            "Compliance %s (chain=%s): on-chain oracle: %s",
+            "MONITOR (would block)" if result.allowed else "BLOCK",
+            chain,
+            "; ".join(f"{v.role} {_short(v.address)}" for v in result.blocked),
+        )
         return result
 
     # --- introspection -------------------------------------------------

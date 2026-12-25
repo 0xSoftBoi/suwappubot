@@ -538,7 +538,8 @@ async def save_execute_callback(update: Update, context: ContextTypes.DEFAULT_TY
     except Exception as e:
         logger.error(f"Savings {action} unexpected error for user {user_id}: {e}", exc_info=True)
         await query.edit_message_text(
-            "❌ Something went wrong. Your funds were not moved. Please try again.",
+            "❌ Something went wrong. Check your wallet before trying again: "
+            "the transaction may already have gone through.",
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("« Back to Savings", callback_data="save_refresh")]]
             ),

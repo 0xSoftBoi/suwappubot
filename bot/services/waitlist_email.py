@@ -11,10 +11,15 @@ from typing import Optional
 import httpx
 
 from bot.config.settings import settings
+from bot.utils.rate_limiter import RateLimitExceeded, UserRateLimiter
 
 logger = logging.getLogger(__name__)
 
 RESEND_API_URL = "https://api.resend.com/emails"
+
+# Anyone can type anyone's address into a public form, so one address gets at most
+# one confirmation a day from us, however many times it is submitted.
+_per_address = UserRateLimiter(max_requests=1, window_seconds=24 * 60 * 60)
 
 
 def _render_html(position: int) -> str:
@@ -50,6 +55,12 @@ async def send_waitlist_confirmation(
     api_key = (settings.resend_api_key or "").strip()
     if not api_key:
         logger.debug("Resend API key not configured; skipping waitlist confirmation email")
+        return False
+
+    try:
+        await _per_address.check(to_email.strip().lower())
+    except RateLimitExceeded:
+        logger.info("Waitlist confirmation already sent to this address; not repeating it")
         return False
 
     try:
