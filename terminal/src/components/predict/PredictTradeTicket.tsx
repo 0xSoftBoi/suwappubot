@@ -3,7 +3,9 @@ import toast from 'react-hot-toast'
 import type { PredictionMarket } from '../../types/api'
 import { useAuth } from '../../contexts/AuthContext'
 import { usePlacePredictionOrder } from '../../hooks/useTerminalPredict'
+import { useIdempotencyKey } from '../../hooks/bank/useIdempotencyKey'
 import { TerminalEmptyState } from '../foundation'
+import { BlockedOrderNotice } from '../trade/BlockedOrderNotice'
 import { WalletConnect } from '../auth/WalletConnect'
 
 // Order ticket for a single prediction market. Pick an outcome, enter a USDC
@@ -23,6 +25,13 @@ export function PredictTradeTicket({ market }: { market: PredictionMarket | null
   const selectedToken = tokens[outcomeIdx]
   const price = prices[outcomeIdx] ?? 0
   const amountNum = parseFloat(amount)
+  // Pressing again after a lost response re-sends the same key, so the server
+  // cannot buy twice. The live price is left out: a price tick is not a new order.
+  const intent = JSON.stringify(['predict', selectedToken?.tokenId, 'BUY', amount])
+  const orderKey = useIdempotencyKey(intent)
+  // A repeat the server refused because the first attempt is unconfirmed. Tied to
+  // the intent, so editing the ticket hides it.
+  const [blocked, setBlocked] = useState<{ intent: string; detail: string } | null>(null)
   const shares = useMemo(
     () => (price > 0 && amountNum > 0 ? amountNum / price : 0),
     [price, amountNum],
@@ -39,6 +48,7 @@ export function PredictTradeTicket({ market }: { market: PredictionMarket | null
 
   async function buy() {
     if (!market || !selectedToken || !(amountNum > 0) || !(price > 0)) return
+    setBlocked(null)
     try {
       const res = await place.mutateAsync({
         // Prefer the on-chain condition id so the position settles on resolution;
@@ -50,16 +60,28 @@ export function PredictTradeTicket({ market }: { market: PredictionMarket | null
         side: 'BUY',
         amount: amountNum,
         price,
+        idempotencyKey: orderKey.current(),
       })
-      if (res.ok) {
+      orderKey.reset()
+      if (res.replayed) {
+        toast('This order was already placed. No new order was sent.')
+        setAmount('')
+      } else if (res.ok) {
         toast.success(`Bought ${shares.toFixed(1)} ${selectedToken.outcome} shares`)
         setAmount('')
       } else {
         toast.error(res.error || 'Order rejected')
       }
     } catch (e) {
-      toast.error((e as { detail?: string })?.detail || 'Order failed. Try again.')
+      const { detail, status } = (e ?? {}) as { detail?: string; status?: number }
+      if (status === 409 && detail) setBlocked({ intent, detail })
+      else toast.error(detail || 'Order failed. Try again.')
     }
+  }
+
+  function placeNew() {
+    orderKey.reset()
+    void buy()
   }
 
   if (!market) {
@@ -172,6 +194,10 @@ export function PredictTradeTicket({ market }: { market: PredictionMarket | null
             <span className="font-mono tnum text-bull">${shares.toFixed(2)}</span>
           </div>
         </div>
+      )}
+
+      {blocked?.intent === intent && (
+        <BlockedOrderNotice detail={blocked.detail} disabled={!canTrade} onPlaceNew={placeNew} />
       )}
 
       {!isAuthenticated || needsTradingProof ? (

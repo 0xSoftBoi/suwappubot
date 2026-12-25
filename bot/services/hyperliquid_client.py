@@ -54,6 +54,10 @@ class HLMarketInfo:
     funding_rate: float
 
 
+class HLOrderOutcomeUnknown(Exception):
+    """An order was sent but HyperLiquid gave no clear answer, so it may be live."""
+
+
 @dataclass
 class HLOrderResult:
     """Result of a HyperLiquid order placement."""
@@ -302,6 +306,7 @@ class HyperLiquidClient:
         builder_address: Optional[str] = None,
         builder_fee_tenths_bps: Optional[int] = None,
         is_cross: bool = True,
+        raise_if_unknown: bool = False,
     ) -> Optional[HLOrderResult]:
         """Place an order on HyperLiquid.
 
@@ -309,7 +314,12 @@ class HyperLiquidClient:
         builder fee is attached to the order (the user must have previously
         approved the builder via :meth:`approve_builder_fee`). ``builder_fee_tenths_bps``
         is denominated in tenths of a basis point (10 = 1 bp = 0.01%).
+
+        ``None`` normally covers both "refused" and "no usable answer". With
+        ``raise_if_unknown``, ``None`` means nothing was placed, and an order that
+        was sent without a clear answer raises :class:`HLOrderOutcomeUnknown`.
         """
+        unknown = False
         try:
             asset = self.MARKETS.get(market, market.split("-")[0])
             client = await self._get_client()
@@ -404,17 +414,20 @@ class HyperLiquidClient:
                 }
 
             nonce = int(time.time() * 1000)
+            signature = self._sign_action(action, nonce, api_secret)
 
+            unknown = raise_if_unknown
             response = await client.post(
                 self.EXCHANGE_URL,
                 json={
                     "action": action,
                     "nonce": nonce,
-                    "signature": self._sign_action(action, nonce, api_secret),
+                    "signature": signature,
                     "vaultAddress": None,
                 },
                 headers={"Authorization": f"Bearer {api_key}"},
             )
+            unknown = unknown and not self._order_refused(response)
 
             if response.status_code == 200:
                 data = response.json()
@@ -442,6 +455,16 @@ class HyperLiquidClient:
                     else:
                         for offset, kind in enumerate(protective, start=1):
                             leg = statuses[offset]
+                            # "waitingForFill" / "waitingForTrigger" come as plain
+                            # strings: accepted, but with no id to cancel it by.
+                            if not isinstance(leg, dict):
+                                logger.warning(
+                                    "HyperLiquid gave no order id for the %s leg on %s: %s",
+                                    kind,
+                                    market,
+                                    leg,
+                                )
+                                continue
                             oid = (leg.get("resting") or leg.get("filled") or {}).get("oid")
                             if oid:
                                 attached[kind] = str(oid)
@@ -472,14 +495,36 @@ class HyperLiquidClient:
                         )
 
                 logger.warning(f"Unexpected order response: {data}")
-                return None
+            else:
+                logger.error(
+                    f"Order placement failed: {response.status_code} {response.text[:200]}"
+                )
 
-            logger.error(f"Order placement failed: {response.status_code} {response.text[:200]}")
-            return None
-
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            # No connection was made, so the order never left.
+            unknown = False
+            logger.error(f"Could not reach HyperLiquid to place the order: {e}")
         except Exception as e:
             logger.error(f"Failed to place order on HyperLiquid: {e}")
-            return None
+
+        if unknown:
+            raise HLOrderOutcomeUnknown("HyperLiquid did not confirm the order")
+        return None
+
+    @staticmethod
+    def _order_refused(response: httpx.Response) -> bool:
+        """True only when HyperLiquid clearly said the entry order was not accepted."""
+        if response.status_code != 200:
+            # 408 is a timeout, not a refusal.
+            return 400 <= response.status_code < 500 and response.status_code != 408
+        try:
+            data = response.json()
+            if data.get("status") == "err":
+                return True
+            entry = data["response"]["data"]["statuses"][0]
+            return isinstance(entry, dict) and "error" in entry
+        except Exception:
+            return False
 
     async def cancel_order(
         self,

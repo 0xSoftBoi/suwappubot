@@ -1073,6 +1073,7 @@ class PredictFlow(BaseWhatsAppFlow):
                 "filled": "[v]",
                 "cancelled": "[-]",
                 "failed": "[x]",
+                "unconfirmed": "[!]",
             }
 
             lines = []

@@ -149,6 +149,8 @@ class OrderResult:
     order_id: str = ""
     status: str = ""
     error: str = ""
+    # The order was sent but the CLOB gave no clear answer, so it may be live.
+    outcome_unknown: bool = False
 
 
 class PolymarketClient:
@@ -375,6 +377,7 @@ class PolymarketClient:
         the SAME order hash instead of minting a fresh random one each attempt —
         the CLOB can then dedupe a genuine retry instead of risking a double fill.
         """
+        sent = False
         try:
             from bot.config.settings import settings
             from bot.services.polymarket_v2_order import (
@@ -469,12 +472,19 @@ class PolymarketClient:
             )
 
             session = await self._get_session()
+            sent = True
             async with session.post(
                 f"{CLOB_BASE_URL}/order", data=payload, headers=headers
             ) as resp:
-                resp_body = await resp.json(content_type=None)
+                try:
+                    resp_body = await resp.json(content_type=None)
+                except Exception:
+                    # e.g. an HTML error page: the status below decides.
+                    resp_body = None
+            if not isinstance(resp_body, dict):
+                resp_body = {}
 
-            if resp.status == 200 and resp_body and resp_body.get("success"):
+            if resp.status == 200 and resp_body.get("success"):
                 return OrderResult(
                     success=True,
                     order_id=str(resp_body.get("orderID") or resp_body.get("id") or ""),
@@ -482,18 +492,28 @@ class PolymarketClient:
                 )
 
             error_msg = (
-                (resp_body or {}).get("errorMsg")
-                or (resp_body or {}).get("error")
+                resp_body.get("errorMsg")
+                or resp_body.get("error")
                 or f"CLOB returned {resp.status}"
             )
             logger.warning("Polymarket order rejected (%s): %s", resp.status, error_msg)
-            return OrderResult(success=False, error=str(error_msg))
+            # A 4xx or an explicit success=false is a refusal. Anything else is not,
+            # and neither is 408, which is a timeout.
+            refused = (400 <= resp.status < 500 and resp.status != 408) or (
+                resp_body.get("success") is False
+            )
+            return OrderResult(success=False, error=str(error_msg), outcome_unknown=not refused)
 
         except Exception as e:
             # This scope handles the signing key and CLOB API secret; exception
             # text from those layers must never reach logs or the caller.
             logger.error("place_order failed with %s", type(e).__name__)
-            return OrderResult(success=False, error=f"Order placement failed ({type(e).__name__})")
+            return OrderResult(
+                success=False,
+                error=f"Order placement failed ({type(e).__name__})",
+                # No connection was made: the order never left.
+                outcome_unknown=sent and not isinstance(e, aiohttp.ClientConnectorError),
+            )
 
     async def get_tick_size(self, token_id: str) -> str:
         """The market's minimum price increment, cached briefly per token.

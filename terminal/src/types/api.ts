@@ -541,10 +541,12 @@ export interface PerpsExecuteParams {
   limitPrice?: number // required when orderType === 'limit'
   tpPrice?: number // market only
   slPrice?: number // market only
+  idempotencyKey?: string // same key on a retry returns the first result
 }
 
 export interface PerpsExecuteResult {
   ok: boolean
+  replayed?: boolean // the first result for a repeated key; no new order was sent
   kind?: 'position' | 'order'
   // Present for a filled market order.
   position?: {
@@ -589,10 +591,12 @@ export interface PredictOrderParams {
   side: 'BUY' | 'SELL'
   amount: number
   price: number
+  idempotencyKey?: string // same key on a retry returns the first result
 }
 
 export interface PredictOrderResult {
   ok: boolean
+  replayed?: boolean // the first result for a repeated key; no new order was sent
   orderId?: string
   error?: string
 }

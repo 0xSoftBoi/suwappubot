@@ -6137,6 +6137,7 @@
           "tokenId": {
             "type": "string",
             "minLength": 1,
+            "pattern": "^\\d+$",
             "description": "CLOB token id for the outcome. See GET /predict/market/{id}."
           },
           "price": {
