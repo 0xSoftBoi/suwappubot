@@ -11,6 +11,11 @@ from __future__ import annotations
 import logging
 import secrets
 
+from bot.services.error_guidance import (
+    SWAP_UNCONFIRMED_NEXT,
+    SWAP_UNCONFIRMED_TEXT,
+    is_outcome_unknown,
+)
 from bot.services.whatsapp_flows.base import BaseWhatsAppFlow, FlowResponse
 from bot.services.whatsapp_flows import register_flow
 from bot.services.whatsapp_conversation import ConversationState
@@ -436,6 +441,8 @@ class PositionsFlow(BaseWhatsAppFlow):
         except Exception as exc:
             logger.error(f"PositionsFlow execute_swap failed: {exc}", exc_info=True)
             await self._clear(user_id)
+            if is_outcome_unknown(exc):
+                return FlowResponse(text=f"⏳ {SWAP_UNCONFIRMED_TEXT} {SWAP_UNCONFIRMED_NEXT}")
             return FlowResponse(text="An unexpected error occurred. Please try again.")
 
         await self._clear(user_id)

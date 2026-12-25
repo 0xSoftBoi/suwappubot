@@ -16,7 +16,7 @@ from bot.utils.formatters import format_amount, format_usd
 from bot.utils.rate_limiter import swap_limiter, enforce_rate_limit_for_update
 from database.db import get_session
 from bot.utils.tos_utils import enforce_tos
-from bot.services.error_guidance import classify_swap_failure
+from bot.services.error_guidance import classify_swap_failure, is_outcome_unknown
 
 logger = logging.getLogger(__name__)
 
@@ -347,6 +347,15 @@ async def quickswap_confirm_callback(update: Update, context: ContextTypes.DEFAU
             )
     except Exception as e:
         logger.error(f"Error in quickswap_confirm: {e}", exc_info=True)
+        if is_outcome_unknown(e):
+            await query.edit_message_text(
+                classify_swap_failure(e).to_message(),
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("📜 History", callback_data="history")]]
+                ),
+            )
+            return
         await query.edit_message_text("❌ An unexpected error occurred. Please try again.")
     finally:
         context.user_data.pop("quickswap", None)

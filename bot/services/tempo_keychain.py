@@ -16,6 +16,7 @@ Signing model (matches the rest of the Tempo stack):
 
 import logging
 import time
+from datetime import timezone
 from typing import Optional
 
 from eth_account import Account
@@ -30,6 +31,7 @@ from bot.utils.envelope_crypto import (
     encode_for_db,
     get_private_key_with_auto_migrate,
 )
+from bot.utils.tx_hash import rpc_tx_hash
 from database.db import get_session
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,7 @@ DEFAULT_PERIOD_SECONDS = 7 * 24 * 3600  # weekly recurring cap
 DEFAULT_EXPIRY_SECONDS = 30 * 24 * 3600  # key auto-expires after 30 days
 DEFAULT_CAP_USD = 500.0
 _TIP20_DECIMALS = 6
+_ROOT_TX_TTL_SECONDS = 120  # a signed grant/revoke that never lands expires
 
 
 class TempoKeychainService:
@@ -149,7 +152,13 @@ class TempoKeychainService:
         return rec
 
     async def revoke(self, user_id: int) -> Optional[str]:
-        """Revoke the user's active access key on-chain. Returns the revoke tx hash."""
+        """Revoke the user's active access key on-chain. Returns the revoke tx hash.
+
+        The key is marked revoked only once the chain says so: a signed revoke can
+        expire without landing, and the key would then still be spendable. Raises,
+        leaving the key active here too, when that cannot be confirmed. Returns None
+        when there was no usable key to revoke.
+        """
         from pytempo.contracts import AccountKeychain
 
         rec = self.get_active_key(user_id)
@@ -160,7 +169,15 @@ class TempoKeychainService:
             raise ValueError(f"Root wallet {rec.root_address} not found for revoke")
 
         revoke_call = AccountKeychain.revoke_key(key_id=Web3.to_checksum_address(rec.key_address))
-        tx_hash = await self._submit_as_root(wallet, rec.root_address, (revoke_call,))
+        tx_hash, failure = None, None
+        try:
+            tx_hash = await self._submit_as_root(wallet, rec.root_address, (revoke_call,))
+            if not await self._landed(tx_hash):
+                tx_hash = None  # reverted: the key was already revoked, or never existed
+        except Exception as e:
+            failure = e
+        if (failure or not tx_hash) and await self._key_usable(rec):
+            raise RuntimeError("Tempo access key revoke is not confirmed on-chain") from failure
         with get_session() as session:
             row = session.query(TempoAccessKey).filter(TempoAccessKey.id == rec.id).first()
             if row:
@@ -168,6 +185,48 @@ class TempoKeychainService:
                 row.revoke_tx_hash = tx_hash
         logger.info(f"Tempo access key revoked for user {user_id}: tx={tx_hash}")
         return tx_hash
+
+    async def _landed(self, tx_hash: str) -> bool:
+        """Wait for a root tx to be mined or to expire. True if it succeeded.
+
+        Raises if it was not mined in time.
+        """
+        import asyncio
+
+        from bot.services.rpc_manager import rpc_manager
+
+        web3 = rpc_manager.get_web3("tempo")
+        receipt = await asyncio.to_thread(
+            lambda: web3.eth.wait_for_transaction_receipt(
+                rpc_tx_hash(tx_hash), timeout=_ROOT_TX_TTL_SECONDS + 10
+            )
+        )
+        return receipt["status"] == 1
+
+    async def _key_usable(self, rec: TempoAccessKey) -> bool:
+        """Whether the keychain accepts this key now, or still could. Raises if unreadable."""
+        import asyncio
+
+        from pytempo.contracts import AccountKeychain
+
+        from bot.services.rpc_manager import rpc_manager
+
+        web3 = rpc_manager.get_web3("tempo")
+        info = await asyncio.to_thread(
+            lambda: AccountKeychain.get_key(
+                web3,
+                account_address=Web3.to_checksum_address(rec.root_address),
+                key_id=Web3.to_checksum_address(rec.key_address),
+            )
+        )
+        if info["is_revoked"]:
+            return False
+        if info["expiry"]:
+            return True
+        # The chain has no such key. Its grant can still land until it expires; the
+        # row is written after the grant is signed, so this is past the grant's expiry.
+        granted_at = rec.created_at.replace(tzinfo=timezone.utc).timestamp()
+        return time.time() < granted_at + 2 * _ROOT_TX_TTL_SECONDS
 
     # ---- access-key signing (used by the automated swap path) ------------
 
@@ -216,13 +275,21 @@ class TempoKeychainService:
         )
         gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price) or 2_000_000_000
 
+        # Sponsor (fee payer) — gasless when configured; else root must hold gas.
+        # Resolved before the root signs: the root's signature commits to whether a
+        # fee payer follows, so without one it must not ask for one.
+        sponsor = await self._load_sponsor() if tempo_fee_sponsor.enabled else None
+        if sponsor and sponsor[0].lower() == root_address.lower():
+            sponsor = None
+
         tx = TempoTransaction.create(
             chain_id=chain_id,
             gas_limit=500_000,
             max_fee_per_gas=gas_price * 2,
             max_priority_fee_per_gas=gas_price,
             nonce=nonce,
-            awaiting_fee_payer=True,
+            valid_before=int(time.time()) + _ROOT_TX_TTL_SECONDS,
+            awaiting_fee_payer=sponsor is not None,
             calls=tuple(calls),
         )
 
@@ -230,9 +297,7 @@ class TempoKeychainService:
         root_sig = await self._root_signature(wallet, root_address, tx.get_signing_hash())
         tx = attrs.evolve(tx, sender_signature=root_sig, sender_address=root_address)
 
-        # Sponsor (fee payer) — gasless when configured; else root must hold gas.
-        sponsor = await self._load_sponsor() if tempo_fee_sponsor.enabled else None
-        if sponsor and sponsor[0].lower() != root_address.lower():
+        if sponsor:
             sponsor_address, sponsor_turnkey, sponsor_key = sponsor
             fee_token = get_token_address(tempo_fee_sponsor.fee_token, "tempo")
             tx = attrs.evolve(tx, fee_token=Web3.to_checksum_address(fee_token))
@@ -241,6 +306,7 @@ class TempoKeychainService:
                 is_turnkey=sponsor_turnkey,
                 raw_key=sponsor_key,
                 hash32=tx.get_signing_hash(for_fee_payer=True),
+                organization_id=None,  # hot wallets live in the parent org
             )
             tx = attrs.evolve(tx, fee_payer_signature=fp_sig)
 
@@ -251,16 +317,28 @@ class TempoKeychainService:
     async def _root_signature(self, wallet, address: str, hash32: bytes):
         raw_key = None if wallet.is_turnkey_wallet else self._wallet_key(wallet)
         return await self._signature(
-            address=address, is_turnkey=wallet.is_turnkey_wallet, raw_key=raw_key, hash32=hash32
+            address=address,
+            is_turnkey=wallet.is_turnkey_wallet,
+            raw_key=raw_key,
+            hash32=hash32,
+            organization_id=wallet.turnkey_sub_org_id,
         )
 
-    async def _signature(self, *, address: str, is_turnkey: bool, raw_key, hash32: bytes):
+    async def _signature(
+        self,
+        *,
+        address: str,
+        is_turnkey: bool,
+        raw_key,
+        hash32: bytes,
+        organization_id: Optional[str],
+    ):
         from pytempo.models import Signature
 
         if is_turnkey:
             from bot.services.tempo_turnkey_signer import sign_tempo_hash
 
-            return await sign_tempo_hash(address, hash32)
+            return await sign_tempo_hash(address, hash32, organization_id)
         key = raw_key if raw_key.startswith("0x") else "0x" + raw_key
         sm = Account.from_key(key).unsafe_sign_hash(hash32)
         return Signature(r=sm.r, s=sm.s, v=sm.v)

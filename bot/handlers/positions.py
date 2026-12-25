@@ -18,6 +18,11 @@ from database.db import get_session
 from bot.models.user import User
 from bot.models.positions import UserPosition
 from bot.models.predict import PredictionPosition
+from bot.services.error_guidance import (
+    SWAP_UNCONFIRMED_NEXT,
+    SWAP_UNCONFIRMED_TEXT,
+    is_outcome_unknown,
+)
 from bot.services.price_service import price_service
 from bot.services.perps_service import perps_service
 from bot.services.orders import order_service
@@ -443,6 +448,9 @@ async def pos_sell_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         )
     except Exception as e:
         logger.error(f"pos_sell execute failed: {e}", exc_info=True)
+        if is_outcome_unknown(e):
+            await send_md_safe(update, f"⏳ {SWAP_UNCONFIRMED_TEXT}\n\n{SWAP_UNCONFIRMED_NEXT}")
+            return
         await send_md_safe(update, "❌ An unexpected error occurred. Please try again.")
         return
 

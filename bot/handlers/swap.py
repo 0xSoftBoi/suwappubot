@@ -19,7 +19,12 @@ from bot.models.user import User, Wallet
 from bot.models.swap import SwapTransaction, SwapStatus
 from bot.services.swap_engine import SwapEngine, SwapQuote
 from bot.utils.exceptions import SwapError
-from bot.services.error_guidance import classify_swap_failure, ErrorGuidance
+from bot.services.error_guidance import (
+    SWAP_UNCONFIRMED_NEXT,
+    SWAP_UNCONFIRMED_TEXT,
+    ErrorGuidance,
+    classify_swap_failure,
+)
 from bot.services.wallet import WalletService
 from bot.services.fee_service import fee_service
 from bot.services.position_cards_service import position_cards_service
@@ -1608,7 +1613,9 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
                 )
                 total_points += points_earned
 
-        num_fail = len(selected_wallet_ids) - num_success
+        # Sent, but not known to have landed: neither a success nor a failure.
+        num_unconfirmed = sum(tx.status == SwapStatus.UNKNOWN.value for tx in swap_results)
+        num_fail = len(selected_wallet_ids) - num_success - num_unconfirmed
 
         # Gas rebate (one-shot points redemption): consume EXACTLY ONCE, and only
         # if a swap actually went through (don't burn the rebate on a fully-failed
@@ -1641,10 +1648,20 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
                 f"vs next-best ({runner_up_provider})\n"
             )
 
+        title = "✅ *Multi-Swap Submitted!*"
+        unconfirmed_line = ""
+        if num_unconfirmed:
+            if not num_success:
+                title = "⏳ *We're confirming your swap*"
+            unconfirmed_line = (
+                f"• Not confirmed yet: *{num_unconfirmed}* wallets\n\n"
+                f"{SWAP_UNCONFIRMED_TEXT} {SWAP_UNCONFIRMED_NEXT}\n"
+            )
         text = (
-            f"✅ *Multi-Swap Submitted!*\n\n"
+            f"{title}\n\n"
             f"• Success: *{num_success}* wallets\n"
-            f"• Failed: *{num_fail}* wallets\n\n"
+            f"• Failed: *{num_fail}* wallets\n"
+            f"{unconfirmed_line}\n"
             f"💰 *+{total_points} XP earned!*\n"
             f"Total platform fee: {format_usd(total_fee_usd)} ({swap_data.get('fee_percentage', 0.8)}%)\n"
             f"{rebate_line}"
