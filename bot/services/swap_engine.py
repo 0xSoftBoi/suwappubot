@@ -5202,22 +5202,7 @@ class SwapEngine:
             tx_bytes = base64.b64decode(tx_data)
             signed_tx = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
 
-            # Submit to Solana
-            session = await get_http_session()
-            payload = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "sendTransaction",
-                "params": [
-                    base64.b64encode(signed_tx).decode(),
-                    {"encoding": "base64", "skipPreflight": False},
-                ],
-            }
-            async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
-                result = await resp.json()
-                if "error" in result:
-                    raise SwapError(f"Transaction failed: {result['error']}")
-                return result["result"]
+            return await self._send_signed_solana_tx(signed_tx)
         elif chain.chain_type == ChainType.TRON:
             # TRON transaction via Li.Fi
             tx_hash = await self.wallet_service.sign_and_broadcast_tron_transaction(
@@ -7598,22 +7583,7 @@ class SwapEngine:
             # Solana: OKX returns base64-encoded transaction
             tx_bytes = base64.b64decode(tx_data.get("data", ""))
             signed_tx = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
-
-            session = await get_http_session()
-            payload = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "sendTransaction",
-                "params": [
-                    base64.b64encode(signed_tx).decode(),
-                    {"encoding": "base64", "skipPreflight": False},
-                ],
-            }
-            async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
-                result = await resp.json()
-                if "error" in result:
-                    raise SwapError(f"OKX DEX Solana tx failed: {result['error']}")
-                return result["result"]
+            return await self._send_signed_solana_tx(signed_tx)
 
         elif chain.chain_type == ChainType.TRON:
             # TRON: sign and broadcast via TronGrid
