@@ -48,8 +48,7 @@
 
 /* ── c. Clerk pattern: the proof artifact is the code surface. Wraps the
    existing .summer-code (bar + pre + code) markup in a dark register
-   instead of the light "summer breeze" card, matching the LiveTerminal
-   treatment used on the homepage. sw-card-dark supplies the border/inset
+   instead of the light "summer breeze" card. sw-card-dark supplies the border/inset
    glow; the rules below re-tone the nested bar/pre/code for the dark bg. ── */
 .codeDark {
   overflow: hidden;
