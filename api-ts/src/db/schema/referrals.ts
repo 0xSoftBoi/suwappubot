@@ -23,7 +23,7 @@ export const referrals = pgTable('referrals', {
 	// Legacy name for the referred user. python-api reads and writes referee_id, so new
 	// rows leave this null (database/db.py _add_referral_referee_id_column).
 	referredId: integer('referred_id').references(() => users.id),
-	refereeId: integer('referee_id'),
+	refereeId: integer('referee_id').unique('ux_referrals_referee_id'),
 	isActive: boolean('is_active').default(true),
 	referralCode: varchar('referral_code', { length: 50 }).notNull().unique(),
 	status: varchar('status', { length: 20 }).notNull().default('pending'), // 'pending', 'active', 'rewarded'
