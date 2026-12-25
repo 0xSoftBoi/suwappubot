@@ -43,6 +43,7 @@ import type {
   PerpsAccountStatus,
   TerminalPerpsPosition,
   TerminalPerpsOrder,
+  PerpsTpSlParams,
   PerpsExecuteParams,
   PerpsExecuteResult,
   PredictionPositionRow,
@@ -646,17 +647,17 @@ export const api = {
   },
 
   closePerps(positionId: number, percent = 100) {
-    return request<{ ok: boolean; result: unknown }>('/terminal/perps/close', {
+    return request<{ ok: boolean; result?: { percent_closed?: number } }>('/terminal/perps/close', {
       method: 'POST',
       body: JSON.stringify({ positionId, percent }),
     })
   },
 
-  setPerpsTpSl(params: { positionId: number; takeProfit?: number; stopLoss?: number }) {
-    return request<{ ok: boolean; takeProfit: number | null; stopLoss: number | null }>(
-      '/terminal/perps/tpsl',
-      { method: 'POST', body: JSON.stringify(params) },
-    )
+  setPerpsTpSl(params: PerpsTpSlParams) {
+    return request<{ ok: boolean; warnings?: string[] }>('/terminal/perps/tpsl', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    })
   },
 
   getTerminalPerpsOrders() {

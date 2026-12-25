@@ -1,6 +1,7 @@
 """Perpetual trading business logic service."""
 
 import logging
+import math
 from typing import Optional
 from decimal import Decimal
 from datetime import datetime, timezone, timedelta
@@ -10,6 +11,16 @@ from bot.models.perps import PerpPosition, PerpOrder, HyperLiquidAccount
 from database.db import get_session
 
 logger = logging.getLogger(__name__)
+
+# PerpOrder.order_type -> (PerpPosition column, HyperLiquid tpsl kind, wording)
+PROTECTION = {
+    "take_profit": ("tp_price", "tp", "take profit"),
+    "stop_loss": ("sl_price", "sl", "stop loss"),
+}
+
+
+class ProtectionUpdateError(Exception):
+    """A TP/SL change that did not fully happen. The message is safe to show."""
 
 
 class PerpsService:
@@ -139,6 +150,11 @@ class PerpsService:
         if not account:
             raise ValueError("HyperLiquid account not set up. Use /perps setup first.")
 
+        # Check the levels before the entry goes out: HyperLiquid would refuse
+        # only the bad leg, leaving the user in a position without it.
+        if tp_price is not None or sl_price is not None:
+            self._check_levels(side, await self._client.get_mark_price(market), tp_price, sl_price)
+
         # Decrypt API credentials
         api_key, api_secret = self._decrypt_credentials(account)
 
@@ -148,6 +164,8 @@ class PerpsService:
 
         # Best-effort: attach Suwappu's referral code on the user's first trade.
         await self.ensure_referrer(account)
+
+        await self._cancel_orphan_triggers(user_id, account, market)
 
         # Place order
         result = await self._client.place_order(
@@ -247,6 +265,9 @@ class PerpsService:
                 if stored:
                     for field, value in accepted.items():
                         setattr(stored, field, Decimal(str(value)))
+                        # The returned copy is detached, so callers can tell the
+                        # user which of the requested levels really landed.
+                        setattr(position, field, Decimal(str(value)))
                 else:
                     # The trigger is resting on the exchange but the row it
                     # belongs to has gone. Don't let that vanish silently — the
@@ -329,7 +350,8 @@ class PerpsService:
         creates a position), a limit order RESTS until the market reaches
         ``limit_price``. No ``PerpPosition`` is created here — once HyperLiquid
         fills the order the position surfaces in the live positions poll
-        (``get_open_positions``). We record a ``PerpOrder`` for history. TP/SL is
+        (``get_open_positions``) and :meth:`sync_positions` creates its row. We
+        record a ``PerpOrder`` for history. TP/SL is
         intentionally NOT auto-placed for a limit entry: a reduce-only trigger
         before a position exists is an HL edge case, so TP/SL is set after fill.
         """
@@ -361,6 +383,8 @@ class PerpsService:
         builder_address = await self.ensure_builder_approved(account)
         _, builder_fee = self._builder_config()
         await self.ensure_referrer(account)
+
+        await self._cancel_orphan_triggers(user_id, account, market)
 
         result = await self._client.place_order(
             address=account.hl_address,
@@ -409,11 +433,15 @@ class PerpsService:
         return order
 
     async def get_open_orders(self, user_id: int) -> list[dict]:
-        """Return the user's resting HyperLiquid orders (live, keyed by address)."""
+        """Return the user's resting HyperLiquid orders (live, keyed by address).
+
+        Raises when HyperLiquid cannot be read: an empty list would tell the user
+        that a position has no stop when we simply do not know.
+        """
         account = self.get_account(user_id)
         if not account or not account.hl_address:
             return []
-        return await self._client.get_open_orders(account.hl_address)
+        return await self._client.get_open_orders(account.hl_address, raise_on_error=True)
 
     async def cancel_order(self, user_id: int, market: str, order_id: str) -> bool:
         """Cancel a resting HyperLiquid order for the user."""
@@ -421,13 +449,16 @@ class PerpsService:
         if not account:
             raise ValueError("HyperLiquid account not found")
         api_key, api_secret = self._decrypt_credentials(account)
-        return await self._client.cancel_order(
+        cancelled = await self._client.cancel_order(
             address=account.hl_address,
             api_key=api_key,
             api_secret=api_secret,
             market=market,
             order_id=order_id,
         )
+        if cancelled:
+            self._mark_cancelled(user_id, [order_id])
+        return cancelled
 
     async def close_position(
         self,
@@ -436,6 +467,9 @@ class PerpsService:
         percent: float = 100.0,
     ) -> Optional[dict]:
         """Close a position (fully or partially)."""
+        if not 0 < percent <= 100:
+            raise ValueError("Close percentage must be between 0 and 100")
+
         with get_session() as session:
             position = (
                 session.query(PerpPosition)
@@ -475,22 +509,52 @@ class PerpsService:
         if not result:
             raise Exception("Failed to close position on HyperLiquid")
 
+        # An Ioc market order can partially fill, so work from what actually
+        # closed. A residual keeps its row (still closeable) and its TP/SL.
+        filled_size = getattr(result, "filled_size", None)
+        fully_filled = filled_size is None or float(filled_size) >= close_size * 0.999
+        still_live = None  # None when HyperLiquid could not be read
+        if percent >= 100:
+            try:
+                live = await self._client.get_open_positions(
+                    account.hl_address, raise_on_error=True
+                )
+                still_live = any((p["market"], p["side"]) == (market, side) for p in live)
+            except Exception as e:
+                logger.warning("Close of position %s not verified: %s", position_id, e)
+        # A short fill still closes everything when the stored size was stale.
+        fully_closed = percent >= 100 and (fully_filled or still_live is False)
+        if fully_closed:
+            if not fully_filled:
+                close_size = float(filled_size)
+        elif not fully_filled:
+            logger.warning(
+                "Close of position %s filled %s of %s", position_id, filled_size, close_size
+            )
+            percent = percent * float(filled_size) / close_size
+            close_size = float(filled_size)
+
         # Cancel any resting TP/SL for a FULL close. HL's normalTpsl grouping
         # cancels bracket siblings when a leg fills, but this close is its own
         # separate reduce-only order, so the brackets would otherwise survive
         # the position and sit on the book as naked reduce-only triggers.
+        # A partial close leaves them alone: they are reduce-only, so they close
+        # whatever is left and can never flip the position.
         # Best-effort: a failed cancel must never make a completed close look
-        # like a failure (position sync will reconcile it).
-        # Only when the close genuinely flattened the position: an Ioc market
-        # order can partially fill, and cancelling the brackets while a
-        # residual is still live would leave it unprotected.
-        filled_size = getattr(result, "filled_size", None)
-        fully_filled = filled_size is None or float(filled_size) >= close_size * 0.999
-        if percent >= 100 and fully_filled:
+        # like a failure (_cancel_orphan_triggers retries before the next entry).
+        if fully_closed:
             try:
-                for order_type in ("take_profit", "stop_loss"):
-                    resting = self._live_trigger_orders(user_id, position_id, order_type)
-                    await self._cancel_trigger_orders(user_id, market, resting)
+                # Another open row for this market can mean this close was only part
+                # of the live position; triggers stay unless HyperLiquid shows it flat.
+                if still_live is False or not self._has_other_open_row(
+                    user_id, market, side, position_id
+                ):
+                    tracked = [
+                        oid
+                        for order_type in PROTECTION
+                        for oid in self._tracked_triggers(user_id, market, side, order_type)
+                    ]
+                    await self._cancel_triggers(user_id, account, market, tracked)
             except Exception as e:
                 logger.warning("TP/SL cancel after full close failed (pos %s): %s", position_id, e)
 
@@ -506,7 +570,7 @@ class PerpsService:
             else:
                 pnl = (entry - close_price) * close_size
 
-            if percent >= 100:
+            if fully_closed:
                 position.status = "closed"
                 position.closed_at = datetime.now(timezone.utc)
                 position.closed_pnl = Decimal(str(pnl))
@@ -583,25 +647,59 @@ class PerpsService:
             "percent_closed": percent,
         }
 
+    @staticmethod
+    def _check_levels(
+        side: str,
+        mark: Optional[float],
+        tp_price: Optional[float],
+        sl_price: Optional[float],
+    ) -> None:
+        """Reject levels that are not prices, or that would trigger immediately."""
+        for label, price in (("TP", tp_price), ("SL", sl_price)):
+            if price is not None and not (math.isfinite(price) and price > 0):
+                raise ValueError(f"{label} price must be positive")
+        if not mark:
+            return  # HyperLiquid still refuses a level on the wrong side
+        is_long = side == "long"
+        if tp_price is not None and (tp_price <= mark if is_long else tp_price >= mark):
+            raise ValueError(
+                f"A {side} take profit must be {'above' if is_long else 'below'} "
+                f"the current price of {mark:.6g}"
+            )
+        if sl_price is not None and (sl_price >= mark if is_long else sl_price <= mark):
+            raise ValueError(
+                f"A {side} stop loss must be {'below' if is_long else 'above'} "
+                f"the current price of {mark:.6g}"
+            )
+
     async def modify_tp_sl(
         self,
         user_id: int,
         position_id: int,
         tp_price: Optional[float] = None,
         sl_price: Optional[float] = None,
-    ):
-        """Replace the reduce-only triggers protecting a position. MONEY-PATH.
+        clear_tp: bool = False,
+        clear_sl: bool = False,
+        replace_untracked: bool = False,
+    ) -> dict:
+        """Set, move or remove the reduce-only triggers on a position. MONEY-PATH.
 
         The stored level is only true if HyperLiquid is holding the trigger, so
         the order goes out first and the row is written after it is accepted.
-        The trigger being replaced is cancelled afterwards, so a position never
-        carries two stops and a rejection never strands it with none.
+        The trigger being replaced is cancelled afterwards, so a rejection never
+        strands the position with none. A removal clears the stored level only
+        once the exchange no longer holds the trigger.
+
+        ``replace_untracked`` also replaces/removes triggers the user placed
+        directly on HyperLiquid; callers pass it only when the user can see them.
+
+        Returns ``{"warnings": [...]}``. Raises ``ValueError`` when nothing was
+        attempted and ``ProtectionUpdateError`` when a step did not happen.
         """
         # Validate price ranges before any action
-        if tp_price is not None and tp_price <= 0:
-            raise ValueError("TP price must be positive")
-        if sl_price is not None and sl_price <= 0:
-            raise ValueError("SL price must be positive")
+        self._check_levels("", None, tp_price, sl_price)
+        if (clear_tp and tp_price is not None) or (clear_sl and sl_price is not None):
+            raise ValueError("A level can be set or removed, not both")
 
         account = self.get_account(user_id)
         if not account:
@@ -621,85 +719,247 @@ class PerpsService:
             side = position.side
             size = float(position.size)
 
-        updates = []
-        if tp_price is not None:
-            updates.append(("take_profit", "tp_price", tp_price))
-        if sl_price is not None:
-            updates.append(("stop_loss", "sl_price", sl_price))
+        # New levels first, so removing one never precedes a refused replacement.
+        changes = [
+            ("take_profit", tp_price),
+            ("stop_loss", sl_price),
+        ]
+        changes = [(t, p) for t, p in changes if p is not None]
+        removals = [t for t, on in (("take_profit", clear_tp), ("stop_loss", clear_sl)) if on]
 
-        for order_type, field, price in updates:
+        if changes:
+            # A trigger has a fixed size, so cover the position as it is now
+            # rather than as it was at the last sync.
+            mark = None
+            try:
+                live = await self._client.get_open_positions(
+                    account.hl_address, raise_on_error=True
+                )
+            except Exception as e:
+                logger.warning("Live size unavailable for position %s: %s", position_id, e)
+            else:
+                match = next((p for p in live if (p["market"], p["side"]) == (market, side)), None)
+                if not match:
+                    raise ValueError("This position is no longer open on HyperLiquid")
+                size = match["size"]
+                mark = match.get("mark_price")
+            mark = mark or await self._client.get_mark_price(market)
+            self._check_levels(side, mark, tp_price, sl_price)
+
+        done: list[str] = []
+        warnings: list[str] = []
+
+        for order_type, price in changes:
+            label = PROTECTION[order_type][2]
             # Snapshot before placing, so the cancel below cannot pick up the
             # replacement it is meant to supersede.
-            superseded = self._live_trigger_orders(user_id, position_id, order_type)
+            snapshot_ok = True
+            superseded = self._tracked_triggers(user_id, market, side, order_type)
+            if replace_untracked:
+                try:
+                    resting = await self._resting_triggers(account, market, side, order_type)
+                    superseded = sorted(set(superseded) | set(resting))
+                except Exception as e:
+                    logger.warning("Resting triggers unavailable for %s: %s", position_id, e)
+                    snapshot_ok = False
 
             # Place first: if the exchange refuses, the existing trigger is still
             # resting. Cancelling first would open a gap with no protection.
-            await self._place_tp_sl(
-                user_id, account, market, side, size, order_type, price, position_id
-            )
-            await self._cancel_trigger_orders(user_id, market, superseded)
-
-            with get_session() as session:
-                stored = (
-                    session.query(PerpPosition).filter_by(id=position_id, user_id=user_id).first()
+            try:
+                await self._place_tp_sl(
+                    user_id, account, market, side, size, order_type, price, position_id
                 )
-                if stored:
-                    setattr(stored, field, Decimal(str(price)))
+            except Exception as e:
+                raise ProtectionUpdateError(
+                    f"{self._done_text(done)}HyperLiquid did not confirm the new {label}. "
+                    f"Any earlier {label} was not cancelled."
+                ) from e
+            done.append(f"{label} was set")
+
+            # The replacement is resting, so the position is protected either
+            # way. Two stops is the safe failure: say so instead of raising.
+            left = await self._cancel_triggers(user_id, account, market, superseded)
+            if left or not snapshot_ok:
+                warnings.append(
+                    f"An earlier {label} may still be resting. Check Open Orders to cancel it."
+                )
+            self._store_level(user_id, market, side, order_type, price)
+
+        for order_type in removals:
+            label = PROTECTION[order_type][2]
+            try:
+                targets = set(self._tracked_triggers(user_id, market, side, order_type))
+                if replace_untracked:
+                    targets |= set(await self._resting_triggers(account, market, side, order_type))
+                removed = not await self._cancel_triggers(user_id, account, market, sorted(targets))
+            except Exception as e:
+                logger.warning("Removing %s on position %s failed: %s", label, position_id, e)
+                removed = False
+            if not removed:
+                raise ProtectionUpdateError(
+                    f"{self._done_text(done)}The {label} could not be confirmed as removed, "
+                    "so it may still be active. Check Open Orders."
+                )
+            self._store_level(user_id, market, side, order_type, None)
+            done.append(f"{label} was removed")
 
         logger.info(
-            f"Modified TP/SL for position {position_id}: TP={tp_price}, SL={sl_price} (orders placed on HyperLiquid)"
+            "TP/SL updated for position %s: %s", position_id, ", ".join(done) or "no change"
         )
+        return {"warnings": warnings}
 
-    def _live_trigger_orders(
-        self, user_id: int, position_id: int, order_type: str
-    ) -> list[tuple[int, Optional[str]]]:
-        """Rows for the triggers of this type currently resting on the exchange."""
+    @staticmethod
+    def _done_text(done: list[str]) -> str:
+        """Sentence naming the steps that did happen before one failed."""
+        return f"The {' and the '.join(done)}. " if done else ""
+
+    def _store_level(
+        self, user_id: int, market: str, side: str, order_type: str, price: Optional[float]
+    ) -> None:
+        """Write a level the exchange confirmed (or None once it is gone).
+
+        HyperLiquid nets a market into one position, so every open row for it
+        shares the same protection.
+        """
         with get_session() as session:
-            existing = (
+            rows = (
+                session.query(PerpPosition)
+                .filter_by(user_id=user_id, market=market, side=side, status="open")
+                .all()
+            )
+            for row in rows:
+                setattr(row, PROTECTION[order_type][0], Decimal(str(price)) if price else None)
+
+    def _tracked_triggers(self, user_id: int, market: str, side: str, order_type: str) -> list[str]:
+        """Order ids of the triggers of this type that Suwappu placed and has not retired.
+
+        Keyed by market and side, not by row: adding to a position creates a
+        second row for the same live position, with its own triggers.
+        """
+        with get_session() as session:
+            rows = (
                 session.query(PerpOrder)
                 .filter(
                     PerpOrder.user_id == user_id,
-                    PerpOrder.position_id == position_id,
+                    PerpOrder.market == market,
+                    PerpOrder.side == side,
                     PerpOrder.order_type == order_type,
                     PerpOrder.status.in_(("pending", "open")),
                 )
                 .all()
             )
-            return [(o.id, o.hl_order_id) for o in existing]
+            return [o.hl_order_id for o in rows if o.hl_order_id]
 
-    async def _cancel_trigger_orders(
-        self, user_id: int, market: str, stale: list[tuple[int, Optional[str]]]
-    ):
-        """Cancel superseded triggers so a position never carries two stops."""
-        if not stale:
-            return
+    async def _resting_triggers(
+        self, account: HyperLiquidAccount, market: str, side: str, order_type: str
+    ) -> list[str]:
+        """Order ids of every trigger of this type HyperLiquid is holding. Raises if unknown."""
+        kind = PROTECTION[order_type][1]
+        closing_side = "sell" if side == "long" else "buy"
+        orders = await self._client.get_open_orders(account.hl_address, raise_on_error=True)
+        return [
+            o["order_id"]
+            for o in orders
+            if o["market"] == market and o["side"] == closing_side and o["tpsl"] == kind
+        ]
 
-        account = self.get_account(user_id)
-        if not account:
-            return
+    async def _cancel_triggers(
+        self, user_id: int, account: HyperLiquidAccount, market: str, order_ids: list[str]
+    ) -> list[str]:
+        """Cancel triggers and return the ids that may still be resting."""
+        if not order_ids:
+            return []
         api_key, api_secret = self._decrypt_credentials(account)
 
-        for row_id, hl_order_id in stale:
-            if hl_order_id:
-                try:
-                    await self._client.cancel_order(
-                        address=account.hl_address,
-                        api_key=api_key,
-                        api_secret=api_secret,
-                        market=market,
-                        order_id=hl_order_id,
-                    )
-                except Exception as e:
-                    # The replacement is already resting, so the position is
-                    # protected either way. Over-protection is the safe failure:
-                    # log it and let the position sync reconcile, rather than
-                    # raise and imply the change did not happen.
-                    logger.warning("Cancel of superseded trigger %s failed: %s", hl_order_id, e)
-                    continue
-            with get_session() as session:
-                order = session.query(PerpOrder).filter_by(id=row_id).first()
-                if order:
-                    order.status = "cancelled"
+        unconfirmed = []
+        for order_id in order_ids:
+            if not await self._client.cancel_order(
+                address=account.hl_address,
+                api_key=api_key,
+                api_secret=api_secret,
+                market=market,
+                order_id=order_id,
+            ):
+                unconfirmed.append(order_id)
+
+        left = unconfirmed
+        if unconfirmed:
+            # A refused cancel usually means the order is already gone.
+            try:
+                orders = await self._client.get_open_orders(account.hl_address, raise_on_error=True)
+                resting = {o["order_id"] for o in orders}
+                left = [oid for oid in unconfirmed if oid in resting]
+            except Exception as e:
+                logger.warning("Could not verify cancelled triggers on %s: %s", market, e)
+        if left:
+            logger.warning("Triggers %s on %s may still be resting", left, market)
+        self._mark_cancelled(user_id, [oid for oid in order_ids if oid not in left])
+        return left
+
+    def _mark_cancelled(self, user_id: int, order_ids: list[str]) -> None:
+        """Retire order rows the exchange no longer holds, and levels only they backed."""
+        if not order_ids:
+            return
+        with get_session() as session:
+            rows = (
+                session.query(PerpOrder)
+                .filter(
+                    PerpOrder.user_id == user_id,
+                    PerpOrder.hl_order_id.in_(order_ids),
+                    PerpOrder.status.in_(("pending", "open")),
+                )
+                .all()
+            )
+            retired = set()
+            for row in rows:
+                row.status = "cancelled"
+                if row.order_type in PROTECTION:
+                    retired.add((row.market, row.side, row.order_type))
+
+        for market, side, order_type in retired:
+            if not self._tracked_triggers(user_id, market, side, order_type):
+                self._store_level(user_id, market, side, order_type, None)
+
+    async def _cancel_orphan_triggers(
+        self, user_id: int, account: HyperLiquidAccount, market: str
+    ) -> None:
+        """Clear triggers left behind by an earlier position before a new entry.
+
+        When a stop or take profit closes a position, the other one can outlive
+        it and would later act on a new position in the same market. Best-effort,
+        and only when HyperLiquid confirms there is no position here now.
+        """
+        try:
+            stale = [
+                oid
+                for side in ("long", "short")
+                for order_type in PROTECTION
+                for oid in self._tracked_triggers(user_id, market, side, order_type)
+            ]
+            if not stale:
+                return
+            live = await self._client.get_open_positions(account.hl_address, raise_on_error=True)
+            asset = market.split("-")[0]
+            if not any(p["market"].split("-")[0] == asset for p in live):
+                await self._cancel_triggers(user_id, account, market, stale)
+        except Exception as e:
+            logger.warning("Orphan trigger cleanup on %s skipped: %s", market, e)
+
+    @staticmethod
+    def _has_other_open_row(user_id: int, market: str, side: str, position_id: int) -> bool:
+        with get_session() as session:
+            return (
+                session.query(PerpPosition.id)
+                .filter(
+                    PerpPosition.user_id == user_id,
+                    PerpPosition.market == market,
+                    PerpPosition.side == side,
+                    PerpPosition.status == "open",
+                    PerpPosition.id != position_id,
+                )
+                .first()
+                is not None
+            )
 
     async def get_positions(self, user_id: int, status: str = "open") -> list[PerpPosition]:
         """Get user's positions. MONEY-PATH: syncs with HyperLiquid state before returning (detects liquidations/closures)."""
@@ -735,7 +995,15 @@ class PerpsService:
         if not account:
             return
 
-        hl_positions = await self._client.get_open_positions(account.hl_address)
+        # An unreadable exchange is not a closed position: skip rather than
+        # retire every row on an outage.
+        try:
+            hl_positions = await self._client.get_open_positions(
+                account.hl_address, raise_on_error=True
+            )
+        except Exception as e:
+            logger.warning("Position sync skipped for user %s: %s", user_id, e)
+            return
 
         with get_session() as session:
             local_positions = (
@@ -754,7 +1022,8 @@ class PerpsService:
                 )
 
                 if hl_match:
-                    local_pos.mark_price = Decimal(str(hl_match.get("entry_price", 0)))
+                    if hl_match.get("mark_price"):
+                        local_pos.mark_price = Decimal(str(hl_match["mark_price"]))
                     local_pos.unrealized_pnl = Decimal(str(hl_match.get("unrealized_pnl", 0)))
                     local_pos.liquidation_price = Decimal(str(hl_match.get("liquidation_price", 0)))
                     local_pos.size = Decimal(str(hl_match.get("size", float(local_pos.size))))
@@ -766,6 +1035,79 @@ class PerpsService:
                         else "closed"
                     )
                     local_pos.closed_at = datetime.now(timezone.utc)
+
+            known = {(p.market, p.side) for p in local_positions}
+
+        for hl_position in hl_positions:
+            if (hl_position["market"], hl_position["side"]) not in known:
+                await self._adopt_limit_fill(user_id, account, hl_position)
+
+    async def _adopt_limit_fill(
+        self, user_id: int, account: HyperLiquidAccount, hl_position: dict
+    ) -> None:
+        """Create the row for a position opened by one of our filled limit orders.
+
+        A limit entry creates no row when it is placed, so without this its
+        position could not be closed or given a TP/SL from Suwappu.
+        """
+        market, side = hl_position["market"], hl_position["side"]
+
+        def unlinked(session):
+            return session.query(PerpOrder).filter(
+                PerpOrder.user_id == user_id,
+                PerpOrder.market == market,
+                PerpOrder.side == side,
+                PerpOrder.order_type == "limit",
+                PerpOrder.position_id.is_(None),
+                PerpOrder.status.in_(("open", "filled")),
+            )
+
+        with get_session() as session:
+            if not unlinked(session).first():
+                return
+        try:
+            orders = await self._client.get_open_orders(account.hl_address, raise_on_error=True)
+        except Exception as e:
+            logger.warning("Limit fill check skipped for user %s: %s", user_id, e)
+            return
+        remaining = {o["order_id"]: o["size"] for o in orders}
+
+        with get_session() as session:
+            # Locked so two polls at once cannot create two rows.
+            filled = [
+                o
+                for o in unlinked(session).with_for_update().all()
+                if remaining.get(o.hl_order_id, 0) < float(o.size) * 0.999
+            ]
+            if not filled:
+                return
+            # A row may have appeared while the open orders were being read.
+            if (
+                session.query(PerpPosition.id)
+                .filter_by(user_id=user_id, market=market, side=side, status="open")
+                .first()
+            ):
+                return
+            position = PerpPosition(
+                user_id=user_id,
+                exchange="hyperliquid",
+                market=market,
+                side=side,
+                size=Decimal(str(hl_position["size"])),
+                entry_price=Decimal(str(hl_position["entry_price"])),
+                mark_price=Decimal(str(hl_position["mark_price"] or hl_position["entry_price"])),
+                leverage=hl_position["leverage"],
+                margin=Decimal(str(hl_position["margin_used"])),
+                unrealized_pnl=Decimal(str(hl_position["unrealized_pnl"])),
+                liquidation_price=Decimal(str(hl_position["liquidation_price"])),
+                status="open",
+            )
+            session.add(position)
+            session.flush()
+            for order in filled:
+                order.position_id = position.id
+                if order.hl_order_id not in remaining:
+                    order.status = "filled"
 
     def _record_trigger_order(
         self,
@@ -867,7 +1209,7 @@ class PerpsService:
                 size=Decimal(str(size)),
                 price=Decimal(str(price)),
                 status="pending",
-                hl_order_id=result.order_id,
+                hl_order_id=result.order_id or None,
             )
             session.add(order)
 

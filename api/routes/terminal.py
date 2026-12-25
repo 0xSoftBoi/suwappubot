@@ -1492,6 +1492,8 @@ class PerpsTpSlBody(BaseModel):
     positionId: int
     takeProfit: Optional[float] = None
     stopLoss: Optional[float] = None
+    removeTakeProfit: bool = False
+    removeStopLoss: bool = False
 
 
 # --- Predict request models ---
@@ -1610,10 +1612,13 @@ async def terminal_perps_positions(request: Request):
         return {"positions": []}
 
     try:
-        live = await perps_service._client.get_open_positions(acct.hl_address)
+        live = await perps_service._client.get_open_positions(acct.hl_address, raise_on_error=True)
     except Exception as e:
+        # Never answer "no positions" when we could not look.
         logger.error("terminal perps live positions failed: %s", e)
-        live = []
+        raise HTTPException(
+            status_code=502, detail="Could not load your positions from HyperLiquid."
+        ) from e
 
     # Local rows give us the stable PerpPosition.id for closing.
     local = await perps_service.get_positions(uid, status="open")
@@ -1631,7 +1636,7 @@ async def terminal_perps_positions(request: Request):
                 "size": _to_float(p.get("size")),
                 "leverage": _to_float(p.get("leverage")),
                 "entryPrice": _to_float(p.get("entry_price")),
-                "markPrice": _to_float(p.get("entry_price")),
+                "markPrice": _to_float(p.get("mark_price")),
                 "unrealizedPnl": _to_float(p.get("unrealized_pnl")),
                 "liquidationPrice": _to_float(p.get("liquidation_price")),
             }
@@ -1648,8 +1653,12 @@ async def terminal_perps_orders(request: Request):
     try:
         orders = await perps_service.get_open_orders(uid)
     except Exception as e:
+        # The UI reads TP/SL from this list, so an empty answer would show a
+        # protected position as unprotected.
         logger.error("terminal perps open orders failed: %s", e)
-        orders = []
+        raise HTTPException(
+            status_code=502, detail="Could not load your open orders from HyperLiquid."
+        ) from e
 
     return {
         "orders": [
@@ -1663,6 +1672,8 @@ async def terminal_perps_orders(request: Request):
                 "reduceOnly": bool(o.get("reduce_only")),
                 "isTrigger": bool(o.get("is_trigger")),
                 "triggerPrice": _to_float(o.get("trigger_price")),
+                "tpsl": o.get("tpsl"),
+                "wholePosition": bool(o.get("whole_position")),
             }
             for o in orders
         ]
@@ -1686,45 +1697,65 @@ async def terminal_perps_cancel(request: Request, body: PerpsCancelBody):
         raise HTTPException(status_code=502, detail="Could not cancel the order. Try again.") from e
 
     if not ok:
-        raise HTTPException(status_code=502, detail="Could not cancel the order. Try again.")
+        raise HTTPException(
+            status_code=502,
+            detail="HyperLiquid did not cancel this order. It may already be filled or cancelled.",
+        )
     return {"ok": True}
 
 
 @router.post("/perps/tpsl")
 async def terminal_perps_tpsl(request: Request, body: PerpsTpSlBody):
-    """Set or move the take profit / stop loss protecting an open position.
+    """Set, move or remove the take profit / stop loss on an open position.
 
-    Each leg is a reduce-only trigger order resting on HyperLiquid. The old
-    trigger is cancelled before the new one is placed, and the stored price is
-    only updated once the exchange accepts it — so a price shown in the UI
-    always corresponds to protection that actually exists.
+    Each leg is a reduce-only trigger order resting on HyperLiquid. A new
+    trigger is placed before the old one is cancelled, and a removal succeeds
+    only once the exchange no longer holds the trigger. A level left out of the
+    request is not touched.
     """
     uid = int(_terminal_user(request)["user_id"])
-    from bot.services.perps_service import perps_service
+    from bot.services.perps_service import ProtectionUpdateError, perps_service
 
-    if body.takeProfit is None and body.stopLoss is None:
+    if (
+        body.takeProfit is None
+        and body.stopLoss is None
+        and not body.removeTakeProfit
+        and not body.removeStopLoss
+    ):
         raise HTTPException(status_code=400, detail="Set a take profit or a stop loss price.")
     for label, value in (("Take profit", body.takeProfit), ("Stop loss", body.stopLoss)):
         if value is not None and value <= 0:
             raise HTTPException(status_code=400, detail=f"{label} must be greater than zero.")
 
     try:
-        await perps_service.modify_tp_sl(
+        result = await perps_service.modify_tp_sl(
             user_id=uid,
             position_id=body.positionId,
             tp_price=body.takeProfit,
             sl_price=body.stopLoss,
+            clear_tp=body.removeTakeProfit,
+            clear_sl=body.removeStopLoss,
+            # The terminal lists every resting level, including ones placed on
+            # HyperLiquid itself, and says that saving replaces them.
+            replace_untracked=True,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except ProtectionUpdateError as e:
+        raise HTTPException(status_code=502, detail=str(e)) from e
     except Exception as e:
         logger.error("terminal perps tp/sl update failed: %s", e)
         raise HTTPException(
             status_code=502,
-            detail="HyperLiquid did not accept the change. Your existing protection is unchanged.",
+            detail="The change could not be confirmed. Check Open Orders for your current levels.",
         ) from e
 
-    return {"ok": True, "takeProfit": body.takeProfit, "stopLoss": body.stopLoss}
+    return {
+        "ok": True,
+        "takeProfit": body.takeProfit,
+        "stopLoss": body.stopLoss,
+        "warnings": result["warnings"],
+    }
 
 
 @router.post("/perps/execute")
@@ -1751,6 +1782,8 @@ async def terminal_perps_execute(request: Request, body: PerpsExecuteBody):
         if is_limit:
             if body.limitPrice is None:
                 raise ValueError("Limit price is required for a limit order.")
+            if body.tpPrice is not None or body.slPrice is not None:
+                raise ValueError("Set take profit and stop loss after a limit order fills.")
             order = await perps_service.place_limit_order(
                 user_id=uid,
                 market=body.market,
@@ -1810,6 +1843,9 @@ async def terminal_perps_execute(request: Request, body: PerpsExecuteBody):
             "size": _to_float(pos.size),
             "entryPrice": _to_float(pos.entry_price),
             "leverage": _to_float(pos.leverage),
+            # Null when the level was not requested or not confirmed.
+            "takeProfit": _to_float(pos.tp_price),
+            "stopLoss": _to_float(pos.sl_price),
         },
     }
 

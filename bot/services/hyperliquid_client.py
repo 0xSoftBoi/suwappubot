@@ -37,6 +37,15 @@ HLP_VAULT_ADDRESS = "0xdfc24b077bc1425ad1dea75bcb6f8158e10df303"
 # unbounded leverage cap when meta is unavailable.
 MAX_SAFE_FALLBACK_LEVERAGE = 50
 
+# A triggered TP/SL executes as an order bounded by its limit price. HyperLiquid's
+# own market TP/SL tolerate 10%, so use the same bound: a limit equal to the
+# trigger leaves a stop unfilled when price moves straight through it.
+TRIGGER_SLIPPAGE = 0.10
+
+# Statuses HyperLiquid returns as a bare string (no order id) for a trigger it
+# has accepted but not yet activated.
+WAITING_STATUSES = ("waitingForFill", "waitingForTrigger")
+
 
 def hype_to_wei(amount: float) -> int:
     """Convert a HYPE amount to the integer ``wei`` units staking actions expect."""
@@ -259,10 +268,16 @@ class HyperLiquidClient:
             logger.error(f"Failed to get account state: {e}")
             return None
 
-    async def get_open_positions(self, address: str) -> list[dict]:
-        """Get all open positions for an account."""
+    async def get_open_positions(self, address: str, raise_on_error: bool = False) -> list[dict]:
+        """Get all open positions for an account.
+
+        An empty list normally covers both "no positions" and "could not read".
+        Pass ``raise_on_error`` when the caller acts on a position being absent.
+        """
         state = await self.get_account_state(address)
         if not state:
+            if raise_on_error:
+                raise ConnectionError("Could not read positions from HyperLiquid")
             return []
 
         positions = []
@@ -270,12 +285,15 @@ class HyperLiquidClient:
             position = pos_info.get("position", {})
             if float(position.get("szi", 0)) != 0:
                 size = float(position.get("szi", 0))
+                # positionValue is size x mark, so this is the live mark price.
+                value = float(position.get("positionValue", 0) or 0)
                 positions.append(
                     {
                         "market": position.get("coin", "") + "-USD",
                         "side": "long" if size > 0 else "short",
                         "size": abs(size),
                         "entry_price": float(position.get("entryPx", 0)),
+                        "mark_price": value / abs(size) if value > 0 else None,
                         "unrealized_pnl": float(position.get("unrealizedPnl", 0)),
                         "liquidation_price": float(position.get("liquidationPx", 0) or 0),
                         "leverage": int(float(position.get("leverage", {}).get("value", 1))),
@@ -351,6 +369,7 @@ class HyperLiquidClient:
                     False,
                     reduce_only=reduce_only,
                     tpsl="tp" if order_type == "take_profit" else "sl",
+                    limit_px=self._trigger_limit_px(float(price), is_buy),
                 )
 
             # Attach protection to the entry itself. HyperLiquid's "normalTpsl"
@@ -376,6 +395,7 @@ class HyperLiquidClient:
                             False,
                             reduce_only=True,
                             tpsl=kind,
+                            limit_px=self._trigger_limit_px(float(level), not is_buy),
                         )
                     )
                     protective.append(kind)
@@ -442,7 +462,14 @@ class HyperLiquidClient:
                     else:
                         for offset, kind in enumerate(protective, start=1):
                             leg = statuses[offset]
-                            oid = (leg.get("resting") or leg.get("filled") or {}).get("oid")
+                            if isinstance(leg, str):
+                                oid = (
+                                    await self._find_trigger_oid(address, market, orders[offset])
+                                    if leg in WAITING_STATUSES
+                                    else None
+                                )
+                            else:
+                                oid = (leg.get("resting") or leg.get("filled") or {}).get("oid")
                             if oid:
                                 attached[kind] = str(oid)
                             else:
@@ -454,7 +481,13 @@ class HyperLiquidClient:
                                 )
 
                     order_status = statuses[0]
-                    if "resting" in order_status:
+                    if isinstance(order_status, str):
+                        if order_status in WAITING_STATUSES:
+                            # Accepted. The id may be unknown if the lookup
+                            # failed, but the order must not read as refused.
+                            oid = await self._find_trigger_oid(address, market, orders[0])
+                            return HLOrderResult(order_id=oid or "", status="open")
+                    elif "resting" in order_status:
                         return HLOrderResult(
                             order_id=str(order_status["resting"]["oid"]),
                             status="open",
@@ -481,6 +514,27 @@ class HyperLiquidClient:
             logger.error(f"Failed to place order on HyperLiquid: {e}")
             return None
 
+    @staticmethod
+    def _trigger_limit_px(trigger_px: float, is_buy: bool) -> float:
+        """Worst acceptable fill for a market TP/SL once it triggers."""
+        return trigger_px * (1 + TRIGGER_SLIPPAGE if is_buy else 1 - TRIGGER_SLIPPAGE)
+
+    async def _find_trigger_oid(self, address: str, market: str, wire: dict) -> Optional[str]:
+        """Look up the id of a trigger that was accepted without returning one."""
+        trigger = wire["t"].get("trigger")
+        if not trigger:
+            return None
+        matches = [
+            o["order_id"]
+            for o in await self.get_open_orders(address)
+            if o["market"] == market
+            and o["side"] == ("buy" if wire["b"] else "sell")
+            and o["tpsl"] == trigger["tpsl"]
+            and o["trigger_price"] == float(trigger["triggerPx"])
+        ]
+        # Ids increase over time, so the newest match is the one just placed.
+        return max(matches, key=int, default=None)
+
     async def cancel_order(
         self,
         address: str,
@@ -489,7 +543,11 @@ class HyperLiquidClient:
         market: str,
         order_id: str,
     ) -> bool:
-        """Cancel an open order."""
+        """Cancel an open order. True only when the exchange confirms the cancel.
+
+        HyperLiquid answers HTTP 200 for a refused cancel too, with the reason in
+        the body (for example an order that already filled or was cancelled).
+        """
         try:
             asset = self.MARKETS.get(market, market.split("-")[0])
             client = await self._get_client()
@@ -517,17 +575,31 @@ class HyperLiquidClient:
                 headers={"Authorization": f"Bearer {api_key}"},
             )
 
-            return response.status_code == 200
+            if response.status_code != 200:
+                return False
+            data = response.json()
+            if data.get("status") != "ok":
+                logger.warning("HyperLiquid refused cancel of %s: %s", order_id, data)
+                return False
+            statuses = data.get("response", {}).get("data", {}).get("statuses", [])
+            if statuses != ["success"]:
+                logger.warning("HyperLiquid did not cancel %s: %s", order_id, statuses)
+                return False
+            return True
         except Exception as e:
             logger.error(f"Failed to cancel order: {e}")
             return False
 
-    async def get_open_orders(self, address: str) -> list[dict]:
+    async def get_open_orders(self, address: str, raise_on_error: bool = False) -> list[dict]:
         """Return the user's resting (open) orders via ``frontendOpenOrders``.
 
         ``frontendOpenOrders`` is richer than ``openOrders`` — it includes the
         order type and trigger info, so resting limits and TP/SL triggers are
         distinguishable in the UI. ``side`` is HL's "B"/"A" (buy/sell).
+
+        ``tpsl`` is "tp" / "sl" for a trigger that closes a position, else None.
+        ``whole_position`` marks a trigger that follows the position's size.
+        Pass ``raise_on_error`` when "no orders" must not mean "could not read".
         """
         try:
             client = await self._get_client()
@@ -536,11 +608,15 @@ class HyperLiquidClient:
                 json={"type": "frontendOpenOrders", "user": address},
             )
             if response.status_code != 200:
-                return []
+                raise ConnectionError(f"HTTP {response.status_code}")
 
             orders = []
             for o in response.json() or []:
                 trigger_px = o.get("triggerPx")
+                order_type = o.get("orderType", "Limit")
+                tpsl = None
+                if o.get("isTrigger") and o.get("reduceOnly"):
+                    tpsl = "tp" if order_type.startswith("Take Profit") else "sl"
                 orders.append(
                     {
                         "order_id": str(o.get("oid", "")),
@@ -548,16 +624,20 @@ class HyperLiquidClient:
                         "side": "buy" if o.get("side") == "B" else "sell",
                         "size": float(o.get("sz", 0) or 0),
                         "price": float(o.get("limitPx", 0) or 0),
-                        "order_type": o.get("orderType", "Limit"),
+                        "order_type": order_type,
                         "reduce_only": bool(o.get("reduceOnly", False)),
                         "is_trigger": bool(o.get("isTrigger", False)),
                         "trigger_price": float(trigger_px) if trigger_px else None,
+                        "tpsl": tpsl,
+                        "whole_position": bool(o.get("isPositionTpsl", False)),
                         "timestamp": o.get("timestamp"),
                     }
                 )
             return orders
         except Exception as e:
             logger.error(f"Failed to get open orders: {e}")
+            if raise_on_error:
+                raise ConnectionError("Could not read open orders from HyperLiquid") from e
             return []
 
     async def approve_builder_fee(
@@ -1179,6 +1259,7 @@ class HyperLiquidClient:
         tif: str = "Ioc",
         reduce_only: bool = False,
         tpsl: Optional[str] = None,
+        limit_px: Optional[float] = None,
     ) -> dict:
         """Build one order's wire dict exactly as the reference SDK does.
 
@@ -1186,6 +1267,9 @@ class HyperLiquidClient:
         and price to the tick rules, then ``float_to_wire``s both. Key order
         matches HyperLiquid's struct (a,b,p,s,r,t; trigger = isMarket,triggerPx,
         tpsl) — required for the signature to validate server-side.
+
+        For a trigger, ``px`` is the trigger price and ``limit_px`` the worst
+        price to accept once it fires (defaults to the trigger price).
         """
         px_r = HyperLiquidClient._round_px(px, sz_decimals, is_spot)
         sz_r = round(sz, sz_decimals)
@@ -1196,7 +1280,9 @@ class HyperLiquidClient:
         return {
             "a": asset_id,
             "b": is_buy,
-            "p": float_to_wire(px_r),
+            "p": float_to_wire(
+                HyperLiquidClient._round_px(limit_px, sz_decimals, is_spot) if limit_px else px_r
+            ),
             "s": float_to_wire(sz_r),
             "r": reduce_only,
             "t": t,

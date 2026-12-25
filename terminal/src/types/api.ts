@@ -496,6 +496,8 @@ export interface TerminalPerpsOrder {
   reduceOnly: boolean
   isTrigger: boolean
   triggerPrice: number | null
+  tpsl: 'tp' | 'sl' | null // set for a trigger that closes a position
+  wholePosition: boolean // the trigger follows the position's size
 }
 
 // A live open perp position as returned by /terminal/perps/positions. `id` is
@@ -508,9 +510,18 @@ export interface TerminalPerpsPosition {
   size: number
   leverage: number
   entryPrice: number
-  markPrice: number
+  markPrice: number | null
   unrealizedPnl: number
-  liquidationPrice: number
+  liquidationPrice: number // 0 when HyperLiquid reports none
+}
+
+// A level left out is not touched.
+export interface PerpsTpSlParams {
+  positionId: number
+  takeProfit?: number
+  stopLoss?: number
+  removeTakeProfit?: boolean
+  removeStopLoss?: boolean
 }
 
 export type PerpsOrderType = 'market' | 'limit'
@@ -538,6 +549,9 @@ export interface PerpsExecuteResult {
     size: number
     entryPrice: number
     leverage: number
+    // Null when the level was not requested or HyperLiquid did not confirm it.
+    takeProfit?: number | null
+    stopLoss?: number | null
   }
   // Present for a resting limit order.
   order?: {
