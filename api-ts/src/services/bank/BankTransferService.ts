@@ -83,6 +83,23 @@ export interface SendResult {
 	message?: string
 }
 
+export interface SyncDepositTx { status: 'pending' | 'confirmed' | 'reverted' | 'not_found'; toMatchesAccount: boolean; amountMinor?: string }
+
+/** INFORMATION ONLY (display): never used for crediting. Any RPC failure degrades to pending. */
+async function depositTxInfo(chainKey: string, assetSym: string, address: string, txHash: string): Promise<SyncDepositTx> {
+	try {
+		const asset = requireAsset(assetSym, chainKey)
+		if (asset.family !== 'evm') return { status: 'pending', toMatchesAccount: false }
+		const r = await chain.evmReceipt(chainKey, txHash)
+		if (!r) return { status: (await chain.evmTxKnown(chainKey, txHash)) ? 'pending' : 'not_found', toMatchesAccount: false }
+		if (!r.success) return { status: 'reverted', toMatchesAccount: false }
+		const amt = chain.sumTransfersTo(r, asset.address, address)
+		return { status: 'confirmed', toMatchesAccount: amt > 0n, amountMinor: amt.toString() }
+	} catch {
+		return { status: 'pending', toMatchesAccount: false }
+	}
+}
+
 export interface BankTransferServiceInterface {
 	readonly transfer: (input: TransferInput) => Fx<BankTransfer>
 	readonly getTransfer: (owner: BankOwner, id: string) => Fx<BankTransfer>
@@ -93,7 +110,8 @@ export interface BankTransferServiceInterface {
 	/** Poller entrypoint: advances pending/submitted transfers. Returns counts. */
 	readonly confirmPending: (opts?: { limit?: number }) => Fx<{ checked: number; confirmed: number; failed: number }>
 	/** Credit on-chain funds that arrived outside the bank into `accountId` (only when nothing is in flight). */
-	readonly syncDeposit: (owner: BankOwner, accountId: string) => Fx<{ creditedMinor: string; transfer: BankTransfer | null }>
+	/** creditedMinor is the whole unaccounted on-chain balance delta (all deposits seen since the last sync), NOT one deposit; creditedBasis says so. */
+	readonly syncDeposit: (owner: BankOwner, accountId: string, txHash?: string) => Fx<{ creditedMinor: string; creditedBasis?: 'onchain_balance_delta'; transfer: BankTransfer | null; tx?: SyncDepositTx }>
 	/** Low-level: build + lock + sign + broadcast one EVM call from a bank account's wallet. */
 	readonly sendEvm: (input: SendEvmInput) => Fx<SendResult>
 	/** Used by BankFxService to finish an fx transfer's on-chain leg. */
@@ -891,7 +909,7 @@ export const BankTransferServiceLive = Layer.succeed(BankTransferService, {
 			return { checked: rows.length, confirmed, failed }
 		}),
 
-	syncDeposit: (owner, accountId) =>
+	syncDeposit: (owner, accountId, txHash) =>
 		Effect.gen(function* () {
 			const ledger = yield* BankLedgerService
 			const acct = yield* ledger.getAccount(owner, accountId)
@@ -977,8 +995,18 @@ export const BankTransferServiceLive = Layer.succeed(BankTransferService, {
 							{ accountId: acct.id, direction: 'credit', amountMinor: delta },
 						],
 					})
-					return { creditedMinor: delta.toString(), transfer: t }
+					return { creditedMinor: delta.toString(), creditedBasis: 'onchain_balance_delta' as const, transfer: t }
 				}),
 			)
-		}),
+		}).pipe(
+			Effect.flatMap((r) =>
+				txHash
+					? Effect.gen(function* () {
+							const ledger = yield* BankLedgerService
+							const acct = yield* ledger.getAccount(owner, accountId)
+							return { ...r, tx: yield* Effect.promise(() => depositTxInfo(acct.chain, acct.asset, acct.address ?? '', txHash)) }
+						})
+					: Effect.succeed(r),
+			),
+		),
 })

@@ -37,6 +37,7 @@ export function EmptyState({ icon = 'inbox', title, body, action }: { icon?: Ico
 /** Maps any bank error to a person-readable cause. The raw message never renders. */
 export function errorCause(error: unknown): string {
   if (error instanceof BankApiError) {
+    if (error.code === 'MINIAPP_ONLY') return 'This is only available inside Telegram. Open it there to continue.'
     if (error.code === 'RATE_LIMITED') return 'Too many requests. Wait a few seconds and try again.'
     if (error.code === 'SOURCE_UNAVAILABLE') return "Part of this couldn't be loaded just now. Nothing is lost. Try again."
     if (error.code === 'INTERNAL') return 'We hit a problem on our side. Your money is safe. Try again in a moment.'
@@ -52,8 +53,20 @@ export function errorCause(error: unknown): string {
   return 'Check your connection. Your money is safe.'
 }
 
+/** Designed state for data a browser session may not read (keys, secrets, card details): only the Mini App shows it. */
+export function OpenInTelegram({ what = 'This' }: { what?: string }) {
+  return (
+    <div role="status" className="px-4 py-4">
+      <p className="text-[15px] leading-5 font-medium text-[var(--bk-ink)]">Open this in Telegram</p>
+      <p className="text-[13px] leading-[18px] text-[var(--bk-ink-2)] mt-0.5">{what} is only shown inside the Suwappu Mini App, never in a browser, to keep your keys and secrets safe.</p>
+      <a href={`https://t.me/${import.meta.env.VITE_TELEGRAM_BOT_USERNAME || 'suwappubot'}`} target="_blank" rel="noreferrer" className="bk-focus mt-2 inline-flex min-h-[44px] items-center text-[15px] font-semibold text-[var(--bk-accent)]">Open Telegram</a>
+    </div>
+  )
+}
+
 export function ErrorState({ what, error, onRetry }: { what: string; error: unknown; onRetry?: () => void }) {
   if (import.meta.env.DEV && error) console.warn('[bank]', what, error)
+  if (error instanceof BankApiError && error.code === 'MINIAPP_ONLY') return <OpenInTelegram />
   return (
     <div role="alert" className="px-4 py-4 flex gap-3">
       <Icon name="alert" size={16} className="shrink-0 mt-[3px] text-[var(--bk-fail)]" />

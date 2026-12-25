@@ -1,3 +1,4 @@
+import { parsePastedAmount } from '../../lib/bankValidate'
 import { useEffect, useState } from 'react'
 import { track } from '../../components/bank/track'
 import { useSearchParams } from 'react-router-dom'
@@ -27,6 +28,8 @@ import {
 import { a11yToast } from '@/lib/a11yToast'
 
 type Role = 'payee' | 'payer'
+import { WebGate, TelegramOnlySheet } from '../../components/bank/TelegramOnly'
+import { isWeb, TELEGRAM_ONLY_PAYMENT_TABS } from '../../lib/bankWebCapabilities'
 type Tab = 'invoices' | 'escrow' | 'streams'
 
 interface Item { description: string; quantity: number; unitAmountMinor: string }
@@ -182,7 +185,7 @@ function CreateInvoice({ onClose }: { onClose: () => void }) {
                   <input aria-label={`Item ${idx + 1} description`} className={inputClass} placeholder="Description" maxLength={200} value={it.d} onChange={(e) => setItems(items.map((x, k) => (k === idx ? { ...x, d: e.target.value } : x)))} />
                   <div className="flex gap-2">
                     <input aria-label={`Item ${idx + 1} quantity`} inputMode="numeric" className={`${inputClass} !w-20 bk-num`} placeholder="Qty" value={it.q} onChange={(e) => setItems(items.map((x, k) => (k === idx ? { ...x, q: e.target.value.replace(/\D/g, '') } : x)))} />
-                    <input aria-label={`Item ${idx + 1} price each`} inputMode="decimal" className={`${inputClass} bk-num`} placeholder={`Price each${a ? ` (${a.asset})` : ''}`} value={it.u} onChange={(e) => setItems(items.map((x, k) => (k === idx ? { ...x, u: e.target.value.replace(',', '.') } : x)))} />
+                    <input aria-label={`Item ${idx + 1} price each`} inputMode="decimal" className={`${inputClass} bk-num`} placeholder={`Price each${a ? ` (${a.asset})` : ''}`} value={it.u} onChange={(e) => setItems(items.map((x, k) => (k === idx ? { ...x, u: e.target.value.length - (x.u ?? '').length > 1 ? (parsePastedAmount(e.target.value) ?? x.u) : e.target.value.replace(',', '.') } : x)))} />
                   </div>
                 </div>
               ))}
@@ -326,6 +329,7 @@ function Invoices({ showRoles }: { showRoles: boolean }) {
   const [paying, setPaying] = useState<Invoice | null>(null)
   const [accepting, setAccepting] = useState<Invoice | null>(null)
   const [voiding, setVoiding] = useState<Invoice | null>(null)
+  const [tgOnly, setTgOnly] = useState(false)
   const [from, setFrom] = useState('')
   const act = useMutation({
     mutationFn: ({ id, a }: { id: string; a: 'publish' | 'void' }) => (a === 'publish' ? bank.publishInvoice(id) : bank.voidInvoice(id)),
@@ -367,9 +371,9 @@ function Invoices({ showRoles }: { showRoles: boolean }) {
           inv={open} role={role} decimals={dec(open.asset, open.chain)} busy={act.isPending} error={act.isError ? act.error : null}
           onClose={() => setOpenId(null)}
           onPay={() => { setFrom(''); setPaying(open) }}
-          onAccept={() => setAccepting(open)}
+          onAccept={() => (isWeb() ? setTgOnly(true) : setAccepting(open))}
           onPublish={() => act.mutate({ id: open.id, a: 'publish' })}
-          onVoid={() => { act.reset(); setVoiding(open) }}
+          onVoid={() => { if (isWeb()) { setTgOnly(true); return } act.reset(); setVoiding(open) }}
         />
       )}
       {voiding && (
@@ -381,6 +385,7 @@ function Invoices({ showRoles }: { showRoles: boolean }) {
           onConfirm={() => act.mutate({ id: voiding.id, a: 'void' })} onClose={() => { act.reset(); setVoiding(null) }}
         />
       )}
+      {tgOnly && <TelegramOnlySheet name="Accepting or cancelling a payment link" why="Accepting and cancelling payment links" onClose={() => setTgOnly(false)} />}
       {accepting && <AcceptInvoice invoice={accepting} onClose={() => setAccepting(null)} />}
       {paying && !fromAcct && (
         <Sheet title="Pay from" onClose={() => setPaying(null)}>
@@ -567,8 +572,8 @@ export function Payments() {
         </div>
       )}
       {tab === 'invoices' && <Invoices showRoles={!!raw} />}
-      {tab === 'escrow' && <Escrows />}
-      {tab === 'streams' && <StreamsPanel />}
+      {tab === 'escrow' && <WebGate {...TELEGRAM_ONLY_PAYMENT_TABS.escrow} inline><Escrows /></WebGate>}
+      {tab === 'streams' && <WebGate {...TELEGRAM_ONLY_PAYMENT_TABS.streams} inline><StreamsPanel /></WebGate>}
     </BankPage>
   )
 }

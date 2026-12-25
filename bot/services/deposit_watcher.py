@@ -27,12 +27,14 @@ import logging
 import re
 import time
 from datetime import datetime
+from urllib.parse import urlsplit
 from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
 from sqlalchemy import text
 from web3 import Web3
 
+from bot.utils.tx_hash import canonical_tx_hash, tx_hash_variants
 from bot.config.tokens import get_token_address, get_token_decimals
 from bot.models.custodial import (
     CustodialTransaction,
@@ -166,6 +168,43 @@ class _NoHistory(Exception):
     """An endpoint returned no token activity at all for an old range: pruned."""
 
 
+_URL_IN_TEXT = re.compile(r"(?:https?|wss?)://[^\s'\"<>]+", re.IGNORECASE)
+# urllib3 names the failing request by its relative target, with no host:
+# "Max retries exceeded with url: /v2/<key> (Caused by ...)".
+_RELATIVE_URL = re.compile(r"(\burl:\s*)/[^\s'\"<>]*", re.IGNORECASE)
+# A key passed as a query parameter, wherever it appears in the text.
+_KEY_PARAM = re.compile(
+    r"([?&;](?:api[-_]?key|apikey|key|token|access[-_]?token|auth)=)[^&\s'\"<>]+", re.IGNORECASE
+)
+
+
+def _scrub(err) -> str:
+    """An error's text with every URL cut to scheme://host/***.
+
+    requests and web3 put the full endpoint URL in their exception text
+    ("400 Client Error: Bad Request for url: https://..."), and keyed providers
+    carry the key in the path (Alchemy's /v2/<key>) or the query string. The RPC
+    manager redacts its own log lines; these are the watcher's.
+    """
+
+    def _cut(m: "re.Match[str]") -> str:
+        try:
+            parts = urlsplit(m.group(0))
+            tail = "/***" if parts.path.strip("/") or parts.query else ""
+            host = parts.hostname or ""
+            if ":" in host:  # IPv6 literal
+                host = f"[{host}]"
+            if parts.port:
+                host = f"{host}:{parts.port}"
+            return f"{parts.scheme}://{host}{tail}"
+        except Exception:
+            return "<url>"
+
+    text = _URL_IN_TEXT.sub(_cut, str(err))
+    text = _RELATIVE_URL.sub(r"\1/***", text)
+    return _KEY_PARAM.sub(r"\1***", text)
+
+
 def _check_history(client, params: dict) -> None:
     """Raise _NoHistory unless `client` returns token Transfer logs at the very
     start of the range. Nodes prune from the oldest block forward, so logs at the
@@ -223,6 +262,86 @@ def _is_infra_error(exc: BaseException) -> bool:
         cur = cur.__cause__ or cur.__context__
         seen += 1
     return False
+
+
+# --- what a deposit surface may offer ----------------------------------------
+#
+# Every surface that shows a deposit address (Telegram, WhatsApp, terminal) has
+# to describe exactly what this watcher credits, and offer nothing else. These
+# derive that from ALLOWLIST so there is one list, not one per surface: add a
+# chain or token above and the surfaces follow. The alternative — each surface
+# carrying its own idea of what is fundable — is how a user ends up sending to
+# an address, or on a chain, that nothing ever credits.
+
+
+def creditable_chains() -> Tuple[str, ...]:
+    """Chains a deposit actually credits on, in a stable order.
+
+    The intersection of ALLOWLIST and CONFIRMATIONS, not ALLOWLIST alone.
+    ``_loop`` iterates CONFIRMATIONS, so a chain missing from it is never
+    scanned however many tokens it allowlists — offering it would recreate the
+    bug these helpers exist to prevent (an address shown for a chain nothing
+    watches), and the surface would quote a fabricated confirmation count from
+    ``CONFIRMATIONS.get(chain, 12)``.
+    """
+    return tuple(sorted(c for c, syms in ALLOWLIST.items() if syms and c in CONFIRMATIONS))
+
+
+def min_deposit_floor(symbol: str) -> Optional[Decimal]:
+    """The smallest amount of ``symbol`` that will be credited, if any."""
+    return MIN_DEPOSIT.get(symbol)
+
+
+def min_deposit_summary(chain: Optional[str] = None) -> str:
+    """ "1 USDC, 1 USDT" — the floors a surface must state, as plain text.
+
+    ``_handle_log`` drops anything under MIN_DEPOSIT with only a log line: the
+    user is never told. A surface that promises automatic crediting therefore
+    has to name the floor, or a 0.50 USDC first test deposit — the obvious thing
+    to try against a new address — silently does nothing.
+
+    May contain a decimal point, so escape it where the caller uses MarkdownV2.
+    """
+    parts = []
+    for symbol in creditable_tokens(chain):
+        floor = MIN_DEPOSIT.get(symbol)
+        if floor is not None:
+            parts.append(f"{floor.normalize():f} {symbol}")
+    return ", ".join(parts)
+
+
+def creditable_tokens(chain: Optional[str] = None) -> Tuple[str, ...]:
+    """Symbols credited on ``chain``, or across every chain when None."""
+    if chain is not None:
+        return tuple(sorted(ALLOWLIST.get(chain, ())))
+    # Across creditable chains only: a token allowlisted solely on a chain that
+    # is never scanned must not be advertised as creditable.
+    return tuple(sorted({sym for c in creditable_chains() for sym in ALLOWLIST.get(c, ())}))
+
+
+def is_chain_creditable(chain: str) -> bool:
+    """True when a deposit on ``chain`` can actually be credited.
+
+    Requires a confirmation threshold as well as allowlisted tokens, so callers
+    past this gate can index CONFIRMATIONS directly instead of defaulting to a
+    number for a chain that is never scanned.
+    """
+    return bool(ALLOWLIST.get(chain)) and chain in CONFIRMATIONS
+
+
+def creditable_matrix() -> list:
+    """``[(chains, tokens)]``, grouping chains that credit the same token set.
+
+    Lets a surface say "USDC and USDT on ETH/BSC/… , USDC on Base" rather than
+    flattening to one token list that would overstate what Base accepts.
+    """
+    groups: Dict[Tuple[str, ...], list] = {}
+    for chain in creditable_chains():
+        groups.setdefault(creditable_tokens(chain), []).append(chain)
+    return sorted(
+        ((tuple(chains), tokens) for tokens, chains in groups.items()),
+        key=lambda pair: (-len(pair[0]), pair[0]),
+    )
 
 
 def _topic_for_address(address: str) -> str:
@@ -306,9 +425,30 @@ class DepositWatcher:
         """
         from bot.services.hot_wallet import hot_wallet_service
 
+        # Source is always web3 ``log["transactionHash"].hex()``, which is BARE on
+        # hexbytes>=1.0 (and 0x-prefixed on older pins), so the spelling of the
+        # persisted key depends on the library version. Write the canonical form,
+        # but also treat a legacy-spelling key as "already credited" -- otherwise
+        # a re-scan of previously booked blocks would credit them a second time.
+        tx_hash = canonical_tx_hash(tx_hash, "evm")
         key = f"deposit:{chain}:{tx_hash}:{log_index}"
+        legacy_keys = {
+            f"deposit:{chain}:{v.lower()}:{log_index}" for v in tx_hash_variants(tx_hash)
+        } - {key}
         try:
             with get_session() as session:
+                if legacy_keys:
+                    seen = (
+                        session.query(CustodialTransaction.id)
+                        .filter(
+                            CustodialTransaction.user_id == user_id,
+                            CustodialTransaction.idempotency_key.in_(legacy_keys),
+                        )
+                        .first()
+                    )
+                    if seen is not None:
+                        logger.debug("Deposit %s already credited (legacy key)", key)
+                        return False
                 session.add(
                     CustodialTransaction(
                         user_id=user_id,
@@ -371,7 +511,7 @@ class DepositWatcher:
                 # serialization failure): an outage, not this deposit. Retry
                 # for as long as it takes; never count it toward quarantine,
                 # or a long write outage would quarantine deposit after deposit.
-                logger.error("Failed to credit deposit %s (database outage): %s", key, exc)
+                logger.error("Failed to credit deposit %s (database outage): %s", key, _scrub(exc))
                 raise
             failures = self._credit_failures.get(key, 0) + 1
             if failures < MAX_CREDIT_ATTEMPTS:
@@ -381,7 +521,7 @@ class DepositWatcher:
                     key,
                     failures,
                     MAX_CREDIT_ATTEMPTS,
-                    exc,
+                    _scrub(exc),
                 )
                 raise
             # The database answers but this one deposit will not book: a poison
@@ -404,7 +544,7 @@ class DepositWatcher:
                 from_address=from_address,
                 to_address=to_address,
                 key=key,
-                note=f"QUARANTINED block {block_number}, log {log_index}: {str(exc)[:200]}",
+                note=f"QUARANTINED block {block_number}, log {log_index}: {_scrub(exc)[:200]}",
             )
             logger.critical(
                 "DEPOSIT QUARANTINED, manual credit required: key=%s user_id=%s "
@@ -439,7 +579,7 @@ class DepositWatcher:
                 )
             return True
         except Exception as exc:
-            logger.error("Could not record quarantined deposit %s: %s", key, exc)
+            logger.error("Could not record quarantined deposit %s: %s", key, _scrub(exc))
             return False
 
     def _already_credited(self, user_id: int, key: str) -> Optional[bool]:
@@ -542,7 +682,9 @@ class DepositWatcher:
                 # Only raised while span > MIN_BLOCK_RANGE (see allow_range_shrink).
                 span = max(MIN_BLOCK_RANGE, span // 2)
                 self._span[chain] = span
-                logger.info("get_logs range on %s halved to %d blocks: %s", chain, span, exc)
+                logger.info(
+                    "get_logs range on %s halved to %d blocks: %s", chain, span, _scrub(exc)
+                )
             except _Lagging as exc:
                 # The primary failed and the best fallback has confirmed only
                 # part of the range. Read just that part; to_block strictly
@@ -556,12 +698,16 @@ class DepositWatcher:
                         safe_head,
                     )
                     continue
-                logger.warning("get_logs failed on %s %s-%s: %s", chain, from_block, to_block, exc)
+                logger.warning(
+                    "get_logs failed on %s %s-%s: %s", chain, from_block, to_block, _scrub(exc)
+                )
                 return 0
             except Exception as exc:
                 # Do NOT advance the cursor past a range we failed to read —
                 # that is how a deposit goes missing permanently.
-                logger.warning("get_logs failed on %s %s-%s: %s", chain, from_block, to_block, exc)
+                logger.warning(
+                    "get_logs failed on %s %s-%s: %s", chain, from_block, to_block, _scrub(exc)
+                )
                 return 0
 
         credited = 0
@@ -703,7 +849,7 @@ class DepositWatcher:
             except Exception as exc:
                 attempts += 1
                 if allow_range_shrink and _RANGE_LIMIT_ERROR.search(str(exc)):
-                    raise _RangeLimited(str(exc)[:160]) from exc
+                    raise _RangeLimited(_scrub(exc)[:160]) from exc
                 last_exc = exc
                 if url is not None:
                     cooldown[(chain, url)] = time.monotonic() + LOGS_ENDPOINT_COOLDOWN
@@ -831,7 +977,11 @@ class DepositWatcher:
             except Exception as exc:
                 # Same rule as the live scan: never move past an unread range.
                 logger.warning(
-                    "Deposit backfill read failed on %s %s-%s: %s", chain, from_block, to_block, exc
+                    "Deposit backfill read failed on %s %s-%s: %s",
+                    chain,
+                    from_block,
+                    to_block,
+                    _scrub(exc),
                 )
                 break
             # A failed credit raises out of here before the progress write, so
@@ -862,7 +1012,7 @@ class DepositWatcher:
                 try:
                     result = await self.backfill_chain(chain, pending[chain])
                 except Exception as exc:
-                    logger.error("Deposit backfill failed for %s: %s", chain, exc)
+                    logger.error("Deposit backfill failed for %s: %s", chain, _scrub(exc))
                     resume_at[chain] = time.monotonic() + BACKFILL_FAILURE_PAUSE
                     continue
                 if result is None:
@@ -878,8 +1028,13 @@ class DepositWatcher:
                     break
                 try:
                     await self.scan_chain(chain)
+                except OSError as exc:
+                    # Dropped/reset connections (requests' ConnectionError and
+                    # aiohttp's ClientOSError are OSErrors) retry next poll from
+                    # the stored cursor; no deposit is lost, so not an ERROR.
+                    logger.warning("Deposit scan transient failure for %s: %s", chain, _scrub(exc))
                 except Exception as exc:  # one bad chain must not stop the rest
-                    logger.error("Deposit scan failed for %s: %s", chain, exc)
+                    logger.error("Deposit scan failed for %s: %s", chain, _scrub(exc))
             await asyncio.sleep(self.poll_seconds)
 
     async def start(self) -> None:
@@ -893,7 +1048,7 @@ class DepositWatcher:
 
             plan = _parse_backfill(getattr(settings, "deposit_backfill", ""))
         except Exception as exc:
-            logger.warning("Could not read DEPOSIT_BACKFILL: %s", exc)
+            logger.warning("Could not read DEPOSIT_BACKFILL: %s", _scrub(exc))
             plan = {}
         if plan:
             self._backfill_task = asyncio.create_task(self._backfill_loop(plan))

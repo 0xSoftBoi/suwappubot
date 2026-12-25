@@ -40,7 +40,7 @@ export function Convert() {
 
   return (
     <BankShell title="Convert">
-      <div className="pt-3 pb-28 max-w-xl mx-auto w-full">
+      <div className="pt-3 pb-28 max-w-xl min-[900px]:max-w-none mx-auto w-full">
         {accounts.isLoading && (
           <div className="px-4 space-y-3" role="status" aria-label="Loading"><Skeleton className="h-14 w-full" /><Skeleton className="h-14 w-full" /><Skeleton className="h-10 w-40" /></div>
         )}

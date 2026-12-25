@@ -16,7 +16,7 @@ export function Avatar({ text, icon }: { text?: string; icon?: IconName }) {
 export function ListRow({ leading, title, meta, trailing, onClick, chevron = false }: { leading?: ReactNode; title: ReactNode; meta?: ReactNode; trailing?: ReactNode; onClick?: () => void; chevron?: boolean }) {
   const Tag = onClick ? 'button' : 'div'
   return (
-    <Tag type={onClick ? 'button' : undefined} onClick={onClick} className={`bk-focus group w-full text-left flex items-center gap-3 min-h-[60px] px-4 ${onClick ? 'active:bg-[var(--bk-accent-wash)] transition-colors' : ''}`}>
+    <Tag type={onClick ? 'button' : undefined} onClick={onClick} className={`bk-focus group w-full text-left flex items-center gap-3 min-h-[60px] px-4 ${onClick ? 'active:bg-[var(--bk-accent-wash)] hover:bg-[var(--bk-raised)] transition-colors' : ''}`}>
       {leading}
       <span className={`flex-1 min-w-0 flex items-center gap-3 self-stretch py-2.5 ${leading ? 'border-b border-[var(--bk-line)] group-last:border-b-0' : ''}`}>
         <span className="flex-1 min-w-0">

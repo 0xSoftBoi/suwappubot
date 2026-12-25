@@ -153,6 +153,15 @@ class Wallet(Base):
     # Backup key export tracking
     backup_key_exported_at = Column(DateTime, nullable=True)
 
+    # Ownership proof. SET ONLY when the owner proved control of `address` with a signature
+    # (wallet sign-in / bind). Sign-in links to an existing user ONLY through a row whose
+    # ownership_proof is NOT NULL and whose wallet_provider is external/ledger — "watch"
+    # (/import), turnkey, local and imported-key rows NEVER authenticate.
+    # Values: siwe_eoa | siwe_contract (+ proof_chain_id) | signin_legacy | bind_signature.
+    ownership_proof = Column(String(24), nullable=True)
+    proof_chain_id = Column(Integer, nullable=True)
+    proved_at = Column(DateTime(timezone=True), nullable=True)
+
     # Timestamps
     created_at = Column(DateTime, default=datetime.utcnow)
 

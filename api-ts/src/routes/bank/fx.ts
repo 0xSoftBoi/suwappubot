@@ -4,7 +4,7 @@ import { BankFxService } from '../../services/bank/BankFxService'
 import { BankLedgerService } from '../../services/bank/BankLedgerService'
 import { bankErr } from '../../services/bank/errors'
 import { formatZodErrors } from '../validators'
-import { readJson } from './core'
+import { isUserSelectableAccount, readJson } from './core'
 import type { BankRouteApp, BankRouteDeps } from './index'
 import { FxExecuteSchema, FxQuoteSchema } from './schemas'
 
@@ -49,6 +49,8 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 		return run(
 			c,
 			Effect.gen(function* () {
+				const dest = yield* (yield* BankLedgerService).getAccount(owner, b.toAccountId)
+				if (!isUserSelectableAccount(dest)) return yield* Effect.fail(bankErr('VALIDATION', 'That account cannot be a conversion destination'))
 				const amountMinor = yield* resolveAmount(owner, b)
 				const fx = yield* BankFxService
 				return yield* fx.execute({ owner, idempotencyKey, fromAccountId: b.fromAccountId, toAccountId: b.toAccountId, amountMinor, slippage: b.slippage, requireDirect: b.requireDirect, minToMinor: b.minToMinor })

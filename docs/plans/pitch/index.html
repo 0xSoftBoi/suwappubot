@@ -1,0 +1,292 @@
+<title>The Bank With No Website</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..900&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: an investor memo with the authority of a financial newspaper's graphics desk
+   IDEA the evidence file: business owners' complaints, highlighted in marker, then the receipts
+   PICTURE the same $500 payment raced on two rails: bank hops bleeding value over 3 days vs one hop in 4 seconds, log time axis
+   COLOUR white paper, black ink, highlighter yellow, signal red for money lost, one green for arrived
+   TYPE Archivo 112 wide 800 display + Archivo text
+   LAYOUT laptop: title + 3 headline figures across the top, race chart full width beneath; phone: title, figures, chart */
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0f0f0e);--ink:light-dark(#111,#f1f0ea);--mute:light-dark(#5d5d58,#a9a8a0);--rule:light-dark(#d9d9d3,#2c2c29);--soft:light-dark(#f4f4ef,#191917);--hl:#fff35c;--red:light-dark(#e4002b,#ff4d63);--grn:light-dark(#0a8f55,#3fd68f)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{background:var(--bg);color:var(--ink);font:17px/1.55 Archivo,system-ui,sans-serif;overflow-x:clip;margin:0}
+h1,h2,h3{font-stretch:112%;font-weight:800;letter-spacing:-.025em;line-height:1.02;margin:0}
+h1{font-size:clamp(40px,6.2vw,84px);max-width:15ch}
+h2{font-size:clamp(30px,3.8vw,50px);max-width:20ch}
+h3{font-size:20px;letter-spacing:-.01em}
+p{margin:0}
+mark{background:var(--hl);color:#111;padding:0 .12em;box-decoration-break:clone;-webkit-box-decoration-break:clone}
+.band{padding-block:clamp(44px,6vw,96px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px));border-top:1px solid var(--rule)}
+.wrap{max-width:1240px;margin:0 auto}
+.hero{border-top:0;padding-top:clamp(28px,4vw,56px)}
+.mast{display:flex;justify-content:space-between;gap:16px;font-size:14px;color:var(--mute);border-bottom:3px solid var(--ink);padding-bottom:10px;margin-bottom:clamp(28px,4vw,52px)}
+.mast b{color:var(--ink);font-stretch:112%;font-weight:800}
+.top{display:grid;gap:32px;align-items:end}
+@media(min-width:960px){.top{grid-template-columns:minmax(0,1.25fr) minmax(0,1fr)}}
+.lede{font-size:clamp(18px,1.5vw,21px);max-width:44ch;margin-top:22px}
+.figs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-top:1px solid var(--rule)}
+.figs div{padding:14px 12px 0 0}
+.figs b{display:block;font:800 clamp(26px,3vw,40px)/1 Archivo;font-stretch:112%;white-space:nowrap}
+.figs s{color:var(--mute);font-size:15px;white-space:nowrap}
+.figs span{display:block;font-size:14px;color:var(--mute);margin-top:6px}
+.fig{position:relative;min-height:420px;margin-top:36px}
+.fig>svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.fig svg text{font-family:Archivo;font-size:14px;fill:var(--ink);paint-order:stroke;stroke:var(--bg);stroke-width:4px}
+.cap{font-size:14px;color:var(--mute);margin-top:12px;max-width:80ch}
+.head{display:grid;gap:16px 48px;margin-bottom:36px}
+@media(min-width:900px){.head{grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:end}}
+.head p{color:var(--mute);font-size:18px;max-width:52ch}
+.two{display:grid;gap:48px}
+@media(min-width:900px){.two{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+.list{list-style:none;padding:0;margin:0}
+.list li{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:12px;padding:12px 0;border-bottom:1px solid var(--rule);align-items:start}
+.list li::before{content:"";width:16px;height:16px;border:1.5px solid var(--ink);border-radius:3px;margin-top:4px}
+.list small{display:block;color:var(--mute);font-size:14px;margin-top:2px}
+.tag{font-size:13px;font-weight:600;border:1px solid var(--ink);border-radius:20px;padding:2px 9px;white-space:nowrap}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:11px 10px 11px 0;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font-size:13px;color:var(--mute);font-weight:600;border-bottom:2px solid var(--ink)}
+td.n{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+td.lost{color:var(--red);font-weight:700;text-align:right;white-space:nowrap}
+td small{display:block;color:var(--mute);font-size:13px}
+.why{display:grid;gap:32px;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))}
+.why div{border-top:3px solid var(--ink);padding-top:16px}
+.why b{display:block;font:800 clamp(34px,3.4vw,46px)/1 Archivo;font-stretch:112%;margin-bottom:12px}
+.why p{color:var(--mute);margin-top:8px;font-size:16px}
+.insight{font:800 clamp(30px,4.4vw,60px)/1.06 Archivo;font-stretch:112%;letter-spacing:-.025em;max-width:24ch}
+.insight .m{color:var(--mute)}
+.spec td:first-child{font-stretch:112%;font-weight:800;font-size:20px;white-space:nowrap;padding-right:20px}
+.ok{color:var(--grn);font-weight:600}
+.loop{display:grid;gap:32px;align-items:start}
+@media(min-width:900px){.loop{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+.ctl label{display:flex;justify-content:space-between;gap:12px;font-size:16px;margin-top:18px}
+.ctl label b{white-space:nowrap}
+input[type=range]{width:100%;height:44px;accent-color:#111}
+.out{display:grid;grid-template-columns:repeat(auto-fit,minmax(9em,1fr));gap:20px;margin-top:20px;border-top:3px solid var(--ink);padding-top:16px}
+.out b{display:block;font:800 clamp(34px,4vw,54px)/1 Archivo;font-stretch:112%;white-space:nowrap}
+.out span{font-size:14px;color:var(--mute)}
+.chain{display:flex;flex-wrap:wrap;gap:8px;margin-top:20px}
+.chain i{font-style:normal;font-size:12px;padding:3px 6px;background:var(--soft);border:1px solid var(--rule);border-radius:4px}
+.chain i.c{background:var(--hl);color:#111;border-color:#e0d64a}
+.quad{min-height:480px;margin-top:0}
+.road{display:grid;gap:0;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));border-top:3px solid var(--ink)}
+.road div{padding:18px 20px 0 0}
+.road b{font-size:14px;color:var(--mute);display:block}
+.road h3{margin:6px 0 8px}
+.road p{font-size:16px}
+.road .gate{margin-top:12px;font-size:14px;color:var(--red);font-weight:600}
+.ask{display:grid;gap:24px;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));margin-top:36px}
+.ask div{background:var(--hl);color:#111;padding:22px;border-radius:2px}
+.ask b{font:800 40px/1 Archivo;font-stretch:112%;display:block;margin-bottom:8px}
+footer{font-size:13px;color:var(--mute);margin-top:56px;border-top:1px solid var(--rule);padding-top:16px}
+@media(max-width:600px){.spec thead{display:none}.spec tr{display:grid;padding:14px 0;border-bottom:1px solid var(--rule)}.spec td{border:0;padding:2px 0}.spec td:nth-child(3)::before{content:"Replaces: ";color:var(--mute)}.spec td:nth-child(4)::before{content:"Revenue: ";color:var(--mute)}table{font-size:14px}.figs b{font-size:24px}.spec td:first-child{font-size:17px}.fig{min-height:460px}}
+</style>
+
+<section class="band hero"><div class="wrap">
+  <div class="mast"><b>Suwappu</b><span>Investor memo · December 2026</span></div>
+  <div class="top">
+    <div>
+      <h1>Business money still moves like it's 1973.</h1>
+      <p class="lede">Suwappu is the business account built on <mark>internet dollars</mark>. Hold, pay and get paid in any country in seconds, with an AI that runs the back office. We make money on the balance, not on the friction.</p>
+    </div>
+    <div class="figs">
+      <div><b>4 sec</b><s>3 days</s><span>to deliver a payment abroad</span></div>
+      <div><b>$495</b><s>~$400</s><span>arrives from $500 sent to Ghana</span></div>
+      <div><b>$0</b><s>$90/mo</s><span>to keep the account open</span></div>
+    </div>
+  </div>
+  <div class="fig" id="race"><svg role="img" aria-label="Chart: a $500 bank wire loses value at each hop over three days; the same payment on Suwappu arrives in four seconds with $495"></svg></div>
+  <p class="cap">The same $500, two rails. The bank path breaks down a payment a security researcher in Ghana reported ($500 sent, about $400 received, r/ghana, Jun 2026) into typical hops; the exact split varies by bank. Suwappu figures are our target. Time axis is logarithmic.</p>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <div class="head"><h2>We read a year of business owners complaining.</h2><p>Every line below is from a public Reddit post between Dec 2025 and Nov 2026. The tag shows which part of Suwappu fixes it.</p></div>
+  <div class="two">
+    <ul class="list" id="cant"></ul>
+    <div>
+      <div class="scroll"><table>
+        <thead><tr><th>Who</th><th>Got paid</th><th style="text-align:right">Lost</th></tr></thead>
+        <tbody>
+          <tr><td>SEO agency, US clients<small>r/smallbusinessowners · May</small></td><td>$3,200</td><td class="lost">~5.5%</td></tr>
+          <tr><td>Security researcher, Ghana<small>r/ghana · Jun</small></td><td>$500</td><td class="lost">~20%</td></tr>
+          <tr><td>Freelancer, Nepal, Canadian client<small>r/technepal · Aug</small></td><td>1 SWIFT payment</td><td class="lost">CA$90</td></tr>
+          <tr><td>UK business, US clients<small>r/smallbusinessuk · Dec</small></td><td>Every invoice</td><td class="lost">2.9%</td></tr>
+          <tr><td>12 contractors in 5 countries<small>r/remotework · Apr</small></td><td>Monthly payroll</td><td class="lost">~$400/mo</td></tr>
+          <tr><td>36-year customer, $400K in business<small>Apr</small></td><td>Just the account</td><td class="lost">$90/mo</td></tr>
+        </tbody></table></div>
+      <p class="cap">Plus $35 per wire and a 2% FX spread on top, quoted by an importer paying suppliers in LATAM and Southeast Asia (r/fintech, Mar). World Bank average cost to send $200 abroad: 6.49% (Q1 2025).</p>
+    </div>
+  </div>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <div class="head"><h2>Why this is possible now, and wasn't in 2021.</h2></div>
+  <div class="why">
+    <div><b>Dollars are software</b><p>A stablecoin dollar settles in seconds, any hour, any country, for cents. No correspondent bank, no cut-off time, no SWIFT code.</p></div>
+    <div><b>The law arrived</b><p>The US GENIUS Act takes effect <mark>18 Jan 2027</mark>; the OCC's rule landed in October. In the EU, MiCA's transition ended 1 Jul 2026 with USDC and EURC authorised.</p></div>
+    <div><b>The clerk is software</b><p>Reading an invoice, matching a payment, chasing a late payer: an AI agent now does it for cents. 59% of businesses have invoices 30+ days overdue (QuickBooks, 2026).</p></div>
+  </div>
+</div></section>
+
+<section class="band" style="background:var(--soft)"><div class="wrap">
+  <p class="insight">Banks charge for the rails. <span class="m">The rails are now nearly free.</span> The value moves to whoever <mark>holds the money</mark> and whoever <mark>runs it</mark>.</p>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <div class="head"><h2>One account. Four verbs.</h2><p>Every complaint above maps to one of these. The business never has to know there's a stablecoin underneath: it sees dollars, euros and pesos.</p></div>
+  <div class="scroll"><table class="spec">
+    <thead><tr><th>Verb</th><th>What it does</th><th>Replaces</th><th>Revenue</th></tr></thead>
+    <tbody>
+      <tr><td>Hold</td><td>USD, EUR and local currencies in one account, opened from a phone in minutes, no branch and no US residency. Idle dollars earn yield.</td><td>Three bank accounts, $90/mo fees, $5k minimums</td><td>Share of yield on balances</td></tr>
+      <tr><td>Pay</td><td>Pay 1 or 400 people in one approval. Payees add their own payout details, so nobody types a SWIFT code. Team seats with limits.</td><td>Wires one by one, $35 each</td><td>About $1 per payout</td></tr>
+      <tr><td>Get paid</td><td>Invoice link the client pays by ACH, card or USDC. The payee keeps dollars or cashes out to Pix, SPEI, GCash or a local bank, at a locked rate.</td><td>5–20% lost on incoming wires, Payoneer holds</td><td>About 1% on cash-out</td></tr>
+      <tr><td>Autopilot</td><td>An AI that reads bills, pays on the due date within your rules, chases late invoices, sets aside tax and keeps the books. Approvals arrive in Telegram or WhatsApp.</td><td>A part-time bookkeeper and the portal</td><td>$29–$299/mo</td></tr>
+    </tbody></table></div>
+</div></section>
+
+<section class="band"><div class="wrap loop">
+  <div>
+    <h2>The wedge recruits its own customers.</h2>
+    <p class="lede" style="color:var(--mute)">We start with <b style="color:var(--ink)">Pay</b>, because one business brings every person it pays. A payee gets a claim link, not a wire. Some of those payees run businesses and pay people too. Move the sliders.</p>
+    <div class="ctl">
+      <label for="pp">Payees per paying business <b id="ppv"></b></label><input id="pp" type="range" min="5" max="400" step="5" value="40">
+      <label for="cr">Payees who open an account <b id="crv"></b></label><input id="cr" type="range" min="5" max="80" step="5" value="35">
+      <label for="br">Of those, who pay others <b id="brv"></b></label><input id="br" type="range" min="1" max="20" step="1" value="5">
+    </div>
+  </div>
+  <div>
+    <div class="out">
+      <div><b id="acc"></b><span>new accounts per paying business</span></div>
+      <div><b id="kf"></b><span>new paying businesses per paying business (k)</span></div>
+    </div>
+    <div class="chain" id="chain" aria-hidden="true"></div>
+    <p class="cap" id="kmsg"></p>
+  </div>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <div class="head"><h2>The empty corner of the market.</h2><p>Incumbents either rent the old rails and charge for them, or serve one country well. Nobody combines global reach with software-native economics for the small business.</p></div>
+  <div class="fig quad" id="quad"><svg role="img" aria-label="Competitive map: x axis one country to any country, y axis rents bank rails to runs on internet rails"></svg></div>
+  <p class="cap">Placement is our judgement from public pricing and product pages, not measured data. Rise is reported at about $49 per contractor per month; Stripe's stablecoin accounts were mostly in preview in 2026.</p>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <div class="head"><h2>Most of it is already written.</h2><p>Suwappu already runs a cross-chain swap engine on 7+ chains and a Telegram bot. The business-banking layer sits beside it. Built, but not yet verified live end to end.</p></div>
+  <div class="scroll"><table>
+    <thead><tr><th>Module</th><th>Powers</th><th style="text-align:right">Lines</th></tr></thead>
+    <tbody id="mods"></tbody></table></div>
+  <p class="cap">Gaps: fiat on and off-ramps (one provider partial, one quote-only), compliance beyond the OFAC list, payee onboarding screens.</p>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <div class="head"><h2>Twelve months, three gates.</h2><p>We don't move past a gate until it's passed.</p></div>
+  <div class="road">
+    <div><b>Q1 2027</b><h3>Permission and rails</h3><p>Counsel memo on licensing and yield. Cash-out partners for US, Mexico, Brazil, Philippines and Nigeria. Sanctions screening and KYB.</p><p class="gate">Gate: legal sign-off, two partners live</p></div>
+    <div><b>Q2 2027</b><h3>Pay, with 10 design partners</h3><p>Bulk payouts, claim links and payee self-onboarding, run from Telegram and web.</p><p class="gate">Gate: k above 0.3, payouts settle under a minute</p></div>
+    <div><b>H2 2027</b><h3>Hold, Get paid, Autopilot</h3><p>Dollar account with yield, invoice links with local cash-out, AI bill pay and books.</p><p class="gate">Gate: retention after 90 days</p></div>
+  </div>
+  <p class="cap">Not offered: direct cash-out where crypto is banned (Nepal) or unregulated (Sri Lanka). Those users can hold dollars and withdraw through licensed partners only.</p>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <h2>What we need next.</h2>
+  <div class="ask">
+    <div><b>1</b>Fintech counsel to rule on money-transmission licensing and how yield can be offered.</div>
+    <div><b>3</b>Cash-out partners with local rails: Pix and SPEI, GCash, Nigerian banks.</div>
+    <div><b>10</b>Businesses paying 20+ international contractors, as design partners.</div>
+  </div>
+  <footer>Draft for discussion. Complaints and figures are quoted from public Reddit posts (Dec 2025 – Nov 2026), usernames removed. Suwappu delivery times, fees and the competitive map are targets and judgement, not results. Regulatory dates: OCC (Oct 2026), MiCA transition (Jul 2026). Sources in docs/research/.</footer>
+</div></section>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+const cant=[
+ ["Move money between my own accounts in under 2 business days","r/smallbusiness · Feb","Hold"],
+ ["Hold USD, GBP and EUR in one account","r/smallbusinessuk · Dec","Hold"],
+ ["Give my part-time hire her own login with limits","r/smallbusinessowner · Nov","Pay"],
+ ["Pay 400 contractors without sending wires one by one","r/smallbusiness · Nov","Pay"],
+ ["Pay a supplier without double-checking SWIFT codes by hand","r/Entrepreneurs · Oct","Pay"],
+ ["Convert USD without throwing an error","r/srilanka · Oct","Get paid"],
+ ["Open a business account without going in person","r/smallbusiness · Jul","Hold"],
+ ["Fix anything without “visit your nearest branch”","r/Businessowners · Feb","Autopilot"],
+ ["Have a mobile app. Or biometric login","r/smallbusiness · Feb","Hold"],
+ ["Stop manually logging in every time a bill comes due","r/Entrepreneurs · Oct","Autopilot"]
+];
+$('cant').innerHTML=cant.map(c=>`<li><div>${c[0]}<small>${c[1]}</small></div><span class="tag">${c[2]}</span></li>`).join('');
+
+const mods=[
+ ["Swap and bridge engine","Routing dollars across 7+ chains",8878],
+ ["Bulk pay (Telegram)","Pay many people from chat",1271],
+ ["Card service","Spend cards with limits",1013],
+ ["Transaction poller","Confirming every payment",1017],
+ ["Transfer service","Sends and internal moves",984],
+ ["Payroll service","Payees, runs, approvals, schedules",781],
+ ["Agent pay service","AI agents paying within policy",704],
+ ["Payments service","Invoices, payment pages, escrow",643],
+ ["Org service","Businesses, seats and roles",527],
+ ["Remittance service","Quotes, sends, claim links",485],
+ ["Approval service","Approval chains with re-checks",481]
+];
+$('mods').innerHTML=mods.map(m=>`<tr><td><b>${m[0]}</b></td><td>${m[1]}</td><td class="n">${m[2].toLocaleString()}</td></tr>`).join('');
+
+const css=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim()||'#111';
+const col=v=>{const t=document.createElement('i');t.style.color=`var(${v})`;document.body.appendChild(t);const c=getComputedStyle(t).color;t.remove();return c};
+
+// race chart: log time axis, seconds
+const hops=[[0,500,"Wire sent"],[18*3600,475,"Intermediary bank −$25"],[30*3600,455,"Correspondent −$20"],[60*3600,425,"FX spread −$30"],[72*3600,400,"Receiving bank −$25"]];
+const rs=document.querySelector('#race svg');
+const drawRace=()=>{const W=rs.clientWidth,H=rs.clientHeight,small=W<620,ml=small?44:56,mr=small?16:150,mt=24,mb=40;
+ const t0=1,t1=4*86400,lx=t=>ml+(Math.log10(Math.max(t,t0))-Math.log10(t0))/(Math.log10(t1)-Math.log10(t0))*(W-ml-mr);
+ const ly=v=>mt+(510-v)/(510-380)*(H-mt-mb);
+ const ink=col('--ink'),mute=col('--mute'),rule=col('--rule'),red=col('--red'),grn=col('--grn');
+ let o='';
+ [400,450,500].forEach(v=>{o+=`<line x1="${ml}" x2="${W-mr}" y1="${ly(v)}" y2="${ly(v)}" stroke="${rule}"/><text x="${ml-8}" y="${ly(v)+5}" text-anchor="end" style="fill:${mute}">$${v}</text>`});
+ const ticks=small?[[1,"1s"],[3600,"1h"],[86400,"1d"],[3*86400,"3d"]]:[[1,"1 sec"],[60,"1 min"],[3600,"1 hour"],[86400,"1 day"],[3*86400,"3 days"]];
+ ticks.forEach(([t,l])=>{o+=`<line x1="${lx(t)}" x2="${lx(t)}" y1="${H-mb}" y2="${H-mb+6}" stroke="${ink}"/><text x="${lx(t)}" y="${H-mb+24}" text-anchor="middle" style="fill:${mute}">${l}</text>`});
+ o+=`<line x1="${ml}" x2="${W-mr}" y1="${H-mb}" y2="${H-mb}" stroke="${ink}"/>`;
+ // lost area
+ let d=`M${lx(1)},${ly(500)}`;hops.slice(1).forEach(h=>{d+=` H${lx(h[0])} V${ly(h[1])}`});d+=` H${lx(t1)}`;
+ o+=`<path d="${d} V${ly(500)} Z" fill="${red}" opacity=".13"/><path d="${d}" fill="none" stroke="${ink}" stroke-width="3"/>`;
+ hops.slice(1).forEach((h,i)=>{const x=lx(h[0]),y=ly(h[1]);o+=`<circle cx="${x}" cy="${y}" r="5" fill="${red}"/>`;
+  if(!small||i===3){const right=!small&&i===3;o+=`<text x="${right?x+12:x-8}" y="${y+(right?5:22)}" text-anchor="${right?'start':'end'}" style="fill:${red};font-weight:600">${small?'$400 arrives, day 3':h[2]}</text>`}});
+ if(!small)o+=`<text x="${lx(t1)+10}" y="${ly(400)+26}" style="fill:${ink};font-weight:800">Bank: ~$400, day 3</text>`;
+ // suwappu
+ const sx=lx(4),sy=ly(495);
+ o+=`<line x1="${lx(1)}" y1="${ly(500)}" x2="${sx}" y2="${sy}" stroke="${grn}" stroke-width="4"/><line x1="${sx}" x2="${W-mr}" y1="${sy}" y2="${sy}" stroke="${grn}" stroke-width="2" stroke-dasharray="2 5"/><circle cx="${sx}" cy="${sy}" r="7" fill="${grn}"/>`;
+ o+=`<text x="${sx+14}" y="${sy+26}" style="fill:${grn};font-weight:800">Suwappu: $495 in 4 seconds</text>`;
+ o+=`<text x="${lx(3600)}" y="${ly(462)}" text-anchor="middle" style="fill:${red};font-weight:600">$100 lost in transit</text>`;
+ rs.innerHTML=o};
+const raceRO=new ResizeObserver(drawRace);raceRO.observe(rs);
+
+// competition quadrant
+const players=[["Big US banks",.08,.08],["Local banks",.2,.18],["Mercury, Relay",.3,.55],["Wise, Revolut",.62,.38],["Payoneer",.72,.2],["Deel",.66,.5],["Rise, Request",.7,.72],["Stripe stablecoin (preview)",.55,.82],["Suwappu",.9,.9]];
+const qs=document.querySelector('#quad svg');
+const drawQuad=()=>{const W=qs.clientWidth,H=qs.clientHeight,m=small=>0,ml=16,mr=16,mt=16,mb=44,X=v=>ml+v*(W-ml-mr),Y=v=>H-mb-v*(H-mt-mb);
+ const ink=col('--ink'),mute=col('--mute'),rule=col('--rule'),soft=col('--soft');
+ let o=`<rect x="${X(.5)}" y="${Y(1)}" width="${X(1)-X(.5)}" height="${Y(.5)-Y(1)}" fill="#fff35c" opacity=".45"/>`;
+ o+=`<line x1="${X(0)}" x2="${X(1)}" y1="${Y(.5)}" y2="${Y(.5)}" stroke="${rule}"/><line x1="${X(.5)}" x2="${X(.5)}" y1="${Y(0)}" y2="${Y(1)}" stroke="${rule}"/>`;
+ o+=`<line x1="${X(0)}" x2="${X(1)}" y1="${Y(0)}" y2="${Y(0)}" stroke="${ink}" stroke-width="2"/><line x1="${X(0)}" x2="${X(0)}" y1="${Y(0)}" y2="${Y(1)}" stroke="${ink}" stroke-width="2"/>`;
+ o+=`<text x="${X(0)}" y="${H-mb+24}" style="fill:${mute}">One country</text><text x="${X(1)}" y="${H-mb+24}" text-anchor="end" style="fill:${mute}">Any country</text>`;
+ o+=`<text x="${X(0)+10}" y="${Y(0)-10}" style="fill:${mute}">Rents bank rails, charges fees</text><text x="${X(0)+10}" y="${Y(1)+20}" style="fill:${mute}">Runs on internet rails</text>`;
+ players.forEach(p=>{const us=p[0]==='Suwappu',x=X(p[1]),y=Y(p[2]),left=p[1]>.6;
+  o+=`<circle cx="${x}" cy="${y}" r="${us?9:6}" fill="${us?ink:mute}"/><text x="${left?x-14:x+14}" y="${y+5}" text-anchor="${left?'end':'start'}" style="fill:${ink};font-weight:${us?800:500}">${p[0]}</text>`});
+ qs.innerHTML=o};
+const quadRO=new ResizeObserver(drawQuad);quadRO.observe(qs);
+if(window.matchMedia)matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change',()=>{drawRace();drawQuad()});
+new MutationObserver(()=>{drawRace();drawQuad()}).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
+
+// viral loop
+const calc=()=>{const pp=+$('pp').value,cr=+$('cr').value/100,br=+$('br').value/100;
+ $('ppv').textContent=pp;$('crv').textContent=Math.round(cr*100)+'%';$('brv').textContent=Math.round(br*100)+'%';
+ const acc=pp*cr,k=acc*br;$('acc').textContent=Math.round(acc);$('kf').textContent=k.toFixed(2);
+ const n=Math.min(pp,60),a=Math.round(n*cr),b=Math.round(a*br*1)||0;
+ $('chain').innerHTML=Array.from({length:n},(_,i)=>`<i class="${i<a?'c':''}">${i<b?'pays':i<a?'joins':'paid'}</i>`).join('')+(pp>60?`<i>+${pp-60}</i>`:'');
+ $('kmsg').textContent=k>=1?'k ≥ 1: every paying business brings at least one more. Growth compounds without ad spend.':`At k = ${k.toFixed(2)}, each paid customer also brings ${k.toFixed(2)} more, cutting effective acquisition cost by ${Math.round((1-(1-Math.min(k,.95)))*100)}%. Illustrative.`};
+['pp','cr','br'].forEach(id=>$(id).oninput=calc);calc();
+}
+</script>

@@ -488,7 +488,7 @@ export function Ramps() {
   ]
   return (
     <BankShell title={view === 'main' ? (mode === 'add' ? 'Add money' : 'Cash out') : TITLES[view]} onBack={view === 'main' ? undefined : () => setView('main')}>
-      <div className="pt-2 pb-24 max-w-xl mx-auto w-full">
+      <div className="pt-2 pb-24 max-w-xl min-[900px]:max-w-none mx-auto w-full">
         {view === 'main' && (
           <>
             {!result && <div className="px-4 mb-6"><Segmented label="Direction" options={[{ id: 'add' as const, label: 'Add money' }, { id: 'out' as const, label: 'Cash out' }]} value={mode} onChange={setMode} /></div>}

@@ -25,6 +25,7 @@ import { register as earn } from './earn'
 import { register as credit } from './credit'
 import { register as business } from './business'
 import { register as integrity } from './integrity'
+import { register as wallet } from './wallet'
 
 export type BankRouteApp = Hono<{ Variables: { agent?: Agent } }>
 
@@ -57,6 +58,7 @@ export const modules: Module[] = [
 	overview,
 	feed,
 	integrity,
+	wallet,
 	// <module register fns go here, one line each>
 ]
 

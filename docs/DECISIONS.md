@@ -200,6 +200,39 @@ ADRs 0001–0005.
   collection rasterized as black rectangles until the art-director pass
   caught it. Always rasterize through cairosvg before shipping card art.
 
+### Money-path state is validated by replay, against a stated number (2026-08)
+- **What**: `python3 -m scripts.replay --days 1` rebuilds per-user money state from
+  a deterministically ordered canonical event stream and compares it to the
+  aggregates production maintains, checkpointing every 100 events and exiting 1 on
+  the first divergence past epsilon. The acceptance claim, adopted from Tektonic's
+  ADL reconstruction: **max divergence < $0.01 across all compared accounts at every
+  checkpoint**. On a 1,200-swap fixture: 3,467 events, 40 accounts, 35 checkpoints,
+  max divergence 0, ~384k events/sec.
+- **Why**: incremental accounting drifts silently. An end-of-run total says something
+  is wrong somewhere; a checkpoint every 100 events says which event.
+- **Consequence**: without the epsilon written down, "the numbers look right" is the
+  standard, and a cent of drift per swap is invisible until someone audits a year.
+
+### A pool split must conserve the pool; a threshold must count only settled money
+- **What**: two defects found by `scripts/audit/money_precision_scan.py`. The 40/60
+  staking/protocol fee split was two independent float multiplications and failed to
+  sum back to the net fee in 121 of 2,000 cent-stepped values — now allocated by
+  largest-remainder `bot.utils.money.pro_rata` (0 of 2,000 fail). The $10 referral
+  volume gate counted `submitted` swaps, which are broadcast but unconfirmed, so a
+  referee could cross the payout threshold on volume that later reverted — now
+  `COMPLETED` only.
+- **Why**: Tektonic quantified greedy allocation as moving $45–52M unnecessarily where
+  integer pro-rata cut it to ~$3M, and enforce "0.00% inflation from reverted
+  executions" at ingest rather than at query time.
+- **Consequence**: allocation dust accrues to whichever side rounds up, and revenue
+  reported over in-flight rows is inflated by construction. Use `bot/utils/money`
+  for money arithmetic; new money columns are `Numeric(38, 18)`, never `Float`.
+- **Correction (2026-08-30)**: the same audit rated 48 existing `Float` money columns
+  "high" on the claim that they accumulate drift. Measured, that is false at our scale —
+  2,900 sequential partial sells drifted 4.8e-9 USD from exact `Decimal`. Downgraded to
+  low. Prefer `Numeric` for new columns because exact representation helps audit and
+  comparison, not because doubles lose money here.
+
 ### Demo hardening 2026-09-26: eight prod bugs, one root cause each (see docs/demo-readiness.md)
 - **What**: On the World ID → ENS passport path alone, prod had: trust layer never
   enabled; secret set under the wrong env name; verifier sent the IDKit envelope
@@ -259,3 +292,171 @@ ADRs 0001–0005.
   rejects). A `[skip ci]` journal commit must never be the head of a push that
   also carries code commits: GitHub reads the head commit and skips the whole
   push, so the code is never tested.
+
+## 2026-11-21 — Python x402 moves to the official `x402` SDK (v2); short names stay internal
+
+- **Context**: api-ts speaks x402 v2 on `@x402/core`; the Python verifier
+  (`bot/services/x402_service.py`, `POST /internal/x402/verify`) was tx-hash +
+  v1 short names only.
+- **Decision**: `bot/services/x402_protocol.py` wraps `x402.server.x402ResourceServer`
+  + `x402.http.HTTPFacilitatorClient` (exact EVM scheme). CAIP-2 ids
+  (`eip155:8453`) are accepted at every boundary and normalized to the short
+  chain name (`base`) internally via `normalize_network()`. The internal verify
+  contract is additive only: `tx_hash` still works; `payment_payload` is the new
+  alternative and is verified **and settled**.
+- **Gotchas**: requirements are server-built, never taken from the payload's
+  `accepted`. The replay ledger keys on the canonical short name, so the same tx
+  can't be consumed once as `eip155:8453` and again as `base` — api-ts must
+  consume under the `chain` the verify response returns. Bot-side signed payloads
+  are sender-bound **before** settlement (settling moves funds). `batch-settlement`
+  vouchers are refused here; api-ts's channel manager owns them. Facilitator is
+  off by default (`X402_FACILITATOR_ENABLED`).
+- **Review fixes (money-path-reviewer BLOCK)**: `normalize_network` accepts only
+  canonical `eip155:<id>` (`int()` let `eip155:08453`/`+8453`/`8_453` alias one
+  chain into many ledger keys). The internal tx_hash path still takes **short
+  names only** until api-ts consumes under the returned canonical `chain`. Settled
+  payloads are re-confirmed on-chain (facilitator's word isn't enough). The
+  internal endpoint takes short names on BOTH paths (a payload's settlement tx
+  also passes the tx_hash path). Receipt-lag after settle is retried and the
+  settlement hash is always surfaced. The internal payload path requires
+  `expected_payers` and binds the signer before
+  settling. Open: api-ts's 15s verify timeout is below the facilitator's 90s
+  settle timeout — raise it before api-ts starts sending payloads.
+
+
+## 2026-11-20 — Resolve a hashless swap by the hash recorded at signing, not by its nonce
+
+- **Context**: a `SwapTransaction` whose broadcast outcome was never observed
+  (RPC timeout, or the process dying between `send_raw_transaction` and the
+  `tx_hash` write) has no hash. `tx_poller` filters its queue on
+  `tx_hash IS NOT NULL`, so the row was unresolvable and blocked `resume_dca`.
+  The first fix recorded `(sender_address, nonce)` before every EVM broadcast.
+- **Trap**: a nonce identifies a *slot*, not a transaction, so that half can
+  prove a swap did NOT execute but never that it DID — the recorded nonce may
+  be the ERC20 approval's (executors re-fetch it for the swap), and a lost
+  broadcast frees its nonce for the wallet's next send. So it concluded FAILED
+  from a revert and left every success UNKNOWN.
+- **Decision**: also record `intended_tx_hash` — an EVM hash is keccak256 of
+  the signed payload, so it is settled at **signing**, one step before the send
+  that loses it, and it names one transaction, which disposes of the
+  nonce-reuse half outright. One `eth_getTransactionReceipt` on it is
+  unambiguous and needs no explorer. `HASH_RESOLVED` is a deliberately
+  separate verdict from the nonce path's `RESOLVED` so nobody later extends
+  nonce-grade evidence to a success.
+- **The trap that nearly shipped**: a hash says WHICH transaction, *not which
+  leg*, and that is not the same thing. Recording happens before every send,
+  approvals included, so a process killed while an approval's receipt is being
+  awaited (Socket waits 120s; a Railway redeploy lands mid-swap) leaves the
+  **approval's** hash on the row — mined, successful, no swap ever built.
+  Resolving it and believing its success reports COMPLETED for a granted
+  allowance and releases a DCA tranche that never traded: the same false
+  success the nonce path refuses, reached by a different route. Hence
+  `intended_tx_leg` ("swap" | "prep"), written in the same statement as the
+  hash so the two can never disagree, with NULL and anything unrecognised
+  treated as "prep". Only a swap leg may settle an outcome. Caught in
+  money-path review, not by any gate.
+- **Keep both**: they prove opposite things. The hash proves the positive but
+  cannot prove a negative (a null receipt means "in the mempool" and "never
+  broadcast" alike); the nonce proves exactly that negative with two RPC calls
+  and no explorer, which is the common case for a lost broadcast. Resolution
+  reads the hash first and falls through to the nonce on `HASH_UNMINED`.
+  Pre-existing rows have no recoverable hash and stay on the nonce path.
+- **Gotchas**: (1) Under the pinned `hexbytes==1.3.1`, `HexBytes.hex()` returns
+  the digest with **no `0x` prefix**, so every EVM executor stores a bare hash
+  while explorer- and keccak-derived hashes are prefixed. The `tx_hash` column
+  holds a mix, and `_hash_claimed_elsewhere` compared the two with `==`, so the
+  nonce-reuse guard its own docstring calls load-bearing was a no-op — it now
+  matches both spellings and fails closed. Use `Web3.to_hex`, never
+  `HexBytes.hex()`. (2) Sign sites are NOT 1:1 with nonce sites: several
+  executors sign an approval then the swap, and `_send_and_wait` signs
+  repeatedly under a `nonlocal nonce`, so record before *every* send.
+  (3) A mined *origin* receipt is not a settled bridge. A revert concludes
+  FAILED for all providers, but a **success concludes nothing here**: the hash
+  is adopted and the row handed back to the ordinary pass, which owns the
+  provider rules. Persisting a non-terminal verdict instead would have
+  stranded a cross-chain row in CONFIRMING, which only `0x_crosschain` rows
+  are ever re-selected from — a status no pass reads again.
+  (4) `_hash_claimed_elsewhere` must check other rows' `intended_tx_hash`, not
+  just `tx_hash`: when two rows are hashless from one wallet and only one
+  broadcast landed, the row that landed holds that transaction *only* in
+  `intended_tx_hash`, so a guard reading `tx_hash` alone would hand the
+  transaction to the swap that never sent. (5) A column-add migration that creates its index
+  only in the "column was just added" branch gives every upgraded database an
+  index and every fresh one none, because `create_all` already includes the
+  column — attempt the `IF NOT EXISTS` index on every boot.
+
+
+## 2026-11-20 — tx_hash has two spellings: canonicalize on write, stay tolerant on read
+
+- **Context**: `requirements.txt` pins `hexbytes==1.3.1` (via `web3==7.16.0`),
+  and from hexbytes 1.x on `HexBytes.hex()` returns the digest **without** the
+  `0x` prefix. Every EVM executor in `swap_engine` returns `tx_hash.hex()`, so
+  EVM swap rows carry bare hashes while provider/explorer hashes are prefixed.
+  `SwapTransaction.tx_hash` holds a mix, and so do `bridge_tx_hash`,
+  `destination_tx_hash`, `burn_tx_hash` and the x402 payment ledger.
+- **Decision**: `0x` + lowercase hex is canonical (what JSON-RPC requires, what
+  explorers expect, what `Web3.to_hex` produces). **Normalize on write** at the
+  single chokepoint — `swap_engine`'s `_update_tx_hash` closure, not the ~20
+  executor returns — and keep **every read tolerant of both forms** via
+  `tx_hash_variants()`, because existing rows are deliberately not rewritten.
+  Helpers live in `bot/utils/tx_hash.py` (re-exported as
+  `bot/services/swap_nonce.py`), mirrored in `api-ts/src/lib/txHash.ts` and
+  `webapp/src/lib/chains.ts`.
+- **Consequence if ignored**: two distinct failure modes, both verified live.
+  (1) **Raw JSON-RPC rejects a bare hash, provider-dependent.**
+  `ethereum-rpc.publicnode.com` accepts it; `eth.drpc.org` answers
+  `json: cannot unmarshal hex string without 0x prefix into Go`. `*.drpc.org`
+  is in the DEFAULT rotation for 14 chains in `bot/config/settings.py` and is
+  *first* for tempo. `tx_poller._check_evm_tx` built the receipt call by hand,
+  and a strict node's error response carries no `result`, which the poller read
+  as "not yet mined" — the swap sat at SUBMITTED forever. This is also the
+  broadcast-then-crash recovery path, so it failed exactly when needed.
+  (2) **Li.Fi does not recognize a bare hash at all**: `li.quest/v1/status`
+  answers "No event found, this transaction was not handled by LI.FI contracts"
+  for the prefixed form but "Transaction hash is not found in any chain" for
+  the bare one. Note `web3.py` *does* normalize internally, so paths going
+  through web3 were never broken — only the hand-built aiohttp payloads were.
+- **Gotcha — chain-awareness is not optional**: **TRON txids are canonically
+  BARE 64-char hex**, the exact shape of a bare EVM hash, and Solana signatures
+  are base58 and case-sensitive. A helper that prefixed any 64-hex string would
+  corrupt both, so `canonical_tx_hash` refuses to add a prefix unless it can
+  resolve the chain as EVM/Starknet. 43 of 46 configured chains are EVM and
+  exactly one is TRON — a near-miss that fails silently.
+- **Gotcha — a prefix-only fix can re-open a replay**: the x402/billing ledgers
+  key payment consumption on `(chain, tx_hash)`. Switching those reads to the
+  canonical key *alone* would make an already-consumed payment look unconsumed,
+  re-opening the double-redeem being closed. Always: **check all variants,
+  write the canonical form.**
+- **Backfill**: deliberately NOT in `_ensure_schema()` — see
+  `scripts/backfill_tx_hash_prefix.py`. It rewrites rows on a money-path table,
+  and `_ensure_schema` runs on every boot of every replica. The obvious SQL
+  (`... WHERE tx_hash NOT LIKE '0x%' AND length(tx_hash)=64`) is **wrong**: it
+  matches TRON exactly. Telling EVM from TRON needs the chain registry, which
+  is Python, not SQL. Reads are already tolerant, so the backfill is tidying,
+  not a correctness fix — an operator runs it after reading the dry run.
+- **Deploy ordering matters for the payment ledgers** (found in money-path
+  review, no code fix possible): the commits that close the bare/prefixed
+  double-redeem switch the ledger **write** to the canonical form in the same
+  change that widens the **read**. During a rolling cutover — and separately
+  between `api-ts` and `python-api`, which deploy independently — an old
+  instance still doing `eq(tx_hash, 'abc…')` will miss the new instance's
+  `0xabc…` row and credit the same payment twice. `onConflictDoNothing` does not
+  catch it, because the two rows hold different strings. **Ship the tolerant
+  readers first and the canonical writers in a later deploy, or run
+  single-replica through the cutover.**
+- **Cross-table hash comparisons must fold case on BOTH sides.**
+  `tx_hash_variants()` carries the *incoming* value's casing plus the lowercase
+  spellings — it does **not** cover a mixed-case value already sitting in the
+  other column. `/swap/record` accepted any casing, so such rows exist. Review
+  found that `scripts/backfill_tx_hash_prefix.py` folding
+  `swap_transactions.tx_hash` to lowercase, while
+  `execution_child_placements.external_tx_hash` kept its casing, would make the
+  legacy-projection identity guard raise on **every** poll pass — before the
+  commit, so the swap could never be written COMPLETED or FAILED and the user
+  would never be notified. Use `_same_tx_identity()` in
+  `bot/services/legacy_swap_execution_adapter.py` as the pattern.
+- **Keep the Python and TypeScript hex checks identical.** `bot/utils/tx_hash.py`
+  originally used `int(body, 16)`, which also accepts a leading sign and PEP 515
+  underscore separators, while the TS `hexBody` used `/^[0-9a-fA-F]+$/`. Both
+  write the same `consumed_payments` table, so `aa_bb` would have been two
+  different keys for one value. Both now use the regex.

@@ -98,7 +98,11 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 		if (!b.ok) return b.res
 		const key = idemOf(c, b.data.idempotencyKey)
 		if (!key) return bad(c, { idempotencyKey: 'required (body field or Idempotency-Key header)' })
-		return run(c, Effect.gen(function* () { return yield* (yield* BankPaymentsService).payInvoice(o, { ...b.data, idempotencyKey: key }) }))
+		// MONEY-PATH: a web approval fixes the exact debit; the amount shown and approved is the amount paid (set only by requireWebApproval).
+		const boundPay = c.get('approvalBoundPayMinor' as never) as string | undefined
+		if (boundPay && b.data.amountMinor && b.data.amountMinor !== boundPay) return c.json({ success: false, error: 'APPROVAL_CHANGED', error_code: 'APPROVAL_CHANGED', message: 'The amount differs from what was approved' }, 409)
+		const data = boundPay ? { ...b.data, amountMinor: boundPay } : b.data
+		return run(c, Effect.gen(function* () { return yield* (yield* BankPaymentsService).payInvoice(o, { ...data, idempotencyKey: key }) }))
 	})
 	app.get('/payments/invoices/:id', async (c) => {
 		const o = await resolveOwner(c)

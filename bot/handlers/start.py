@@ -221,6 +221,24 @@ async def _provision_wallets_and_update(
             logger.exception(f"Failed to edit welcome message for user {user_id}")
 
 
+async def _handle_upgrade_return(update: Update, payload: str) -> bool:
+    """Reply to a Stripe checkout return deep link. True if the payload was one."""
+    p = (payload or "").strip().lower()
+    if p == "upgrade_cancelled":
+        await update.message.reply_text(
+            "Checkout cancelled. Nothing was charged. Send /sub to choose a plan again."
+        )
+        return True
+    if p.startswith("upgrade_") and p[len("upgrade_") :].isalpha():
+        tier = p[len("upgrade_") :].upper()
+        await update.message.reply_text(
+            f"Thanks. If your {tier} payment went through, your plan switches on as soon "
+            "as Stripe confirms it, usually within a minute. Send /sub to check your plan."
+        )
+        return True
+    return False
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /start command.
 
@@ -231,6 +249,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     # Bank deep links (claim_<token>, pay_<slug>) open the Mini App directly
     if context.args and await handle_bank_start_payload(update, context.args[0]):
+        return
+
+    # Stripe card checkouts started in the bot return here (api-ts builds
+    # t.me/<bot>?start=upgrade_<tier> / upgrade_cancelled). Answer them instead of
+    # treating the payload as a referral code.
+    if context.args and await _handle_upgrade_return(update, context.args[0]):
         return
 
     # Check for referral code in deeplink arguments

@@ -137,8 +137,8 @@
   },
   "home": {
     "hero": {
-      "h1": "在 {platformChains} 条链上兑换任意代币。",
-      "lead": "为人和 AI 智能体打造的统一交易场所：用终端和 Telegram 机器人交易，用 API 和 MCP 服务器构建。",
+      "h1": "报价、模拟，然后停在一笔未签名交易上。",
+      "lead": "一个 REST API、一个 MCP 服务器和带类型的 SDK，用于跨链执行。每个能服务该交易对的场所都会被报价，并标明胜出者。服务端签名是一个需要你明确授予的独立接口。用户可以在 Telegram 或终端里使用同一个引擎。",
       "ctaTerminal": "打开终端",
       "ctaApi": "获取 API 密钥",
       "ctaTelegram": "在 Telegram 交易",
@@ -146,7 +146,7 @@
       "ticketLabel": "执行票据 · 生产报价",
       "ticketStatus": "生产数据 · 明示时效状态",
       "ticketNote": "此票据只展示报价。模拟与授权是独立步骤；实时数据不可用时，不会用演示价格替代。",
-      "ctaAgents": "面向智能体"
+      "ctaAgents": "查看智能体技术栈"
     },
     "quote": {
       "stateChecking": "正在获取报价",
@@ -265,12 +265,12 @@
       "title": "直接回答实际问题。",
       "coverageQuestion": "平台实际覆盖哪些范围？",
       "coverageAnswer": "生成的清单包含 {platformChains} 条平台链和 {routerCount} 个已集成路由提供方。路由按链限制，Agent API 当前开放 {agentApiChains} 条链。",
-      "venuesQuestion": "每次报价都会由全部 {routerCount} 个提供方竞争吗？",
-      "venuesAnswer": "不会。支持范围因链和路由而异。Suwappu 只评估兼容子集，并展示最终选择的路由。",
       "authorityQuestion": "谁来授权执行？",
       "authorityAnswer": "自托管流程返回未签名交易，由调用方签名。托管 REST 执行可以通过受服务端控制的托管钱包签名并广播。",
       "interfacesQuestion": "REST、MCP 和 A2A 拥有相同权限吗？",
-      "interfacesAnswer": "不相同。REST 包含托管与自托管执行路径。MCP 的 execute_swap 只准备未签名交易，不会广播。A2A 只提供发现和报价。"
+      "interfacesAnswer": "不相同。REST 包含托管与自托管执行路径。MCP 的 execute_swap 只准备未签名交易，不会广播。A2A 只提供发现和报价。",
+      "quoteQuestion": "报价有效期多久，如何安全重试？",
+      "quoteAnswer": "quote_id 有效期约 60 秒，并绑定发起请求的钱包。请重新报价，不要复用过期 id。使用托管执行时，超时后发送相同的 Idempotency-Key，并在重试前读取 GET /swap/status/:swapId。"
     },
     "close": {
       "eyebrow": "选择权限模型",
@@ -285,8 +285,8 @@
     },
     "useCases": {
       "eyebrow": "你能做什么",
-      "title": "为每一笔交易、每一个市场而设计。",
-      "lead": "八种将想法付诸行动的方式，从一次简单的兑换到把 Suwappu 作为代理运行。",
+      "title": "同一个引擎，如果你更愿意点击而不是调用。",
+      "lead": "在终端或 Telegram 中兑换、跨链、交易永续、自动化与跟单。这就是上文所述的路由与执行，只是通过界面而不是 API。",
       "ariaLabel": "Suwappu 使用场景",
       "item01Title": "兑换与路由",
       "item01Body": "在 Jupiter、OKX、0x、Li.Fi、CoW、Socket 和 Jito 之间实时竞价，获取最优报价。",
@@ -343,7 +343,11 @@
       "fedrampBody": "证据包内含 NIST SP 800-53 控制对照表与故障即关闭的政府部署配置。"
     },
     "schematic": "示意",
-    "rankCaption": "示意 · 顺序因请求而异"
+    "rankCaption": "示意 · 顺序因请求而异",
+    "more": {
+      "title": "Suwappu 的其他产品",
+      "lead": "我们运营的另外两个产品，各有独立页面。"
+    }
   },
   "cta": {
     "kicker": "立即开始",

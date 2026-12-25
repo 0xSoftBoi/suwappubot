@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react'
 import { TokenPair } from './TokenPair'
 import { ChainBadge } from './ChainBadge'
+import { shortTxHash } from '../../lib/chains'
 
 // --- Types ---
 
@@ -14,7 +15,7 @@ export interface SwapHistoryEntry {
   toAmount: number
   fromAmountUsd: number
   toAmountUsd: number
-  status: 'completed' | 'pending' | 'failed' | 'cancelled'
+  status: 'completed' | 'pending' | 'failed' | 'cancelled' | 'unknown'
   provider: string
   txHash?: string
   explorerUrl?: string
@@ -25,7 +26,7 @@ export interface SwapHistoryEntry {
 }
 
 export type ChainFilter = 'all' | string
-export type StatusFilter = 'all' | 'completed' | 'pending' | 'failed'
+export type StatusFilter = 'all' | 'completed' | 'pending' | 'failed' | 'unknown'
 
 export interface SwapHistoryProps {
   entries: SwapHistoryEntry[]
@@ -83,6 +84,15 @@ const STATUS_CONFIG = {
     textClass: 'text-tx-state-failed',
     animation: '',
   },
+  // May have broadcast on-chain; outcome unverified. Not failed (red), not pending
+  // (nothing is in flight, no pulse). Mirrors pages/History.tsx amber treatment.
+  // No tx-state warning token exists (tx-state-pending is the amber-500 in-flight colour).
+  unknown: {
+    label: 'Unverified',
+    bgClass: 'bg-amber-100',
+    textClass: 'text-amber-700',
+    animation: '',
+  },
 } as const
 
 function formatRelativeTime(isoDate: string): string {
@@ -112,9 +122,8 @@ function formatTokenAmount(value: number): string {
   return parseFloat(value.toFixed(6)).toString()
 }
 
-function truncateHash(hash: string): string {
-  if (hash.length <= 12) return hash
-  return `${hash.slice(0, 6)}...${hash.slice(-4)}`
+function truncateHash(hash: string, chain?: string): string {
+  return shortTxHash(hash, chain, 6, 4)
 }
 
 // --- Sub-components ---
@@ -192,7 +201,12 @@ function StatusFilterPill({
   isSelected: boolean
   onClick: () => void
 }) {
-  const label = status === 'all' ? 'All' : status.charAt(0).toUpperCase() + status.slice(1)
+  const label =
+    status === 'all'
+      ? 'All'
+      : status === 'unknown'
+        ? STATUS_CONFIG.unknown.label
+        : status.charAt(0).toUpperCase() + status.slice(1)
   const selectedClass = isSelected
     ? 'bg-suwappu-magenta text-white shadow-suwappu-2'
     : 'bg-white shadow-suwappu-1 text-suwappu-text'
@@ -232,7 +246,7 @@ function ExpandedDetails({ entry }: { entry: SwapHistoryEntry }) {
           <span className="font-medium text-suwappu-text">Transaction:</span>
           <span className="inline-flex items-center gap-1.5">
             <code className="bg-suwappu-sakura-50 px-1.5 py-0.5 rounded font-mono text-[11px]">
-              {truncateHash(entry.txHash)}
+              {truncateHash(entry.txHash, entry.fromChain)}
             </code>
             <button
               type="button"
@@ -489,7 +503,7 @@ export const SwapHistory = React.memo(function SwapHistory({
         <div className="flex items-center gap-2">
           <span className="text-xs font-medium text-suwappu-text-secondary shrink-0">Status:</span>
           <div className="flex gap-1.5">
-            {(['all', 'completed', 'pending', 'failed'] as StatusFilter[]).map((status) => (
+            {(['all', 'completed', 'pending', 'failed', 'unknown'] as StatusFilter[]).map((status) => (
               <StatusFilterPill
                 key={status}
                 status={status}

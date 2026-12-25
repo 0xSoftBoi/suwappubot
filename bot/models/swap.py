@@ -97,6 +97,83 @@ class SwapTransaction(Base):
     # Transaction details
     status = Column(String(30), default=SwapStatus.PENDING.value)
     tx_hash = Column(String(255), nullable=True)  # Source chain tx hash
+
+    # Pre-broadcast EVM identity: who was about to send, and with which nonce.
+    #
+    # These exist for exactly one reason: a row whose broadcast outcome was
+    # never observed (the RPC call timed out, or the process died between
+    # send_raw_transaction and the tx_hash write) has NO hash, and a hash is
+    # the only thing tx_poller could previously look a swap up by. Such a row
+    # is unresolvable from the database alone and waits on a human to go read
+    # the chain — and it blocks resume_dca, which refuses while a tranche's
+    # swap is UNKNOWN.
+    #
+    # (sender_address, nonce) is the one identity that is known BEFORE the
+    # send and that the chain also indexes afterwards, so it survives exactly
+    # the failure that loses the hash. Written before broadcast, never after.
+    #
+    # EVM only. A Solana or Tron row leaves both NULL — those chains have no
+    # account nonce, and resolving them needs a recent blockhash or a
+    # pre-recorded signature instead (a separate design question, not this
+    # column). Resolution therefore keys off from_chain being an EVM chain,
+    # never off nonce being present alone.
+    #
+    # nonce is NULL on every row written before this column existed and on
+    # every non-EVM row, so NULL means "no nonce identity recorded", never
+    # nonce 0 — do not coalesce it. See bot/services/swap_nonce.py.
+    sender_address = Column(String(64), nullable=True)
+    nonce = Column(Integer, nullable=True)
+
+    # The exact transaction this swap was about to broadcast, known before the
+    # send that can lose it.
+    #
+    # An EVM transaction hash is keccak256 of the signed payload, so it is
+    # fully determined at SIGNING time — one step earlier than
+    # send_raw_transaction, which is where the hash is lost. Recording it there
+    # removes both ambiguities (sender_address, nonce) above cannot resolve:
+    #
+    #   1. A nonce names a slot, not a transaction. Most executors send an
+    #      ERC20 approval and re-fetch the nonce for the swap itself, so a
+    #      success at the recorded nonce may belong to an approval whose swap
+    #      never followed. A hash names one transaction and nothing else.
+    #   2. If a broadcast never landed, the wallet's next send takes the same
+    #      nonce, and that transaction satisfies the (sender, nonce) checks
+    #      identically. It cannot satisfy the hash.
+    #
+    # So this column is what lets tx_poller conclude COMPLETED, which the nonce
+    # pair deliberately never does: one eth_getTransactionReceipt on this hash
+    # is unambiguous and needs no explorer. The nonce columns are kept because
+    # they prove the opposite case — nonce never consumed, so nothing can land
+    # and no funds moved — which a hash lookup cannot distinguish from "mined
+    # but not indexed yet".
+    #
+    # 66 chars: 0x + 64 hex. NULL on every row written before this column
+    # existed, every non-EVM row, and any send whose recording failed (the
+    # recorder never raises — a swap ready to send must not be blocked by
+    # bookkeeping). See bot/services/swap_nonce.py.
+    intended_tx_hash = Column(String(66), nullable=True)
+
+    # WHICH leg of the swap intended_tx_hash names: "swap" for the transaction
+    # that actually moves the funds, "prep" for an allowance reset, ERC20
+    # approval or EIP-2612 permit sent before it.
+    #
+    # This column is what makes intended_tx_hash safe to conclude from, and
+    # without it the hash is NOT the improvement over the nonce it looks like.
+    # A hash identifies a transaction, but it does not say whether that
+    # transaction is the swap. Executors record on every send, so a process
+    # killed during the approval's receipt wait — e.g. Socket's 120s
+    # wait_for_transaction_receipt, a Railway redeploy landing mid-swap —
+    # leaves the APPROVAL's hash here, mined and successful, with no swap ever
+    # built. Resolving that hash and reading its success as the swap's would
+    # report COMPLETED for a granted allowance and release a DCA tranche that
+    # never traded: exactly the false success the nonce path refuses.
+    #
+    # So only a "swap" leg may settle a row's outcome. A "prep" leg is
+    # operator evidence and falls through to the nonce path, which is
+    # conservative by construction. A NULL leg on a row that has a hash is
+    # treated as "prep" for the same reason — never assume the stronger case.
+    intended_tx_leg = Column(String(16), nullable=True)
+
     bridge_tx_hash = Column(String(255), nullable=True)  # Bridge tx hash if cross-chain
     destination_tx_hash = Column(String(255), nullable=True)  # Destination chain tx hash
 

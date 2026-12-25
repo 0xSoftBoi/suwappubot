@@ -169,6 +169,10 @@ async def bindwallet_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     # for the duration of a network round-trip.
     normalized = recovered.lower()
 
+    # SECURITY NOTE: the signature above proves control of the address, but this flow only writes
+    # users.membership_address — it creates NO wallets row, and membership_address is never used
+    # for web/terminal/bank sign-in. If a wallets row is ever created here it must set
+    # ownership_proof='bind_signature' explicitly; absent that, it can never authenticate.
     def _bind() -> tuple:
         """Returns ('ok'|'claimed'|'no_user'|'error', displaced_user_id|None).
 

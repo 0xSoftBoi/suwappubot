@@ -3,16 +3,26 @@ import { Effect } from 'effect'
 import { findAsset, fromMinor, listAssets, toMinor } from '../../services/bank/assets'
 import { BankLedgerService } from '../../services/bank/BankLedgerService'
 import { BankTransferService } from '../../services/bank/BankTransferService'
-import { bankErr } from '../../services/bank/errors'
+import { type BankError, bankErr } from '../../services/bank/errors'
+import { ownerRateLimit } from '../../services/bank/ownerRateLimit'
+import { ensureUserCustodyWallet } from '../../services/bank/walletBank'
 import { opsAlertsEffect } from '../../services/bank/opsAlerts'
 import { formatZodErrors } from '../validators'
 import type { BankRouteApp, BankRouteDeps } from './index'
+import { isSystemKind } from '../../services/bank/systemDebit'
 import { OpenAccountSchema, TransferSchema } from './schemas'
 
-export const presentAccount = <T extends { balanceMinor: string; asset: string; chain: string }>(a: T) => {
+/** System sub-accounts (remittance claim holds, escrow, earn positions) are named `remit:`/`escrow:`/`earn:`; they are not places a user converts or sends to. */
+const SYSTEM_LABEL = /^(remit|escrow|earn):/i
+export const presentAccount = <T extends { balanceMinor: string; asset: string; chain: string; kind?: string; status?: string; label?: string | null }>(a: T) => {
 	const asset = findAsset(a.asset, a.chain)
-	return { ...a, balance: asset ? fromMinor(BigInt(a.balanceMinor), asset.decimals) : null, decimals: asset?.decimals ?? null }
+	const selectable = (a.status === undefined || a.status === 'active') && !(a.kind != null && isSystemKind(a.kind)) && !SYSTEM_LABEL.test(a.label ?? '')
+	return { ...a, selectable, balance: asset ? fromMinor(BigInt(a.balanceMinor), asset.decimals) : null, decimals: asset?.decimals ?? null }
 }
+
+/** MONEY-PATH: server-side twin of `selectable` for DESTINATIONS on user-facing money routes (fx/transfers): never rely on the client to hide these. */
+export const isUserSelectableAccount = (a: { kind: string; status?: string | null; label?: string | null }): boolean =>
+	(a.status == null || a.status === 'active') && !isSystemKind(a.kind) && !SYSTEM_LABEL.test(a.label ?? '')
 
 export async function readJson(c: { req: { json: () => Promise<unknown> } }): Promise<unknown | undefined> {
 	try {
@@ -37,9 +47,16 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 		return run(
 			c,
 			Effect.gen(function* () {
+				yield* Effect.try({ try: () => ownerRateLimit('account-open', owner, 5), catch: (e) => e as BankError })
 				const asset = findAsset(b.asset, b.chain)
 				if (!asset) return yield* Effect.fail(bankErr('ASSET_UNSUPPORTED', `Unsupported asset ${b.asset} on ${b.chain}`))
 				const ledger = yield* BankLedgerService
+				// WP-W3: a wallet sign-in (approved by wallet signature upstream) opts into custody: provision the user's OWN Suwappu custody wallet first.
+				const ba = c.get('bankAuth')
+				if (ba?.source === 'web' && ba.authMethod === 'wallet') {
+					if (asset.family !== 'evm') return yield* Effect.fail(bankErr('ASSET_UNSUPPORTED', 'Wallet sign-ins can open EVM accounts only'))
+					yield* ensureUserCustodyWallet(Number(owner.ownerId))
+				}
 				const wallet = yield* ledger.resolveCustodyWallet(owner, asset.family)
 				const acct = yield* ledger.openAccount({ owner, kind: b.kind, asset: asset.symbol, chain: asset.chain, label: b.label, segmentProfile: b.segmentProfile, wallet })
 				return { account: presentAccount(acct) }
@@ -101,8 +118,12 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 		return run(
 			c,
 			Effect.gen(function* () {
+				yield* Effect.try({ try: () => ownerRateLimit('sync-deposit', owner, 20), catch: (e) => e as BankError })
 				const t = yield* BankTransferService
-				return yield* t.syncDeposit(owner, c.req.param('id'))
+				const body = (yield* Effect.promise(() => readJson(c))) as { txHash?: unknown } | undefined
+				const txHash = body && typeof body === 'object' ? body.txHash : undefined
+				if (txHash !== undefined && (typeof txHash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(txHash))) return yield* Effect.fail(bankErr('VALIDATION', 'txHash must be a 0x-prefixed 32-byte hex string'))
+				return yield* t.syncDeposit(owner, c.req.param('id'), txHash as string | undefined)
 			}),
 		)
 	})
@@ -119,6 +140,10 @@ export function register(app: BankRouteApp, deps: BankRouteDeps): void {
 			Effect.gen(function* () {
 				const ledger = yield* BankLedgerService
 				const transfers = yield* BankTransferService
+				if (b.toAccountId) {
+					const dest = yield* ledger.getAccountById(b.toAccountId)
+					if (!isUserSelectableAccount(dest)) return yield* Effect.fail(bankErr('VALIDATION', 'That account cannot receive transfers'))
+				}
 				let amountMinor = b.amountMinor
 				if (!amountMinor) {
 					const from = yield* ledger.getAccount(owner, b.fromAccountId)

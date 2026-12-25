@@ -2,6 +2,7 @@ export { adminKeyAuth, agentBearerAuth, agentBearerAuthAllowInactive } from './a
 export { scanForThreatsObserveOnly, scanValueObserveOnly } from './aegisScan'
 export { apiKeyAuth } from './apiKeyAuth'
 export { agentFlexAuth } from './agentFlexAuth'
+export { bankAuth } from './bankAuth'
 export { agentOrMppAuth } from './agentOrMppAuth'
 export { createCorsMiddleware, createMcpOriginGuard } from './cors'
 export { flexAuth } from './flexAuth'

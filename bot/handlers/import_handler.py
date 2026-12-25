@@ -120,6 +120,9 @@ async def import_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             if addr.lower() in existing_addresses:
                 skipped += 1
                 continue
+            # SECURITY: a "watch" row is created WITHOUT any signature (anyone can add any address).
+            # ownership_proof stays NULL, so this row can NEVER authenticate a web/terminal/bank
+            # sign-in (see api/main.py:_resolve_proven_wallet_user and api-ts walletAuth.ts).
             wallet = Wallet(
                 user_id=db_user.id,
                 name=f"BullX Import {i + 1}",
@@ -138,6 +141,7 @@ async def import_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             if addr.lower() in existing_addresses:
                 skipped += 1
                 continue
+            # SECURITY: unproven watch row (no signature): never authenticates sign-in.
             wallet = Wallet(
                 user_id=db_user.id,
                 name=f"BullX SOL Import {i + 1}",

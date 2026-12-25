@@ -2,7 +2,7 @@
 import {
   ArrowUpRight, ArrowDownLeft, ArrowsLeftRight, DotsThree, Plus, CreditCard, TrendUp, Check, Clock, X, Warning, CaretLeft, CaretRight, CaretDown,
   Copy, Export, MagnifyingGlass, LinkSimple, Backspace, Tray, Bank, HandCoins, Receipt, UsersThree, Buildings, Robot, ShieldCheck, Code,
-  GearSix, Terminal, ListBullets, ArrowLineDown, ArrowLineUp, Eye, EyeSlash, User, Download, Lock,
+  GearSix, Terminal, ListBullets, ArrowLineDown, ArrowLineUp, Eye, EyeSlash, User, Download, Lock, House,
   type Icon as PhosphorIcon,
 } from '@phosphor-icons/react'
 
@@ -38,6 +38,7 @@ const P = {
   settings: GearSix,
   terminal: Terminal,
   activity: ListBullets,
+  home: House,
   addMoney: ArrowLineDown,
   cashOut: ArrowLineUp,
   eye: Eye,

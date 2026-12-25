@@ -1,8 +1,8 @@
 // Maps error types to agent-readable remediation hints
 
 const GUIDANCE: Record<string, string> = {
-  unauthorized: 'Include your API key via X-API-Key header or Bearer token. Get a key at https://app.suwappu.bot/enterprise.',
-  forbidden: 'Your plan does not have access to this feature. Upgrade at https://app.suwappu.bot/enterprise.',
+  unauthorized: 'Include your API key via X-API-Key header or Bearer token. Get a key at https://www.suwappu.bot/enterprise.',
+  forbidden: 'Your plan does not have access to this feature. Upgrade at https://www.suwappu.bot/enterprise.',
   rate_limited: 'You have hit the rate limit. Slow requests to 1/second or upgrade your plan for higher limits.',
   insufficient_balance: 'Insufficient balance for this swap. Use GET /v1/agent/portfolio to check current balances, then add funds.',
   slippage_exceeded: 'Slippage tolerance exceeded. Increase slippage_bps or reduce swap amount. Volatile pairs may need 100-300 bps.',
@@ -10,7 +10,7 @@ const GUIDANCE: Record<string, string> = {
   unknown_chain: 'Unsupported chain. Supported chains: eth, base, sol, arb, polygon, bsc, op, hyperevm. Check GET /v1/chains for the full list.',
   quote_expired: 'Quote has expired. Fetch a fresh quote with GET /v1/agent/quote and retry within 30 seconds.',
   no_wallet: 'No wallet configured for this account. Register a wallet via POST /v1/agent/register.',
-  payment_required: 'Upgrade required. Visit https://app.suwappu.bot/enterprise to enable this feature.',
+  payment_required: 'Upgrade required. Visit https://www.suwappu.bot/enterprise to enable this feature.',
   external_service: 'Upstream service error. Retry with exponential backoff (1s, 2s, 4s). Check https://status.suwappu.bot if the issue persists.',
   server_error: 'Transient server error. Retry with exponential backoff (1s, 2s, 4s). If the issue persists, contact support.',
 }

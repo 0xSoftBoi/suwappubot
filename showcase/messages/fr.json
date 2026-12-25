@@ -137,16 +137,16 @@
   },
   "home": {
     "hero": {
-      "h1": "Échangez n'importe quel jeton sur {platformChains} chaînes.",
-      "lead": "Un seul lieu pour les humains et les agents IA : un Terminal et un bot Telegram pour trader, une API et un serveur MCP pour construire.",
-      "ctaTerminal": "Lancer le Terminal",
+      "h1": "Devis, simulation, puis arrêt sur une transaction non signée.",
+      "lead": "Une API REST, un serveur MCP et des SDK typés pour l'exécution inter-chaînes. Chaque venue capable de servir la paire est cotée et la gagnante est nommée. La signature côté serveur est un endpoint distinct que vous accordez délibérément. Les humains utilisent le même moteur dans Telegram ou le Terminal.",
+      "ctaTerminal": "Ouvrir le Terminal",
       "ctaApi": "Obtenir une clé API",
-      "ctaTelegram": "Trader dans Telegram",
+      "ctaTelegram": "Trader sur Telegram",
       "telegramNav": "Telegram",
       "ticketLabel": "Ticket d’exécution · cotation de production",
       "ticketStatus": "Données de production · fraîcheur indiquée",
       "ticketNote": "Ce ticket affiche uniquement une cotation. La simulation et l’autorisation sont des étapes distinctes ; des données indisponibles ne sont jamais remplacées par des prix de démonstration.",
-      "ctaAgents": "Pour les agents"
+      "ctaAgents": "Voir la stack agents"
     },
     "quote": {
       "stateChecking": "Vérification de la cotation",
@@ -265,12 +265,12 @@
       "title": "Les questions pratiques, avec des réponses claires.",
       "coverageQuestion": "Que couvre réellement la plateforme ?",
       "coverageAnswer": "L’inventaire généré compte {platformChains} chaînes de plateforme et {routerCount} fournisseurs de routage intégrés. Le routage dépend de la chaîne et l’Agent API expose actuellement {agentApiChains} chaînes.",
-      "venuesQuestion": "Les {routerCount} fournisseurs participent-ils à chaque cotation ?",
-      "venuesAnswer": "Non. Le support varie selon la chaîne et la route. Suwappu évalue le sous-ensemble compatible et expose la route sélectionnée.",
       "authorityQuestion": "Qui autorise l’exécution ?",
       "authorityAnswer": "Les flux d’auto-garde renvoient des transactions non signées que l’appelant signe. L’exécution REST gérée peut signer et diffuser via un portefeuille géré sous contrôles serveur.",
       "interfacesQuestion": "REST, MCP et A2A ont-ils la même autorité ?",
-      "interfacesAnswer": "Non. REST comprend des parcours gérés et d’auto-garde. execute_swap de MCP prépare une transaction non signée et ne la diffuse pas. A2A s’arrête à la découverte et à la cotation."
+      "interfacesAnswer": "Non. REST comprend des parcours gérés et d’auto-garde. execute_swap de MCP prépare une transaction non signée et ne la diffuse pas. A2A s’arrête à la découverte et à la cotation.",
+      "quoteQuestion": "Combien de temps dure un devis, et comment réessayer sans risque ?",
+      "quoteAnswer": "Un quote_id est valable environ 60 secondes et lié au portefeuille qui l'a demandé. Refaites un devis au lieu de réutiliser un id expiré. En exécution gérée, renvoyez la même Idempotency-Key après un timeout et lisez GET /swap/status/:swapId avant de réessayer."
     },
     "close": {
       "eyebrow": "Choisissez le modèle d’autorité",
@@ -285,8 +285,8 @@
     },
     "useCases": {
       "eyebrow": "Ce que vous pouvez faire",
-      "title": "Conçu pour chaque trade, sur chaque marché.",
-      "lead": "Huit façons d'agir sur une idée, d'un simple swap à l'exécution de Suwappu par un agent.",
+      "title": "Le même moteur, si vous préférez cliquer plutôt qu'appeler.",
+      "lead": "Échangez, bridgez, tradez des perps, automatisez et copiez dans le Terminal ou Telegram. C'est le routage et l'exécution décrits ci-dessus, via une interface plutôt qu'une API.",
       "ariaLabel": "Cas d’usage de Suwappu",
       "item01Title": "Swap & routage",
       "item01Body": "Le meilleur prix parmi Jupiter, OKX, 0x, Li.Fi, CoW, Socket et Jito, mis en concurrence à chaque requête.",
@@ -343,7 +343,11 @@
       "fedrampBody": "Un dossier de preuves avec correspondance NIST SP 800-53 et un profil de déploiement gouvernemental fail-closed."
     },
     "schematic": "Schéma",
-    "rankCaption": "Schéma · l'ordre varie selon la demande"
+    "rankCaption": "Schéma · l'ordre varie selon la demande",
+    "more": {
+      "title": "Aussi chez Suwappu",
+      "lead": "Deux autres produits que nous opérons, avec leurs propres pages."
+    }
   },
   "cta": {
     "kicker": "Commencez maintenant",

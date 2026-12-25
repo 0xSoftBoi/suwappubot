@@ -8,7 +8,7 @@
  *    at the required confirmation depth; (invoiceId, refKey) is unique so rescans are idempotent.
  */
 import { createHash, randomBytes, randomInt } from 'node:crypto'
-import { and, desc, eq, inArray, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import { Context, Effect, Layer, Option } from 'effect'
 import {
 	type BankInvoice,
@@ -26,7 +26,7 @@ import { type BankAsset, findAsset } from './assets'
 import { BankLedgerService } from './BankLedgerService'
 import { BankTransferService } from './BankTransferService'
 import { b58encode } from './chain'
-import { type BankOwner, bankDb } from './db'
+import { type BankOwner, bankDb, withDbLock } from './db'
 import { bankErr } from './errors'
 import { assertSpendable } from './systemDebit'
 import { evmHead, evmTransferLogs, MAX_LOG_RANGE, solReceivedBy, solReferenceSignatures } from './onchainScan'
@@ -180,6 +180,15 @@ const creditInvoiceSql = (invoiceId: string, amount: bigint) => sql`
 		paid_at = case when status <> 'void' and paid_minor + ${amount.toString()}::numeric >= amount_minor then now() else paid_at end,
 		updated_at = now()
 	where id = ${invoiceId} and status <> 'draft'`
+
+/** MONEY-PATH: release (mark failed) a pending reservation whose transfer never came into existence; link it if it did. */
+const releaseIfNoTransfer = (paymentId: string, owner: BankOwner, key: string): PayFx<void> =>
+	bankDb(async (db) => {
+		const r = (await db.execute(sql`select id, status from bank_transfers where owner_type = ${owner.ownerType} and owner_id = ${owner.ownerId} and idempotency_key = ${key} limit 1`)) as unknown as Array<{ id: string; status: string }>
+		const t = r[0]
+		if (!t) await db.update(bankInvoicePayments).set({ status: 'failed' }).where(and(eq(bankInvoicePayments.id, paymentId), eq(bankInvoicePayments.status, 'pending'), isNull(bankInvoicePayments.transferId)))
+		else await db.update(bankInvoicePayments).set({ transferId: t.id }).where(and(eq(bankInvoicePayments.id, paymentId), isNull(bankInvoicePayments.transferId)))
+	}).pipe(Effect.catchAll(() => Effect.void))
 
 // ------------------------------------------------------------------ implementation
 
@@ -554,35 +563,59 @@ export const BankPaymentsServiceLive = Layer.succeed(BankPaymentsService, {
 			{ const sysErr = assertSpendable(from); if (sysErr) return yield* Effect.fail(sysErr) } // MONEY-PATH: system-kind accounts are never user-spendable
 			if (from.asset !== inv.asset || from.chain !== inv.chain)
 				return yield* Effect.fail(bankErr('VALIDATION', `Invoice is denominated in ${inv.asset} on ${inv.chain}; convert with /fx first or pay from a matching account`))
-			const remaining = BigInt(inv.amountMinor) - BigInt(inv.paidMinor)
-			const pending = yield* bankDb(async (db) => {
-				const r = await db.execute(sql`select coalesce(sum(amount_minor),0)::text as s from bank_invoice_payments where invoice_id = ${inv.id} and status = 'pending'`)
-				return BigInt((r as unknown as Array<{ s: string }>)[0]?.s ?? '0')
-			})
-			const amount = yield* guard(() => (input.amountMinor ? parseMinor(input.amountMinor) : remaining))
-			// Replays of the same client key re-enter here with their own pending row already counted — so only enforce
-			// the cap against OTHER in-flight payments when this key has not been used before.
+			const amount = yield* guard(() => (input.amountMinor ? parseMinor(input.amountMinor) : null))
 			const key = idemKey('inv', inv.id, sha(input.idempotencyKey))
 			const refKey = `transfer:${key}`
-			const [known] = yield* bankDb((db) => db.select().from(bankInvoicePayments).where(and(eq(bankInvoicePayments.invoiceId, inv.id), eq(bankInvoicePayments.refKey, refKey))).limit(1))
-			if (!known && amount + pending > remaining) return yield* Effect.fail(bankErr('VALIDATION', `Amount exceeds the outstanding balance of ${remaining - pending}`))
-			if (amount <= 0n) return yield* Effect.fail(bankErr('CONFLICT', 'Invoice has nothing outstanding'))
-			const t = yield* xfer.transfer({
-				owner,
-				idempotencyKey: key,
-				type: 'internal',
-				fromAccountId: from.id,
-				toAccountId: inv.payeeAccountId,
-				amountMinor: amount.toString(),
-				memo: `Invoice ${inv.slug}`.slice(0, 280),
-				metadata: { invoiceId: inv.id, module: 'payments' },
-			})
+			// MONEY-PATH: serialise per invoice. Under the lock: read paid + OTHER pending reservations in ONE statement, validate, and
+			// reserve by inserting the pending row BEFORE the transfer. The lock is released before the transfer (and before the
+			// executor takes its wallet lock), so lock order is always invoice -> (released) -> wallet. A same-key replay re-uses its own row.
+			const payment0 = yield* withDbLock(
+				`invoice-pay:${inv.id}`,
+				bankDb(async (db) => {
+					const r = (await db.execute(sql`select status, (amount_minor - paid_minor)::text as remaining,
+						(select coalesce(sum(amount_minor),0)::text from bank_invoice_payments where invoice_id = ${inv.id} and status = 'pending' and ref_key <> ${refKey}) as pending
+						from bank_invoices where id = ${inv.id}`)) as unknown as Array<{ status: string; remaining: string; pending: string }>
+					const cur = r[0]
+					if (!cur) throw bankErr('NOT_FOUND', 'Invoice not found')
+					const [known] = await db.select().from(bankInvoicePayments).where(and(eq(bankInvoicePayments.invoiceId, inv.id), eq(bankInvoicePayments.refKey, refKey))).limit(1)
+					// A replay whose row already progressed (has a transfer, or is settled) is returned as-is.
+					if (known && (known.transferId || known.status !== 'failed')) return known
+					if (!(LIVE as string[]).includes(cur.status)) throw bankErr('CONFLICT', `Invoice is ${cur.status}`)
+					const remaining = BigInt(cur.remaining)
+					const pending = BigInt(cur.pending)
+					const amt = amount ?? remaining - pending
+					if (amt <= 0n) throw bankErr('CONFLICT', 'Invoice has nothing outstanding')
+					if (amt + pending > remaining) throw bankErr('VALIDATION', `Amount exceeds the outstanding balance of ${remaining - pending}`)
+					if (known) {
+						const [u] = await db.update(bankInvoicePayments).set({ status: 'pending', amountMinor: amt.toString() }).where(and(eq(bankInvoicePayments.id, known.id), eq(bankInvoicePayments.status, 'failed'))).returning()
+						return u ?? known
+					}
+					const [row] = await db
+						.insert(bankInvoicePayments)
+						.values({ id: uid('ipay'), invoiceId: inv.id, payerOwnerType: owner.ownerType, payerOwnerId: owner.ownerId, source: 'bank', refKey, amountMinor: amt.toString(), transferId: null, status: 'pending' })
+						.returning()
+					return row!
+				}),
+			)
+			const amt = BigInt(payment0.amountMinor)
+			const t = yield* xfer
+				.transfer({
+					owner,
+					idempotencyKey: key,
+					type: 'internal',
+					fromAccountId: from.id,
+					toAccountId: inv.payeeAccountId,
+					amountMinor: amt.toString(),
+					memo: `Invoice ${inv.slug}`.slice(0, 280),
+					metadata: { invoiceId: inv.id, module: 'payments' },
+				})
+				.pipe(
+					// Release the reservation if no transfer exists for this key (the debit never happened); if one exists, the job reconciles it.
+					Effect.tapError(() => releaseIfNoTransfer(payment0.id, owner, key)),
+				)
 			const payment = yield* bankDb(async (db) => {
-				await db
-					.insert(bankInvoicePayments)
-					.values({ id: uid('ipay'), invoiceId: inv.id, payerOwnerType: owner.ownerType, payerOwnerId: owner.ownerId, source: 'bank', refKey, amountMinor: amount.toString(), transferId: t.id, status: 'pending' })
-					.onConflictDoNothing()
-				const [p] = await db.select().from(bankInvoicePayments).where(and(eq(bankInvoicePayments.invoiceId, inv.id), eq(bankInvoicePayments.refKey, refKey))).limit(1)
+				await db.update(bankInvoicePayments).set({ transferId: t.id }).where(and(eq(bankInvoicePayments.id, payment0.id), isNull(bankInvoicePayments.transferId)))
+				const [p] = await db.select().from(bankInvoicePayments).where(eq(bankInvoicePayments.id, payment0.id)).limit(1)
 				return p!
 			})
 			if (t.status === 'confirmed') yield* settlePayment(payment.id)
@@ -606,7 +639,13 @@ export const BankPaymentsServiceLive = Layer.succeed(BankPaymentsService, {
 			// 1. Pending bank payments: advance from the transfer's real state.
 			const pend = yield* bankDb((db) => db.select().from(bankInvoicePayments).where(and(eq(bankInvoicePayments.status, 'pending'), eq(bankInvoicePayments.source, 'bank'))).limit(100))
 			for (const p of pend) {
-				if (!p.payerOwnerType || !p.transferId) continue
+				if (!p.payerOwnerType) continue
+				if (!p.transferId) {
+					// Reservation written but the transfer call never recorded (crash/timeout): after 10 min resolve it from the transfer's key.
+					if (Date.now() - p.createdAt.getTime() > 10 * 60_000 && p.refKey.startsWith('transfer:'))
+						yield* releaseIfNoTransfer(p.id, toOwner(p.payerOwnerType, p.payerOwnerId!), p.refKey.slice('transfer:'.length))
+					continue
+				}
 				const t = yield* xfer.getTransfer(toOwner(p.payerOwnerType, p.payerOwnerId!), p.transferId).pipe(Effect.option)
 				if (Option.isNone(t)) continue
 				if (t.value.status === 'confirmed') {

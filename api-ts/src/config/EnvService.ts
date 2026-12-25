@@ -17,6 +17,12 @@ export const EnvSchema = Schema.Struct({
 
 	// Telegram
 	TELEGRAM_BOT_TOKEN: Schema.optional(Schema.String),
+	// Telegram bot @username (no @). Used for bank approval / web-login deep links and for
+	// Stripe card checkouts started in the bot, which return through a t.me deep link.
+	TELEGRAM_BOT_USERNAME: Schema.optionalWith(Schema.String, { default: () => 'suwappubot' }),
+	// Where web (non-Telegram) Stripe checkouts return. Must be a page that exists:
+	// the old default (first ALLOWED_ORIGINS entry, app.suwappu.bot) has no deployment.
+	BILLING_WEB_RETURN_URL: Schema.optionalWith(Schema.String, { default: () => 'https://terminal.suwappu.bot' }),
 
 	// API Keys
 	ADMIN_API_KEY: Schema.optional(Schema.String),
@@ -35,6 +41,9 @@ export const EnvSchema = Schema.Struct({
 		default: () => 'https://api.turnkey.com',
 	}),
 
+	// Parent domain of the session cookie (must equal Python's SESSION_COOKIE_DOMAIN); used only to clear it on bank logout.
+	SESSION_COOKIE_DOMAIN: Schema.optional(Schema.String),
+
 	// JWT
 	JWT_SECRET: Schema.optional(Schema.String),
 
@@ -47,6 +56,12 @@ export const EnvSchema = Schema.Struct({
 		default: () =>
 			'https://app.suwappu.bot,https://terminal.suwappu.bot,https://www.suwappu.bot,https://suwappu.bot,https://devfront.suwappu.bot,http://localhost:3000,http://localhost:5173',
 	}),
+
+	// Bank web (browser) surface: ONLY these hosts may use /bank/web-login/* and the bank web cookie. Comma list, lower-case, no port.
+	// Includes the terminal's railway.app host: the Cloudflare Worker re-issues requests there, so terminal nginx forwards THAT Host to api-ts.
+	BANK_WEB_HOSTS: Schema.optionalWith(Schema.String, { default: () => 'terminal.suwappu.bot,terminal-production-7906.up.railway.app' }),
+	/** Canonical PUBLIC host of the bank web UI: the EIP-4361 `domain` (and uri host) of wallet sign-in. Never derived from the request Host. */
+	BANK_WEB_PUBLIC_HOST: Schema.optionalWith(Schema.String, { default: () => 'terminal.suwappu.bot' }),
 
 	// Showcase site base URL — used for web checkout success/cancel redirects
 	SHOWCASE_BASE_URL: Schema.optionalWith(Schema.String, {
@@ -226,6 +241,38 @@ export const EnvSchema = Schema.Struct({
 	// facilitator automatically.
 	CDP_API_KEY_ID: Schema.optional(Schema.String),
 	CDP_API_KEY_SECRET: Schema.optional(Schema.String),
+
+	// ── x402 v2 batch-settlement (payment channels) ──────────────────────────
+	// Agents deposit once into on-chain escrow, then pay every call with an
+	// off-chain signed cumulative voucher (verified by ECDSA recovery, no chain
+	// round-trip). A channel manager claims many vouchers in one tx and sweeps
+	// them to the collector. Needs X402_FACILITATOR_ENABLED=true too (deposits,
+	// claims and settles go through the facilitator). OFF by default.
+	X402_BATCH_SETTLEMENT_ENABLED: Schema.optionalWith(Schema.String, { default: () => 'false' }),
+	// Comma-separated networks (short name or CAIP-2) batch-settlement is offered on.
+	X402_BATCH_NETWORKS: Schema.optionalWith(Schema.String, { default: () => 'base' }),
+	// Optional dedicated receiver-authorizer EOA key (signs claim/refund
+	// authorizations). Recommended by the spec; when unset the facilitator's
+	// advertised receiverAuthorizer is used. NOT the collector key — it holds no funds.
+	X402_RECEIVER_AUTHORIZER_PK: Schema.optional(Schema.String),
+	// Seconds a payer must wait after requesting a timed withdrawal. Claims run far
+	// more often than this, so no voucher can be withdrawn out from under us.
+	X402_BATCH_WITHDRAW_DELAY_SECS: Schema.optionalWith(Schema.String, { default: () => '86400' }),
+	// Run the claim/settle/refund loop in this process. Turn off on extra replicas
+	// if you want a single settlement worker (claims are cumulative + idempotent
+	// on-chain, so running it on several replicas is safe, just wasteful).
+	X402_BATCH_WORKER_ENABLED: Schema.optionalWith(Schema.String, { default: () => 'true' }),
+	X402_BATCH_CLAIM_INTERVAL_SECS: Schema.optionalWith(Schema.String, { default: () => '60' }),
+	X402_BATCH_SETTLE_INTERVAL_SECS: Schema.optionalWith(Schema.String, { default: () => '300' }),
+	X402_BATCH_REFUND_IDLE_SECS: Schema.optionalWith(Schema.String, { default: () => '86400' }),
+	// Public origin used for x402 v2 `resource.url` (absolute URL per spec).
+	X402_PUBLIC_ORIGIN: Schema.optionalWith(Schema.String, {
+		default: () => 'https://api.suwappu.bot',
+	}),
+	// ERC-8021 builder code (mint at base.dev, ^[a-z0-9_]{1,32}$) — on-chain attribution of x402 settlements.
+	X402_BUILDER_CODE: Schema.optional(Schema.String),
+	// Dedicated EOA key that signs x402 offers + receipts (offer-receipt extension). Holds no funds.
+	X402_RECEIPT_SIGNER_PK: Schema.optional(Schema.String),
 
 	// Recurring crypto billing via Base Spend Permissions (true auto-renew). OFF by
 	// default — needs a funded operator (spender) key on Base. SPEND_OPERATOR_PK is

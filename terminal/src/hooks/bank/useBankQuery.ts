@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useQuery, type QueryKey, type UseQueryOptions, type UseQueryResult } from '@tanstack/react-query'
-import { hasBankCredential } from '../../lib/bankAuth'
+import { useHasBankCredential } from '../../lib/bankAuth'
 
 /**
  * `useQuery` for bank data: stays idle until a bank credential exists (Telegram initData, or local dev),
@@ -9,7 +9,7 @@ import { hasBankCredential } from '../../lib/bankAuth'
 export function useBankQuery<TQueryFnData = unknown, TError = Error, TData = TQueryFnData, TKey extends QueryKey = QueryKey>(
   options: UseQueryOptions<TQueryFnData, TError, TData, TKey>,
 ): UseQueryResult<TData, TError> {
-  const cred = hasBankCredential()
+  const cred = useHasBankCredential()
   const e = options.enabled
   const enabled = typeof e === 'function' ? ((q: never) => cred && (e as (q: never) => boolean)(q)) : cred && (e ?? true)
   // Bank data re-checks itself when the app returns to the foreground (Telegram fires visibilitychange) and when the network comes back.
