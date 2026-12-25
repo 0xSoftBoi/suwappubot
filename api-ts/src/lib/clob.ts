@@ -322,12 +322,18 @@ export class MatchingEngine {
 		return order ? { price: top.price, order } : undefined
 	}
 
-	private crossableQty(takerSide: Side, limit: bigint, exclude: string): bigint {
+	/** Quantity `account` can really take, in matching order, up to `limit`. */
+	private crossableQty(takerSide: Side, limit: bigint, account: string): bigint {
 		const levels = takerSide === 'bid' ? this.asks : this.bids
 		let total = 0n
 		for (const l of levels) {
 			if (takerSide === 'bid' ? l.price > limit : l.price < limit) break
-			for (const o of l.queue) if (o.account !== exclude) total += o.qty
+			for (const o of l.queue) {
+				if (o.account !== account) total += o.qty
+				// CancelTaker stops matching at the taker's own order, so nothing
+				// behind it counts: a FOK would otherwise fill partly.
+				else if (this.stp === 'CancelTaker') return total
+			}
 		}
 		return total
 	}
