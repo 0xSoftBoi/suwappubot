@@ -140,6 +140,9 @@ TIER_LIMITS = {
 }
 
 
+_SETTLE_INTENT_PREFIX = "x402-settle-intent"
+
+
 @dataclass
 class X402PaymentRequest:
     """x402 payment request structure."""
@@ -171,6 +174,17 @@ class X402PaymentRequest:
             domain = X402_EIP712_DOMAINS.get(self.chain)
             if domain and domain["symbol"] == self.token_symbol:
                 extra.update({"name": domain["name"], "version": domain["version"]})
+            else:
+                # No verified EIP-712 domain: an EIP-3009 challenge would be
+                # unsignable. Advertise nothing; clients pay by transfer + tx hash.
+                return {
+                    "x402Version": 2,
+                    "resource": {
+                        "url": resource or f"suwappu://x402/{self.payment_id}",
+                        "description": self.memo,
+                    },
+                    "accepts": [],
+                }
             accepts.append(
                 {
                     "scheme": "exact",
@@ -745,25 +759,41 @@ class X402Service:
         token_address: str,
         expected_recipient: str,
     ) -> tuple[bool, str, Optional[str], Optional[str]]:
+        """4-tuple wrapper over :meth:`_settle_signed_payment_ex` (drops ``ambiguous``)."""
+        ok, msg, payer, tx, _ = await self._settle_signed_payment_ex(
+            payment_payload, chain, expected_amount, token_address, expected_recipient
+        )
+        return ok, msg, payer, tx
+
+    async def _settle_signed_payment_ex(
+        self,
+        payment_payload: Any,
+        chain: str,
+        expected_amount: Any,
+        token_address: str,
+        expected_recipient: str,
+    ) -> tuple[bool, str, Optional[str], Optional[str], bool]:
         """Verify + settle a signed x402 ``exact`` payload (v2 or v1).
 
-        Returns (success, message, payer, settlement_tx_hash). Requirements are
+        Returns (success, message, payer, settlement_tx_hash, ambiguous);
+        ``ambiguous`` means funds may have moved although success is False.
+        Requirements are
         built from OUR expected amount/asset/recipient (server-authoritative);
         the payload's ``accepted`` block is only cross-checked against them.
         Native coins have no EIP-3009 rail and are refused.
         """
         short = normalize_network(chain)
         if not short:
-            return False, f"Unsupported chain: {chain}", None, None
+            return False, f"Unsupported chain: {chain}", None, None, False
         if not token_address or token_address.lower() == "0x" + "0" * 40:
-            return False, "Signed x402 payments require an EIP-3009 token", None, None
+            return False, "Signed x402 payments require an EIP-3009 token", None, None, False
         if not expected_recipient:
-            return False, "No payment recipient configured", None, None
+            return False, "No payment recipient configured", None, None, False
         try:
             decimals = self.token_decimals(short, token_address)
             amount_atomic = to_atomic_amount(expected_amount, decimals)
         except Exception as e:
-            return False, f"Invalid amount: {e}", None, None
+            return False, f"Invalid amount: {e}", None, None, False
 
         domain = X402_EIP712_DOMAINS.get(short)
         tokens = self.payment_tokens.get(short, {})
@@ -782,7 +812,13 @@ class X402Service:
             ),
         )
         if not result.success:
-            return False, result.error or "Settlement failed", result.payer, None
+            return (
+                False,
+                result.error or "Settlement failed",
+                result.payer,
+                result.tx_hash,
+                result.ambiguous,
+            )
 
         # Don't take the facilitator's word for it: a misconfigured or hostile
         # facilitator could return success with any tx hash. Confirm the
@@ -817,8 +853,15 @@ class X402Service:
                 f"Settlement not confirmed on-chain: {msg} (settlement tx {result.tx_hash})",
                 result.payer,
                 result.tx_hash,
+                True,
             )
-        return True, f"x402 v{result.x402_version} exact settled", chain_payer, result.tx_hash
+        return (
+            True,
+            f"x402 v{result.x402_version} exact settled",
+            chain_payer,
+            result.tx_hash,
+            False,
+        )
 
     def _user_bound_evm_wallets(self, user_id: int) -> List[str]:
         """Lowercased EVM wallet addresses bound to ``user_id`` (sender-spoof set)."""
@@ -925,6 +968,24 @@ class X402Service:
             if payment.status == PaymentStatus.COMPLETED:
                 return True, "Already completed"
 
+            # A signed-payload settlement was started and never resolved (crash,
+            # facilitator timeout, unconfirmed hash). Funds may have moved, and the
+            # EIP-3009 nonce is spent either way: fail closed instead of settling
+            # again. Resolve by resubmitting the settlement tx on the tx_hash path.
+            if payment_payload is not None and (payment.receipt or "").startswith(
+                _SETTLE_INTENT_PREFIX
+            ):
+                logger.error(
+                    f"Payment {payment_id} has an unresolved settlement intent "
+                    f"({payment.receipt}); refusing to settle again (reconcile)."
+                )
+                return (
+                    False,
+                    "A previous settlement attempt for this payment is unresolved. "
+                    "Do not pay again; submit the settlement transaction hash or "
+                    "contact support.",
+                )
+
             # Rows created before token_address was persisted have it NULL; an
             # empty address verifies as a *native* transfer, so a USDC-priced
             # tier could be bought with ~price units of a sub-$1 gas token.
@@ -936,6 +997,7 @@ class X402Service:
                 payment.status = PaymentStatus.FAILED
                 return False, "Verification failed: unknown payment token"
 
+            settled_tx: Optional[str] = None  # set once funds may have moved
             # Verify transaction on-chain
             try:
                 if payment_payload is not None:
@@ -958,17 +1020,55 @@ class X402Service:
                         )
                     # x402 v2: settle the signed authorization; the settlement tx
                     # hash becomes the replay-ledger key below.
-                    success, message, sender, settled_tx = await self.settle_signed_payment(
+                    # Persist the intent BEFORE funds move (and release nothing
+                    # else): a crash or failed commit after settlement then leaves
+                    # a durable marker that blocks a second settle and tells ops
+                    # which authorization to reconcile.
+                    auth = (getattr(payment_payload, "payload", None) or {}).get(
+                        "authorization"
+                    ) or {}
+                    if isinstance(payment_payload, dict):
+                        auth = (payment_payload.get("payload") or {}).get("authorization") or auth
+                    payment.receipt = (
+                        f"{_SETTLE_INTENT_PREFIX} signer={signer} nonce={auth.get('nonce')} "
+                        f"at={datetime.now(timezone.utc).isoformat()}"
+                    )
+                    session.commit()
+                    # Re-take the row lock released by the commit.
+                    session.refresh(payment, with_for_update=True)
+                    # The tx_hash path takes no lock, so it can complete this payment
+                    # inside the commit/refresh window. Settling now would charge twice.
+                    if payment.status == PaymentStatus.COMPLETED:
+                        return True, "Already completed"
+                    (
+                        success,
+                        message,
+                        sender,
+                        settled_tx,
+                        ambiguous,
+                    ) = await self._settle_signed_payment_ex(
                         payment_payload,
                         chain=payment.chain,
                         expected_amount=payment.amount,
                         token_address=expected_token,
                         expected_recipient=self.payment_recipient,
                     )
+                    if settled_tx:
+                        payment.tx_hash = settled_tx  # record for reconciliation
                     if success:
                         tx_hash = settled_tx
-                    elif settled_tx:
-                        payment.tx_hash = settled_tx  # record for reconciliation
+                    elif settled_tx or ambiguous:
+                        # Funds may have moved: keep PENDING (never FAILED, which
+                        # is retryable/re-creditable) and keep the intent marker
+                        # plus hash so it can be reconciled.
+                        payment.receipt = f"{payment.receipt} tx={settled_tx or 'unknown'}"
+                        logger.error(
+                            f"Payment {payment_id} settlement ambiguous, left PENDING "
+                            f"for reconciliation: {message} tx={settled_tx}"
+                        )
+                        return False, f"Verification failed: {message}"
+                    else:
+                        payment.receipt = None  # definite failure: nothing settled
                 else:
                     # Verify the transaction matches payment parameters
                     success, message, sender = await self._verify_transaction_on_chain(
@@ -990,7 +1090,8 @@ class X402Service:
                 # THIS user's EVM wallets. Fail closed if we can't resolve it.
                 bound_wallets = self._user_bound_evm_wallets(payment.user_id)
                 if not self._sender_is_bound(sender, bound_wallets):
-                    payment.status = PaymentStatus.FAILED
+                    if not settled_tx:  # funds moved by our settle: keep PENDING
+                        payment.status = PaymentStatus.FAILED
                     logger.warning(
                         f"Payment {payment_id} sender-spoof rejected: on-chain payer "
                         f"{sender} is not a wallet bound to user {payment.user_id}"
@@ -1014,7 +1115,8 @@ class X402Service:
                     consumed_by=str(payment.user_id),
                 )
                 if not consumed:
-                    payment.status = PaymentStatus.FAILED
+                    if not settled_tx:
+                        payment.status = PaymentStatus.FAILED
                     logger.warning(
                         f"Payment {payment_id} rejected: tx_hash {tx_hash} already "
                         f"consumed (replay / cross-surface double-redeem)."
@@ -1026,6 +1128,8 @@ class X402Service:
 
                 # Mark as completed
                 payment.tx_hash = tx_hash
+                if (payment.receipt or "").startswith(_SETTLE_INTENT_PREFIX):
+                    payment.receipt = f"{payment.receipt} settled tx={tx_hash}"
                 payment.status = PaymentStatus.COMPLETED
                 payment.completed_at = datetime.now(timezone.utc)
 
@@ -1044,8 +1148,16 @@ class X402Service:
                 return True, "Payment verified"
 
             except Exception as e:
-                payment.status = PaymentStatus.FAILED
-                logger.error(f"Payment verification failed: {e}")
+                if settled_tx:
+                    # Settled but not yet credited: never FAILED, never drop the hash.
+                    payment.tx_hash = settled_tx
+                    logger.error(
+                        f"Payment {payment_id} errored AFTER settlement {settled_tx}; "
+                        f"left PENDING for reconciliation: {e}"
+                    )
+                else:
+                    payment.status = PaymentStatus.FAILED
+                    logger.error(f"Payment verification failed: {e}")
                 return False, str(e)
 
     # =========================================================================

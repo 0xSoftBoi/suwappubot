@@ -189,6 +189,18 @@ _PREMATURE_FAILURE_SENTINEL = "[unstarted]"
 # forever would grow the reconciler's working set without bound.
 _PREMATURE_REEXAMINE_WINDOW = timedelta(hours=24)
 
+# FAILED-with-uncertainty verdicts (funds may have left the wallet; the swap row
+# is UNKNOWN or carries a hash). The tx_poller can later resolve that swap to
+# COMPLETED, but nothing updates the order, so the reconciler re-reads these and
+# _complete_limit_order lets a confirmed submit override the failure. Longer
+# window than the premature one: chain/bridge resolution can take days.
+_UNVERIFIED_FAILURE_PREFIXES = (
+    "The swap could not be completed and its outcome could not be verified",
+    "Execution outcome could not be verified",
+    "The swap was broadcast on-chain but did not complete",
+)
+_UNVERIFIED_REEXAMINE_WINDOW = timedelta(days=7)
+
 
 def _unresolved_legacy_dca_attempt(session, order):
     """An in-flight or unverified attempt for this plan under the OLD key format.
@@ -1260,6 +1272,7 @@ class OrderService:
             # wrong (see _PREMATURE_FAILURE_SENTINEL); a hash, an UNKNOWN
             # outcome or a real swap failure is settled and is not reopened.
             reexamine_cutoff = datetime.utcnow() - _PREMATURE_REEXAMINE_WINDOW
+            unverified_cutoff = datetime.utcnow() - _UNVERIFIED_REEXAMINE_WINDOW
             orders = (
                 session.query(LimitOrder)
                 .filter(
@@ -1270,6 +1283,16 @@ class OrderService:
                             LimitOrder.tx_hash.is_(None),
                             LimitOrder.error_message.like(f"{_PREMATURE_FAILURE_SENTINEL}%"),
                             LimitOrder.updated_at >= reexamine_cutoff,
+                        ),
+                        and_(
+                            LimitOrder.status == OrderStatus.FAILED.value,
+                            or_(
+                                *[
+                                    LimitOrder.error_message.like(f"{p}%")
+                                    for p in _UNVERIFIED_FAILURE_PREFIXES
+                                ]
+                            ),
+                            LimitOrder.updated_at >= unverified_cutoff,
                         ),
                     )
                 )
@@ -1524,9 +1547,27 @@ class OrderService:
                         DCAOrder.id == order.id,
                         DCAOrder.executions_completed == expected,
                     )
+                    # Row lock: without it two replicas recovering the same
+                    # settled tranche both pass the counter check before either
+                    # writes. The loser blocks here, then re-evaluates the
+                    # counter filter against the winner's commit and gets None.
+                    .with_for_update()
                     .first()
                 )
                 if db_order is None:
+                    return False
+                # Belt and braces (and the only guard on dialects that ignore
+                # FOR UPDATE): the same settled trade is never recorded twice.
+                if (
+                    tx_hash
+                    and session.query(DCAExecution.id)
+                    .filter(
+                        DCAExecution.dca_order_id == order.id,
+                        DCAExecution.tx_hash == tx_hash,
+                    )
+                    .first()
+                    is not None
+                ):
                     return False
                 db_order.executions_completed += 1
                 # `or 0` on both: the column has a "0" default but a row

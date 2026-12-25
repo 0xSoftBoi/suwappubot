@@ -515,6 +515,17 @@ class TurnkeyClient:
                 "Turnkey returned no signedTransaction (missing or still-async "
                 "activity result) — transaction was NOT signed",
             )
+        body = signed[2:] if isinstance(signed, str) and signed[:2].lower() == "0x" else signed
+        if not isinstance(body, str) or not body:
+            raise TurnkeyActivityError(
+                None, "Turnkey returned an empty signedTransaction — transaction was NOT signed"
+            )
+        try:
+            bytes.fromhex(body)
+        except ValueError:
+            raise TurnkeyActivityError(
+                None, "Turnkey returned a non-hex signedTransaction — transaction was NOT signed"
+            ) from None
         return signed
 
     async def sign_raw_payload(

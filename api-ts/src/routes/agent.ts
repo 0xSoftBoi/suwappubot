@@ -150,6 +150,10 @@ const RESERVED_METADATA_KEYS = new Set([
 	'internal_wallet_id_solana',
 	'turnkey_wallet_id_solana',
 	'turnkey_sub_org_id_solana',
+	// Keyless x402 identity (verified payer). Written only by
+	// middleware/x402Keyless.ts; checkKeylessPayerOwnership trusts it for
+	// portfolio reads, so no client may ever set it.
+	'x402_payer',
 ])
 /** Strip server-reserved keys from user-supplied metadata. Returns a new object. */
 function sanitizeUserMetadata(
@@ -231,7 +235,30 @@ export function checkSolanaWalletOwnership(agent: Agent, addr: unknown): boolean
  * EVM-only execution paths keep checkEvmWalletOwnership.
  */
 export function checkWalletOwnership(agent: Agent, addr: unknown): boolean {
-	return checkEvmWalletOwnership(agent, addr) || checkSolanaWalletOwnership(agent, addr)
+	return (
+		checkEvmWalletOwnership(agent, addr) ||
+		checkSolanaWalletOwnership(agent, addr) ||
+		checkKeylessPayerOwnership(agent, addr)
+	)
+}
+
+/**
+ * Keyless x402 wallet agents (source 'x402-keyless') store their VERIFIED payer
+ * under the server-only metadata.x402_payer key, not wallet_address. That field is deliberately NOT
+ * reused for wallet_address so keyless agents never pass managed-wallet
+ * (server-signed execution) gates. This read-only clause lets a paying wallet
+ * read its own portfolio only.
+ */
+function checkKeylessPayerOwnership(agent: Agent, addr: unknown): boolean {
+	if (!isEvmAddress(addr)) return false
+	const md = (agent.metadata || {}) as Record<string, unknown>
+	// Only the server-only x402_payer key is trusted. metadata.wallet/source are
+	// descriptive and client-settable, so they prove nothing.
+	return (
+		typeof md.x402_payer === 'string' &&
+		isEvmAddress(md.x402_payer) &&
+		md.x402_payer.toLowerCase() === addr.toLowerCase()
+	)
 }
 
 /**

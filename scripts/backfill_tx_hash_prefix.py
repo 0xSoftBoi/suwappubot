@@ -153,6 +153,40 @@ def _plan_row(
     return updates, skips
 
 
+def _init_session_factory() -> bool:
+    """Bind database.db.SessionLocal to DATABASE_URL, connection only.
+
+    database.db.get_session raises "Database not initialized" in a fresh
+    process, and init_db() is an application bootstrap that also creates tables
+    and runs schema migrations -- not something a dry run may do. This only
+    creates an engine + sessionmaker; it issues no DDL.
+    """
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    import database.db as db
+
+    if db.SessionLocal is not None:
+        return True
+    url = os.environ.get("DATABASE_URL")
+    if not url:
+        try:
+            from bot.config.settings import settings
+
+            url = getattr(settings, "database_url", None)
+        except Exception:
+            url = None
+    if not url:
+        logger.error("DATABASE_URL is not set -- refusing to run.")
+        return False
+    url = db.normalize_database_url(url)
+    db.engine = create_engine(url, pool_pre_ping=True)
+    db.SessionLocal = sessionmaker(
+        autocommit=False, autoflush=False, bind=db.engine, expire_on_commit=False
+    )
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Backfill bare EVM tx hashes in swap_transactions to 0x form."
@@ -174,6 +208,9 @@ def main() -> int:
 
     from bot.models.swap import SwapTransaction
     from database.db import get_session
+
+    if not _init_session_factory():
+        return 2
 
     hex_chains = _hex_prefixed_chain_names()
     logger.info(

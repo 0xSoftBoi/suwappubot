@@ -76,6 +76,8 @@ export const RESERVED_METADATA_KEYS = [
 	'internal_user_id',
 	'internal_wallet_id',
 	'intercepta',
+	// Verified keyless x402 payer; server-written only (middleware/x402Keyless.ts).
+	'x402_payer',
 	// camelCase aliases that routes/predict.ts used to trust for signing.
 	'walletAddress',
 	'subOrgId',
