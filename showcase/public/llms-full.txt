@@ -7570,7 +7570,7 @@ Get a swap quote for a token pair.
 
 Prepare an unsigned self-custody transaction from a previously obtained quote. The caller remains responsible for reviewing, signing, and broadcasting the returned transaction.
 
-Each `quote_id` prepares one transaction. Once `execute_swap` returns one, the quote is used up, so a repeat call asks you to get a new quote; a failed or blocked call leaves it usable until it expires.
+`execute_swap` prepares one transaction per `quote_id`. Once it returns one, the quote is used up, so a repeat call asks you to get a new quote; a failed or blocked call leaves it usable until it expires. This covers `execute_swap` only: a `get_quote` call with an EVM `wallet_address` already returns a transaction you could sign, so sign the one from `get_quote` or the one from `execute_swap`, never both.
 
 `idempotency_key` on this MCP tool is an optional **correlation value**: the server echoes it with the prepared transaction so your own submission workflow can carry the same intent identifier forward. MCP preparation itself does not submit an on-chain transaction, so this field does not create server-side submission deduplication. For Suwappu-managed execution, use the REST `Idempotency-Key` header on `POST /v1/agent/swap/execute` instead.
 

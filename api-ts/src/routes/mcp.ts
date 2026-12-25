@@ -32,7 +32,7 @@ import { extractPaymentFromMeta, MCP_PAYMENT_RESPONSE_META_KEY } from '@x402/mcp
 import { chargeAgentForCall, costForTool, refundChargedCall, setX402Headers } from '../middleware/x402Payment'
 import { resolveRequestIp } from '../middleware/ipRateLimit'
 import { EnvService } from '../config/EnvService'
-import { cacheAgentQuote, deleteCachedQuote, getCachedQuote } from '../lib/quoteCache'
+import { cacheAgentQuote, type CachedQuote, claimCachedQuote, getCachedQuote } from '../lib/quoteCache'
 import { buildEvmSimulationReport, buildSolanaSimulationReport } from '../lib/swapSimulation'
 import { fetchTokenPrices, SUPPORTED_PRICE_SYMBOLS } from '../lib/prices'
 import { parseMppDirectoryResponse } from '../lib/mppDirectory'
@@ -1026,22 +1026,39 @@ async function policyGateResponseToMcpEnvelope(
 
 // Exported for src/__tests__/mcpExecuteSwapConsume.test.ts.
 export async function handleExecuteSwap(args: Record<string, unknown>, agent: Agent, c: Context) {
+	// MONEY-PATH: one quote yields one signable transaction from this tool. Take it
+	// before the first await: a delete after the build let two concurrent calls both
+	// return the trade. Anything short of a prepared transaction (policy block,
+	// Jupiter error, wrong wallet, a throw) puts it back so the call can be retried.
+	const claim = claimCachedQuote(args.quote_id as string)
+	const cached = claim?.value
+	// Reject a missing quote OR one belonging to another agent (cross-agent quote
+	// hijacking) — same generic message so existence can't be probed. Webapp quotes
+	// carry no agentId and aren't creatable via the MCP agent surface.
+	if (!claim || !cached || (cached.agentId !== undefined && cached.agentId !== agent.id)) {
+		claim?.restore()
+		return { isError: true, content: [{ type: 'text', text: 'Quote expired or not found. Get a new quote first.' }] }
+	}
+
+	let prepared = false
+	try {
+		const result = await prepareSwapTransaction(args, cached, agent, c)
+		prepared = !('isError' in result && result.isError)
+		return result
+	} finally {
+		if (!prepared) claim.restore()
+	}
+}
+
+async function prepareSwapTransaction(args: Record<string, unknown>, cached: CachedQuote, agent: Agent, c: Context) {
 	// idempotency_key is accepted for parity with POST /v1/agent/swap/execute, but this
 	// tool only returns an unsigned transaction for client-side signing (no backend
 	// execute call to dedupe here) — it is echoed back so callers can carry it through
 	// to whichever submission path they use.
-	const { quote_id, wallet_address, idempotency_key } = args as {
-		quote_id: string
+	const { wallet_address, idempotency_key } = args as {
 		wallet_address: string
 		idempotency_key?: string
 	}
-	const cached = getCachedQuote(quote_id)
-	// Reject a missing quote OR one belonging to another agent (cross-agent quote
-	// hijacking) — same generic message so existence can't be probed. Webapp quotes
-	// carry no agentId and aren't creatable via the MCP agent surface.
-	if (!cached || (cached.agentId !== undefined && cached.agentId !== agent.id))
-		return { isError: true, content: [{ type: 'text', text: 'Quote expired or not found. Get a new quote first.' }] }
-
 	const quote = cached.quote
 
 	// --- Institutional policy gate ---
@@ -1071,13 +1088,7 @@ export async function handleExecuteSwap(args: Record<string, unknown>, agent: Ag
 				}).pipe(Effect.mapError((e) => new ValidationError({ message: e.message })))
 			})
 		)
-		// A failed build keeps the quote, so a transient Jupiter error can be retried.
 		if (Either.isLeft(result)) return { isError: true, content: [{ type: 'text', text: result.left.message }] }
-		// MONEY-PATH: one quote yields one signable transaction. Left in the cache, a
-		// repeat call within the TTL returned the same trade again (an agent that
-		// retries would sign it twice) and counted it against spend caps each time.
-		// The REST approval path re-quotes from stored terms and never needs this id.
-		deleteCachedQuote(quote_id)
 		return { content: [{ type: 'text', text: JSON.stringify({
 			status: 'ready', chain: 'solana',
 			transaction: { type: 'solana', serialized_transaction: result.right.swapTransaction, last_valid_block_height: result.right.lastValidBlockHeight },
@@ -1101,7 +1112,7 @@ export async function handleExecuteSwap(args: Record<string, unknown>, agent: Ag
 			content: [{ type: 'text', text: 'This quote carries no transaction data. Get a new quote with wallet_address set, then call execute_swap with the new quote_id.' }],
 		}
 	}
-	const prepared = { content: [{ type: 'text', text: JSON.stringify({
+	return { content: [{ type: 'text', text: JSON.stringify({
 		status: 'ready', chain_type: 'evm',
 		transaction: {
 			to: quote.transactionRequest.to, from: wallet_address,
@@ -1111,9 +1122,6 @@ export async function handleExecuteSwap(args: Record<string, unknown>, agent: Ag
 		...(idempotency_key ? { idempotency_key } : {}),
 		instructions: 'Sign transaction with wallet and submit to chain RPC',
 	}) }] }
-	// Single use, as in the Solana branch above; only after the response is built.
-	deleteCachedQuote(quote_id)
-	return prepared
 }
 
 // Mirrors GET /v1/agent/swap/status/:swapId (src/routes/agent.ts)
