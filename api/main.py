@@ -88,7 +88,7 @@ from bot.services.api_client import api_client  # noqa: E402
 from bot.utils.preload import preload_config  # noqa: E402
 from bot.services.rpc_manager import rpc_manager  # noqa: E402
 from bot.services.aegis_service import get_aegis  # noqa: E402
-from database.db import init_db, engine, get_session, DATABASE_AVAILABLE  # noqa: E402
+from database.db import init_db, get_session, DATABASE_AVAILABLE  # noqa: E402
 from bot.models.user import User, Wallet  # noqa: E402
 from bot.models.swap import SwapTransaction, SwapStatus  # noqa: E402
 from bot.models.agent import RegisteredAgent  # noqa: E402
@@ -260,11 +260,7 @@ async def lifespan(app: FastAPI):
         logger.error(f"Database initialization error: {e}")
         logger.warning("⚠️ API will run in degraded mode without database")
 
-    # Set up database monitoring if database is available
-    if engine and db_success:
-        setup_db_monitoring(engine)
-        logger.info("✓ Database monitoring enabled")
-    else:
+    if not db_success:
         logger.warning("⚠️ Database monitoring disabled (no connection)")
 
     rt = _Runtime()
@@ -363,6 +359,14 @@ async def _start_db_dependents(app: FastAPI, rt: _Runtime) -> None:
         logger.error("Startup already ran in this process, not starting services again")
         return
     rt.started = True
+
+    # Read the engine from the module: init_db() assigns it, so the name imported
+    # at the top of this file is still None.
+    from database import db as db_module
+
+    if db_module.engine is not None:
+        setup_db_monitoring(db_module.engine)
+        logger.info("✓ Database monitoring enabled")
 
     # Reconcile any EXECUTING rows that have no tx_hash (process died mid-execution)
     #
