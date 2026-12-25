@@ -93,6 +93,10 @@ export const copyFollows = pgTable(
 		autoSellEnabled: boolean('auto_sell_enabled').default(true),
 		chainsFilter: varchar('chains_filter', { length: 200 }),
 
+		// Automatic-copy failure breaker (written by Python copy_service)
+		consecutiveFailures: integer('consecutive_failures').default(0),
+		autoPausedAt: timestamp('auto_paused_at'),
+
 		// Stats
 		totalCopiedTrades: integer('total_copied_trades').default(0),
 		totalCopiedVolume: real('total_copied_volume').default(0),

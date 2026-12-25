@@ -90,6 +90,11 @@ export function FollowingList() {
               <div className="text-[10px] text-terminal-text-muted">
                 Mode: <span className="text-terminal-text-secondary">{MODE_LABELS[trader.copyMode] || trader.copyMode}</span>
               </div>
+              {trader.autoCopyPaused && (
+                <div className="text-[10px] text-terminal-warn">
+                  Paused after repeated failures. Exits still copy. Resume from /following in the Telegram bot.
+                </div>
+              )}
             </div>
 
             {/* PnL */}

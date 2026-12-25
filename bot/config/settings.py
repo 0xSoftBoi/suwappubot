@@ -772,6 +772,19 @@ class Settings(BaseSettings):
         description="Default MetaMorpho USDC earn vault on Base (Steakhouse USDC)",
     )
 
+    # Automatic copy trading guards (bot/services/copy_service.py). Per follow,
+    # entries only: a copied exit is never delayed or blocked. 0 disables a guard.
+    copy_breaker_max_failures: int = Field(
+        default=3,
+        ge=0,
+        description="Pause a follow's auto-copy after this many consecutive failed entries",
+    )
+    copy_cooldown_seconds: int = Field(
+        default=30,
+        ge=0,
+        description="Minimum seconds between automatically copied entries for one follow",
+    )
+
     # Rug Protection auto-sell (bot/services/token_security/rug_service.py).
     # MONEY-PATH: when True, the bot subscribes to Raydium AMM logs and fires
     # unattended panic-sell swaps (25% slippage, full balance) for opted-in
