@@ -55,7 +55,7 @@ import { logger } from '../lib/logger'
 import { findActiveSessionDelegation, parseSignedDelegation } from '../lib/agentSessionLookup'
 import { buildRedeemSwapTx, delegationExpiry, SessionDelegationError } from '../lib/sessionDelegation'
 import type { AgentSessionDelegation } from '../db/schema/agentSessionDelegations'
-import { cacheAgentQuote, getCachedQuote } from '../lib/quoteCache'
+import { type CachedQuote, cacheAgentQuote, getCachedQuote } from '../lib/quoteCache'
 import { fetchTokenPrices, solanaMintUsdValue, SUPPORTED_PRICE_SYMBOLS } from '../lib/prices'
 import { buildEvmSimulationReport, buildSolanaSimulationReport } from '../lib/swapSimulation'
 import { verifyAuditChain, writeAuditLog } from '../services/audit'
@@ -3285,6 +3285,16 @@ async function maybeSessionExecution(a: {
 	}
 }
 
+/**
+ * Token name for the Python pipeline. Its balance guard reads the native SOL
+ * balance only for the symbol "SOL"; given the wrapped-SOL mint it reads an SPL
+ * token account, which a wallet holding plain SOL does not have. Jupiter wraps
+ * SOL itself, so native is the balance that gets spent. Other mints pass through.
+ */
+function solanaPipelineToken(mint: string): string {
+	return mint === SOLANA_TOKENS.SOL?.address ? 'SOL' : mint
+}
+
 // POST /v1/agent/swap/execute - Managed swap execution via Python pipeline
 agentRoutes.post('/swap/execute', async (c) => {
 	const agent = c.get('agent')
@@ -3316,16 +3326,44 @@ agentRoutes.post('/swap/execute', async (c) => {
 
 	const { quote_id, approval_id } = parsed.data
 
-	// Check agent has a Turnkey wallet with internal IDs
+	// Resolve the quote first: its chain decides which managed wallet signs.
+	let cachedQuote: CachedQuote | null = null
+	if (!approval_id) {
+		if (!quote_id) {
+			await refundSwapExecuteCharge(c, agent, 'quote_id or approval_id required')
+			return agentError(c, 400, 'VALIDATION_ERROR', 'quote_id or approval_id required', {
+				hint: 'First get a quote using POST /v1/agent/quote, then pass the quote_id here — or resubmit with approval_id after a require_approval response.',
+			})
+		}
+
+		// Look up cached quote (getCachedQuote returns null once the TTL has elapsed).
+		// Reject a missing/expired quote OR one created by a different agent — same generic
+		// message so cross-agent quote hijacking can't be probed.
+		cachedQuote = getCachedQuote(quote_id)
+		if (!cachedQuote || cachedQuote.agentId !== agent.id) {
+			await refundSwapExecuteCharge(c, agent, 'QUOTE_NOT_FOUND')
+			return agentError(c, 400, 'QUOTE_NOT_FOUND', 'Quote expired or not found', {
+				hint: 'Request a new quote using POST /v1/agent/quote',
+			})
+		}
+	}
+
+	// Check the agent has a Turnkey wallet with internal IDs on the quote's chain.
+	// Must stay ahead of the approval lookup and the policy gate, which both take
+	// walletAddress. An approval_id is always an EVM trade: the policy gate refuses
+	// Solana approvals, and resolveApprovalResubmit rejects a wallet that does not
+	// match the stored terms.
+	const walletChain: WalletChainType = cachedQuote?.isSolana ? 'solana' : 'evm'
+	const walletCfg = WALLET_CHAIN_CONFIG[walletChain]
 	const metadata = (agent.metadata as Record<string, unknown>) || {}
-	const internalUserId = metadata.internal_user_id as number | undefined
-	const internalWalletId = metadata.internal_wallet_id as number | undefined
-	const walletAddress = metadata.wallet_address as string | undefined
+	const internalUserId = metadata[walletCfg.internalUserKey] as number | undefined
+	const internalWalletId = metadata[walletCfg.internalWalletKey] as number | undefined
+	const walletAddress = metadata[walletCfg.addressKey] as string | undefined
 
 	if (!internalUserId || !internalWalletId || !walletAddress) {
 		await refundSwapExecuteCharge(c, agent, 'WALLET_NOT_FOUND')
-		return agentError(c, 400, 'WALLET_NOT_FOUND', 'No managed wallet found', {
-			hint: 'Create a wallet first using POST /v1/agent/wallets',
+		return agentError(c, 400, 'WALLET_NOT_FOUND', `No managed ${walletChain === 'solana' ? 'Solana' : 'EVM'} wallet found`, {
+			hint: `Create a wallet first using POST /v1/agent/wallets with {"chain_type":"${walletChain}"}`,
 		})
 	}
 
@@ -3418,23 +3456,7 @@ agentRoutes.post('/swap/execute', async (c) => {
 		approvalToFinalize = { id: approval_id, reserve: outcome.reserve }
 		;({ fromDecimals, toDecimals } = resolveSwapExecuteDecimals({ quote, isSolana }))
 	} else {
-		if (!quote_id) {
-			await refundSwapExecuteCharge(c, agent, 'quote_id or approval_id required')
-			return agentError(c, 400, 'VALIDATION_ERROR', 'quote_id or approval_id required', {
-				hint: 'First get a quote using POST /v1/agent/quote, then pass the quote_id here — or resubmit with approval_id after a require_approval response.',
-			})
-		}
-
-		// Look up cached quote (getCachedQuote returns null once the TTL has elapsed).
-		// Reject a missing/expired quote OR one created by a different agent — same generic
-		// message so cross-agent quote hijacking can't be probed.
-		const cached = getCachedQuote(quote_id)
-		if (!cached || cached.agentId !== agent.id) {
-			await refundSwapExecuteCharge(c, agent, 'QUOTE_NOT_FOUND')
-			return agentError(c, 400, 'QUOTE_NOT_FOUND', 'Quote expired or not found', {
-				hint: 'Request a new quote using POST /v1/agent/quote',
-			})
-		}
+		const cached = cachedQuote as CachedQuote // resolved above when approval_id is absent
 
 		if (!cached.isSolana && !managedQuoteRecipientOk(cached.quote as SwapQuote, metadata)) {
 			await refundSwapExecuteCharge(c, agent, 'quote recipient is not the managed wallet')
@@ -3526,8 +3548,8 @@ agentRoutes.post('/swap/execute', async (c) => {
 				provider: 'jupiter',
 				from_chain: 'solana',
 				to_chain: 'solana',
-				from_token: quote.inputMint,
-				to_token: quote.outputMint,
+				from_token: solanaPipelineToken(quote.inputMint),
+				to_token: solanaPipelineToken(quote.outputMint),
 				from_amount: quote.inAmount,
 				from_amount_human: parseFloat(quote.inAmount) / 10 ** fromDecimals,
 				to_amount: quote.outAmount,
