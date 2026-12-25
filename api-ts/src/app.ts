@@ -303,8 +303,8 @@ export function createApp(config: AppConfig) {
 	// Login endpoints mint sessions (and the widget one provisions wallets): rate limit per client IP at the gateway.
 	app.use('/auth/telegram', ipRateLimit(30))
 	app.use('/auth/telegram/widget', ipRateLimit(10))
-	app.use('/auth/turnkey/challenge', ...walletSignInRateLimit())
-	app.use('/auth/turnkey/verify', ...walletSignInRateLimit())
+	app.use('/auth/turnkey/challenge', walletSignInRateLimit())
+	app.use('/auth/turnkey/verify', walletSignInRateLimit())
 	app.route('/', createPythonProxyRoutes({ baseUrl: config.internalApiUrl }))
 
 	// Staking routes - SUWP token staking dashboard
