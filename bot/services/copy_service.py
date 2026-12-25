@@ -880,6 +880,7 @@ class CopyService:
                 return []
             if swap.idempotency_key and swap.idempotency_key.startswith("copy_"):
                 return []
+            # CONFIRMING: the poller can get to a bridge before this hook runs.
             if swap.status not in [
                 SwapStatus.SUBMITTED.value,
                 SwapStatus.CONFIRMING.value,

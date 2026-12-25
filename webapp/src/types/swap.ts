@@ -53,7 +53,7 @@ export interface SwapExecuteRequest {
 export interface SwapExecuteResult {
   success: boolean
   swapId: number
-  status: 'signed' | 'submitted' | 'completed' | 'failed'
+  status: 'signed' | 'submitted' | 'confirming' | 'completed' | 'failed'
   txHash?: string
   explorerUrl?: string
   swap: {

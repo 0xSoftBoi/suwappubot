@@ -17,7 +17,7 @@ export function useSwaps() {
     refetchInterval: (query) => {
       const data = query.state.data
       const hasPending = Array.isArray(data)
-        ? data.some((s) => ['pending', 'submitted', 'confirming'].includes(s.status))
+        ? data.some((s) => s.status === 'pending' || s.status === 'submitted' || s.status === 'confirming')
         : false
       return hasPending ? 8000 : false
     },

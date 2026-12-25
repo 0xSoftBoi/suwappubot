@@ -553,7 +553,7 @@ class ReferralService:
                             .filter(
                                 SwapTransaction.user_id.in_(referee_ids),
                                 SwapTransaction.status.in_(
-                                    ["completed", "submitted", "confirming"]
+                                    ["completed", "confirming", "submitted"]
                                 ),
                                 SwapTransaction.from_amount_usd.isnot(None),
                             )
