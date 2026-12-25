@@ -540,9 +540,11 @@ class Settings(BaseSettings):
     )
 
     lisk_rpc_url: str = Field(
-        # rpc.api.lisk.com no longer resolves (NXDOMAIN / 502 via proxy). Verified
-        # 2026-11-21: lisk.gateway.tenderly.co eth_chainId -> 0x46f (1135) and
-        # eth_call -> 0x. lisk.drpc.org has chain id but rejects eth_call.
+        # Lisk Chain itself was shut down in November 2026
+        # (https://lisk.com/blog/posts/lisk-chain-has-closed), so there is no
+        # replacement to configure. This gateway has answered HTTP 404 in
+        # production since it was deployed on 2026-12-11. It stays only so the
+        # chain keeps a (circuit-open) entry until Lisk is delisted from CHAINS.
         default="https://lisk.gateway.tenderly.co",
         description="Lisk RPC",
     )
@@ -579,8 +581,10 @@ class Settings(BaseSettings):
     ink_rpc_url: str = Field(default="https://rpc-gel.inkonchain.com", description="Ink RPC")
 
     # Solana RPC
+    # solana-rpc.publicnode.com removed: HTTP 403 on every retry in production,
+    # 2026-11-28 to 2026-12-24. Helius is added by rpc_manager when its key is set.
     solana_rpc_url: str = Field(
-        default="https://api.mainnet-beta.solana.com,https://solana-rpc.publicnode.com",
+        default="https://api.mainnet-beta.solana.com",
         description="Solana mainnet RPC URL(s)",
     )
 

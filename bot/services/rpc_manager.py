@@ -247,7 +247,6 @@ TRUSTED_RPC_DOMAINS = frozenset(
         "base.org",
         "avax.network",
         "fantom.network",
-        "ftm.tools",
         "linea.build",
         "mantle.xyz",
         "gnosischain.com",
@@ -258,10 +257,8 @@ TRUSTED_RPC_DOMAINS = frozenset(
         "zksync.io",
         "onflow.org",
         "hyperliquid.xyz",
-        "lisk.com",
         "sei-apis.com",
         "soneium.org",
-        "alt.technology",
         "abs.xyz",
         "kaia.io",
         "apechain.com",
@@ -272,6 +269,42 @@ TRUSTED_RPC_DOMAINS = frozenset(
         "taiko.xyz",
         "unichain.org",
         "flare.network",
+    }
+)
+
+# Hosts on otherwise-working trusted domains that never serve us. Chainlist still
+# lists them, so each one was probed at boot and again on every 6h refresh, only
+# to be dropped each time. The parent domain has to stay trusted because sibling
+# hosts are in active rotation (eth/base/bsc/arbitrum on blastapi.io, eth/base/
+# optimism on blockpi.network, most chains on drpc.org).
+#
+# From production logs and DNS counts, 2026-11-28 to 2026-12-25: each failed at
+# the boots checked and showed no recovery between them. Hosts that fail only some
+# of the time (1rpc.io quota, other drpc.org hosts, meowrpc.com) do not belong
+# here; the circuit breaker handles those. This gates chainlist discovery only: a URL set
+# in settings/env bypasses it.
+DEAD_RPC_HOSTS = frozenset(
+    {
+        # HTTP 403: the public tier appears withdrawn on these chains
+        "ava-mainnet.public.blastapi.io",
+        "bob-mainnet.public.blastapi.io",
+        "fantom-mainnet.public.blastapi.io",
+        "gnosis-mainnet.public.blastapi.io",
+        "mantle-mainnet.public.blastapi.io",
+        "optimism-mainnet.public.blastapi.io",
+        "polygon-mainnet.public.blastapi.io",
+        "rootstock-mainnet.public.blastapi.io",
+        "scroll-mainnet.public.blastapi.io",
+        # HTTP 503
+        "bsc.blockpi.network",
+        "gnosis.blockpi.network",
+        # HTTP 404
+        "fantom-rpc.publicnode.com",
+        "worldchain-mainnet.gateway.tenderly.co",
+        # No address record
+        "developer-access-mainnet.base.org",
+        # HTTP 400 "chain is not available on free plan"; Lisk Chain is shut down
+        "lisk.drpc.org",
     }
 )
 
@@ -302,7 +335,8 @@ def _is_trusted_rpc_url(url: str) -> bool:
     Used to gate endpoints discovered from the untrusted chainlist.org feed.
     Rejects non-https schemes, missing/malformed hosts, and any host that is not
     exactly a trusted domain or a subdomain of one (dot-anchored to block
-    registrable-suffix bypasses like ``evilpublicnode.com``).
+    registrable-suffix bypasses like ``evilpublicnode.com``). Also rejects the
+    individual hosts in ``DEAD_RPC_HOSTS``.
     """
     try:
         parsed = urlparse(url)
@@ -311,7 +345,7 @@ def _is_trusted_rpc_url(url: str) -> bool:
     if parsed.scheme != "https":
         return False
     host = (parsed.hostname or "").lower()
-    if not host:
+    if not host or host in DEAD_RPC_HOSTS:
         return False
     return any(host == d or host.endswith("." + d) for d in TRUSTED_RPC_DOMAINS)
 
