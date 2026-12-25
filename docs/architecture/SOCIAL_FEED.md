@@ -258,6 +258,21 @@ the main nav, on the desk it is a bottom tab. `webapp/` and `mobile/` have none.
 - `?social=<event id>` opens one card. The id is taken out of the address and kept
   for 15 minutes so that it survives signing in.
 
+Alerts are drawn only when the config says `notifications: true`:
+
+- The bell asks for the unread count when the page gets focus, a few seconds after
+  news on the stream (at most every 30 seconds) and every 3 minutes. The API counts
+  to 99, which shows as `99+`.
+- The inbox (`AlertsInbox.tsx`) opens a trade at the top of the feed through
+  `store.openLinked`. "Mark all as read" sends the newest cursor on screen, so an
+  alert that comes in meanwhile stays unread.
+- `AlertSettings.tsx` holds channels, quiet hours, the limit, followed traders and
+  followed tokens. Quiet hours and the limit show only when Telegram or a phone is
+  connected, because they do nothing to the inbox.
+- `paper` is offered only when the config says `paper: true`. The amount comes from
+  `paperCopyUsd` in the config, and without it the text names none. A copy trading
+  mode is text with a link to that screen, and nothing here can change it.
+
 To add an action to a card's menu, add an entry in `actionsFor` in
 `SocialHome.tsx`. There is no "save", because the API has nowhere to keep it.
 

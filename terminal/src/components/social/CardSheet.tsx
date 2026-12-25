@@ -27,11 +27,14 @@ export function CardSheet({
   actions,
   compact,
   onClose,
+  children,
 }: {
   card: SocialCard
   actions: CardAction[]
   compact: boolean
   onClose: () => void
+  /** Choices that stay in the sheet, above the actions. */
+  children?: ReactNode
 }) {
   const risk = useCardRisk(card, true)
   const state = riskState(risk)
@@ -55,6 +58,7 @@ export function CardSheet({
           </ul>
         )}
       </section>
+      {children}
       <ul className="py-1">
         {actions.map((action) => (
           <li key={action.id}>

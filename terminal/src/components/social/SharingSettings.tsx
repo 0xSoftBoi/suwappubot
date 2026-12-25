@@ -4,7 +4,7 @@ import { errorMessage, errorStatus, type SharingUpdate } from '../../lib/socialA
 import { WalletConnect } from '../auth/WalletConnect'
 import { TerminalSkeletonText } from '../foundation'
 
-function Switch({
+export function Switch({
   label,
   hint,
   checked,

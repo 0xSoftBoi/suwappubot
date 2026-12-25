@@ -1,10 +1,14 @@
 import { useQuery } from '@tanstack/react-query'
 import { socialApi } from '../lib/socialApi'
+import type { AlertFlags } from '../lib/socialAlerts'
 
-let configRequest: Promise<{ feed?: boolean }> | null = null
+/** Which social features this deployment has. A part whose flag is missing stays hidden. */
+export type SocialConfig = { feed?: boolean } & AlertFlags
+
+let configRequest: Promise<SocialConfig> | null = null
 
 /** Asked once per page load. Signing in refetches every query, and this answer does not change. */
-export function useSocialFeedEnabled(): boolean {
+export function useSocialConfig(): SocialConfig | undefined {
   const { data } = useQuery({
     queryKey: ['social', 'config'],
     queryFn: () => {
@@ -18,5 +22,9 @@ export function useSocialFeedEnabled(): boolean {
     gcTime: Infinity,
     retry: false,
   })
-  return data?.feed === true
+  return data
+}
+
+export function useSocialFeedEnabled(): boolean {
+  return useSocialConfig()?.feed === true
 }
