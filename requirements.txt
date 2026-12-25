@@ -41,7 +41,7 @@ attrs==26.1.0
     # via
     #   aiohttp
     #   pytempo
-base58==2.1.1
+base58==2.2.0
     # via
     #   -r requirements.in
     #   tronpy
@@ -92,6 +92,7 @@ eth-abi==5.2.0
     #   eth-account
     #   tronpy
     #   web3
+    #   x402
 eth-account==0.13.7
     # via
     #   -r requirements.in
@@ -100,6 +101,7 @@ eth-account==0.13.7
     #   py-order-utils
     #   pytempo
     #   web3
+    #   x402
 eth-hash[pycryptodome]==0.7.1
     # via
     #   eth-utils
@@ -113,6 +115,7 @@ eth-keys==0.7.0
     #   eth-account
     #   eth-keyfile
     #   starknet-py
+    #   x402
 eth-rlp==2.2.0
     # via eth-account
 eth-typing==5.2.1
@@ -136,7 +139,8 @@ eth-utils==5.3.1
     #   pytempo
     #   rlp
     #   web3
-fastapi==0.165.2
+    #   x402
+fastapi==0.168.4
     # via
     #   -r requirements.in
     #   sentry-sdk
@@ -176,6 +180,7 @@ httpx[http2]==0.28.1
     #   py-clob-client
     #   python-telegram-bot
     #   tronpy
+    #   x402
 httpx2[http2]==2.18.1
     # via
     #   -r requirements.in
@@ -280,6 +285,7 @@ pydantic==2.14.4
     #   pydantic-settings
     #   solana
     #   web3
+    #   x402
 pydantic-core==2.50.5
     # via pydantic
 pydantic-settings==2.16.4
@@ -288,7 +294,7 @@ pygments==2.20.0
     # via pytest
 pyjwt==2.15.1
     # via -r requirements.in
-pyotp==2.12.4
+pyotp==2.12.5
     # via -r requirements.in
 pytempo==0.7.0
     # via -r requirements.in
@@ -311,9 +317,9 @@ pyyaml==6.0.3
     # via
     #   aegis-shield
     #   uvicorn
-qrcode==8.2
+qrcode==8.3.1
     # via -r requirements.in
-redis==8.2.0
+redis==8.2.1
     # via -r requirements.in
 regex==2026.1.15
     # via parsimonious
@@ -390,6 +396,7 @@ typing-extensions==4.16.0
     #   typing-inspect
     #   typing-inspection
     #   web3
+    #   x402
 typing-inspect==0.9.0
     # via marshmallow-dataclass
 typing-inspection==0.4.5
@@ -397,15 +404,15 @@ typing-inspection==0.4.5
     #   fastapi
     #   pydantic
     #   pydantic-settings
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   -r requirements.in
     #   requests
     #   sentry-sdk
     #   types-requests
-uvicorn[standard]==0.56.0
+uvicorn[standard]==0.58.0
     # via -r requirements.in
-uvloop==0.23.0
+uvloop==0.24.0
     # via
     #   -r requirements.in
     #   uvicorn
@@ -415,6 +422,7 @@ web3==7.16.0
     # via
     #   -r requirements.in
     #   pytempo
+    #   x402
 websocket-client==1.9.0
     # via hyperliquid-python-sdk
 websockets==15.0.1
@@ -424,7 +432,7 @@ websockets==15.0.1
     #   starknet-py
     #   uvicorn
     #   web3
-x402[evm,httpx]==2.29.0
+x402[evm,httpx]==2.32.0
     # via -r requirements.in
 yarl==1.25.1
     # via aiohttp
