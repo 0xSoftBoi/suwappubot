@@ -131,6 +131,34 @@ const TRUSTED_SPEND_EXACT_ROUTES = new Set([
 	'POST /webapp/swap/execute',
 ])
 
+// Social trading feed (api/routes/social_feed.py). Signed-in reads and the
+// viewer's own preferences; nothing here can authorize a trade.
+const SOCIAL_STREAM_PATH = '/webapp/social/events/stream'
+const SOCIAL_EXACT_ROUTES = new Set([
+	'GET /webapp/social/config',
+	'GET /webapp/social/me/sharing',
+	'PUT /webapp/social/me/sharing',
+	'GET /webapp/social/events',
+	`GET ${SOCIAL_STREAM_PATH}`,
+	'GET /webapp/social/signals',
+	'POST /webapp/social/signals',
+])
+const SOCIAL_FEED_ROUTE = /^\/webapp\/social\/feed\/(for-you|following|latest)$/
+const SOCIAL_EVENT_ROUTE = /^\/webapp\/social\/events\/[0-9a-f-]{36}(\/risk)?$/
+const SOCIAL_FOLLOW_ROUTE = /^\/webapp\/social\/follows\/\d+$/
+const SOCIAL_SIGNAL_DELETE_ROUTE = /^\/webapp\/social\/signals\/\d+$/
+
+export function isSocialProxyAllowed(method: string, path: string): boolean {
+	const normalizedMethod = method.toUpperCase()
+	if (SOCIAL_EXACT_ROUTES.has(`${normalizedMethod} ${path}`)) return true
+	if (normalizedMethod === 'GET') return SOCIAL_FEED_ROUTE.test(path) || SOCIAL_EVENT_ROUTE.test(path)
+	if (normalizedMethod === 'PUT') return SOCIAL_FOLLOW_ROUTE.test(path)
+	if (normalizedMethod === 'DELETE') {
+		return SOCIAL_FOLLOW_ROUTE.test(path) || SOCIAL_SIGNAL_DELETE_ROUTE.test(path)
+	}
+	return false
+}
+
 export function isPythonProxyAllowed(method: string, path: string): boolean {
 	const normalizedMethod = method.toUpperCase()
 	const methodPath = `${normalizedMethod} ${path}`
@@ -154,6 +182,7 @@ export function isTerminalWebappProxyAllowed(method: string, path: string): bool
 	const normalizedMethod = method.toUpperCase()
 	const methodPath = `${normalizedMethod} ${path}`
 	if (TERMINAL_WEBAPP_EXACT_ROUTES.has(methodPath)) return true
+	if (isSocialProxyAllowed(normalizedMethod, path)) return true
 	if (normalizedMethod === 'GET' && TERMINAL_COPY_TRADER_ROUTE.test(path)) return true
 	if (normalizedMethod === 'DELETE' && TERMINAL_ALERT_DELETE_ROUTE.test(path)) return true
 	if (normalizedMethod === 'DELETE' && TERMINAL_WALLET_TRACKER_DELETE_ROUTE.test(path)) return true
@@ -320,6 +349,9 @@ async function proxyToPython(
 			headers: outboundHeaders(c.req.raw),
 			body,
 			redirect: 'manual',
+			// Ends the upstream event stream when the browser goes away. Only for the
+			// stream: a closed tab must never cancel a trade that is being submitted.
+			...(c.req.path === SOCIAL_STREAM_PATH ? { signal: c.req.raw.signal } : {}),
 		})
 	} catch {
 		return c.json({ detail: 'Python API unavailable' }, 502)
