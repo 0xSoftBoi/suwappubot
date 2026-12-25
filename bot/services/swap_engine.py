@@ -8873,7 +8873,8 @@ class SwapEngine:
         Only a final outcome is written, and only onto a row that has none.
         "Not settled yet" is not news: tx_poller owns the in-flight statuses,
         and overwriting one here could park a row in a status the poller does
-        not select again.
+        not select again. A cross-chain Li.Fi swap the poller is still watching
+        is left to it entirely (see ``_poller_settles``).
         """
         if user_id is not None and swap_tx.user_id != user_id:
             raise SwapError("Swap not found")
@@ -8881,6 +8882,10 @@ class SwapEngine:
         if not swap_tx.tx_hash or swap_tx.status in self._SETTLED_STATUSES:
             return swap_tx
 
+        if self._poller_settles(swap_tx):
+            return swap_tx
+
+        known_error = swap_tx.error_message
         if swap_tx.route_provider == "jupiter":
             # Check Solana transaction status
             status = await self._check_solana_tx_status(swap_tx.tx_hash)
@@ -8916,12 +8921,42 @@ class SwapEngine:
                     tx.status = status
                     if status == SwapStatus.COMPLETED.value:
                         tx.completed_at = datetime.now(timezone.utc)
+                    elif swap_tx.error_message != known_error:
+                        # The check itself gave a reason (a Li.Fi refund).
+                        tx.error_message = swap_tx.error_message
                 return tx.status
 
         settled = await run_in_db(_settle)
         if settled:
             swap_tx.status = settled
         return swap_tx
+
+    @staticmethod
+    def _poller_settles(swap_tx: SwapTransaction) -> bool:
+        """True while tx_poller will settle this cross-chain Li.Fi swap itself.
+
+        The poller's settlement does more than flip a status: it stores the
+        realized amount (or the refund reason), projects the swap into the
+        execution ledger and messages the user, all behind its guard that the
+        row is not settled yet. A refresh that settles the row first makes the
+        poller skip all of that for good, and the poller gets here within
+        seconds anyway.
+
+        Past its age limit the poller no longer selects the row, so a refresh
+        is then the only thing left that can settle it. Mirrors the filter in
+        ``TransactionPoller._check_pending_transactions``.
+        """
+        from bot.services.tx_poller import tx_poller
+
+        if swap_tx.route_provider != "lifi" or swap_tx.from_chain == swap_tx.to_chain:
+            return False
+        created_at = swap_tx.created_at
+        if created_at is None:
+            return False
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        age = datetime.now(timezone.utc) - created_at
+        return age < timedelta(hours=tx_poller._max_age_hours)
 
     async def _check_solana_tx_status(self, tx_hash: str) -> str:
         """Check Solana transaction status."""
@@ -9029,9 +9064,12 @@ class SwapEngine:
 
             if status.status == "DONE" and (status.substatus or "").upper() == "REFUNDED":
                 # The funds came back on the origin chain, so this swap did not
-                # complete. Leave the row open: tx_poller settles it as FAILED
-                # and stores the refund reason with it.
-                return SwapStatus.CONFIRMING.value
+                # complete. Same verdict and reason as tx_poller; check_status
+                # stores the reason with the status.
+                from bot.services.tx_poller import TransactionPoller
+
+                swap_tx.error_message = TransactionPoller.LIFI_REFUNDED_REASON
+                return SwapStatus.FAILED.value
 
             if status.status == "DONE":
                 # Update destination tx hash
@@ -9136,7 +9174,10 @@ class SwapEngine:
         """0x's status API errored or returned an unrecognized status.
 
         A reverted origin tx is a definitive FAILED regardless of what the
-        status API said. Otherwise this is a read-only, time-based check
+        status API said. A receipt that is mined, missing or unreadable is not
+        evidence of failure, so the swap stays CONFIRMING: tx_poller applies
+        the time bound to those, with a reason that says where the funds are,
+        which this path cannot. Otherwise this is a read-only, time-based check
         against the row's created_at -- NOT a consecutive-poll counter. This
         method backs the *manual* refresh path (user-triggered "check
         status"), so it must be side-effect-free with respect to the
@@ -9148,8 +9189,11 @@ class SwapEngine:
             origin_receipt_status = await self._check_evm_tx_status(swap_tx)
             if origin_receipt_status == SwapStatus.FAILED.value:
                 return SwapStatus.FAILED.value
+            if origin_receipt_status in (SwapStatus.PENDING.value, SwapStatus.COMPLETED.value):
+                return SwapStatus.CONFIRMING.value
         except Exception as receipt_err:
             logger.debug(f"0x Cross-Chain origin receipt fallback failed: {receipt_err}")
+            return SwapStatus.CONFIRMING.value
 
         created_at = swap_tx.created_at
         if created_at is None:
