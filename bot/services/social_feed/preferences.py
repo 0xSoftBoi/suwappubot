@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from sqlalchemy.orm import Session
@@ -12,6 +12,8 @@ from sqlalchemy.orm import Session
 from bot.models.copy_trading import TraderProfile
 from bot.models.social_feed import SocialPreference
 from bot.services.social_feed.serialize import public_name
+
+WEB_RECORD_LAG = timedelta(seconds=60)
 
 
 class InvalidPublicName(Exception):
@@ -22,7 +24,7 @@ class ProfileNotPublic(Exception):
     """Sharing needs a public trader profile and the caller did not agree to one."""
 
 
-_NAME = re.compile(r"[^\W_][\w .'-]{0,28}[^\W_]")
+_NAME = re.compile(r"[^\W_][\w '-]{0,28}[^\W_]")
 
 
 def clean_public_name(raw: str) -> Optional[str]:
@@ -55,7 +57,10 @@ def sharing_state(session: Session, user_id: int) -> dict:
 def feed_name(session: Session, user_id: int) -> str:
     pref = session.get(SocialPreference, user_id)
     profile = session.query(TraderProfile).filter(TraderProfile.user_id == user_id).first()
-    return public_name(profile, pref) if profile else "Trader"
+    if profile is None:
+        return "Trader"
+    # The chosen name belongs to the feed; someone who isn't sharing is a number.
+    return public_name(profile, pref if pref and pref.share_trades else None)
 
 
 def set_sharing(
@@ -96,6 +101,7 @@ def set_sharing(
             pref.share_trades = True
             pref.share_epoch = int(pref.share_epoch or 0) + 1
             pref.share_trades_since = datetime.utcnow()
+            pref.share_web_trades_since = pref.share_trades_since + WEB_RECORD_LAG
     elif share_trades is False:
         pref.share_trades = False
 
