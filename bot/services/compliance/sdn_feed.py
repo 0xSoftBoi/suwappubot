@@ -10,18 +10,24 @@ digital-currency addresses:
 One newline-delimited file per ticker at
 ``.../lists/sanctioned_addresses_<TICKER>.txt``.
 
-OFF by default (``COMPLIANCE_SDN_FEED_ENABLED``). When on, every process that
+OFF by default (``COMPLIANCE_SDN_FEED_ENABLED``), and nothing is downloaded while
+``COMPLIANCE_MODE`` is ``disabled``. When on, every process that
 screens must run the loop itself: the blocklist lives in process memory. That is
 why ``api/main.py`` starts it next to the RPC manager and not inside the
 background-services block, which ``python-api`` turns off.
 
 Failure behaviour (see ``docs/architecture/compliance-screening.md``):
 
-* A list that fails to download or parse keeps its last good copy, and the loop
-  retries within minutes instead of waiting for the next daily refresh.
+* A list that fails to download or parse, or that suddenly shrinks by more than
+  half (a truncated or tampered file), keeps its last good copy, and the loop
+  retries within minutes instead of waiting for the next daily refresh. There is
+  nothing to compare the first download after a process start with.
 * The feed is ``degraded`` until every list has loaded once, and again when any
   list's last good copy gets too old. ``compliance_service`` fails closed on
   that in ENFORCE. One bad download alone does not degrade it.
+* "Too old" is the time since OUR last good download, not the age of the data.
+  The files carry no date, so if the extraction upstream stops being updated but
+  still downloads, the feed looks healthy and new listings are missed.
 """
 
 from __future__ import annotations
@@ -55,8 +61,10 @@ _MAX_LIST_ENTRIES = 100_000
 
 _RETRY_MIN_SECONDS = 60.0
 _RETRY_MAX_SECONDS = 30 * 60.0
-# A last good copy this old still counts as "screened against the real list".
+# Last good download this recent still counts as "screened against the real list".
 _MAX_STALE_SECONDS = 72 * 3600.0
+# A list with less than this share of its last good copy counts as a bad download.
+_MIN_KEPT_SHARE = 0.5
 
 
 def _parse_lines(text: str) -> Set[str]:
@@ -114,7 +122,7 @@ class SdnFeed:
 
     def __init__(self) -> None:
         self._sets: Dict[str, Set[str]] = {}
-        self._loaded_at: Dict[str, float] = {}  # ticker -> monotonic time of last good load
+        self._loaded_at: Dict[str, float] = {}  # ticker -> monotonic time of last good download
         self.last_refresh_at: Optional[datetime] = None
         self.last_count: int = 0
         self.last_error: Optional[str] = None
@@ -127,7 +135,8 @@ class SdnFeed:
     @property
     def degraded(self) -> bool:
         """True when the feed is on and some list was never loaded, or its last
-        good copy is too old to vouch for.
+        good download was too long ago. Says nothing about how current the data
+        in that download was.
         """
         if not getattr(settings, "compliance_sdn_feed_enabled", False):
             return False
@@ -150,10 +159,15 @@ class SdnFeed:
             parsed = _parse_lines(text) if text is not None else set()
             # 200 OK with no addresses is a broken page, not an empty sanctions
             # list, so it never overwrites a good copy.
-            if not parsed or len(parsed) > _MAX_LIST_ENTRIES:
+            # Same for one that lost most of its addresses.
+            had = len(self._sets.get(ticker, ()))
+            if not parsed or len(parsed) > _MAX_LIST_ENTRIES or len(parsed) < had * _MIN_KEPT_SHARE:
                 if text is not None:
                     logger.warning(
-                        "SDN feed %s: rejecting list with %d addresses", ticker, len(parsed)
+                        "SDN feed %s: rejecting list with %d addresses (last good copy: %d)",
+                        ticker,
+                        len(parsed),
+                        had,
                     )
                 failed.append(ticker)
                 continue
@@ -201,12 +215,21 @@ class SdnFeed:
 sdn_feed = SdnFeed()
 
 
+def _feed_wanted() -> bool:
+    """The feed is on and something screens against it."""
+    from bot.services.compliance.compliance_service import compliance_service
+
+    return bool(getattr(settings, "compliance_sdn_feed_enabled", False)) and (
+        compliance_service.enabled
+    )
+
+
 async def run_sdn_feed_loop() -> None:
     """Refresh now, then every ``compliance_sdn_feed_interval_hours``; after a
     failed refresh, retry on a 1 to 30 minute backoff. No-op unless
-    ``compliance_sdn_feed_enabled``.
+    ``compliance_sdn_feed_enabled`` and ``compliance_mode`` is not ``disabled``.
     """
-    if not getattr(settings, "compliance_sdn_feed_enabled", False):
+    if not _feed_wanted():
         return
 
     retry = _RETRY_MIN_SECONDS
@@ -231,9 +254,10 @@ _task: Optional[asyncio.Task] = None
 
 
 def start_sdn_feed() -> None:
-    """Start the refresh loop once in this process. No-op when the feed is off."""
+    """Start the refresh loop once in this process. No-op when the feed is off
+    or ``compliance_mode`` is ``disabled``."""
     global _task
-    if getattr(settings, "compliance_sdn_feed_enabled", False) and (_task is None or _task.done()):
+    if _feed_wanted() and (_task is None or _task.done()):
         _task = asyncio.create_task(run_sdn_feed_loop())
 
 

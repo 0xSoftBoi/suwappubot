@@ -126,6 +126,13 @@ class ComplianceResult:
     blocked: List[AddressVerdict] = field(default_factory=list)
 
     @property
+    def unavailable(self) -> bool:
+        """True when it was blocked because the sanctions list could not be
+        vouched for, not because of any address in it. Safe to retry later.
+        """
+        return not self.allowed and any(v.source == "degraded_list" for v in self.blocked)
+
+    @property
     def reason(self) -> str:
         """Human-readable summary of why the transaction was blocked."""
         if self.allowed or not self.blocked:
@@ -391,6 +398,16 @@ class AddressComplianceService:
     def enabled(self) -> bool:
         return self.mode is not ComplianceMode.DISABLED
 
+    @property
+    def degraded(self) -> bool:
+        """True when a configured sanctions list failed to load or is too old."""
+        return self._list_degraded or self._sdn_feed_degraded()
+
+    @property
+    def screening_unavailable(self) -> bool:
+        """True while ``screen`` would refuse everything because of ``degraded``."""
+        return self.mode is ComplianceMode.ENFORCE and self.degraded
+
     # --- screening -----------------------------------------------------
 
     def is_sanctioned(self, address: Optional[str]) -> bool:
@@ -486,7 +503,7 @@ class AddressComplianceService:
         if mode is ComplianceMode.DISABLED:
             return result
 
-        if self._list_degraded or self._sdn_feed_degraded():
+        if self.degraded:
             # Either the operator-configured extra_path failed to load/parse on
             # the last reload, or the live SDN feed is on but has never fully
             # loaded / has gone stale. We cannot claim to have screened against

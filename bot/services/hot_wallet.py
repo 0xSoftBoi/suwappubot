@@ -77,6 +77,20 @@ class ComplianceBlockedError(RuntimeError):
     """Raised when a withdrawal recipient fails sanctions screening."""
 
 
+class ComplianceUnavailableError(ComplianceBlockedError):
+    """Screening could not run while enforcement is on. Nothing was decided about
+    the recipient, so the same withdrawal can be retried later.
+
+    A subclass, so a caller that only knows ComplianceBlockedError still refuses.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Withdrawals are briefly unavailable because our sanctions screening is "
+            "down. Your balance is unchanged. Please try again in a few minutes."
+        )
+
+
 def _assert_recipient_compliant(
     to_address: str, chain_name: str, token_address: Optional[str] = None
 ) -> None:
@@ -126,13 +140,12 @@ def _assert_recipient_compliant(
                 chain_name,
                 e,
             )
-            raise ComplianceBlockedError(
-                "Compliance screening is temporarily unavailable; withdrawal blocked "
-                "until it recovers."
-            ) from e
+            raise ComplianceUnavailableError() from e
         logger.warning("Compliance screening errored for %s on %s: %s", to_address, chain_name, e)
         return
 
+    if getattr(result, "unavailable", False):
+        raise ComplianceUnavailableError()
     if not result.allowed:
         raise ComplianceBlockedError(result.reason or "Recipient failed compliance screening.")
 

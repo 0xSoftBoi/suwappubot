@@ -74,7 +74,7 @@ behaviour is unchanged until explicitly enabled.
 | `COMPLIANCE_ALLOWLIST` | CSV of `0x…` addresses | `""` | Pre-approved addresses (allowlist policies only) |
 | `COMPLIANCE_OFAC_LIST_PATH` | file path | `""` | Newline-delimited sanctions file, merged in |
 | `COMPLIANCE_ORACLE_ENABLED` | bool | `true` | Ask the free on-chain Chainalysis oracle about EVM recipients (only when the mode is not `disabled`) |
-| `COMPLIANCE_SDN_FEED_ENABLED` | bool | `false` | Keep the blocklist current from the live OFAC SDN address feed |
+| `COMPLIANCE_SDN_FEED_ENABLED` | bool | `false` | Keep the blocklist current from the live OFAC SDN address feed (only when the mode is not `disabled`; nothing is downloaded otherwise) |
 | `COMPLIANCE_SDN_FEED_INTERVAL_HOURS` | int | `24` | Hours between feed refreshes |
 | `COMPLIANCE_SDN_FEED_BASE_URL` | URL template (`{ticker}`) | 0xB10C's `ofac-sanctioned-digital-currency-addresses` | Swap in a mirror or an own extraction |
 
@@ -94,9 +94,27 @@ Compliant-routing flags (stage 2):
 |---|---|---|
 | Feed on, not every list loaded yet (each process start, normally a few seconds) | logs, allows | **blocks every swap and withdrawal** |
 | One feed download fails, last good copy under 72h old | allows | screens against the last good copy; retried after 1 to 30 minutes |
-| Feed down until a last good copy is older than 72h (or two refresh intervals) | logs, allows | **blocks every swap and withdrawal** until it recovers |
+| A list shrinks to less than half of its last good copy | same as a failed download | same as a failed download |
+| No good download for 72h (or two refresh intervals) | logs, allows | **blocks every swap and withdrawal** until it recovers |
 | `COMPLIANCE_OFAC_LIST_PATH` set but unreadable | logs, allows | **blocks every swap and withdrawal** |
 | On-chain oracle unreachable | allows | allows (the local list already decided) |
+
+**An outage is not a verdict.** The "blocks every swap and withdrawal" rows raise a
+separate, retryable error, not the one for a sanctioned address
+(`ScreeningUnavailableError` for swaps, `ComplianceUnavailableError` for
+withdrawals). Users are told to try again in a few minutes, a triggered limit
+order or stop-loss goes back to pending and tries again while its price condition
+holds, and a DCA tranche is retried on its normal backoff. The agent swap endpoint
+still answers 400, because api-ts keeps the charge on a 5xx.
+
+**The 72 hours count from our last good download, not from the age of the data.**
+The files carry no date. If the extraction upstream stops being updated but still
+downloads, nothing here notices and new listings are missed. Check the upstream
+repository's last update now and then, or run an own copy.
+
+**Shrink check.** Restarting the process accepts whatever the feed serves, because
+there is no earlier copy to compare with. That is also how to accept a genuine
+mass delisting; without a restart, that list goes stale after 72 hours.
 
 The list fails closed because an empty or stale blocklist must not be reported as
 "screened clean". The oracle fails open because it is a second opinion: when it
