@@ -752,12 +752,12 @@ class HyperLiquidClient:
             return None
 
     async def get_twap_history(self, address: str) -> list:
-        """Return the user's TWAP history: ``[{time, state, status}]``.
+        """Return the user's TWAP history: ``[{time, state, status, twapId}]``.
 
         ``state`` has ``coin, side, sz, executedSz, executedNtl, minutes, ...``;
         ``status.status`` is one of ``activated | terminated | finished | error``.
-        This is the authoritative source for TWAP progress + completion (there is
-        no per-twapId status endpoint, so entries are matched by coin/side/time).
+        This is the authoritative source for TWAP progress + completion. The venue
+        documents ``twapId`` as optional, and one TWAP can have several records.
         """
         return await self._info({"type": "twapHistory", "user": address}) or []
 
@@ -769,13 +769,15 @@ class HyperLiquidClient:
         """Exact filled size + notional per ``twapId`` from the slice fills.
 
         Returns ``{str(twapId): {"sz": float, "ntl": float, "n": int}}``. This is
-        the ground-truth fill for a specific TWAP we placed (twapHistory carries
-        status but no twapId; the slice fills carry twapId but no status — so we
-        use this for the exact amount and twapHistory for terminal state).
+        the ground-truth fill for a specific TWAP we placed; the slice fills carry
+        no status, so twapHistory supplies the terminal state. A fill without a
+        twapId is skipped rather than credited to some order.
         """
         agg: dict = {}
         for f in await self.get_twap_slice_fills(address):
-            tid = str(f.get("twapId"))
+            if f.get("twapId") is None:
+                continue
+            tid = str(f["twapId"])
             fill = f.get("fill", {}) or {}
             sz = float(fill.get("sz", 0) or 0)
             px = float(fill.get("px", 0) or 0)
