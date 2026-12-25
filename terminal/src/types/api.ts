@@ -43,6 +43,22 @@ export interface SwapQuoteRequest {
   slippage?: number
 }
 
+/** One leg of a quoted route. A field is null when the provider didn't state it. */
+export interface SwapRouteStep {
+  kind: 'swap' | 'bridge'
+  provider?: string | null
+  fromToken?: string | null
+  toToken?: string | null
+  fromChain?: string | null
+  toChain?: string | null
+  fromAmount?: string | null
+  toAmount?: string | null
+  estimatedSeconds?: number | null
+  feeUsd?: number | null
+  /** Share of `fromToken` taking this leg; only set where the route splits. */
+  percent?: number | null
+}
+
 export interface SwapQuote {
   id: string
   fromToken: SwapToken
@@ -64,6 +80,10 @@ export interface SwapQuote {
   priceImprovementUsd?: number | null
   /** Provider id of the runner-up this edge is measured against. */
   runnerUpProvider?: string | null
+  /** Leg-by-leg route, null when the provider returned only a venue. */
+  routeSteps?: SwapRouteStep[] | null
+  /** All provider-listed route fees; null unless every one is known in USD. */
+  routeFeeUsd?: number | null
 }
 
 export interface SwapExecuteRequest {

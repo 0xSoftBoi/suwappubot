@@ -13,6 +13,7 @@ import math
 import re
 import time
 import uuid
+from dataclasses import asdict
 from urllib.parse import parse_qs, unquote
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -492,6 +493,22 @@ class WebAppSwapToken(BaseModel):
     decimals: int
 
 
+class WebAppRouteStep(BaseModel):
+    """One leg of the quoted route. Any field the provider didn't state is null."""
+
+    kind: Literal["swap", "bridge"]
+    provider: Optional[str] = None
+    fromToken: Optional[str] = None
+    toToken: Optional[str] = None
+    fromChain: Optional[str] = None
+    toChain: Optional[str] = None
+    fromAmount: Optional[str] = None
+    toAmount: Optional[str] = None
+    estimatedSeconds: Optional[int] = None
+    feeUsd: Optional[float] = None
+    percent: Optional[float] = None
+
+
 class WebAppSwapQuoteResponse(BaseModel):
     id: str
     fromToken: WebAppSwapToken
@@ -515,6 +532,11 @@ class WebAppSwapQuoteResponse(BaseModel):
     # single-quote race, or ranking had no trusted USD price.
     priceImprovementUsd: Optional[float] = None
     runnerUpProvider: Optional[str] = None
+    # Display-only route breakdown (bot/services/route_steps.py). Null when the
+    # provider returned no usable detail; the client then shows `route` alone.
+    routeSteps: Optional[List[WebAppRouteStep]] = None
+    # All provider-listed route fees, null unless every one is known in USD.
+    routeFeeUsd: Optional[float] = None
 
 
 class WebAppSwapExecuteRequest(BaseModel):
@@ -4072,6 +4094,7 @@ async def create_terminal_swap_quote(
     """
     Create a live swap quote for the terminal.
     """
+    from bot.services.route_steps import build_route_steps
     from bot.services.swap_engine import SwapEngine, SwapError
 
     try:
@@ -4155,6 +4178,8 @@ async def create_terminal_swap_quote(
     except Exception as exc:
         logger.debug(f"Terminal quote USD pricing unavailable (non-fatal): {exc}")
 
+    route = build_route_steps(quote)
+
     return WebAppSwapQuoteResponse(
         id=quote_id,
         fromToken=from_token,
@@ -4170,6 +4195,8 @@ async def create_terminal_swap_quote(
         route=quote.provider,
         priceImprovementUsd=getattr(quote, "price_improvement_usd", None),
         runnerUpProvider=getattr(quote, "runner_up_provider", None),
+        routeSteps=[asdict(step) for step in route.steps] if route.steps else None,
+        routeFeeUsd=route.fee_usd,
         expiresAt=expires_at.isoformat(),
         minReceived=_human_min_received(quote),
         slippage=body.slippage or 0.5,
