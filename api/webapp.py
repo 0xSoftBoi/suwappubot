@@ -842,6 +842,14 @@ def _human_swap_amount(raw: Optional[str], token: str, chain: str) -> Optional[s
     return scaled.rstrip("0").rstrip(".") if "." in scaled else scaled
 
 
+def _plain_decimal(value: Optional[str]) -> Optional[str]:
+    """A stored amount without an exponent: ``str(3e-05)`` is what /swap/record saves."""
+    try:
+        return format(Decimal(str(value)), "f") if value is not None else None
+    except ArithmeticError:
+        return None
+
+
 def _utc_iso(value: Optional[datetime]) -> Optional[str]:
     """ISO timestamp with an explicit zone. Swap rows store naive UTC."""
     if value is None:
@@ -4678,7 +4686,7 @@ async def get_terminal_swap(
 
     # /swap/record stores human amounts; SwapEngine.execute_swap stores base units.
     client_recorded = (swap.idempotency_key or "").startswith("ext:")
-    from_amount, to_amount = swap.from_amount, swap.to_amount
+    from_amount, to_amount = (_plain_decimal(a) for a in (swap.from_amount, swap.to_amount))
     if not client_recorded:
         from_amount = _human_swap_amount(from_amount, swap.from_token, swap.from_chain)
         to_amount = _human_swap_amount(to_amount, swap.to_token, swap.to_chain)

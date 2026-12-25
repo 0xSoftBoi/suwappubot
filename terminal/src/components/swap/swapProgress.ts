@@ -158,6 +158,7 @@ export function deriveSwapProgress({
     Boolean(server?.destinationTxHash)
   const sourceFailed = receipt === 'reverted' || (outcome === 'failed' && !cross && Boolean(hash))
   const lost = outcome === 'checking' || outcome === 'unanswered'
+  const submitted = Boolean(hash) || outcome === 'completed' || outcome === 'sent'
   const steps: SwapStep[] = []
 
   if (external && live?.approval) {
@@ -201,8 +202,8 @@ export function deriveSwapProgress({
   }
   steps.push({
     key: 'submitted',
-    label: hash ? 'Swap submitted' : 'Submit swap',
-    state: hash
+    label: submitted ? 'Swap submitted' : 'Submit swap',
+    state: submitted
       ? 'done'
       : lost
         ? 'unknown'
