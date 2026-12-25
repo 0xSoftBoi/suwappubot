@@ -1199,6 +1199,13 @@ class Settings(BaseSettings):
         description="Max LLM fallback calls (deterministic-parse misses) globally per day",
     )
 
+    # Social trading feed. OFF by default: no events are published and every
+    # /webapp/social feed route answers 404. Turning it on publishes nothing by
+    # itself, because each trader has to switch sharing on for their own trades.
+    SOCIAL_FEED_ENABLED: bool = Field(
+        default=False, description="Master switch for the social trading feed and event stream"
+    )
+
     # Multi-provider LLM (direct provider keys, no aggregator) + credit
     # metering. OFF by default: with the flag off, NL parsing keeps today's
     # single env-provider behavior and no credits are debited. See
