@@ -1,7 +1,7 @@
 import { Effect, Either } from 'effect'
 import { Hono, type Context, type Next } from 'hono'
 import type { Agent } from '../db'
-import { mapErrorToResponse } from '../errors'
+import { mapErrorToResponse, ValidationError } from '../errors'
 import { agentBearerAuth, flexAuth, regionGate } from '../middleware'
 import { runEffectEither } from '../runtime'
 import { HyperliquidService } from '../services/HyperliquidService'
@@ -51,6 +51,16 @@ perpsRoutes.get('/markets', async (c) => {
 	const result = await runEffectEither(
 		Effect.gen(function* () {
 			const hl = yield* HyperliquidService
+			// Check the name against the cached dex list first: each unknown name would
+			// otherwise cost an upstream call from the allowance quotes share.
+			if (dexParam) {
+				const dexs = yield* hl.getPerpDexs()
+				if (!dexs.some((d) => d.name === dexParam)) {
+					return yield* Effect.fail(
+						new ValidationError({ message: 'Unknown dex. List names with GET /perps/dexs.' }),
+					)
+				}
+			}
 			return yield* hl.getMarkets(
 				dexParam !== undefined ? { dex: dexParam } : { includeBuilderDexs },
 			)
