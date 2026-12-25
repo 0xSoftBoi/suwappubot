@@ -19,6 +19,7 @@ import {
   useSocialStream,
 } from '../../hooks/useSocialFeed'
 import { useSocialConfig } from '../../hooks/useSocialFeedEnabled'
+import { useOpenCopyTrading } from '../../hooks/useSocialAlerts'
 import { findPlace, useMetricsFor, useSeenCards } from '../../hooks/useSocialMetrics'
 import { useSocialSwitch } from '../../hooks/useSocialSwitch'
 import { trackSocial } from '../../lib/socialAnalytics'
@@ -38,9 +39,13 @@ import { shareSocialLink, takeSocialLink } from '../../lib/socialShare'
 import { WalletConnect } from '../auth/WalletConnect'
 import { CopyTradingDashboard } from '../copy/CopyTradingDashboard'
 import { TerminalSkeleton } from '../foundation'
+import { AlertsBell } from './AlertsBell'
+import { AlertSettings } from './AlertSettings'
+import { AlertsInbox } from './AlertsInbox'
 import { BlockedList } from './BlockedList'
 import { BlockSheet } from './BlockSheet'
 import { CardSheet, type CardAction } from './CardSheet'
+import { FollowChoice } from './FollowChoice'
 import { chainLabel, describeCard, timeAgo } from './format'
 import { MutedList } from './MutedList'
 import { ReportList } from './ReportList'
@@ -49,6 +54,7 @@ import { SharingSettings } from './SharingSettings'
 import { SocialCardRow, type CardHandlers } from './SocialCardRow'
 import { SocialSheet } from './SocialSheet'
 import { FeedOff, StandingNotice } from './SwitchNotice'
+import { TokenAlertSheet } from './TokenAlerts'
 
 const TABS: { id: FeedKind; label: string }[] = [
   { id: 'for-you', label: 'For You' },
@@ -96,6 +102,13 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
   const [undo, setUndo] = useState<{ key: string; text: string } | null>(null)
   const [now, setNow] = useState(() => Date.now())
   const list = useRef<HTMLDivElement>(null)
+
+  const alertFlags = useSocialConfig() ?? {}
+  const openCopyTrading = useOpenCopyTrading()
+  const [inboxOpen, setInboxOpen] = useState(false)
+  const [settingsAtAlerts, setSettingsAtAlerts] = useState(false)
+  const [tokenAlert, setTokenAlert] = useState<{ chain: string; token: string } | null>(null)
+  const [openedAlert, setOpenedAlert] = useState<{ eventId: string } | null>(null)
 
   const { data: sharing } = useSharing()
   const client = useQueryClient()
@@ -146,7 +159,8 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
     store.setView({ atTop: element.scrollTop < 8 })
   }, [store, kind, feed.loadId, traderId])
 
-  const sheetOpen = !!sheetCard || settingsOpen || signInOpen || !!safety
+  const sheetOpen =
+    !!sheetCard || settingsOpen || signInOpen || !!safety || inboxOpen || !!tokenAlert
   const [pointed, setPointed] = useState(false)
   useEffect(() => store.setView({ busy: sheetOpen || pointed }), [store, sheetOpen, pointed])
   useSeenCards({
@@ -160,6 +174,22 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
   const toTop = () => {
     if (list.current) list.current.scrollTop = 0
     store.setView({ atTop: true })
+  }
+
+  const openAlert = (eventId: string) => {
+    setInboxOpen(false)
+    setOpenedAlert({ eventId })
+    toTop()
+    void store.openLinked(eventId)
+  }
+  // The trade shows up at the top of the feed, so go on from there and not from the bell.
+  useEffect(() => {
+    if (openedAlert) list.current?.focus({ preventScroll: true })
+  }, [openedAlert])
+
+  const closeSettings = () => {
+    setSettingsOpen(false)
+    setSettingsAtAlerts(false)
   }
 
   const selectTab = (next: FeedKind) => {
@@ -234,8 +264,21 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
       actions.push({
         id: 'follow',
         label: `${actor.isFollowed ? 'Unfollow' : 'Follow'} ${actor.name}`,
-        hint: actor.isFollowed ? undefined : 'Adds their trades to Following. It never copies them.',
+        hint: actor.isFollowed
+          ? undefined
+          : alertFlags.notifications
+            ? 'Adds their trades to Following and alerts you in the app. It never copies them.'
+            : 'Adds their trades to Following. It never copies them.',
         onSelect: () => void follow(card),
+      })
+    }
+    if (market && alertFlags.notifications) {
+      actions.push({
+        id: 'token-alert',
+        label: `Alerts for ${market.token}`,
+        hint: 'Tells you when several traders buy it',
+        // Once this sheet is gone, so that focus can come back to the card.
+        onSelect: () => void setTimeout(() => setTokenAlert(market)),
       })
     }
     if (!actor?.isYou) {
@@ -349,6 +392,9 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
         <FeedTabs kind={kind} compact={compact} onSelect={selectTab} />
         <div className="ml-auto flex items-center">
           {!isOff && <Connection state={state} />}
+          {alertFlags.notifications && !isOff && (
+            <AlertsBell store={store} compact={compact} onOpen={() => setInboxOpen(true)} />
+          )}
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
@@ -358,7 +404,9 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
             }`}
           >
             <SlidersIcon />
-            <span className="max-[350px]:sr-only">
+            <span
+              className={alertFlags.notifications ? 'max-[380px]:sr-only' : 'max-[350px]:sr-only'}
+            >
               {sharing?.suspended ? 'Settings' : sharing?.shareTrades ? 'Sharing on' : 'Share trades'}
             </span>
           </button>
@@ -399,7 +447,18 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
         />
         <div className="mx-auto w-full max-w-5xl">
           {isOff && <FeedOff checking={checking} onCheck={() => void check()} />}
-          {!isOff && <LinkedCard state={state} store={store} row={row} />}
+          {!isOff && (
+            <LinkedCard
+              state={state}
+              store={store}
+              row={row}
+              title={
+                state.linked && state.linked.id === openedAlert?.eventId
+                  ? 'From your alerts'
+                  : 'Shared with you'
+              }
+            />
+          )}
           {!isOff && (feed.status === 'loading' || feed.status === 'idle') && (
             <CardSkeletons compact={compact} />
           )}
@@ -463,7 +522,16 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
           actions={actionsFor(openCard)}
           compact={compact}
           onClose={() => setSheetCard(null)}
-        />
+        >
+          {alertFlags.notifications && openCard.actor && !openCard.actor.isYou && (
+            <FollowChoice
+              traderId={openCard.actor.traderId}
+              isFollowed={!!openCard.actor.isFollowed}
+              flags={alertFlags}
+              onOpenCopyTrading={openCopyTrading}
+            />
+          )}
+        </CardSheet>
       )}
       {safety?.step === 'report' && (
         <ReportSheet
@@ -492,9 +560,35 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
           </div>
         </SocialSheet>
       )}
+      {inboxOpen && (
+        <AlertsInbox
+          compact={compact}
+          now={now}
+          onOpenTrade={openAlert}
+          onOpenSettings={() => {
+            setInboxOpen(false)
+            setTimeout(() => {
+              setSettingsAtAlerts(true)
+              setSettingsOpen(true)
+            })
+          }}
+          onClose={() => setInboxOpen(false)}
+        />
+      )}
+      {tokenAlert && (
+        <TokenAlertSheet market={tokenAlert} compact={compact} onClose={() => setTokenAlert(null)} />
+      )}
       {settingsOpen && (
-        <SocialSheet title="Feed settings" compact={compact} onClose={() => setSettingsOpen(false)}>
+        <SocialSheet title="Feed settings" compact={compact} onClose={closeSettings}>
           <SharingSettings paused={state.switch !== 'on'} />
+          {alertFlags.notifications && (
+            <AlertSettings
+              store={store}
+              flags={alertFlags}
+              focus={settingsAtAlerts}
+              onOpenCopyTrading={openCopyTrading}
+            />
+          )}
           <MutedList store={store} />
           <BlockedList store={store} />
           <ReportList />
@@ -634,10 +728,12 @@ function LinkedCard({
   state,
   store,
   row,
+  title,
 }: {
   state: SocialState
   store: SocialFeedStore
   row: (card: SocialCard) => ReactNode
+  title: string
 }) {
   const { linked } = state
   if (!linked) return null
@@ -646,7 +742,7 @@ function LinkedCard({
   return (
     <section aria-label="Shared trade" data-feed="link" className="border-b-4 border-terminal-border">
       <div className="flex items-center justify-between pl-3 pr-1">
-        <h2 className="text-xs font-semibold text-terminal-text-secondary">Shared with you</h2>
+        <h2 className="text-xs font-semibold text-terminal-text-secondary">{title}</h2>
         <button
           type="button"
           onClick={() => store.closeLinked()}

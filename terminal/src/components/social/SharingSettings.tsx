@@ -5,7 +5,7 @@ import { WalletConnect } from '../auth/WalletConnect'
 import { TerminalSkeletonText } from '../foundation'
 import { SuspendedNotice } from './SuspendedNotice'
 
-function Switch({
+export function Switch({
   label,
   hint,
   checked,

@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, type KeyboardEvent, type ReactNode } from 're
 import { createPortal } from 'react-dom'
 
 const FOCUSABLE =
-  'a[href],button:not([disabled]),input:not([disabled]),[tabindex]:not([tabindex="-1"])'
+  'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])'
 
 function trapTab(event: KeyboardEvent<HTMLDivElement>) {
   if (event.key !== 'Tab') return
