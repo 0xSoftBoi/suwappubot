@@ -26,6 +26,9 @@ stamps `positions_backfilled_at`, that was one-shot and unrecoverable.
 import logging
 from datetime import datetime, timedelta
 
+from sqlalchemy import and_, or_
+
+
 from database.db import get_session, run_in_db
 from bot.models.user import User
 from bot.models.swap import SwapTransaction, SwapStatus
@@ -69,6 +72,8 @@ async def backfill_user_positions(user_id: int) -> bool:
     clears existing rows and replays from scratch, then stamps
     User.positions_backfilled_at. Best-effort — returns False on failure."""
 
+    from bot.services.tx_poller import TransactionPoller
+
     in_flight = {"n": 0}
 
     def _load():
@@ -98,14 +103,26 @@ async def backfill_user_positions(user_id: int) -> bool:
                 logger.warning(
                     f"backfill: skipped {n_unknown} unverified (UNKNOWN) swaps for user {user_id}"
                 )
+            now = datetime.utcnow()
             in_flight["n"] = (
                 session.query(SwapTransaction)
                 .filter(
                     SwapTransaction.user_id == user_id,
                     SwapTransaction.status.in_(_IN_FLIGHT_STATUSES),
                     # Only rows the poller can still resolve. It stops polling after
-                    # 24h, so an older stuck row must not force a rebuild forever.
-                    SwapTransaction.created_at >= datetime.utcnow() - timedelta(hours=24),
+                    # 24h (days later for a direct bridge), so an older stuck row
+                    # must not force a rebuild forever.
+                    or_(
+                        SwapTransaction.created_at >= now - timedelta(hours=24),
+                        and_(
+                            SwapTransaction.route_provider.in_(
+                                TransactionPoller.DIRECT_BRIDGE_PROVIDERS
+                            ),
+                            SwapTransaction.from_chain != SwapTransaction.to_chain,
+                            SwapTransaction.created_at
+                            >= now - TransactionPoller.OLD_BRIDGE_MAX_AGE,
+                        ),
+                    ),
                 )
                 .count()
             )

@@ -201,6 +201,7 @@ _UNVERIFIED_FAILURE_PREFIXES = (
     "The swap could not be completed and its outcome could not be verified",
     "Execution outcome could not be verified",
     "The swap was broadcast on-chain but did not complete",
+    SWAP_UNCONFIRMED_TEXT,
 )
 _UNVERIFIED_REEXAMINE_WINDOW = timedelta(days=7)
 

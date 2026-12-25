@@ -1258,6 +1258,7 @@ class TransactionPoller:
                 # back the legacy terminal transition too and the poller retries
                 # the same external identity on the next pass.
                 parent = project_legacy_swap(session, tx)
+                settled_key = tx.idempotency_key  # may be released just below
                 if expired and tx.idempotency_key:
                     # A FAILED row with a hash blocks its idempotency key for good
                     # (retry guard, resume_dca), because a broadcast usually may
@@ -1284,7 +1285,7 @@ class TransactionPoller:
                 await self._invalidate_balance_cache_dict(tx_dict)
                 from bot.services.copy_service import copy_service
 
-                copy_service.record_copy_settlement(tx_dict["id"])
+                copy_service.record_copy_settlement(tx_dict["id"], settled_key)
             await self._notify_user_dict(tx_dict, old_status, new_status)
         except Exception as e:
             logger.error(f"Error writing tx {tx_dict['id']} result: {e}")

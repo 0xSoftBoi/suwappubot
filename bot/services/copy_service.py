@@ -1440,20 +1440,22 @@ class CopyService:
             logger.error("Could not record failure of copy trade %s: %s", copy_trade_id, exc)
             return ""
 
-    def record_copy_settlement(self, swap_id: int) -> None:
+    def record_copy_settlement(self, swap_id: int, idempotency_key: Optional[str] = None) -> None:
         """Feed the final on-chain result of an automatic copy to the breaker.
 
         Called when a swap reaches completed or failed. Being submitted proves
         nothing, so only a completed entry clears the failure count, and one that
         reverted counts as a failure. Never raises: it runs after the swap's own
-        status is committed and must not disturb that.
+        status is committed and must not disturb that. Pass the key the swap ran
+        under: an expired swap no longer holds it.
         """
         try:
             with get_session() as session:
                 swap = session.query(SwapTransaction).filter(SwapTransaction.id == swap_id).first()
                 # Written by execute_copy as copy_<copy trade id>_<copier id>. Used
                 # instead of copy_swap_id, which is only saved after the submit returns.
-                parts = (swap.idempotency_key or "").split("_") if swap else []
+                key = idempotency_key or (swap.idempotency_key if swap else None)
+                parts = (key or "").split("_") if swap else []
                 if len(parts) != 3 or parts[0] != "copy":
                     return
                 copy_trade_id = int(parts[1])

@@ -10007,6 +10007,14 @@ class SwapEngine:
                 swap_tx.error_message = TransactionPoller.LIFI_REFUNDED_REASON
                 return SwapStatus.FAILED.value
 
+            if status.status == "DONE" and (status.substatus or "").strip().upper() not in (
+                "",
+                "COMPLETED",
+                "PARTIAL",  # delivered, in a different token than quoted
+            ):
+                # Not proof that the destination leg settled; tx_poller says the same.
+                return SwapStatus.CONFIRMING.value
+
             if status.status == "DONE":
                 # Update destination tx hash
                 if status.receiving_tx_hash:

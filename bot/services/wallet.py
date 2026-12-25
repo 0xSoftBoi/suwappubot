@@ -1081,7 +1081,8 @@ class WalletService:
         except BalanceUnavailableError:
             raise
         except Exception as e:
-            if strict and "revert" in str(e).lower():
+            reason = str(e).lower()
+            if strict and ("revert" in reason or "execution error" in reason):
                 raise NoBalanceError(f"{token_symbol} balanceOf reverted on {chain_name}") from e
             if strict:
                 raise BalanceUnavailableError(f"{chain_name} RPC unavailable: {e}") from e
