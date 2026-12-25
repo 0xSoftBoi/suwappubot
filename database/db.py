@@ -2272,6 +2272,30 @@ def _add_referral_v2_columns(db_engine, inspector, is_sqlite: bool) -> None:
             with db_engine.begin() as conn:
                 conn.execute(text(ddl))
 
+        # Tables created from the api-ts schema call the counters total_referrals and
+        # total_rewards and have no last_used_at. Add the names the ORM model reads and
+        # carry existing counts over in the same transaction as the new column. Two
+        # services can boot together, so the copy never touches a count that has moved.
+        exists = "" if is_sqlite else "IF NOT EXISTS "
+        for col, ddl_type, legacy in (
+            ("times_used", "INTEGER DEFAULT 0", "total_referrals"),
+            ("total_rewards_earned", "DOUBLE PRECISION DEFAULT 0", "total_rewards"),
+            ("last_used_at", "TIMESTAMP", None),
+        ):
+            if col in cols:
+                continue
+            with db_engine.begin() as conn:
+                conn.execute(
+                    text(f"ALTER TABLE referral_codes ADD COLUMN {exists}{col} {ddl_type}")
+                )
+                if legacy and legacy in cols:
+                    conn.execute(
+                        text(
+                            f"UPDATE referral_codes SET {col} = {legacy}"
+                            f" WHERE COALESCE({col}, 0) = 0 AND {legacy} <> 0"
+                        )
+                    )
+
     # referral_payouts.needs_review — large-claim flag (>$500 held for manual review)
     if "referral_payouts" in tables:
         cols = {c["name"] for c in inspector.get_columns("referral_payouts")}
