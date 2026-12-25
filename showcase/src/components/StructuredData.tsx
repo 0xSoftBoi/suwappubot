@@ -34,11 +34,19 @@ export default function StructuredData() {
       '@type': 'Organization',
       name: 'Suwappu',
       url: 'https://suwappu.bot',
+      logo: 'https://suwappu.bot/logo.svg',
       sameAs: [
         'https://x.com/suwappubot',
         'https://t.me/suwappu_bot',
         'https://github.com/0xSoftBoi/suwappubot',
       ],
+    },
+    // Site name shown in search results; read from the home page only.
+    {
+      '@context': 'https://schema.org',
+      '@type': 'WebSite',
+      name: 'Suwappu',
+      url: 'https://suwappu.bot',
     },
     // API documentation
     {
