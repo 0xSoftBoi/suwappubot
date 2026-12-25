@@ -665,6 +665,9 @@ async function handleGetQuote(args: Record<string, unknown>, agent: Agent | unde
 	}
 
 	const chainKey = (from_chain || chain || 'ethereum') as string
+	// While MCP_READ_ONLY is on, a quote is a price only: no transaction to sign and
+	// no link that opens the trade in the terminal.
+	const readOnly = isMcpReadOnly()
 
 	// Starknet is read-only in the TS stack — signing/broadcast lives in the Python bot
 	if (isStarknet(chainKey) || (to_chain && isStarknet(to_chain))) {
@@ -704,7 +707,7 @@ async function handleGetQuote(args: Record<string, unknown>, agent: Agent | unde
 					price_impact: `${quote.priceImpactPct}%`,
 					route: quote.routePlan.map((r: any) => r.swapInfo.label).join(' -> '),
 					expires_in_seconds: 60,
-					sign_url: buildSignUrl({ fromToken: from_token, toToken: to_token, amount, chain: 'solana', fromAddress: fromInfo.address, toAddress: toInfo.address }),
+					...(readOnly ? {} : { sign_url: buildSignUrl({ fromToken: from_token, toToken: to_token, amount, chain: 'solana', fromAddress: fromInfo.address, toAddress: toInfo.address }) }),
 				}
 			})
 		)
@@ -808,8 +811,8 @@ async function handleGetQuote(args: Record<string, unknown>, agent: Agent | unde
 				// Use the RESOLVED chains: aliases/IDs (arb, 8453) map to the terminal's
 				// canonical key, and a defaulted bridge (from_chain only) never yields a
 				// same-chain link.
-				sign_url: buildSignUrl({ fromToken: from_token, toToken: to_token, amount, chain: srcInfo.key, toChain: dstInfo.key, fromAddress: fromInfo.address, toAddress: toInfo.address }),
-				...(wallet_address ? {
+				...(readOnly ? {} : { sign_url: buildSignUrl({ fromToken: from_token, toToken: to_token, amount, chain: srcInfo.key, toChain: dstInfo.key, fromAddress: fromInfo.address, toAddress: toInfo.address }) }),
+				...(wallet_address && !readOnly ? {
 					transaction: {
 						to: quote.transactionRequest.to, value: quote.transactionRequest.value,
 						data: quote.transactionRequest.data, chain_id: quote.transactionRequest.chainId,
