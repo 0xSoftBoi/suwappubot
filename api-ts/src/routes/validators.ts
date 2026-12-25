@@ -44,18 +44,36 @@ const walletAddressSchema = z.union([evmAddressSchema, solanaAddressSchema], {
 	error: 'Invalid wallet address: expected a 0x EVM address or a base58 Solana address',
 })
 
-/** Positive token amount with an upper cap to prevent accidental whole-portfolio swaps. */
-const tokenAmountSchema = z
+/** A plain decimal, optionally with an exponent. The routes read amounts with
+ * parseFloat, which stops at the first bad character: "1,000" would swap 1. */
+const DECIMAL_AMOUNT_RE = /^\s*(\d+\.?\d*|\.\d+)(e[+-]?\d+)?\s*$/i
+
+const positiveAmountSchema = z
 	.string()
 	.min(1, 'amount is required')
-	.refine((v) => {
-		const n = parseFloat(v)
-		return !isNaN(n) && n > 0
-	}, 'amount must be a positive number')
 	.refine(
-		(v) => parseFloat(v) <= MAX_SWAP_AMOUNT,
-		`amount must not exceed ${MAX_SWAP_AMOUNT.toLocaleString()} units`,
+		(v) => DECIMAL_AMOUNT_RE.test(v) && parseFloat(v) > 0,
+		'amount must be a positive number without separators or units, e.g. "1000.5"',
 	)
+
+/** Positive token amount with an upper cap to prevent accidental whole-portfolio swaps. */
+const tokenAmountSchema = positiveAmountSchema.refine(
+	(v) => parseFloat(v) <= MAX_SWAP_AMOUNT,
+	`amount must not exceed ${MAX_SWAP_AMOUNT.toLocaleString()} units`,
+)
+
+/** Largest slippage tolerance any quote accepts, as a fraction (0.5 = 50%). */
+const MAX_SLIPPAGE = 0.5
+
+/**
+ * Slippage from a query string, as a fraction. Absent -> `fallback`; anything
+ * that is not a number in (0, MAX_SLIPPAGE] -> null, which the caller must refuse.
+ */
+export function parseSlippageParam(value: string | undefined, fallback: number): number | null {
+	if (!value) return fallback
+	const n = Number(value)
+	return n > 0 && n <= MAX_SLIPPAGE ? n : null
+}
 
 // ---------------------------------------------------------------------------
 // Exported schemas
@@ -117,6 +135,12 @@ export const QuoteRequestSchema = z.object({
 	to_wallet_address: walletAddressSchema.optional(),
 	slippage: z.number().min(0).max(0.5).optional(),
 })
+
+/**
+ * What the MCP get_quote tool enforces. The per-swap unit cap is left off: MCP
+ * never applied it, and a normal trade in a low-priced token can exceed it.
+ */
+export const McpGetQuoteSchema = QuoteRequestSchema.extend({ amount: positiveAmountSchema })
 
 /**
  * POST /v1/agent/swap/simulate — same shape as QuoteRequestSchema, plus an
