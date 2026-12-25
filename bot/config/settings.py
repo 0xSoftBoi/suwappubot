@@ -830,8 +830,12 @@ class Settings(BaseSettings):
         description="Enable the HyperLiquid WebSocket alert feed (per-user fills/liquidations/funding).",
     )
     hl_whale_alerts_enabled: bool = Field(
-        default=True,
-        description="Enable HyperLiquid whale-trade alerts (large single trades on major coins).",
+        default=False,
+        description=(
+            "Enable HyperLiquid whale-trade alerts (large single trades on major coins). "
+            "Off by default: each one is DMed to every user with an active HyperLiquid "
+            "account, with no per-user opt-out."
+        ),
     )
     hl_whale_alert_threshold_usd: float = Field(
         default=1_000_000.0,

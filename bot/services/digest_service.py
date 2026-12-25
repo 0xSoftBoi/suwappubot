@@ -9,6 +9,8 @@ import asyncio
 import logging
 from datetime import datetime, timezone, timedelta
 
+from telegram.error import BadRequest, Forbidden
+
 from database.db import get_session
 from bot.models.user import User
 
@@ -16,6 +18,10 @@ logger = logging.getLogger(__name__)
 
 CHECK_INTERVAL_SECONDS = 3600  # check every hour
 DIGEST_INTERVAL_DAYS = 7
+# Longest-overdue first, this many per hourly pass. After a period with no bot
+# everyone who opted in is due at once; this spreads the catch-up (and the
+# balance lookups each digest makes) over several passes.
+MAX_DIGESTS_PER_PASS = 25
 
 
 def is_digest_due(last_digest_at, now=None) -> bool:
@@ -92,6 +98,8 @@ class DigestService:
                 .all()
             )
             due_users = [u for u in users if is_digest_due(u.last_digest_at, now)]
+            due_users.sort(key=lambda u: (u.last_digest_at is not None, u.last_digest_at or 0))
+            due_users = due_users[:MAX_DIGESTS_PER_PASS]
             # Detach so we can use IDs after session closes
             due_info = [
                 (
@@ -169,11 +177,17 @@ class DigestService:
 
         # Telegram delivery (guarded: some WhatsApp-only users have no telegram_id)
         if telegram_id and self._bot:
-            await self._bot.send_message(
-                chat_id=telegram_id,
-                text=text,
-                parse_mode="Markdown",
-            )
+            try:
+                await self._bot.send_message(
+                    chat_id=telegram_id,
+                    text=text,
+                    parse_mode="Markdown",
+                )
+            except (Forbidden, BadRequest) as exc:
+                # Blocked the bot or the chat is gone: a retry cannot succeed, so
+                # fall through and stamp last_digest_at. Otherwise this user is
+                # rebuilt every hour and takes a slot from someone reachable.
+                logger.info(f"Digest undeliverable on Telegram for user {user_id}: {exc}")
 
         # WhatsApp delivery via pre-approved template (works outside 24h window)
         if whatsapp_id:

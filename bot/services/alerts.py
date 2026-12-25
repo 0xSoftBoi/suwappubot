@@ -178,21 +178,38 @@ class AlertService:
                     }
                 )
 
-        # Phase 4: Write trigger updates to DB (non-blocking)
+        # Phase 4: Write trigger updates to DB (non-blocking). Each alert is
+        # claimed with a conditional UPDATE and only claimed ones are returned:
+        # during a deploy the old and new worker overlap, and both would
+        # otherwise see the same untriggered row and message the user twice.
         if triggered_updates:
 
-            def _mark_triggered():
+            def _claim_triggered():
+                claimed = set()
                 with get_session() as session:
                     for aid, tprice, notify_once in triggered_updates:
-                        alert = session.query(PriceAlert).filter(PriceAlert.id == aid).first()
-                        if alert:
-                            alert.is_triggered = True
-                            alert.triggered_at = datetime.now(timezone.utc)
-                            alert.triggered_price = tprice
-                            if notify_once:
-                                alert.is_active = False
+                        values = {
+                            PriceAlert.is_triggered: True,
+                            PriceAlert.triggered_at: datetime.now(timezone.utc),
+                            PriceAlert.triggered_price: tprice,
+                        }
+                        if notify_once:
+                            values[PriceAlert.is_active] = False
+                        updated = (
+                            session.query(PriceAlert)
+                            .filter(
+                                PriceAlert.id == aid,
+                                PriceAlert.is_active == True,  # noqa: E712
+                                PriceAlert.is_triggered == False,  # noqa: E712
+                            )
+                            .update(values, synchronize_session=False)
+                        )
+                        if updated:
+                            claimed.add(aid)
+                return claimed
 
-            await run_in_db(_mark_triggered)
+            claimed = await run_in_db(_claim_triggered)
+            triggered_results = [r for r in triggered_results if r["alert_id"] in claimed]
 
         return triggered_results
 
