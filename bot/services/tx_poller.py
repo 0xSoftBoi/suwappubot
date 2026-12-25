@@ -1016,8 +1016,12 @@ class TransactionPoller:
                     # reported one. Absent stays NULL, which downstream reads
                     # as "not observed" — writing 0 here would look like the
                     # user received nothing and would poison fill-vs-quote.
+                    # An amount already on the row is kept: the canonical
+                    # settlement is pinned to it, so replacing it makes the
+                    # projection below refuse and roll this status write back
+                    # on every pass (execution_reconciler refuses it too).
                     realized = tx_dict.get("_realized_to_amount")
-                    if realized is not None:
+                    if realized is not None and not tx.realized_to_amount:
                         tx.realized_to_amount = str(realized)[:78]
                         tx.realized_to_amount_usd = tx_dict.get("_realized_to_amount_usd")
                 if dest_tx_hash:

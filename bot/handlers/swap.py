@@ -32,7 +32,7 @@ from bot.config.tokens import (
 from bot.utils.formatters import format_amount, format_usd, format_time_estimate, format_tx_link
 from bot.utils.validators import validate_amount
 from bot.utils.rate_limiter import swap_limiter, enforce_rate_limit_for_update
-from database.db import get_session
+from database.db import get_session, run_in_db
 from bot.config.xstocks import (
     XSTOCKS_BLOCKED_REGION_NAMES,
     is_xstock_mint,
@@ -1897,77 +1897,92 @@ async def check_swap_status(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await query.edit_message_text("❌ Invalid swap reference.")
         return
 
-    with get_session() as session:
-        swap_tx = session.query(SwapTransaction).filter(SwapTransaction.id == swap_id).first()
+    telegram_id = update.effective_user.id
 
-        if not swap_tx:
-            await query.edit_message_text("❌ Swap not found.")
-            return
+    def _load_own_swap():
+        # Looked up among the caller's own swaps, like the history screen.
+        with get_session() as session:
+            user_id = session.query(User.id).filter(User.telegram_id == telegram_id).scalar()
+            if user_id is None:
+                return None, None
+            swap = (
+                session.query(SwapTransaction)
+                .filter(SwapTransaction.id == swap_id, SwapTransaction.user_id == user_id)
+                .first()
+            )
+            if swap:
+                session.expunge(swap)
+            return swap, user_id
 
-        # Update status
-        swap_tx = await swap_engine.check_status(swap_tx)
+    swap_tx, user_id = await run_in_db(_load_own_swap)
+    if not swap_tx:
+        await query.edit_message_text("❌ Swap not found.")
+        return
 
-        from_chain_config = get_chain_by_name(swap_tx.from_chain)
-        to_chain_config = get_chain_by_name(swap_tx.to_chain)
+    # Update status
+    swap_tx = await swap_engine.check_status(swap_tx, user_id=user_id)
 
-        status_emoji = {
-            SwapStatus.PENDING.value: "⏳",
-            SwapStatus.EXECUTING.value: "🔄",
-            SwapStatus.SUBMITTED.value: "📤",
-            SwapStatus.CONFIRMING.value: "⏳",
-            SwapStatus.COMPLETED.value: "✅",
-            SwapStatus.FAILED.value: "❌",
-            SwapStatus.UNKNOWN.value: "⚠️",
-        }.get(swap_tx.status, "❓")
+    from_chain_config = get_chain_by_name(swap_tx.from_chain)
+    to_chain_config = get_chain_by_name(swap_tx.to_chain)
 
-        text = (
-            f"📊 *Swap Status*\n\n"
-            f"*{from_chain_config.logo_emoji} {swap_tx.from_token}* → *{to_chain_config.logo_emoji} {swap_tx.to_token}*\n\n"
-            f"*Status:* {status_emoji} {swap_tx.status.upper()}\n\n"
+    status_emoji = {
+        SwapStatus.PENDING.value: "⏳",
+        SwapStatus.EXECUTING.value: "🔄",
+        SwapStatus.SUBMITTED.value: "📤",
+        SwapStatus.CONFIRMING.value: "⏳",
+        SwapStatus.COMPLETED.value: "✅",
+        SwapStatus.FAILED.value: "❌",
+        SwapStatus.UNKNOWN.value: "⚠️",
+    }.get(swap_tx.status, "❓")
+
+    text = (
+        f"📊 *Swap Status*\n\n"
+        f"*{from_chain_config.logo_emoji} {swap_tx.from_token}* → *{to_chain_config.logo_emoji} {swap_tx.to_token}*\n\n"
+        f"*Status:* {status_emoji} {swap_tx.status.upper()}\n\n"
+    )
+
+    if swap_tx.status == SwapStatus.UNKNOWN.value:
+        # Say plainly that we do not know, rather than implying either
+        # outcome. This swap is not retried on purpose, so the user needs
+        # to know it will not resolve itself.
+        text += (
+            "This swap was interrupted after it may already have been sent. "
+            "We cannot confirm whether it went through, so it has not been "
+            "retried — sending again could spend your funds twice. "
+            "Please check your balance, and contact support to have it "
+            "verified on-chain.\n\n"
         )
 
-        if swap_tx.status == SwapStatus.UNKNOWN.value:
-            # Say plainly that we do not know, rather than implying either
-            # outcome. This swap is not retried on purpose, so the user needs
-            # to know it will not resolve itself.
-            text += (
-                "This swap was interrupted after it may already have been sent. "
-                "We cannot confirm whether it went through, so it has not been "
-                "retried — sending again could spend your funds twice. "
-                "Please check your balance, and contact support to have it "
-                "verified on-chain.\n\n"
-            )
+    if swap_tx.tx_hash:
+        text += f"*Source TX:*\n{format_tx_link(swap_tx.tx_hash, swap_tx.from_chain)}\n\n"
 
-        if swap_tx.tx_hash:
-            text += f"*Source TX:*\n{format_tx_link(swap_tx.tx_hash, swap_tx.from_chain)}\n\n"
+    if swap_tx.destination_tx_hash:
+        text += f"*Destination TX:*\n{format_tx_link(swap_tx.destination_tx_hash, swap_tx.to_chain)}\n\n"
 
-        if swap_tx.destination_tx_hash:
-            text += f"*Destination TX:*\n{format_tx_link(swap_tx.destination_tx_hash, swap_tx.to_chain)}\n\n"
+    if swap_tx.error_message:
+        text += f"*Error:* {swap_tx.error_message}\n"
 
-        if swap_tx.error_message:
-            text += f"*Error:* {swap_tx.error_message}\n"
-
-        keyboard = []
-        if swap_tx.status not in [SwapStatus.COMPLETED.value, SwapStatus.FAILED.value]:
-            keyboard.append(
-                [InlineKeyboardButton("🔄 Refresh Status", callback_data=f"swap_status_{swap_id}")]
-            )
-
-        # Surface the shareable PnL card at the natural moment — right after a
-        # swap completes — instead of only behind /hx. Routes to the existing
-        # read-only pnl_share_ callback (renders the branded card with the
-        # sharer's referral link/QR baked in). This is the organic-growth loop.
-        if swap_tx.status == SwapStatus.COMPLETED.value:
-            keyboard.append(
-                [InlineKeyboardButton("📤 Share PnL", callback_data=f"pnl_share_{swap_id}")]
-            )
-
-        keyboard.append([InlineKeyboardButton("🔄 New Swap", callback_data="swap_start")])
-        keyboard.append([InlineKeyboardButton("« Main Menu", callback_data="main_menu")])
-
-        await query.edit_message_text(
-            text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
+    keyboard = []
+    if swap_tx.status not in [SwapStatus.COMPLETED.value, SwapStatus.FAILED.value]:
+        keyboard.append(
+            [InlineKeyboardButton("🔄 Refresh Status", callback_data=f"swap_status_{swap_id}")]
         )
+
+    # Surface the shareable PnL card at the natural moment — right after a
+    # swap completes — instead of only behind /hx. Routes to the existing
+    # read-only pnl_share_ callback (renders the branded card with the
+    # sharer's referral link/QR baked in). This is the organic-growth loop.
+    if swap_tx.status == SwapStatus.COMPLETED.value:
+        keyboard.append(
+            [InlineKeyboardButton("📤 Share PnL", callback_data=f"pnl_share_{swap_id}")]
+        )
+
+    keyboard.append([InlineKeyboardButton("🔄 New Swap", callback_data="swap_start")])
+    keyboard.append([InlineKeyboardButton("« Main Menu", callback_data="main_menu")])
+
+    await query.edit_message_text(
+        text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
+    )
 
 
 async def _notify_followers(bot, followers_to_notify, swap_data, swap_tx):
