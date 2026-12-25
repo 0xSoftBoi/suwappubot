@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security
@@ -98,8 +97,7 @@ async def social_metrics(
     _enabled: None = Depends(require_enabled),
 ) -> dict:
     """Numbers for one window, up to 28 days. Definitions: docs/architecture/SOCIAL_METRICS.md."""
-    amount, unit = re.fullmatch(r"([0-9]+)([hd])", window).groups()
-    hours = int(amount) * (24 if unit == "d" else 1)
+    hours = int(window[:-1]) * (24 if window[-1] == "d" else 1)
     if not 1 <= hours <= MAX_WINDOW_HOURS:
         raise HTTPException(status_code=422, detail="Use a window from 1h to 28d")
     age = await metrics.publisher_age_seconds()
