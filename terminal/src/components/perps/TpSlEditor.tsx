@@ -45,9 +45,11 @@ export function TpSlEditor({ position, mark, levels, onClose }: Props) {
     const level = levels?.[kind] ?? null
     const value = drafts[kind] ?? (level ? String(level.price) : '')
     const filled = value.trim() !== ''
-    // Re-sending the same price is still a change when it fixes the coverage.
+    // Re-sending the same price is still a change when it fixes the coverage, but
+    // only if the user chose it: saving one level must not replace the other.
     const changed =
       filled &&
+      drafts[kind] !== null &&
       (!level || Number(value) !== level.price || level.count > 1 || !level.coversPosition)
     const problem = changed ? levelProblem(kind, position.side, value, mark) : null
     const price = filled && !problem ? Number(value) : null
@@ -123,7 +125,7 @@ export function TpSlEditor({ position, mark, levels, onClose }: Props) {
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        {fields.map(({ kind, level, value, problem, price }) => {
+        {fields.map(({ kind, level, value, changed, problem, price }) => {
           const inputId = `${baseId}-${kind}`
           const pnl =
             price !== null ? pnlAt(position.side, position.entryPrice, price, position.size) : null
@@ -216,15 +218,28 @@ export function TpSlEditor({ position, mark, levels, onClose }: Props) {
                     position would be liquidated first.
                   </p>
                 )}
-                {level && level.count > 1 ? (
-                  <p>
-                    {level.count} {PROTECTION_LABEL[kind]} orders are resting. Saving replaces all
-                    of them with one, and Remove cancels all of them.
-                  </p>
-                ) : level && !level.coversPosition ? (
-                  <p className="text-terminal-warn">
-                    Covers {level.coveredSize} of {position.size}. Save to cover the full position.
-                  </p>
+                {level && (level.count > 1 || !level.coversPosition) ? (
+                  <>
+                    <p className={level.coversPosition ? undefined : 'text-terminal-warn'}>
+                      {level.count > 1
+                        ? `${level.count} ${PROTECTION_LABEL[kind]} orders are resting. Saving a new price here replaces all of them with one, and Remove cancels all of them.`
+                        : `Covers ${level.coveredSize} of ${position.size}.`}
+                    </p>
+                    {!changed && (
+                      <TerminalButton
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={save.isPending}
+                        data-testid={`perps-${kind}-full-size`}
+                        onClick={() =>
+                          setDrafts((prev) => ({ ...prev, [kind]: String(level.price) }))
+                        }
+                      >
+                        Use one full-size order at ${formatPerpPrice(level.price)}
+                      </TerminalButton>
+                    )}
+                  </>
                 ) : null}
               </div>
             </div>

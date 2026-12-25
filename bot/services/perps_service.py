@@ -513,8 +513,21 @@ class PerpsService:
         # closed. A residual keeps its row (still closeable) and its TP/SL.
         filled_size = getattr(result, "filled_size", None)
         fully_filled = filled_size is None or float(filled_size) >= close_size * 0.999
-        fully_closed = percent >= 100 and fully_filled
-        if not fully_filled:
+        still_live = None  # None when HyperLiquid could not be read
+        if percent >= 100:
+            try:
+                live = await self._client.get_open_positions(
+                    account.hl_address, raise_on_error=True
+                )
+                still_live = any((p["market"], p["side"]) == (market, side) for p in live)
+            except Exception as e:
+                logger.warning("Close of position %s not verified: %s", position_id, e)
+        # A short fill still closes everything when the stored size was stale.
+        fully_closed = percent >= 100 and (fully_filled or still_live is False)
+        if fully_closed:
+            if not fully_filled:
+                close_size = float(filled_size)
+        elif not fully_filled:
             logger.warning(
                 "Close of position %s filled %s of %s", position_id, filled_size, close_size
             )
@@ -531,12 +544,17 @@ class PerpsService:
         # like a failure (_cancel_orphan_triggers retries before the next entry).
         if fully_closed:
             try:
-                tracked = [
-                    oid
-                    for order_type in PROTECTION
-                    for oid in self._tracked_triggers(user_id, market, side, order_type)
-                ]
-                await self._cancel_triggers(user_id, account, market, tracked)
+                # Another open row for this market can mean this close was only part
+                # of the live position; triggers stay unless HyperLiquid shows it flat.
+                if still_live is False or not self._has_other_open_row(
+                    user_id, market, side, position_id
+                ):
+                    tracked = [
+                        oid
+                        for order_type in PROTECTION
+                        for oid in self._tracked_triggers(user_id, market, side, order_type)
+                    ]
+                    await self._cancel_triggers(user_id, account, market, tracked)
             except Exception as e:
                 logger.warning("TP/SL cancel after full close failed (pos %s): %s", position_id, e)
 
@@ -921,10 +939,27 @@ class PerpsService:
             if not stale:
                 return
             live = await self._client.get_open_positions(account.hl_address, raise_on_error=True)
-            if not any(p["market"] == market for p in live):
+            asset = market.split("-")[0]
+            if not any(p["market"].split("-")[0] == asset for p in live):
                 await self._cancel_triggers(user_id, account, market, stale)
         except Exception as e:
             logger.warning("Orphan trigger cleanup on %s skipped: %s", market, e)
+
+    @staticmethod
+    def _has_other_open_row(user_id: int, market: str, side: str, position_id: int) -> bool:
+        with get_session() as session:
+            return (
+                session.query(PerpPosition.id)
+                .filter(
+                    PerpPosition.user_id == user_id,
+                    PerpPosition.market == market,
+                    PerpPosition.side == side,
+                    PerpPosition.status == "open",
+                    PerpPosition.id != position_id,
+                )
+                .first()
+                is not None
+            )
 
     async def get_positions(self, user_id: int, status: str = "open") -> list[PerpPosition]:
         """Get user's positions. MONEY-PATH: syncs with HyperLiquid state before returning (detects liquidations/closures)."""
@@ -1045,6 +1080,13 @@ class PerpsService:
                 if remaining.get(o.hl_order_id, 0) < float(o.size) * 0.999
             ]
             if not filled:
+                return
+            # A row may have appeared while the open orders were being read.
+            if (
+                session.query(PerpPosition.id)
+                .filter_by(user_id=user_id, market=market, side=side, status="open")
+                .first()
+            ):
                 return
             position = PerpPosition(
                 user_id=user_id,

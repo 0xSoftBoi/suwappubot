@@ -530,7 +530,7 @@ async def perps_close_amount_callback(update: Update, context: ContextTypes.DEFA
             pnl = result["pnl"]
             pnl_emoji = "\U0001f7e2" if pnl >= 0 else "\U0001f534"
             await query.edit_message_text(
-                f"\u2705 **Position Closed ({percent:.0f}%)**\n\n"
+                f"\u2705 **Position Closed ({result['percent_closed']:.0f}%)**\n\n"
                 f"Market: {result['market']} {result['side'].upper()}\n"
                 f"Close Price: ${result['close_price']:,.2f}\n"
                 f"Realized PnL: {pnl_emoji} ${pnl:,.2f}\n",
@@ -649,7 +649,7 @@ async def perps_tpsl_input_handler(update: Update, context: ContextTypes.DEFAULT
         context.user_data.pop("perps_tpsl_step", None)
 
         try:
-            await perps_service.modify_tp_sl(
+            result = await perps_service.modify_tp_sl(
                 user_id=update.effective_user.id,
                 position_id=position_id,
                 tp_price=tp,
@@ -658,7 +658,8 @@ async def perps_tpsl_input_handler(update: Update, context: ContextTypes.DEFAULT
             tp_str = f"${tp:,.2f}" if tp is not None else "unchanged"
             sl_str = f"${sl:,.2f}" if sl is not None else "unchanged"
             await update.message.reply_text(
-                f"✅ *TP/SL updated*\n\nTake Profit: {safe_md(tp_str)}\nStop Loss: {safe_md(sl_str)}",
+                f"✅ *TP/SL updated*\n\nTake Profit: {safe_md(tp_str)}\nStop Loss: {safe_md(sl_str)}"
+                + "".join(f"\n\n{safe_md(warning)}" for warning in result["warnings"]),
                 parse_mode="Markdown",
                 reply_markup=InlineKeyboardMarkup(
                     [

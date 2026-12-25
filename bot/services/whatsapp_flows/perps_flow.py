@@ -408,9 +408,9 @@ class PerpsFlow(BaseWhatsAppFlow):
         sl_price = state.data.get("sl_price")
 
         try:
-            from bot.services.perps_service import perps_service
+            from bot.services.perps_service import ProtectionUpdateError, perps_service
 
-            await perps_service.modify_tp_sl(
+            result = await perps_service.modify_tp_sl(
                 user_id=db_uid,
                 position_id=int(position_id),
                 tp_price=float(tp_price) if tp_price is not None else None,
@@ -425,8 +425,9 @@ class PerpsFlow(BaseWhatsAppFlow):
                 f"*Updated!*\n\n"
                 f"Position #{position_id}: {' | '.join(parts)}\n\n"
                 f"You'll be alerted when either level is hit."
+                + "".join(f"\n\n{warning}" for warning in result["warnings"])
             )
-        except ValueError as exc:
+        except (ValueError, ProtectionUpdateError) as exc:
             return FlowResponse(f"Could not update: {exc}")
         except Exception as exc:
             logger.error(f"TP/SL update failed for user {db_uid} pos {position_id}: {exc}")
