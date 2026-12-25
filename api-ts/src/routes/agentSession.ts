@@ -53,7 +53,7 @@ function warnOnce(name: string, value: string) {
 	logger.warn({ env: name, valueLen: String(value).length }, 'agent_session: unparseable env setting; using the built-in default')
 }
 
-async function loadDeps(): Promise<Either.Either<SessionDeps, unknown>> {
+async function loadDeps(agentId: number): Promise<Either.Either<SessionDeps, unknown>> {
 	return runEffectEither(
 		Effect.gen(function* () {
 			const env = yield* EnvService
@@ -88,7 +88,11 @@ async function loadDeps(): Promise<Either.Either<SessionDeps, unknown>> {
 					ttlDays,
 					maxDailyCapWei,
 				signDigest: (subOrgId, owner, digest) =>
-					runEffect(turnkey.signRawPayload(subOrgId, digest.slice(2), owner, 'HASH_FUNCTION_NO_OP', 'PAYLOAD_ENCODING_HEXADECIMAL')).then((r) => ({ signature: r.signature as `0x${string}` })),
+					runEffect(
+						turnkey
+							.verifyAgentWallet(agentId, subOrgId, owner, 'evm')
+							.pipe(Effect.zipRight(turnkey.signRawPayload(subOrgId, digest.slice(2), owner, 'HASH_FUNCTION_NO_OP', 'PAYLOAD_ENCODING_HEXADECIMAL'))),
+					).then((r) => ({ signature: r.signature as `0x${string}` })),
 			}
 			return deps
 		}),
@@ -96,7 +100,7 @@ async function loadDeps(): Promise<Either.Either<SessionDeps, unknown>> {
 }
 
 async function withDeps(c: any, fn: (deps: SessionDeps) => Promise<Response>): Promise<Response> {
-	const loaded: any = await loadDeps()
+	const loaded: any = await loadDeps(c.get('agent').id)
 	if (Either.isLeft(loaded)) return agentError(c, 503, 'INTERNAL', 'Session service unavailable')
 	if (!loaded.right) return agentError(c, 404, 'NOT_FOUND', 'Chain-enforced agent sessions are not enabled')
 	try {

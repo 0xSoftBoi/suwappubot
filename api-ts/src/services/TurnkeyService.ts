@@ -1,6 +1,7 @@
 import { Turnkey } from '@turnkey/sdk-server'
 import { Context, Effect, Layer } from 'effect'
 import { EnvService } from '../config/EnvService'
+import { logger } from '../lib/logger'
 
 export interface TurnkeyWallet {
 	subOrgId: string
@@ -58,6 +59,17 @@ export interface TurnkeyServiceInterface {
 		agentId: number,
 		chainType: 'evm' | 'solana'
 	) => Effect.Effect<TurnkeyWallet, Error>
+	/**
+	 * MONEY-PATH. Fails unless Turnkey itself says `subOrgId` was created for this
+	 * agent and holds `address`. Call it before signing with a sub-org id read from
+	 * agents.metadata, which is a cache of the identity, not proof of it.
+	 */
+	readonly verifyAgentWallet: (
+		agentId: number,
+		subOrgId: string,
+		address: string,
+		chainType: 'evm' | 'solana',
+	) => Effect.Effect<void, Error>
 	readonly createOrgWallet: (
 		orgId: string,
 		chainType: 'evm' | 'solana'
@@ -467,6 +479,44 @@ export const TurnkeyServiceLive = Layer.effect(
 		const createAgentWallet = (agentId: number, chainType: 'evm' | 'solana') =>
 			createManagedCustodyWallet(`agent-${agentId}`, chainType)
 
+		// A sub-org's name and first address never change, so a pass holds for the
+		// life of the process. Failures are not remembered.
+		const verifiedAgentWallets = new Set<string>()
+		const verifyAgentWallet = (
+			agentId: number,
+			subOrgId: string,
+			address: string,
+			chainType: 'evm' | 'solana',
+		) =>
+			Effect.gen(function* () {
+				const key = `${agentId}:${chainType}:${subOrgId}:${address}`
+				if (verifiedAgentWallets.has(key)) return
+
+				const [whoami, { accounts }] = yield* Effect.tryPromise({
+					try: () =>
+						Promise.all([
+							turnkeyClient.apiClient().getWhoami({ organizationId: subOrgId }),
+							turnkeyClient.apiClient().getWalletAccounts({ organizationId: subOrgId }),
+						]),
+					catch: (err) => new Error('Could not verify the managed wallet with Turnkey', { cause: err }),
+				})
+				// createManagedCustodyWallet has named agent sub-orgs this way from the start.
+				const ownedByAgent =
+					whoami.organizationId === subOrgId && whoami.organizationName === `agent-${agentId}-${chainType}`
+				const holdsAddress = accounts.some((a) =>
+					chainType === 'evm' ? a.address.toLowerCase() === address.toLowerCase() : a.address === address,
+				)
+				if (!ownedByAgent || !holdsAddress) {
+					logger.error(
+						{ event: 'agent_wallet_mismatch', agentId, chainType, ownedByAgent, holdsAddress },
+						'[turnkey] agent metadata names a wallet that is not this agent\'s; refusing',
+					)
+					return yield* Effect.fail(new Error('Managed wallet does not belong to this agent'))
+				}
+				if (verifiedAgentWallets.size >= 10_000) verifiedAgentWallets.clear()
+				verifiedAgentWallets.add(key)
+			})
+
 		/** Dedicated custody wallet for a bank organisation (same Turnkey sub-org path as agents). */
 		const createOrgWallet = (orgId: string, chainType: 'evm' | 'solana') =>
 			createManagedCustodyWallet(`bankorg-${orgId}`, chainType)
@@ -576,6 +626,7 @@ export const TurnkeyServiceLive = Layer.effect(
 			signTransactionForAgent,
 			signRawPayload,
 			createAgentWallet,
+			verifyAgentWallet,
 			createOrgWallet,
 			createPolicy,
 			listPolicies,
