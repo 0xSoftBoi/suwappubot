@@ -103,7 +103,7 @@ ACROSS_TOKENS = {
         "polygon": "0x1BFD67037B42Cf73acF2047067bd4F2C47D9BfD6",
     },
     "DAI": {
-        "ethereum": "0x6B175474E89094C44Da98b954EescdeCB5f6d00",
+        "ethereum": "0x6B175474E89094C44Da98b954EedeAC495271d0F",
         "optimism": "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
         "arbitrum": "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
         "polygon": "0x8f3Cf7ad23Cd3CaDbD9735AFf958023239c6A063",
@@ -297,9 +297,13 @@ class AcrossAPI:
 
             data = await response.json()
 
+        if data.get("isAmountTooLow"):
+            raise AcrossError(f"Amount too low for Across: {token} {from_chain}->{to_chain}")
+
         # Parse the response
-        total_relay_fee = int(data.get("totalRelayFee", {}).get("total", "0"))
-        relay_fee_pct = float(data.get("totalRelayFee", {}).get("pct", "0"))
+        # (a missing fee must fail the quote, not read as a free bridge)
+        total_relay_fee = int(data["totalRelayFee"]["total"])
+        relay_fee_pct = float(data["totalRelayFee"].get("pct", "0"))
 
         # Calculate output amount
         input_amount = int(amount)
@@ -573,10 +577,11 @@ class AcrossAPI:
         output_token = self.get_token_address(quote.to_token, quote.to_chain)
         dest_chain_id = self.get_chain_id(quote.to_chain)
 
-        # Get timestamps from quote
-        quote_timestamp = quote.raw_quote.get("timestamp", 0)
-        fill_deadline = quote.raw_quote.get("fillDeadline", 0)
-        exclusivity_deadline = quote.raw_quote.get("exclusivityDeadline", 0)
+        # Get timestamps from quote. The API returns timestamp and fillDeadline
+        # as decimal strings, which the uint32 ABI encoder rejects.
+        quote_timestamp = int(quote.raw_quote["timestamp"])
+        fill_deadline = int(quote.raw_quote["fillDeadline"])
+        exclusivity_deadline = int(quote.raw_quote.get("exclusivityDeadline") or 0)
         exclusive_relayer = quote.raw_quote.get(
             "exclusiveRelayer", "0x0000000000000000000000000000000000000000"
         )
