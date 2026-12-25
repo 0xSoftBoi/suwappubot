@@ -8,7 +8,7 @@ All amounts are USD. All percentages are whole percents (``1.0`` means 1%).
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, Iterable, Optional, Tuple
+from typing import Dict, FrozenSet, Iterable, Optional, Set, Tuple
 
 # (minimum, maximum, default) for each setting. The defaults are deliberately
 # small: someone who accepts them can spend $50 a day and $200 in total.
@@ -126,6 +126,11 @@ class CopyLedger:
     # Realized profit per trade. A trade that sold nothing we had a recorded
     # cost for is absent: its result is unknown, not zero.
     realized_by_trade: Dict[int, float] = field(default_factory=dict)
+    # Positions partly bought at an unrecorded price, and the sales made from
+    # them. Their cost is complete but their quantity is not, so the result is
+    # only a worst case: right for a loss limit, wrong to show as a profit or loss.
+    unpriced: Set[Tuple[str, str]] = field(default_factory=set)
+    worst_case_trades: Set[int] = field(default_factory=set)
 
     @property
     def realized_usd(self) -> float:
@@ -149,10 +154,13 @@ def build_ledger(fills: Iterable[CopyFill]) -> CopyLedger:
             sold = min(quantity, position[0])
             cost = position[1] * (sold / position[0])
             ledger.realized_by_trade[fill.trade_id] = sold * fill.from_price - cost
+            if fill.from_key in ledger.unpriced:
+                ledger.worst_case_trades.add(fill.trade_id)
             position[0] -= sold
             position[1] -= cost
             if position[0] <= 1e-12:
                 del ledger.positions[fill.from_key]
+                ledger.unpriced.discard(fill.from_key)
         if fill.to_key[0].upper() in STABLECOINS:
             continue
         held = ledger.positions.setdefault(fill.to_key, [0.0, 0.0])
@@ -161,6 +169,8 @@ def build_ledger(fills: Iterable[CopyFill]) -> CopyLedger:
         held[1] += fill.amount_usd
         if fill.to_price and fill.to_price > 0:
             held[0] += fill.amount_usd / fill.to_price
+        else:
+            ledger.unpriced.add(fill.to_key)
     return ledger
 
 

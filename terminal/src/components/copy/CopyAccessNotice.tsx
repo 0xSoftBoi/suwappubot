@@ -24,7 +24,7 @@ export function useCopyBlocker(): CopyBlocker {
 const MESSAGES: Record<Exclude<CopyBlocker, null>, string> = {
   loading: 'Checking whether automatic copying is available…',
   error: 'We couldn’t check whether automatic copying is available, so it can’t be started right now.',
-  off: 'Automatic copying is turned off right now. You can still follow traders and place each trade yourself.',
+  off: 'Starting or resuming automatic copying is turned off right now. You can still follow traders and place each trade yourself.',
   proof: 'Sign in with a wallet, passkey or Telegram to start automatic copying.',
   wallet:
     'Automatic copying needs a Suwappu wallet, because it trades without asking you to sign. With your own wallet you can follow traders and place each trade yourself.',
@@ -60,6 +60,9 @@ export function CopyAccessNotice({
             See plans
           </a>
         </>
+      )}
+      {hasCopying && blocker === 'off' && (
+        <> Copying you already set up keeps running until you pause or stop it.</>
       )}
       {hasCopying && blocker !== 'loading' && (
         <> You can still pause, stop or lower the limits on copying you already set up.</>

@@ -1383,8 +1383,9 @@ class CopyService:
             )
             if not follow:
                 return
-            realized = self.follow_ledger(session, follow).realized_by_trade.get(copy_trade.id)
-            if realized is None:
+            ledger = self.follow_ledger(session, follow)
+            realized = ledger.realized_by_trade.get(copy_trade.id)
+            if realized is None or copy_trade.id in ledger.worst_case_trades:
                 return
             copy_trade.pnl_usd = realized
             follow.total_copy_pnl = float(follow.total_copy_pnl or 0) + realized

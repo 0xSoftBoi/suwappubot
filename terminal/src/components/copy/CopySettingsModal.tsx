@@ -218,7 +218,11 @@ export function CopySettingsModal({
           chains={selectedChains}
           saved={saved}
           startsPaused={!!saved?.paused && !resuming}
-          freshLimits={!savedAutomatic || (resuming && saved?.pauseReason === 'loss_limit')}
+          freshLimits={
+            !savedAutomatic ||
+            saved?.settings.totalLimit == null ||
+            (resuming && saved.pauseReason === 'loss_limit')
+          }
         />
         {error && <ErrorText>{error}</ErrorText>}
         <DialogActions

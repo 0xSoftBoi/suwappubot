@@ -1273,7 +1273,9 @@ def _apply_copy_settings(follow, settings: WebAppFollowSettings, *, starting: bo
 
     ``starting`` is True for a new or reactivated follow. The total and loss
     limits count from ``copy_started_at``, so it moves only when copying starts
-    or restarts after a loss-limit stop, never on an ordinary edit.
+    or restarts after a loss-limit stop, never on an ordinary edit. A follow that
+    had no limits (made in the bot) starts counting when it gets its first ones,
+    so its older copies don't use them up.
     """
     if settings.chainFilter is not None:
         follow.chains_filter = ",".join(sorted(set(settings.chainFilter)))
@@ -1286,7 +1288,7 @@ def _apply_copy_settings(follow, settings: WebAppFollowSettings, *, starting: bo
 
     was_automatic = not starting and follow.copy_mode == "auto"
     stopped_by_loss = follow.pause_reason == PAUSED_BY_LOSS_LIMIT
-    if not was_automatic or (settings.resume and stopped_by_loss):
+    if not was_automatic or follow.total_limit_usd is None or (settings.resume and stopped_by_loss):
         follow.copy_started_at = datetime.utcnow()
     if not was_automatic or settings.resume:
         follow.paused_at = None
@@ -2823,8 +2825,10 @@ async def follow_terminal_trader(
         await _require_automatic_copy_access(db, auth_payload, user_id, settings.chainFilter or [])
 
     # Serialize this person's follows so a double tap or two tabs can neither
-    # create a second row nor slip past the follow limit.
-    db.query(User.id).filter(User.id == user_id).with_for_update().first()
+    # create a second row nor slip past the follow limit. ``key_share`` keeps the
+    # copy engine free to insert this person's copy trades meanwhile; it holds the
+    # follow row at that point, so a full lock here could deadlock with it.
+    db.query(User.id).filter(User.id == user_id).with_for_update(key_share=True).first()
     follow = _copy_follow_for_update(db, user_id, trader_user_id)
     if follow and follow.is_active:
         if _is_same_copy_request(follow, settings):
