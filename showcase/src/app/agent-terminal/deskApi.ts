@@ -94,7 +94,15 @@ export interface PreviewParams {
   order?: RouteOrder;
 }
 
-class DeskApiError extends Error {}
+export class DeskApiError extends Error {
+  constructor(
+    message: string,
+    /** The API's stable error_code, when it sent one. */
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
 
 async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${API_BASE_URL}${path}`, {
@@ -182,13 +190,13 @@ async function authedJson<T>(
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const parsed = (await res.json().catch(() => null)) as
-    | (T & { error?: string; hint?: string; details?: unknown })
+    | (T & { error?: string; error_code?: string; hint?: string; details?: unknown })
     | null;
   if (!res.ok || parsed === null) {
     const detail =
       (parsed && [parsed.error, parsed.hint, parsed.details && JSON.stringify(parsed.details)].filter(Boolean).join(' ')) ||
       `${res.status} ${res.statusText}`;
-    throw new DeskApiError(detail);
+    throw new DeskApiError(detail, parsed?.error_code);
   }
   return parsed as T;
 }

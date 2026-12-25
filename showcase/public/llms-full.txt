@@ -6253,7 +6253,9 @@ A spend policy limits what the API will build for your agent, in dollars and inc
 |----------|--------|-------------|
 | `/v1/agent/policies` | POST | Install a spend policy (at most 20 per agent) |
 | `/v1/agent/policies` | GET | List your agent's spend policies |
-| `/v1/agent/policies/:id` | DELETE | Remove one |
+| `/v1/agent/policies/:id` | DELETE | Remove one (only while the agent has no linked owner) |
+| `/v1/agent/owner/policies` | GET | Owner, signed in: list spend policies on your linked agents |
+| `/v1/agent/owner/policies/:id` | DELETE | Owner, signed in: remove one |
 
 ```bash
 curl -X POST https://api.suwappu.bot/v1/agent/policies \
@@ -6262,7 +6264,7 @@ curl -X POST https://api.suwappu.bot/v1/agent/policies \
   -d '{"name": "Daily limits", "max_tx_usd": 250, "daily_cap_usd": 1000, "max_slippage_bps": 100, "allowed_chains": ["base", "arbitrum"]}'
 ```
 
-You can also set `session_cap_usd` (trailing hour), `max_tx_per_hour`, `max_gas_usd`, token, contract and destination lists, `approval_mode`, and `expires_at`. Pass `replaces` with earlier policy ids to swap them out in one step.
+You can also set `session_cap_usd` (trailing hour), `max_tx_per_hour`, `max_gas_usd`, token, contract and destination lists, `approval_mode`, and `expires_at`. Pass `replaces` with earlier policy ids to swap them out in one step (only while the agent has no linked owner).
 
 **Covered:** swaps through `/v1/agent/swap`, `/v1/agent/swap/execute` and the MCP `execute_swap` tool, and Suwappu Bank transfers and currency exchange by the agent.
 
@@ -6270,7 +6272,8 @@ You can also set `session_cap_usd` (trailing hour), `max_tx_per_hour`, `max_gas_
 
 **Know before you rely on it:**
 
-- Anyone holding the agent key, the agent included, can remove a policy. It guards against runaway logic, not a compromised key.
+- While an agent has no linked owner, anyone holding its key, the agent included, can remove a policy. It guards against runaway logic, not a compromised key.
+- Once a human owner is linked (`POST /v1/agent/link/code`, then `/claim` in the Telegram bot), the agent key can only add policies. Removing or replacing one returns `403`; the owner removes it with the owner endpoints above, which accept a signed-in Suwappu session and never an agent key.
 - Quotes default to 3% slippage. With a lower `max_slippage_bps`, set `slippage` on each quote or the swap is blocked.
 - Solana swaps have no USD price yet, so any USD limit blocks them.
 - A cross-chain swap needs both chains on `allowed_chains`.

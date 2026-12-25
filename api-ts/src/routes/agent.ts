@@ -705,6 +705,9 @@ agentRoutes.use('/approvals/:id', agentBearerAuth())
 agentRoutes.use('/approvals', requireProofOfPossession())
 agentRoutes.use('/approvals/:id/approve', requireProofOfPossession())
 agentRoutes.use('/approvals/:id/deny', requireProofOfPossession())
+// The linked owner's view of an agent's spend policies. Same rule: a signed-in
+// human only, never an agent key. '/*' also matches the bare path in Hono.
+agentRoutes.use('/owner/policies/*', requireProofOfPossession())
 // step-up/challenge landed on main after this branch was cut, on flexAuth().
 // It belongs to the same human maker-checker surface — it mints the challenge
 // /approve consumes when APPROVAL_STEP_UP_REQUIRED='true' — so it takes the same
@@ -757,6 +760,7 @@ agentRoutes.use('/approvals/:id/approve', rateLimit())
 agentRoutes.use('/approvals/:id/deny', rateLimit())
 agentRoutes.use('/approvals/:id/step-up/challenge', rateLimit())
 agentRoutes.use('/link/code', rateLimit())
+agentRoutes.use('/owner/policies/*', rateLimit())
 agentRoutes.use('/owner/audit', rateLimit())
 agentRoutes.use('/owner/audit/verify', rateLimit())
 // Extra per-IP throttle on the owner-facing (JWT) approval endpoints — these
@@ -765,6 +769,7 @@ agentRoutes.use('/owner/audit/verify', rateLimit())
 agentRoutes.use('/approvals', ipRateLimit(30))
 agentRoutes.use('/approvals/:id/approve', ipRateLimit(30))
 agentRoutes.use('/approvals/:id/deny', ipRateLimit(30))
+agentRoutes.use('/owner/policies/*', ipRateLimit(30))
 agentRoutes.use('/approvals/:id/step-up/challenge', ipRateLimit(30))
 
 // ===========================================
@@ -2058,7 +2063,26 @@ async function resolveApprovalResubmit(
 				}
 			}
 
-			reserve = { id: reserved.right.id, approvalId, created: reserved.right.created }
+			// Another request is already executing this approval and owns the cap
+			// row. Continuing would let it finish first, then lose its row when the
+			// slower request fails and releases: a real spend no cap would count.
+			// So only the request that made the reservation may go on. If that one
+			// died without releasing, the approval stays refused; ask for a new one.
+			if (!reserved.right.created) {
+				writeAuditLog({
+					userId: 0,
+					orgId,
+					agentId: agentIdentifier,
+					eventType: 'approval.already_executing',
+					details: { approvalId },
+				})
+				return {
+					kind: 'response',
+					response: c.json({ success: false, error: 'Approval is already being executed' }, 409),
+				}
+			}
+
+			reserve = { id: reserved.right.id, approvalId, created: true }
 		}
 	}
 
@@ -4390,7 +4414,7 @@ const SPEND_POLICY_ENFORCEMENT =
 	'Hard limit for the managed wallet, whose swaps only this API can sign; advisory for a wallet you sign with yourself. ' +
 	'Not covered: prediction-market orders, Suwappu Bank earn and credit, and the unsigned transaction data that quote endpoints return. ' +
 	'Caps count transactions approved for building, whether or not they settle. Solana swaps have no USD price yet, so any USD limit blocks them. ' +
-	'Anyone holding this agent token, the agent included, can add or remove these policies: they guard against runaway logic, not a compromised key.'
+	'An agent token can always add a policy. While the agent has no linked owner it can also remove or replace them, so they guard against runaway logic, not a compromised key. Once an owner is linked, only the owner can remove one.'
 
 /** Chain keys a policy may name; numeric EVM ids are accepted and stored as keys. */
 const KNOWN_CHAIN_KEYS = new Set<string>([...Object.values(CHAIN_ID_TO_KEY), 'solana'])
@@ -4426,6 +4450,20 @@ function spendPolicyView(p: SpendPolicyRow) {
 const ownSpendPolicies = (agentId: string) =>
 	and(isNull(policies.organizationId), eq(policies.agentId, agentId))
 
+/** 403 when an agent key tries to drop a limit its linked owner relies on. */
+function ownerOnlyPolicyChange(c: Context, agentId: string, policyIds: string[]) {
+	writeAuditLog({
+		userId: 0,
+		orgId: null,
+		agentId,
+		eventType: 'policy.spend_policy_change_refused',
+		details: { policyIds },
+	})
+	return agentError(c, 403, 'POLICY_VIOLATION', 'This agent has a linked owner, so its own key can add spend policies but not remove or replace them.', {
+		hint: 'The owner can remove one while signed in: DELETE /v1/agent/owner/policies/{id}. To tighten limits, add a policy without replaces; the strictest one wins.',
+	})
+}
+
 /** Log the cause server-side; never echo a database error to the caller. */
 function spendPolicyDbError(c: Context, agentId: string, op: string, error: unknown) {
 	logger.error({ event: 'spend_policy_failed', op, agentId, error: String(error) }, '[policy] spend policy request failed')
@@ -4455,7 +4493,8 @@ agentRoutes.get('/policies', async (c) => {
 
 // POST /v1/agent/policies - Install a spend policy on this agent
 agentRoutes.post('/policies', async (c) => {
-	const agentId = agentIdentifierOf(c.get('agent'))
+	const agent = c.get('agent')
+	const agentId = agentIdentifierOf(agent)
 	const body = await c.req.json().catch(() => null)
 	const parsed = CreateSpendPolicySchema.safeParse(body)
 	if (!parsed.success) {
@@ -4486,6 +4525,7 @@ agentRoutes.post('/policies', async (c) => {
 						await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`agent:${agentId}`})::bigint)`)
 						const existing = await tx.select({ id: policies.id }).from(policies).where(ownSpendPolicies(agentId))
 						const retiring = existing.filter((row) => p.replaces?.includes(row.id)).map((row) => row.id)
+						if (retiring.length > 0 && agent.ownerUserId != null) return { ownerOnly: retiring }
 						if (existing.length - retiring.length >= MAX_AGENT_POLICIES) return null
 						if (retiring.length > 0) {
 							await tx.delete(policies).where(and(ownSpendPolicies(agentId), inArray(policies.id, retiring)))
@@ -4523,8 +4563,9 @@ agentRoutes.post('/policies', async (c) => {
 	)
 	if (Either.isLeft(result)) return spendPolicyDbError(c, agentId, 'create', result.left)
 	if (result.right === null) {
-		return agentError(c, 400, 'VALIDATION_ERROR', `At most ${MAX_AGENT_POLICIES} spend policies per agent. Delete one first, or pass it in replaces.`)
+		return agentError(c, 400, 'VALIDATION_ERROR', `At most ${MAX_AGENT_POLICIES} spend policies per agent. Remove or replace one first; if the agent has a linked owner, only the owner can.`)
 	}
+	if ('ownerOnly' in result.right && result.right.ownerOnly) return ownerOnlyPolicyChange(c, agentId, result.right.ownerOnly)
 	const { row, retired } = result.right
 	writeAuditLog({
 		userId: 0,
@@ -4538,11 +4579,13 @@ agentRoutes.post('/policies', async (c) => {
 
 // DELETE /v1/agent/policies/:id - Remove one of this agent's own spend policies
 agentRoutes.delete('/policies/:id', async (c) => {
-	const agentId = agentIdentifierOf(c.get('agent'))
+	const agent = c.get('agent')
+	const agentId = agentIdentifierOf(agent)
 	const id = c.req.param('id')
 	if (!z.string().uuid().safeParse(id).success) {
 		return agentError(c, 400, 'VALIDATION_ERROR', 'Policy id must be a UUID')
 	}
+	if (agent.ownerUserId != null) return ownerOnlyPolicyChange(c, agentId, [id])
 	const result = await runEffectEither(
 		Effect.gen(function* () {
 			const db = yield* requireDb
@@ -4561,6 +4604,65 @@ agentRoutes.delete('/policies/:id', async (c) => {
 		agentId,
 		eventType: 'policy.spend_policy_deleted',
 		details: { policyId: id },
+	})
+	return c.json({ success: true, deleted: true, id })
+})
+
+/** Agent-scoped rows of every agent linked to this user; never organization rows. */
+const ownedSpendPolicies = (db: DbClient, userId: number) =>
+	and(
+		isNull(policies.organizationId),
+		inArray(
+			policies.agentId,
+			db.select({ id: sql<string>`${agents.uuid}::text` }).from(agents).where(eq(agents.ownerUserId, userId)),
+		),
+	)
+
+// GET /v1/agent/owner/policies - owner (signed in) lists spend policies on their linked agents
+agentRoutes.get('/owner/policies', async (c) => {
+	const { userId } = c.get('authUser')
+	const result = await runEffectEither(
+		Effect.gen(function* () {
+			const db = yield* requireDb
+			return yield* Effect.tryPromise({
+				try: () => db.select().from(policies).where(ownedSpendPolicies(db, userId)).orderBy(policies.agentId, policies.priority),
+				catch: (e) => new Error(String(e)),
+			})
+		}),
+	)
+	if (Either.isLeft(result)) return spendPolicyDbError(c, `owner:${userId}`, 'owner_list', result.left)
+	return c.json({
+		success: true,
+		policies: result.right.map((p) => ({ agent_id: p.agentId, ...spendPolicyView(p) })),
+	})
+})
+
+// DELETE /v1/agent/owner/policies/:id - owner (signed in) removes a spend policy from an agent linked to them
+agentRoutes.delete('/owner/policies/:id', async (c) => {
+	const { userId } = c.get('authUser')
+	const id = c.req.param('id')
+	if (!z.string().uuid().safeParse(id).success) {
+		return agentError(c, 400, 'VALIDATION_ERROR', 'Policy id must be a UUID')
+	}
+	const result = await runEffectEither(
+		Effect.gen(function* () {
+			const db = yield* requireDb
+			return yield* Effect.tryPromise({
+				try: () =>
+					db.delete(policies).where(and(eq(policies.id, id), ownedSpendPolicies(db, userId))).returning({ agentId: policies.agentId }),
+				catch: (e) => new Error(String(e)),
+			})
+		}),
+	)
+	if (Either.isLeft(result)) return spendPolicyDbError(c, `owner:${userId}`, 'owner_delete', result.left)
+	const [removed] = result.right
+	if (!removed) return agentError(c, 404, 'NOT_FOUND', 'No spend policy with that id on an agent linked to you')
+	writeAuditLog({
+		userId,
+		orgId: null,
+		agentId: removed.agentId,
+		eventType: 'policy.spend_policy_deleted',
+		details: { policyId: id, by: 'owner' },
 	})
 	return c.json({ success: true, deleted: true, id })
 })

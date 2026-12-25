@@ -3472,7 +3472,7 @@
       "get": {
         "summary": "List spend policies",
         "operationId": "listSpendPolicies",
-        "description": "This agent's own spend policies, lowest priority number first. Checked by the Suwappu API before a transaction is built, on POST /v1/agent/swap, POST /v1/agent/swap/execute, the MCP execute_swap tool, and Suwappu Bank transfers and currency exchange by this agent. Hard limit for the managed wallet, whose swaps only this API can sign; advisory for a wallet you sign with yourself. Not covered: prediction-market orders, Suwappu Bank earn and credit, and the unsigned transaction data that quote endpoints return. Caps count transactions approved for building, whether or not they settle. Solana swaps have no USD price yet, so any USD limit blocks them. Anyone holding this agent token, the agent included, can add or remove these policies: they guard against runaway logic, not a compromised key.",
+        "description": "This agent's own spend policies, lowest priority number first. Checked by the Suwappu API before a transaction is built, on POST /v1/agent/swap, POST /v1/agent/swap/execute, the MCP execute_swap tool, and Suwappu Bank transfers and currency exchange by this agent. Hard limit for the managed wallet, whose swaps only this API can sign; advisory for a wallet you sign with yourself. Not covered: prediction-market orders, Suwappu Bank earn and credit, and the unsigned transaction data that quote endpoints return. Caps count transactions approved for building, whether or not they settle. Solana swaps have no USD price yet, so any USD limit blocks them. An agent token can always add a policy. While the agent has no linked owner it can also remove or replace them, so they guard against runaway logic, not a compromised key. Once an owner is linked, only the owner can remove one.",
         "responses": {
           "200": {
             "description": "Spend policies on this agent",
@@ -3525,7 +3525,7 @@
                       "updated_at": "2026-11-20T23:30:00.000Z"
                     }
                   ],
-                  "enforcement": "Checked by the Suwappu API before a transaction is built, on POST /v1/agent/swap, POST /v1/agent/swap/execute, the MCP execute_swap tool, and Suwappu Bank transfers and currency exchange by this agent. Hard limit for the managed wallet, whose swaps only this API can sign; advisory for a wallet you sign with yourself. Not covered: prediction-market orders, Suwappu Bank earn and credit, and the unsigned transaction data that quote endpoints return. Caps count transactions approved for building, whether or not they settle. Solana swaps have no USD price yet, so any USD limit blocks them. Anyone holding this agent token, the agent included, can add or remove these policies: they guard against runaway logic, not a compromised key."
+                  "enforcement": "Checked by the Suwappu API before a transaction is built, on POST /v1/agent/swap, POST /v1/agent/swap/execute, the MCP execute_swap tool, and Suwappu Bank transfers and currency exchange by this agent. Hard limit for the managed wallet, whose swaps only this API can sign; advisory for a wallet you sign with yourself. Not covered: prediction-market orders, Suwappu Bank earn and credit, and the unsigned transaction data that quote endpoints return. Caps count transactions approved for building, whether or not they settle. Solana swaps have no USD price yet, so any USD limit blocks them. An agent token can always add a policy. While the agent has no linked owner it can also remove or replace them, so they guard against runaway logic, not a compromised key. Once an owner is linked, only the owner can remove one."
                 }
               }
             }
@@ -3559,7 +3559,7 @@
       "post": {
         "summary": "Install a spend policy",
         "operationId": "createSpendPolicy",
-        "description": "Install a spend policy on the calling agent; it applies from the next request on. Policies add up: every active one is checked and the strictest wins. Pass `replaces` to retire earlier ones in the same transaction. At most 20 per agent. Checked by the Suwappu API before a transaction is built, on POST /v1/agent/swap, POST /v1/agent/swap/execute, the MCP execute_swap tool, and Suwappu Bank transfers and currency exchange by this agent. Hard limit for the managed wallet, whose swaps only this API can sign; advisory for a wallet you sign with yourself. Not covered: prediction-market orders, Suwappu Bank earn and credit, and the unsigned transaction data that quote endpoints return. Caps count transactions approved for building, whether or not they settle. Solana swaps have no USD price yet, so any USD limit blocks them. Anyone holding this agent token, the agent included, can add or remove these policies: they guard against runaway logic, not a compromised key.",
+        "description": "Install a spend policy on the calling agent; it applies from the next request on. Policies add up: every active one is checked and the strictest wins. Pass `replaces` to retire earlier ones in the same transaction (only while the agent has no linked owner). At most 20 per agent. Checked by the Suwappu API before a transaction is built, on POST /v1/agent/swap, POST /v1/agent/swap/execute, the MCP execute_swap tool, and Suwappu Bank transfers and currency exchange by this agent. Hard limit for the managed wallet, whose swaps only this API can sign; advisory for a wallet you sign with yourself. Not covered: prediction-market orders, Suwappu Bank earn and credit, and the unsigned transaction data that quote endpoints return. Caps count transactions approved for building, whether or not they settle. Solana swaps have no USD price yet, so any USD limit blocks them. An agent token can always add a policy. While the agent has no linked owner it can also remove or replace them, so they guard against runaway logic, not a compromised key. Once an owner is linked, only the owner can remove one.",
         "requestBody": {
           "required": true,
           "content": {
@@ -3640,7 +3640,7 @@
                   "replaced": [
                     "0b2e7a40-3c1d-4f9a-9e21-5a6c8d7e4f10"
                   ],
-                  "enforcement": "Checked by the Suwappu API before a transaction is built, on POST /v1/agent/swap, POST /v1/agent/swap/execute, the MCP execute_swap tool, and Suwappu Bank transfers and currency exchange by this agent. Hard limit for the managed wallet, whose swaps only this API can sign; advisory for a wallet you sign with yourself. Not covered: prediction-market orders, Suwappu Bank earn and credit, and the unsigned transaction data that quote endpoints return. Caps count transactions approved for building, whether or not they settle. Solana swaps have no USD price yet, so any USD limit blocks them. Anyone holding this agent token, the agent included, can add or remove these policies: they guard against runaway logic, not a compromised key."
+                  "enforcement": "Checked by the Suwappu API before a transaction is built, on POST /v1/agent/swap, POST /v1/agent/swap/execute, the MCP execute_swap tool, and Suwappu Bank transfers and currency exchange by this agent. Hard limit for the managed wallet, whose swaps only this API can sign; advisory for a wallet you sign with yourself. Not covered: prediction-market orders, Suwappu Bank earn and credit, and the unsigned transaction data that quote endpoints return. Caps count transactions approved for building, whether or not they settle. Solana swaps have no USD price yet, so any USD limit blocks them. An agent token can always add a policy. While the agent has no linked owner it can also remove or replace them, so they guard against runaway logic, not a compromised key. Once an owner is linked, only the owner can remove one."
                 }
               }
             }
@@ -3665,16 +3665,28 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
-            "description": "Authenticated with an organisation key, not an agent key",
+            "description": "The agent has a linked owner and `replaces` names one of its policies, or the caller used an organisation key",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error"
                 },
-                "example": {
-                  "success": false,
-                  "error": "This endpoint requires an agent API key (suwappu_sk_...), not an organisation key.",
-                  "error_code": "UNAUTHORIZED"
+                "examples": {
+                  "linked_owner": {
+                    "value": {
+                      "success": false,
+                      "error": "This agent has a linked owner, so its own key can add spend policies but not remove or replace them.",
+                      "error_code": "POLICY_VIOLATION",
+                      "hint": "The owner can remove one while signed in: DELETE /v1/agent/owner/policies/{id}. To tighten limits, add a policy without replaces; the strictest one wins."
+                    }
+                  },
+                  "organisation_key": {
+                    "value": {
+                      "success": false,
+                      "error": "This endpoint requires an agent API key (suwappu_sk_...), not an organisation key.",
+                      "error_code": "UNAUTHORIZED"
+                    }
+                  }
                 }
               }
             }
@@ -3692,7 +3704,7 @@
       "delete": {
         "summary": "Remove a spend policy",
         "operationId": "deleteSpendPolicy",
-        "description": "Remove one of this agent's own spend policies.",
+        "description": "Remove one of this agent's own spend policies. Refused with 403 once the agent has a linked owner: the owner then removes it while signed in to Suwappu, with DELETE /v1/agent/owner/policies/{id} (GET /v1/agent/owner/policies lists them). Agent keys are not accepted there.",
         "parameters": [
           {
             "name": "id",
@@ -3751,16 +3763,28 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
-            "description": "Authenticated with an organisation key, not an agent key",
+            "description": "The agent has a linked owner, who alone can remove its policies, or the caller used an organisation key",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error"
                 },
-                "example": {
-                  "success": false,
-                  "error": "This endpoint requires an agent API key (suwappu_sk_...), not an organisation key.",
-                  "error_code": "UNAUTHORIZED"
+                "examples": {
+                  "linked_owner": {
+                    "value": {
+                      "success": false,
+                      "error": "This agent has a linked owner, so its own key can add spend policies but not remove or replace them.",
+                      "error_code": "POLICY_VIOLATION",
+                      "hint": "The owner can remove one while signed in: DELETE /v1/agent/owner/policies/{id}. To tighten limits, add a policy without replaces; the strictest one wins."
+                    }
+                  },
+                  "organisation_key": {
+                    "value": {
+                      "success": false,
+                      "error": "This endpoint requires an agent API key (suwappu_sk_...), not an organisation key.",
+                      "error_code": "UNAUTHORIZED"
+                    }
+                  }
                 }
               }
             }
@@ -6211,7 +6235,7 @@
               "format": "uuid",
               "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
             },
-            "description": "Ids of this agent's own policies to retire in the same transaction. Ids that are not its own are ignored."
+            "description": "Ids of this agent's own policies to retire in the same transaction. Ids that are not its own are ignored. Refused once the agent has a linked owner, who alone can remove a policy."
           }
         },
         "required": [

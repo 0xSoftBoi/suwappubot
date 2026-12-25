@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TELEGRAM_URL, TERMINAL_URL } from '@/lib/links';
 import {
+  DeskApiError,
   deleteSpendPolicy,
   findTokens,
   getPrices,
@@ -573,7 +574,13 @@ export default function AgentDesk() {
       try {
         await run(key);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        let msg = err instanceof Error ? err.message : String(err);
+        // The API refuses to drop a limit with the agent's own key once a human
+        // owner is linked. Say what still holds and what makes Re-apply work.
+        const installed = enforcementRef.current;
+        if (err instanceof DeskApiError && err.code === 'POLICY_VIOLATION' && installed) {
+          msg += ` Nothing changed: policy ${installed.policyId} still applies. Once the owner has removed it, Re-apply installs the current mandate.`;
+        }
         setEnforceError(msg);
         log('human', `${what} failed`, msg, true);
       } finally {
@@ -2105,8 +2112,9 @@ export default function AgentDesk() {
               The API checks the caps, slippage and chains. It does not check price impact or the
               buy-token list, and it does not cover prediction orders or a wallet the agent signs with
               itself. While a policy is installed, Solana swaps are blocked because the API cannot price
-              them in dollars yet. Anyone with this key, the agent included, can remove the policy. The
-              key stays in this tab and is sent only to the Suwappu API.
+              them in dollars yet. Anyone with this key, the agent included, can remove the policy, unless
+              the agent has a linked owner: then only the owner can remove or replace it. The key stays in
+              this tab and is sent only to the Suwappu API.
             </p>
             {enforceError && (
               <p role="alert" className={styles.error}>

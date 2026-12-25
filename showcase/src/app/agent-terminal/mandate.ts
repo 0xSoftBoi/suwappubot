@@ -232,7 +232,7 @@ export function describeMandate(
       ...enforcement,
       meaning:
         enforcement.status === 'enforced'
-          ? 'These limits were installed on the agent as a spend policy. The Suwappu API checks the caps, slippage ceiling and chain list before it builds a swap for the agent. Price impact and the buy-token list are desk rules only. Anyone holding the agent key can remove the policy.'
+          ? 'These limits were installed on the agent as a spend policy. The Suwappu API checks the caps, slippage ceiling and chain list before it builds a swap for the agent. Price impact and the buy-token list are desk rules only. Anyone holding the agent key can remove the policy, unless the agent has a linked owner; then only the owner can.'
           : enforcement.status === 'stale'
             ? 'A spend policy is installed, but the mandate on the desk has changed since, so the API still checks the old limits. Ask the human to re-apply it from the mandate panel.'
             : 'Not installed on the API. The desk does not execute trades, so by itself this cannot physically cap spending: treat it as the human’s stated intent, and respect it. The human can install it from the mandate panel; compile_mandate_to_policy shows exactly what would be installed.',
@@ -363,7 +363,7 @@ export function compileToSpendPolicy(
     'The daily cap is a rolling 24-hour total of what the API approved for this agent, not only trades proposed on this desk, and it counts a trade even if it later fails.',
     'Both the source and the destination chain of a cross-chain swap must be on the chain list.',
     'Solana swaps have no USD price at the API yet, so while this policy is installed the API blocks them.',
-    'Anyone holding the agent key, the agent included, can remove the policy. It guards against runaway logic, not a compromised key.',
+    'While the agent has no linked owner, anyone holding its key, the agent included, can remove the policy: it guards against runaway logic, not a compromised key. Once an owner is linked, only the owner can remove or replace it.',
   ];
   if (mandate.maxSlippagePercent < 3) {
     notes.push(

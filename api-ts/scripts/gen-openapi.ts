@@ -255,7 +255,7 @@ const SCHEMA_MAP: Record<
 				expires_at: { description: 'ISO-8601, in the future. An expired policy stops applying.' },
 				priority: { description: 'Lower is checked first; decides which reason is reported. Default 100.' },
 				replaces: {
-					description: "Ids of this agent's own policies to retire in the same transaction. Ids that are not its own are ignored.",
+					description: "Ids of this agent's own policies to retire in the same transaction. Ids that are not its own are ignored. Refused once the agent has a linked owner, who alone can remove a policy.",
 				},
 			},
 		},

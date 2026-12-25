@@ -78,9 +78,13 @@ What it does not do:
 
 - It does not cover prediction-market orders, Bank earn and credit, or a wallet
   the agent signs with itself.
-- It does not stop a determined agent: anyone holding the agent key, the agent
-  included, can remove the policy. It guards against runaway logic, not a
-  compromised key.
+- While the agent has no linked owner, it does not stop a determined agent:
+  anyone holding the agent key, the agent included, can remove the policy. It
+  guards against runaway logic, not a compromised key.
+- Once a human owner is linked to the agent, the agent key can only add
+  policies. The desk uses that key, so Re-apply and Remove are refused and the
+  desk says why; the owner removes the earlier policy while signed in
+  (`DELETE /v1/agent/owner/policies/:id`), and Re-apply works again.
 - It cannot value Solana swaps in dollars yet, so while a dollar limit is
   installed they are blocked.
 - It counts what the API approved, not what settled.
