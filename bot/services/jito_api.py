@@ -221,8 +221,11 @@ class JitoAPI:
         ) as response:
             if response.status != 200:
                 error_text = await response.text()
+                # ``data`` marks a refusal: a 4xx was never accepted, a 408 or 5xx may have been.
+                refused = response.status < 500 and response.status != 408
                 raise JitoError(
-                    f"Jito send_bundle error: {error_text}", {"http_status": response.status}
+                    f"Jito send_bundle error: {error_text}",
+                    {"httpStatus": response.status} if refused else None,
                 )
 
             data = await response.json()

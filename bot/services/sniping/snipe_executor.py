@@ -496,9 +496,8 @@ class SnipeExecutor:
                 tip_lamports = int(tip_lamports * 1.5)
 
             except JitoError as e:
-                # A 5xx or a timeout doesn't say whether Jito took the bundle.
-                http_status = e.data.get("http_status", 0)
-                maybe_sent = maybe_sent or http_status >= 500 or http_status == 408
+                # Without data it's a 5xx or 408, so Jito may have taken the bundle.
+                maybe_sent = maybe_sent or not e.data
                 logger.warning(f"Jito submission error (retry {retries}): {e}")
                 retries += 1
 

@@ -1888,10 +1888,11 @@ async def terminal_predict_order(request: Request, body: PredictOrderBody):
     """
     uid = int(_terminal_user(request)["user_id"])
     from database.db import get_session
+    from bot.services.polymarket_api import ORDER_UNCONFIRMED
     from bot.models.user import Wallet
     from bot.models.predict import PredictionOrder, PredictionPosition
     from bot.services.wallet import WalletService
-    from bot.services.polymarket_api import ORDER_UNCONFIRMED, polymarket_client
+    from bot.services.polymarket_api import polymarket_client
 
     wallet_service = WalletService()
 
