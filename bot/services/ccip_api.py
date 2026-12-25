@@ -1,5 +1,6 @@
 """Chainlink CCIP (Cross-Chain Interoperability Protocol) client for cross-chain transfers."""
 
+import asyncio
 import logging
 from typing import Optional, Dict, Any
 from dataclasses import dataclass
@@ -313,7 +314,11 @@ class ChainlinkCCIPAPI:
 
         try:
             # Get fee estimate
-            fee = router.functions.getFee(int(dest_selector), message).call()
+            # Synchronous web3 call: off the event loop, or one slow RPC stalls
+            # every other provider in the quote race (and the race's own timers).
+            fee = await asyncio.to_thread(
+                lambda: router.functions.getFee(int(dest_selector), message).call()
+            )
 
             # Convert fee to human readable
             if fee_token == "LINK":

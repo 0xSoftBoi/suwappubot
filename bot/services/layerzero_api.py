@@ -4,6 +4,7 @@ Uses the LayerZero OFT REST API for supported OFT tokens and
 Stargate V2 pool contracts for USDC/USDT/ETH bridging.
 """
 
+import asyncio
 import logging
 from typing import Optional, List
 from dataclasses import dataclass
@@ -319,7 +320,11 @@ class LayerZeroAPI:
 
         fee_is_real = True
         try:
-            fee = pool.functions.quoteSend(send_param, False).call()
+            # Synchronous web3 call: off the event loop, or one slow RPC stalls
+            # every other provider in the quote race (and the race's own timers).
+            fee = await asyncio.to_thread(
+                lambda: pool.functions.quoteSend(send_param, False).call()
+            )
             native_fee = fee[0]  # nativeFee in wei
         except Exception as e:
             logger.warning(f"quoteSend failed for {token_symbol} {src_chain}->{dst_chain}: {e}")

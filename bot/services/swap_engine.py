@@ -2016,8 +2016,18 @@ class SwapEngine:
         # provider finishing first would otherwise end the grace window
         # having gained nothing) — it only exits early once an actual quote
         # lands, or the deadline passes, whichever is first. Worst case
-        # stays 8s total (the no-quotes extended path is unchanged).
+        # stays 8s total (the no-quotes extended path).
         GRACE_TIMEOUT = 0.75
+        # Settle window: once the extended path gets its FIRST real quote, the
+        # rest get this much longer (still capped at 8s total) instead of the
+        # whole race waiting on its slowest member. Unlike the grace window it
+        # does not stop at the next quote — everything that lands inside it is
+        # ranked. 2s is chosen so that no provider ever gets less time here
+        # than on the fast path: any straggler has had at least 5s, versus
+        # 3-3.75s when quotes arrive promptly.
+        SETTLE_TIMEOUT = 2.0
+        # Cap on the oracle price read that follows the race (see below).
+        PRICE_TIMEOUT = 1.0
 
         wrapped_tasks = [asyncio.ensure_future(t) for t in tasks]
         # Counterfactual (comparison-only) tasks race alongside the real ones
@@ -2039,8 +2049,20 @@ class SwapEngine:
                         FAST_TIMEOUT + EXTENDED_TIMEOUT,
                         len(pending),
                     )
-                    done2, still_pending = await asyncio.wait(pending, timeout=EXTENDED_TIMEOUT)
-                    quotes = self._extract_quotes(done2)
+                    loop = asyncio.get_running_loop()
+                    deadline = loop.time() + EXTENDED_TIMEOUT
+                    still_pending = pending
+                    while still_pending:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            break
+                        done2, still_pending = await asyncio.wait(
+                            still_pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        new_quotes = self._extract_quotes(done2)
+                        if new_quotes and not quotes:
+                            deadline = min(deadline, loop.time() + SETTLE_TIMEOUT)
+                        quotes.extend(new_quotes)
                     # Cancel and await remaining tasks to prevent connection leaks
                     for t in still_pending:
                         t.cancel()
@@ -2087,7 +2109,11 @@ class SwapEngine:
             # cross-check in `_rank_quotes_with_price` (see its docstring).
             # price_service caches ~30s, so this is usually a cache hit and
             # adds no real latency; only fetched when ranking will actually
-            # run (single-quote races short-circuit before using it).
+            # run (single-quote races short-circuit before using it). Bounded
+            # because a cache miss goes through a rate limiter and retries,
+            # which would otherwise sit on top of the race's own budget. A fetch
+            # that overruns finishes in the background and fills the cache for
+            # the next quote.
             # Failure here must never block quoting — falls back to the
             # coarser 5% clamp inside the ranker.
             input_price_usd = None
@@ -2095,7 +2121,9 @@ class SwapEngine:
                 try:
                     from bot.services.price_service import price_service
 
-                    input_price_usd = await price_service.get_price(from_token)
+                    input_price_usd = await price_service.get_price_within(
+                        from_token, timeout=PRICE_TIMEOUT
+                    )
                 except Exception:
                     input_price_usd = None
 
