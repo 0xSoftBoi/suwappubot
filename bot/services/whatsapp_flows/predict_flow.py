@@ -9,6 +9,11 @@ from bot.services.whatsapp_conversation import ConversationState
 
 logger = logging.getLogger(__name__)
 
+_ACCEPTED_BUT_UNSAVED = (
+    "⚠️ Polymarket accepted this order, but we couldn't save it, so your positions here may be "
+    "wrong. Check your wallet on polymarket.com before you place it again.\nOrder ID: {}"
+)
+
 # ── helpers (mirror predict.py) ───────────────────────────────────────────────
 
 
@@ -631,7 +636,7 @@ class PredictFlow(BaseWhatsAppFlow):
         price: float,
         token_id: str,
     ) -> FlowResponse:
-        from bot.services.polymarket_api import polymarket_client
+        from bot.services.polymarket_api import polymarket_client, record_accepted_order
         from bot.services.wallet import WalletService
         from bot.models.user import Wallet
         from bot.models.predict import PredictionOrder, PredictionPosition
@@ -675,6 +680,7 @@ class PredictFlow(BaseWhatsAppFlow):
             session.commit()
             order_id = order.id
 
+        result = None
         try:
             with get_session() as session:
                 w = session.query(Wallet).filter(Wallet.id == wallet_id).first()
@@ -771,6 +777,9 @@ class PredictFlow(BaseWhatsAppFlow):
 
         except Exception as exc:
             logger.error(f"PredictFlow _execute_buy error: {exc}")
+            if result is not None and result.success:
+                record_accepted_order(order_id, result.order_id)
+                return FlowResponse(_ACCEPTED_BUT_UNSAVED.format(result.order_id))
             with get_session() as session:
                 db_order = (
                     session.query(PredictionOrder).filter(PredictionOrder.id == order_id).first()
@@ -948,6 +957,7 @@ class PredictFlow(BaseWhatsAppFlow):
 
         wallet_service = WalletService()
 
+        result = None
         try:
             # Resolve wallet
             with get_session() as session:
@@ -1031,6 +1041,8 @@ class PredictFlow(BaseWhatsAppFlow):
 
         except Exception as exc:
             logger.error(f"PredictFlow _execute_sell error: {exc}")
+            if result is not None and result.success:
+                return FlowResponse(_ACCEPTED_BUT_UNSAVED.format(result.order_id))
             return FlowResponse(
                 "Sell failed due to an unexpected error. Type *predict* to try again."
             )

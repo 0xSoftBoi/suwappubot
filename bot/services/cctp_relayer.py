@@ -258,7 +258,14 @@ class CctpRelayer:
         tx_hash = await asyncio.to_thread(
             lambda: web3.eth.send_raw_transaction(signed.raw_transaction)
         )
-        await asyncio.to_thread(lambda: web3.eth.wait_for_transaction_receipt(tx_hash, timeout=180))
+        # A slow receipt must not raise: the deposit would run again from "burned"
+        # and pay this drop a second time.
+        try:
+            await asyncio.to_thread(
+                lambda: web3.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("CCTP gas drop %s sent, receipt not seen: %s", tx_hash.hex(), e)
 
     async def _user_credit(self, web3, dep: dict) -> str:
         """User's custodial wallet signs the HyperEVM->HyperCore credit transfer."""

@@ -931,3 +931,19 @@ class PolymarketClient:
 
 # Singleton instance
 polymarket_client = PolymarketClient()
+
+
+def record_accepted_order(order_id: int, clob_order_id: str) -> None:
+    """Best effort: mark our row placed after saving an accepted order failed. Never raises."""
+    from bot.models.predict import PredictionOrder
+    from database.db import get_session
+
+    logger.error("Polymarket accepted order %s but row %s wasn't saved", clob_order_id, order_id)
+    try:
+        with get_session() as session:
+            row = session.query(PredictionOrder).filter(PredictionOrder.id == order_id).first()
+            if row:
+                row.status = "placed"
+                row.clob_order_id = clob_order_id
+    except Exception:
+        logger.exception("Row %s is still not marked placed", order_id)

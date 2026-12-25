@@ -38,11 +38,11 @@ from telegram.ext import (
 from bot.config.settings import settings
 from bot.models.user import User, Wallet
 from bot.models.predict import PredictionOrder, PredictionPosition
-from bot.services.polymarket_api import polymarket_client, MarketInfo
+from bot.services.polymarket_api import polymarket_client, MarketInfo, record_accepted_order
 from bot.services.wallet import WalletService
 from bot.utils.rate_limiter import UserRateLimiter
 from bot.utils.region_gate import derivatives_region_allowed, derivatives_blocked_message
-from bot.utils.telegram_safe import safe_md
+from bot.utils.telegram_safe import edit_after_send, safe_md
 from bot.utils.tos_utils import enforce_tos
 from database.db import get_session
 
@@ -753,6 +753,14 @@ def _build_confirmation(pred_data: dict) -> tuple:
     return text, keyboard
 
 
+def _accepted_but_unsaved(clob_order_id: str) -> str:
+    return (
+        "⚠️ Polymarket accepted this order, but we couldn't save it, so your positions "
+        "here may be wrong. Check your wallet on polymarket.com before you place it again.\n"
+        f"Order ID: {clob_order_id}"
+    )
+
+
 async def confirm_order_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Execute the order."""
     query = update.callback_query
@@ -805,6 +813,7 @@ async def confirm_order_callback(update: Update, context: ContextTypes.DEFAULT_T
         session.commit()
         order_id = order.id
 
+    result = None
     try:
         # Get private key (backup key for Turnkey wallets)
         with get_session() as session:
@@ -905,7 +914,8 @@ async def confirm_order_callback(update: Update, context: ContextTypes.DEFAULT_T
             except Exception as e:
                 logger.debug(f"predict_trade award skipped: {e}")
 
-            await query.edit_message_text(
+            await edit_after_send(
+                query,
                 f"*Order Placed!*\n\n"
                 f"*Market:* {safe_md(truncate(market.question))}\n"
                 f"*Side:* BUY {outcome.upper()}\n"
@@ -914,6 +924,7 @@ async def confirm_order_callback(update: Update, context: ContextTypes.DEFAULT_T
                 f"*Potential Payout:* {format_usdc(potential_payout)}\n\n"
                 f"Order ID: `{result.order_id[:16]}...`\n\n"
                 f"Use /predict to view positions.",
+                plain=f"Order placed. Order ID: {result.order_id}",
                 parse_mode="Markdown",
             )
         else:
@@ -927,6 +938,12 @@ async def confirm_order_callback(update: Update, context: ContextTypes.DEFAULT_T
 
     except Exception as e:
         logger.error(f"Predict order execution error: {e}")
+
+        if result is not None and result.success:
+            record_accepted_order(order_id, result.order_id)
+            await edit_after_send(query, _accepted_but_unsaved(result.order_id))
+            context.user_data.pop("predict", None)
+            return ConversationHandler.END
 
         with get_session() as session:
             db_order = session.query(PredictionOrder).filter(PredictionOrder.id == order_id).first()
@@ -1141,6 +1158,7 @@ async def confirm_sell_callback(update: Update, context: ContextTypes.DEFAULT_TY
     wallet_id = pred_data.get("wallet_id")
     user_id = pred_data.get("user_id")
 
+    result = None
     try:
         # Get private key (backup key for Turnkey wallets)
         with get_session() as session:
@@ -1204,11 +1222,13 @@ async def confirm_sell_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
                 session.commit()
 
-            await query.edit_message_text(
+            await edit_after_send(
+                query,
                 f"*Position Sold!*\n\n"
                 f"Sold {shares:.2f} shares at ~{price:.4f}\n"
                 f"Est. Proceeds: {format_usdc(shares * price)}\n\n"
                 f"Use /predict to continue trading.",
+                plain=f"Position sold. Order ID: {result.order_id}",
                 parse_mode="Markdown",
             )
         else:
@@ -1221,10 +1241,14 @@ async def confirm_sell_callback(update: Update, context: ContextTypes.DEFAULT_TY
 
     except Exception as e:
         logger.error(f"Sell position error: {e}")
-        await query.edit_message_text(
-            "*Sell Failed*\n\n" "An unexpected error occurred.",
-            parse_mode="Markdown",
-        )
+        if result is not None and result.success:
+            logger.error("Polymarket accepted sell %s but it wasn't saved", result.order_id)
+            await edit_after_send(query, _accepted_but_unsaved(result.order_id))
+        else:
+            await query.edit_message_text(
+                "*Sell Failed*\n\n" "An unexpected error occurred.",
+                parse_mode="Markdown",
+            )
 
     context.user_data.pop("predict", None)
     return ConversationHandler.END
@@ -1326,6 +1350,7 @@ async def confirm_redeem_callback(update: Update, context: ContextTypes.DEFAULT_
         parse_mode="Markdown",
     )
 
+    result = None
     try:
         # Load the wallet ORM row (the user's EVM = Polymarket trading wallet).
         with get_session() as session:
@@ -1359,11 +1384,13 @@ async def confirm_redeem_callback(update: Update, context: ContextTypes.DEFAULT_
                     session.commit()
 
             short_tx = (result.tx_hash[:12] + "...") if result.tx_hash else ""
-            await query.edit_message_text(
+            await edit_after_send(
+                query,
                 f"*Redeemed!*\n\n"
                 f"Your winnings of {format_usdc(payout)} were redeemed as pUSD on Polygon.\n"
                 f"Tx: `{short_tx}`\n\n"
                 f"Use /predict to keep trading.",
+                plain=f"Redeemed. Tx: {result.tx_hash}",
                 parse_mode="Markdown",
             )
         else:
@@ -1375,12 +1402,20 @@ async def confirm_redeem_callback(update: Update, context: ContextTypes.DEFAULT_
 
     except Exception as e:
         logger.error(f"Redeem execution error: {e}")
-        await query.edit_message_text(
-            "*Redeem Failed*\n\n"
-            "An unexpected error occurred. Your winning position is unchanged "
-            "and still claimable — try again from /predict.",
-            parse_mode="Markdown",
-        )
+        if result is not None and result.success:
+            logger.error("Redeem %s confirmed but not saved", result.tx_hash)
+            await edit_after_send(
+                query,
+                "✅ Redeemed. We couldn't update your position list, so it may still "
+                f"show this position as claimable. No need to redeem again.\nTx: {result.tx_hash}",
+            )
+        else:
+            await query.edit_message_text(
+                "*Redeem Failed*\n\n"
+                "An unexpected error occurred. Your winning position is unchanged "
+                "and still claimable — try again from /predict.",
+                parse_mode="Markdown",
+            )
 
     context.user_data.pop("predict", None)
     return ConversationHandler.END

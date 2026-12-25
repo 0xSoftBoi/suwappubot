@@ -533,6 +533,17 @@ async def _show_cctp_quote(
     await _edit(update, text, keyboard)
 
 
+def _record_sent_burn(**burn) -> bool:
+    """Queue a burn that was already sent. Never raises: the caller reports an error as unsent."""
+    for _ in range(3):
+        try:
+            cctp_relayer.record_burn(**burn)
+            return True
+        except Exception:  # noqa: BLE001
+            logger.exception("CCTP burn %s was sent but not recorded", burn["burn_tx_hash"])
+    return False
+
+
 async def _execute_cctp(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int):
     """Sign + broadcast the CCTP burn, then hand off to the relayer."""
     quote = context.user_data.get("fund_cctp_quote")
@@ -549,7 +560,7 @@ async def _execute_cctp(update: Update, context: ContextTypes.DEFAULT_TYPE, user
     )
     try:
         burn_hash = await hyperliquid_funding.execute_cctp_burn(wallet_data, quote)
-        cctp_relayer.record_burn(
+        recorded = _record_sent_burn(
             user_id=user_id,
             recipient_address=quote.recipient,
             from_chain=quote.from_chain,
@@ -566,6 +577,14 @@ async def _execute_cctp(update: Update, context: ContextTypes.DEFAULT_TYPE, user
     finally:
         context.user_data.pop("fund_cctp_quote", None)
         context.user_data.pop("fund_cctp_wallet", None)
+
+    if not recorded:
+        return await _edit(
+            update,
+            "⚠️ Your USDC was sent, but we couldn't queue the last step. Don't deposit again: "
+            f"contact support with this transaction so we can finish it.\n\nTx: `{burn_hash}`",
+            _menu_keyboard(),
+        )
 
     text = (
         "✅ *Burn submitted!*\n\n"
