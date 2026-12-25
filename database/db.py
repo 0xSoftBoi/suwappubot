@@ -2532,6 +2532,8 @@ def _add_referral_v2_columns(db_engine, inspector, is_sqlite: bool) -> None:
             with db_engine.begin() as conn:
                 conn.execute(text(ddl))
 
+    _add_legacy_referral_stat_columns(db_engine, inspector, tables, is_sqlite)
+
     # referral_payouts.needs_review — large-claim flag (>$500 held for manual review)
     if "referral_payouts" in tables:
         cols = {c["name"] for c in inspector.get_columns("referral_payouts")}
@@ -2561,6 +2563,65 @@ def _add_referral_v2_columns(db_engine, inspector, is_sqlite: bool) -> None:
                         "ON referral_rewards(payout_id)"
                     )
                 )
+
+
+def _add_legacy_referral_stat_columns(db_engine, inspector, tables, is_sqlite: bool) -> None:
+    """Add the ORM columns that api-ts-created referral tables lack (idempotent).
+
+    The first Drizzle migration created referral_codes with total_referrals /
+    total_rewards and referral_rewards with a status string. bot/models/referral.py
+    reads times_used / total_rewards_earned / last_used_at and is_paid / paid_at, so
+    every ORM query on such a table failed. Existing totals are carried over when a
+    column is first added; the legacy columns are kept.
+
+    MONEY-PATH: is_paid = FALSE makes a reward claimable, so a legacy row counts as
+    unpaid only while its status is still 'pending' (or unset).
+    """
+    new_columns = {
+        "referral_codes": [
+            ("times_used", "INTEGER DEFAULT 0"),
+            ("total_rewards_earned", "FLOAT DEFAULT 0.0"),
+            ("last_used_at", "TIMESTAMP"),
+        ],
+        "referral_rewards": [
+            ("is_paid", "BOOLEAN DEFAULT FALSE"),
+            ("paid_at", "TIMESTAMP"),
+        ],
+    }
+    # (table, new column) -> (legacy column, copy statement)
+    backfills = {
+        ("referral_codes", "times_used"): (
+            "total_referrals",
+            "UPDATE referral_codes SET times_used = total_referrals"
+            " WHERE times_used = 0 AND total_referrals > 0",
+        ),
+        ("referral_codes", "total_rewards_earned"): (
+            "total_rewards",
+            "UPDATE referral_codes SET total_rewards_earned = total_rewards"
+            " WHERE total_rewards_earned = 0 AND total_rewards > 0",
+        ),
+        ("referral_rewards", "is_paid"): (
+            "status",
+            "UPDATE referral_rewards SET is_paid = TRUE WHERE status <> 'pending'",
+        ),
+    }
+    if_not_exists = "" if is_sqlite else "IF NOT EXISTS "
+
+    for table, columns in new_columns.items():
+        if table not in tables:
+            continue
+        existing = {c["name"] for c in inspector.get_columns(table)}
+        missing = [(name, ddl) for name, ddl in columns if name not in existing]
+        if not missing:
+            continue
+        # One transaction per table: a column is never visible without its backfill.
+        with db_engine.begin() as conn:
+            for name, ddl in missing:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {if_not_exists}{name} {ddl}"))
+                legacy_column, copy_sql = backfills.get((table, name), (None, None))
+                if legacy_column in existing:
+                    conn.execute(text(copy_sql))
+        logger.info(f"Added {table} columns: {', '.join(name for name, _ in missing)}")
 
 
 def _add_swap_price_columns(db_engine, inspector, is_sqlite: bool) -> None:
