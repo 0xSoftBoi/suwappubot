@@ -24,13 +24,18 @@ import { z } from 'zod'
 import { TOOLS } from '../src/routes/mcpTools'
 import { toJsonSchema, type Json } from '../src/lib/zodJsonSchema'
 import {
+	McpBrowseMppDirectorySchema,
+	McpExecuteSwapSchema,
 	McpGetPortfolioSchema,
 	McpGetPricesSchema,
 	McpGetSwapHistorySchema,
 	McpGetSwapStatusSchema,
+	McpGetTempoTokensSchema,
 	McpLendMarketSchema,
 	McpLendMarketsSchema,
+	McpListTokensSchema,
 	McpListWalletPoliciesSchema,
+	McpNoArgsSchema,
 	McpPerpsPositionsSchema,
 	McpPredictMarketIdSchema,
 	McpPredictMarketsSchema,
@@ -44,10 +49,10 @@ import {
  * tool name -> the Zod schema whose constraints the tool's arguments must obey.
  *
  * Only map a tool when its arguments really are validated by that schema.
- * `execute_swap` and `get_swap_status` intentionally appear nowhere here:
- * ExecuteSwapSchema and SwapStatusQuerySchema belong to *different* endpoints
- * (the approval-resubmit path and the /swaps list query respectively), and
- * mapping them would assert a contract that does not exist.
+ * `execute_swap` and `get_swap_status` use MCP-only schemas: ExecuteSwapSchema
+ * and SwapStatusQuerySchema belong to *different* endpoints (the approval-resubmit
+ * path and the /swaps list query respectively), and mapping those would assert a
+ * contract that does not exist.
  */
 const TOOL_VALIDATORS: Record<string, z.ZodTypeAny> = {
 	get_quote: QuoteRequestSchema,
@@ -66,6 +71,12 @@ const TOOL_VALIDATORS: Record<string, z.ZodTypeAny> = {
 	get_swap_status: McpGetSwapStatusSchema,
 	get_swap_history: McpGetSwapHistorySchema,
 	list_wallet_policies: McpListWalletPoliciesSchema,
+	list_chains: McpNoArgsSchema,
+	list_tokens: McpListTokensSchema,
+	get_tempo_tokens: McpGetTempoTokensSchema,
+	browse_mpp_directory: McpBrowseMppDirectorySchema,
+	perps_markets: McpNoArgsSchema,
+	execute_swap: McpExecuteSwapSchema,
 }
 
 /** Strip prose so we compare contract, not wording. */

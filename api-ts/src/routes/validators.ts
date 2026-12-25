@@ -382,3 +382,29 @@ export const McpGetSwapHistorySchema = z.object({
 export const McpListWalletPoliciesSchema = z.object({
 	wallet_address: walletAddressSchema.optional(),
 })
+
+/** list_chains and perps_markets take no arguments. */
+export const McpNoArgsSchema = z.object({})
+
+export const McpListTokensSchema = z.object({
+	chain: z.string().optional(),
+	search: z.string().optional(),
+})
+
+export const McpGetTempoTokensSchema = z.object({
+	search: z.string().optional(),
+})
+
+/** `limit` is unbounded here because the handler clamps it instead of rejecting it. */
+export const McpBrowseMppDirectorySchema = z.object({
+	category: z.string().optional(),
+	limit: z.coerce.number().optional(),
+})
+
+/** The MCP execute_swap tool, not ExecuteSwapSchema (POST /swap/execute, approval resubmit). */
+export const McpExecuteSwapSchema = z.object({
+	quote_id: z.string(),
+	wallet_address: z.string(),
+	// Only echoed back, so a numeric key is fine.
+	idempotency_key: z.coerce.string().optional(),
+})
