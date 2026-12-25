@@ -20,7 +20,8 @@ from api.authz import require_proof_of_possession
 from bot.config.settings import settings
 from bot.config.tokens import get_token_address
 from bot.models.social_feed import SocialSignal
-from bot.services.social_feed import feed, preferences, stream
+from bot.services.social_feed import feed, gates, names, preferences, stream, switch
+from bot.services.social_feed.actions import apply_risk
 from bot.services.social_feed.metric_events import metrics_ready
 from bot.services.social_feed.serialize import iso
 from bot.services.social_feed.visibility import (
@@ -38,11 +39,18 @@ router = APIRouter(prefix="/webapp/social", tags=["social-feed"])
 MAX_CURSOR = 2**63 - 1
 
 
-def require_feed() -> None:
+def require_enabled() -> None:
     if not settings.SOCIAL_FEED_ENABLED:
         raise HTTPException(status_code=404, detail="Not found")
     if not db_module.DATABASE_AVAILABLE:
         raise HTTPException(status_code=503, detail="The feed is temporarily unavailable")
+
+
+async def require_feed(request: Request, _enabled: None = Depends(require_enabled)) -> None:
+    """The feature is on, and the operator switch lets this request through."""
+    refused = switch.refusal(await switch.switch_now(), request.method, request.url.path)
+    if refused:
+        raise HTTPException(status_code=503, detail=refused, headers={"Retry-After": "60"})
 
 
 def current_session(request: Request, _enabled: None = Depends(require_feed)) -> dict:
@@ -75,7 +83,33 @@ def parse_cursor(raw: Optional[str]) -> Optional[int]:
 @router.get("/config")
 async def social_config() -> dict:
     """Which social features this deployment has switched on. Safe to call signed out."""
-    return {"feed": bool(settings.SOCIAL_FEED_ENABLED), "metrics": metrics_ready()}
+    if not settings.SOCIAL_FEED_ENABLED or not db_module.DATABASE_AVAILABLE:
+        return {
+            "feed": bool(settings.SOCIAL_FEED_ENABLED),
+            "readOnly": False,
+            "comments": False,
+            "live": False,
+            "notifications": False,
+            "paper": False,
+            "metrics": False,
+        }
+
+    def _features() -> dict[str, bool]:
+        with get_session() as session:
+            return gates.enabled_features(session)
+
+    state = await switch.switch_now()
+    features = (
+        await run_in_db(_features) if state.mode == "on" else dict.fromkeys(gates.FEATURES, False)
+    )
+    return {
+        "feed": state.mode != "off",
+        "readOnly": state.mode == "read_only",
+        "notifications": state.mode != "off" and bool(settings.SOCIAL_NOTIFICATIONS_ENABLED),
+        "paper": state.mode != "off" and bool(settings.SOCIAL_PAPER_TRADING_ENABLED),
+        "metrics": state.mode != "off" and metrics_ready(),
+        **features,
+    }
 
 
 class SharingUpdate(BaseModel):
@@ -107,6 +141,11 @@ async def update_sharing(
     # does, so switching off works from any session.
     if body.shareTrades or body.showAmounts or body.makeProfilePublic:
         require_proof_of_possession(payload)
+    # The switch lets this route through so that people can always stop sharing.
+    if (body.shareTrades or body.showAmounts or body.makeProfilePublic or body.publicName) and (
+        await switch.switch_now()
+    ).mode != "on":
+        raise HTTPException(status_code=503, detail="The feed is read-only for now")
 
     def _write() -> dict:
         with get_session() as session:
@@ -124,6 +163,10 @@ async def update_sharing(
     except preferences.InvalidPublicName as exc:
         raise HTTPException(
             status_code=422, detail="Use 2 to 30 letters, numbers or spaces for your public name"
+        ) from exc
+    except names.PublicNameUnavailable as exc:
+        raise HTTPException(
+            status_code=409, detail="That name isn't available. Choose another one"
         ) from exc
     except preferences.ProfileNotPublic as exc:
         raise HTTPException(
@@ -194,18 +237,11 @@ RISK_STATUS = {"safe": "no_warnings", "caution": "caution", "danger": "high"}
 RISK_CACHE_SECONDS = 300
 
 
-@router.get("/events/{event_id}/risk")
-async def get_event_risk(event_id: str, user_id: int = Depends(current_user_id)) -> dict:
-    """Token warnings for a card, fetched when the card is on screen."""
+async def token_risk(chain: str, token: str) -> dict:
+    """Token warnings as every social screen shows them. Shared and cached per token."""
     from api.routes.terminal import get_terminal_token_safety
 
-    card = await run_in_db(feed.read_card, user_id, event_id)
-    if card is None:
-        raise HTTPException(status_code=404, detail="This trade is no longer shared")
-    market = card["trade"] or card["momentum"]
-    chain, token = market["chain"] or "", market["token"] or ""
     unknown = {"status": "unknown", "flags": [], "sources": [], "checkedAt": None}
-
     address = get_token_address(token, chain)
     if not address:
         return unknown
@@ -226,14 +262,32 @@ async def get_event_risk(event_id: str, user_id: int = Depends(current_user_id))
     return result
 
 
+@router.get("/events/{event_id}/risk")
+async def get_event_risk(event_id: str, user_id: int = Depends(current_user_id)) -> dict:
+    """Token warnings for a card, fetched when the card is on screen.
+
+    ``action`` is the card's action again, now that the warnings are known.
+    """
+    card = await run_in_db(feed.read_card, user_id, event_id)
+    if card is None:
+        raise HTTPException(status_code=404, detail="This trade is no longer shared")
+    market = card["trade"] or card["momentum"]
+    risk = await token_risk(market["chain"] or "", market["token"] or "")
+    return {**risk, "action": apply_risk(card["action"], risk["status"])}
+
+
 async def _set_follow(trader_id: int, user_id: int, follow: bool) -> dict:
     def _write() -> dict:
         with get_session() as session:
-            trader_user = feed.trader_user_id(session, trader_id, require_public=follow)
-            if trader_user is None:
-                raise HTTPException(status_code=404, detail="Trader not found")
+            trader_user = feed.trader_user_id(session, trader_id, require_public=False)
             if trader_user == user_id:
                 raise HTTPException(status_code=400, detail="You can't follow yourself")
+            if follow:
+                # One answer for a trader who is private, not sharing, suspended or
+                # who blocked the caller, so the caller cannot tell which it is.
+                trader_user = feed.followable_user_id(session, user_id, trader_id)
+            if trader_user is None:
+                raise HTTPException(status_code=404, detail="Trader not found")
             return feed.set_follow(session, user_id, trader_user, follow)
 
     try:
@@ -310,7 +364,7 @@ async def add_signal(body: SignalRequest, user_id: int = Depends(current_user_id
                 if target_user == user_id:
                     raise HTTPException(status_code=400, detail="You can't mute yourself")
                 target = str(target_user)
-                label = preferences.feed_name(session, target_user)
+                label = preferences.feed_name(session, user_id, target_user)
             elif body.kind == MUTE_TOKEN:
                 if not body.chain or not body.token:
                     raise HTTPException(status_code=422, detail="chain and token are required")

@@ -1217,6 +1217,26 @@ class Settings(BaseSettings):
     SOCIAL_METRICS_IMPRESSION_ONE_IN: int = Field(
         default=1, ge=1, le=1000, description="Store one in this many card impressions"
     )
+    # Paper trading from feed cards. Simulated balances only: nothing behind this
+    # flag can sign, submit or build a transaction. Needs SOCIAL_FEED_ENABLED too.
+    SOCIAL_PAPER_TRADING_ENABLED: bool = Field(
+        default=False, description="Enable paper trading from the social feed"
+    )
+    # Alerts about trades people follow. Needs SOCIAL_FEED_ENABLED too. Everyone
+    # starts with in-app alerts only and has to pick Telegram or push themselves.
+    SOCIAL_NOTIFICATIONS_ENABLED: bool = Field(
+        default=False, description="Follow preferences, inbox and delivery of social-trade alerts"
+    )
+    # Asking for comments or live video is not enough to switch them on: every
+    # launch gate in docs/architecture/SOCIAL_SAFETY.md must also be recorded as
+    # passed. See bot/services/social_feed/gates.py.
+    SOCIAL_COMMENTS_ENABLED: bool = Field(
+        default=False,
+        description="Request feed comments (no effect until every launch gate passes)",
+    )
+    SOCIAL_LIVE_ENABLED: bool = Field(
+        default=False, description="Request live video (no effect until every launch gate passes)"
+    )
 
     # Multi-provider LLM (direct provider keys, no aggregator) + credit
     # metering. OFF by default: with the flag off, NL parsing keeps today's

@@ -491,6 +491,18 @@ async def lifespan(app: FastAPI):
             from bot.services.social_feed.metrics_monitor import social_metrics_monitor
 
             await social_metrics_monitor.start(bot=bot_app.bot if bot_initialized else None)
+
+        # Notes which later swap a tap on a card likely led to. Reads swaps only.
+        with _track_degraded("social_intent_linker", "⚠️ Social intent linker failed"):
+            from bot.services.social_feed.intents import social_intent_linker
+
+            await social_intent_linker.start()
+
+        # Alerts about followed trades. Also needs SOCIAL_NOTIFICATIONS_ENABLED.
+        with _track_degraded("social_notifier", "⚠️ Social notifier failed"):
+            from bot.services.social_feed.notifier import social_notifier
+
+            await social_notifier.start(bot=bot_app.bot if bot_initialized else None)
         # Resolves PENDING custodial withdrawal placeholders left behind by
         # crashes or ambiguous post-broadcast send failures (see
         # bot/services/withdraw_reconciler.py + PostBroadcastAmbiguous in
@@ -668,6 +680,18 @@ async def lifespan(app: FastAPI):
             await social_metrics_monitor.stop()
         except Exception as e:  # noqa: BLE001 - shutdown must not raise
             logger.warning(f"Social metrics monitor stop failed: {e}")
+        try:
+            from bot.services.social_feed.intents import social_intent_linker
+
+            await social_intent_linker.stop()
+        except Exception as e:  # noqa: BLE001 - shutdown must not raise
+            logger.warning(f"Social intent linker stop failed: {e}")
+        try:
+            from bot.services.social_feed.notifier import social_notifier
+
+            await social_notifier.stop()
+        except Exception as e:  # noqa: BLE001 - shutdown must not raise
+            logger.warning(f"Social notifier stop failed: {e}")
         await perps_monitor.stop()
         await hl_ecosystem_monitor.stop()
         await predict_monitor.stop()
@@ -919,6 +943,25 @@ from api.routes.social_metrics import router as social_metrics_router  # noqa: E
 app.include_router(social_feed_router)
 app.include_router(social_metrics_router)
 app.include_router(social_metrics_admin_router)
+
+# Paper trading and trade attribution for feed cards.
+from api.routes.social_paper import router as social_paper_router  # noqa: E402
+
+app.include_router(social_paper_router)
+
+# Follow preferences and the alert inbox (404s unless SOCIAL_NOTIFICATIONS_ENABLED).
+from api.routes.social_notifications import (  # noqa: E402
+    router as social_notifications_router,
+)
+
+app.include_router(social_notifications_router)
+
+# Blocks, reports and the operator routes for the feed.
+from api.routes.social_safety import admin_router as social_admin_router  # noqa: E402
+from api.routes.social_safety import router as social_safety_router  # noqa: E402
+
+app.include_router(social_safety_router)
+app.include_router(social_admin_router)
 
 try:
     from api.routes.internal import router as internal_router

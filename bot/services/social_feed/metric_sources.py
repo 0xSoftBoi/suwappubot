@@ -21,6 +21,8 @@ from sqlalchemy import inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from bot.services.social_feed.switch import read_switch
+
 logger = logging.getLogger(__name__)
 
 
@@ -142,10 +144,7 @@ def notification_stats(session: Session, since: datetime) -> Optional[dict]:
 
 def publishing_paused(session: Session) -> bool:
     """An operator paused publishing, so a quiet feed is intended."""
-    if not _exists(session, "social_switches"):
-        return False
-    rows = _rows(session, "SELECT bool_or(publishing_paused OR mode = 'off') FROM social_switches")
-    return bool(rows and rows[0][0])
+    return not read_switch(session).publishes
 
 
 @dataclass(frozen=True)

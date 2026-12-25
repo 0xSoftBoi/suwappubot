@@ -70,6 +70,8 @@ Use the two architecture layers for different jobs:
   rules, event stream contract, and how to read it. Off by default.
 - [architecture/SOCIAL_METRICS.md](architecture/SOCIAL_METRICS.md) — social feed metrics:
   definitions, privacy limits, alerts, and ranking experiment rollback. Off by default.
+- [architecture/SOCIAL_SAFETY.md](architecture/SOCIAL_SAFETY.md) — feed rules, blocks, reports,
+  moderation calls and runbooks, launch gates for comments and live video.
 - [architecture/OVERVIEW.md](architecture/OVERVIEW.md) — **descriptive** runtime map,
   request/data flows, background work, routing and key-handling boundaries.
 

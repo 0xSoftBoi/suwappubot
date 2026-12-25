@@ -37,7 +37,7 @@ from bot.services.social_feed.metric_events import (
     metrics_ready,
 )
 from bot.services.social_feed.metric_sources import Fact
-from bot.services.social_feed.publisher import signed_before_consent, unpublished_trades
+from bot.services.social_feed.publisher import unpublished_trades
 from bot.services.social_feed.serialize import iso
 from bot.utils.redis_cache import redis_cache
 
@@ -107,8 +107,7 @@ def _unpublished(session: Session, now: datetime) -> dict:
     rows = unpublished_trades(session, now).limit(MAX_UNPUBLISHED_ROWS).all()
     ages = [
         (now - (swap.completed_at or swap.updated_at or swap.created_at).replace(tzinfo=None))
-        for swap, preference in rows
-        if not signed_before_consent(swap, preference)
+        for swap, _preference in rows
     ]
     return {
         "count": len(ages),

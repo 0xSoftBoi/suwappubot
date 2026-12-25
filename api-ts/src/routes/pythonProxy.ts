@@ -143,19 +143,51 @@ const SOCIAL_EXACT_ROUTES = new Set([
 	'GET /webapp/social/signals',
 	'POST /webapp/social/signals',
 	'POST /webapp/social/metrics',
+	// Paper trading and attribution (api/routes/social_paper.py). Simulated
+	// balances and notes only, so these need a session but no trading proof.
+	'POST /webapp/social/paper/preview',
+	'POST /webapp/social/paper/fills',
+	'GET /webapp/social/paper/fills',
+	'GET /webapp/social/paper/account',
+	'POST /webapp/social/paper/reset',
+	'POST /webapp/social/actions',
+	'GET /webapp/social/notifications',
+	'GET /webapp/social/notifications/unread',
+	'POST /webapp/social/notifications/read-all',
+	'GET /webapp/social/notifications/settings',
+	'PUT /webapp/social/notifications/settings',
+	'GET /webapp/social/notifications/traders',
+	'GET /webapp/social/notifications/tokens',
+	'PUT /webapp/social/notifications/tokens',
+	'GET /webapp/social/blocks',
+	'POST /webapp/social/blocks',
+	'GET /webapp/social/reports',
+	'POST /webapp/social/reports',
 ])
 const SOCIAL_FEED_ROUTE = /^\/webapp\/social\/feed\/(for-you|following|latest)$/
 const SOCIAL_EVENT_ROUTE = /^\/webapp\/social\/events\/[0-9a-f-]{36}(\/risk)?$/
 const SOCIAL_FOLLOW_ROUTE = /^\/webapp\/social\/follows\/\d+$/
+// Operator routes live under /admin/social in Python and must never be listed here.
+const SOCIAL_BLOCK_ROUTE = /^\/webapp\/social\/blocks\/\d+$/
 const SOCIAL_SIGNAL_DELETE_ROUTE = /^\/webapp\/social\/signals\/\d+$/
+const SOCIAL_NOTIFICATION_READ_ROUTE = /^\/webapp\/social\/notifications\/[0-9a-f-]{36}\/read$/
+const SOCIAL_NOTIFICATION_TRADER_ROUTE = /^\/webapp\/social\/notifications\/traders\/\d+$/
+const SOCIAL_NOTIFICATION_TOKEN_DELETE_ROUTE = /^\/webapp\/social\/notifications\/tokens\/\d+$/
 
 export function isSocialProxyAllowed(method: string, path: string): boolean {
 	const normalizedMethod = method.toUpperCase()
 	if (SOCIAL_EXACT_ROUTES.has(`${normalizedMethod} ${path}`)) return true
+	if (SOCIAL_NOTIFICATION_READ_ROUTE.test(path)) return normalizedMethod === 'POST'
+	if (SOCIAL_NOTIFICATION_TRADER_ROUTE.test(path)) return ['GET', 'PUT', 'DELETE'].includes(normalizedMethod)
+	if (SOCIAL_NOTIFICATION_TOKEN_DELETE_ROUTE.test(path)) return normalizedMethod === 'DELETE'
 	if (normalizedMethod === 'GET') return SOCIAL_FEED_ROUTE.test(path) || SOCIAL_EVENT_ROUTE.test(path)
-	if (normalizedMethod === 'PUT') return SOCIAL_FOLLOW_ROUTE.test(path)
+	if (normalizedMethod === 'PUT') return SOCIAL_FOLLOW_ROUTE.test(path) || SOCIAL_BLOCK_ROUTE.test(path)
 	if (normalizedMethod === 'DELETE') {
-		return SOCIAL_FOLLOW_ROUTE.test(path) || SOCIAL_SIGNAL_DELETE_ROUTE.test(path)
+		return (
+			SOCIAL_FOLLOW_ROUTE.test(path) ||
+			SOCIAL_BLOCK_ROUTE.test(path) ||
+			SOCIAL_SIGNAL_DELETE_ROUTE.test(path)
+		)
 	}
 	return false
 }
