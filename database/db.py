@@ -867,6 +867,7 @@ def _ensure_schema(db_engine) -> None:
     _create_prediction_snapshots_table(db_engine, inspector, is_sqlite)
     _create_lend_metrics_table(db_engine, inspector, is_sqlite)
     _create_autopilot_tables(db_engine, inspector, is_sqlite)
+    _create_tenant_bot_tables(db_engine, is_sqlite)
     _create_x402_channels_table(db_engine, inspector, is_sqlite)
     _create_x402_payment_ids_table(db_engine, inspector, is_sqlite)
 
@@ -5228,6 +5229,82 @@ def _create_x402_channels_table(db_engine, inspector, is_sqlite: bool) -> None:
         conn.execute(
             text("CREATE INDEX IF NOT EXISTS ix_x402_channels_network ON x402_channels(network)")
         )
+
+
+def _create_tenant_bot_tables(db_engine, is_sqlite: bool) -> None:
+    """Create the hosted-bot tables idempotently.
+
+    Mirrors api-ts's Drizzle schema (db/schema/tenantBots.ts) per ADR 0003. api-ts
+    writes them; bot/services/tenant_bot_runtime.py reads tenant_bots.
+    """
+    ts = "DATETIME DEFAULT CURRENT_TIMESTAMP" if is_sqlite else "TIMESTAMP DEFAULT NOW()"
+    dt = "DATETIME" if is_sqlite else "TIMESTAMP"
+    json_type = "TEXT" if is_sqlite else "JSONB"
+    uuid_type = "TEXT" if is_sqlite else "UUID"
+    pk = "TEXT PRIMARY KEY" if is_sqlite else "UUID PRIMARY KEY DEFAULT gen_random_uuid()"
+    # organizations and users belong to other modules and may not exist yet on a
+    # fresh database, so only references between these three tables are declared.
+    statements = (
+        f"""CREATE TABLE IF NOT EXISTS tenant_bots (
+            id {pk},
+            organization_id {uuid_type} NOT NULL,
+            created_by INTEGER,
+            name VARCHAR(120) NOT NULL,
+            brief TEXT,
+            telegram_bot_id BIGINT,
+            telegram_username VARCHAR(64),
+            bot_token_ciphertext TEXT,
+            bot_token_nonce VARCHAR(64),
+            bot_token_hash VARCHAR(64) UNIQUE,
+            webhook_secret VARCHAR(64),
+            status VARCHAR(20) NOT NULL DEFAULT 'draft',
+            branding {json_type} NOT NULL DEFAULT '{{}}',
+            skills {json_type} NOT NULL DEFAULT '[]',
+            token_chain VARCHAR(32),
+            token_address VARCHAR(100),
+            token_symbol VARCHAR(32),
+            messages_handled INTEGER NOT NULL DEFAULT 0,
+            last_update_at {dt},
+            provisioned_at {dt},
+            created_at {ts} NOT NULL,
+            updated_at {ts} NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS tenant_bots_org_idx ON tenant_bots (organization_id)",
+        f"""CREATE TABLE IF NOT EXISTS tenant_bot_automations (
+            id {pk},
+            bot_id {uuid_type} NOT NULL REFERENCES tenant_bots(id) ON DELETE CASCADE,
+            kind VARCHAR(32) NOT NULL,
+            name VARCHAR(120) NOT NULL,
+            enabled BOOLEAN NOT NULL DEFAULT FALSE,
+            cron VARCHAR(64) NOT NULL,
+            chat_id VARCHAR(64),
+            last_run_at {dt},
+            next_run_at {dt},
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            created_at {ts} NOT NULL,
+            updated_at {ts} NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS tenant_bot_automations_bot_idx "
+        "ON tenant_bot_automations (bot_id)",
+        "CREATE INDEX IF NOT EXISTS tenant_bot_automations_due_idx "
+        "ON tenant_bot_automations (enabled, next_run_at)",
+        f"""CREATE TABLE IF NOT EXISTS tenant_bot_runs (
+            id {pk},
+            automation_id {uuid_type} NOT NULL
+                REFERENCES tenant_bot_automations(id) ON DELETE CASCADE,
+            bot_id {uuid_type} NOT NULL REFERENCES tenant_bots(id) ON DELETE CASCADE,
+            status VARCHAR(16) NOT NULL,
+            reason TEXT,
+            started_at {ts} NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS tenant_bot_runs_bot_idx ON tenant_bot_runs (bot_id, started_at)",
+    )
+    try:
+        with db_engine.begin() as conn:
+            for stmt in statements:
+                conn.execute(text(stmt))
+    except Exception as e:
+        logger.warning(f"Failed to create tenant bot tables: {e}")
 
 
 def _create_autopilot_tables(db_engine, inspector, is_sqlite: bool) -> None:

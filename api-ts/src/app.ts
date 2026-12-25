@@ -56,6 +56,7 @@ import {
 	smartAccountRoutes,
 	stakingRoutes,
 	swapRoutes,
+	tenantBotRoutes,
 	tokenRoutes,
 	webappDataRoutes,
 	webappRoutes,
@@ -99,6 +100,8 @@ export interface AppConfig {
 	// is mounted (see index.ts — decoded from EnvService at boot).
 	hackathonTrustLayer?: boolean | undefined
 	hackathonArbiter?: boolean | undefined
+	/** Mounts the hosted-bot API (/v1/orgs/:orgId/bots). */
+	tenantBots?: boolean | undefined
 }
 
 // Per-request context variables set by middleware (see request-ID middleware below).
@@ -337,6 +340,9 @@ export function createApp(config: AppConfig) {
 	// historical OHLCV, and live WS price ticks. Auth mirrors /v1/agent (org API
 	// key or agent bearer token via agentFlexAuth), enforced inside dataRoutes.
 	app.route('/v1/data', dataRoutes)
+
+	// Hosted white-label Telegram bots. Off unless TENANT_BOTS_ENABLED=true.
+	if (config.tenantBots) app.route('/v1/orgs', tenantBotRoutes)
 
 	// Autopilot — the autonomous trading agent's public transparency surface.
 	// Unauthenticated by design: decisions, refusals, positions and P&L are the

@@ -3037,6 +3037,34 @@ async def telegram_webhook(request: Request):
     return {"status": "ok"}
 
 
+@app.post("/telegram/tbot/{bot_id}", include_in_schema=False)
+async def tenant_bot_webhook(bot_id: str, request: Request):
+    """Telegram updates for a hosted white-label bot. Off unless TENANT_BOTS_ENABLED.
+
+    The per-bot secret Telegram sends back is checked in handle_update. Once the
+    feature is on this answers 200 whatever happened: Telegram re-sends anything
+    else, and the reply does not say whether a bot id exists. The exception is 429,
+    when too many ids we have never seen arrive, so a real bot's message is re-sent.
+    """
+    if not settings.tenant_bots_enabled:
+        raise HTTPException(status_code=404, detail="Not found")
+    from bot.services.tenant_bot_runtime import handle_update, redact
+
+    try:
+        payload = await request.json()
+        secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token")
+        await handle_update(bot_id, secret, payload if isinstance(payload, dict) else {})
+    except RateLimitExceeded as e:
+        raise HTTPException(
+            status_code=429,
+            detail="Try again shortly",
+            headers={"Retry-After": str(max(1, int(e.retry_after)))},
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.error("Hosted bot update failed: %s: %s", type(e).__name__, redact(e))
+    return {"ok": True}
+
+
 @app.post("/internal/railway-webhook", include_in_schema=False)
 async def railway_webhook(request: Request):
     """Receive Railway deploy-status webhooks and fan failures out to Telegram admins.
