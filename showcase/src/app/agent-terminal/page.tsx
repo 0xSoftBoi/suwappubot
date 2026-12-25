@@ -37,7 +37,7 @@ const TOOLS = [
   {
     name: 'compile_mandate_to_policy',
     kind: 'completes',
-    body: 'Compiles the negotiated envelope into Suwappu wallet spending-policy payloads, the request bodies that create real Turnkey policies gating managed execution. Honest notes say what did not survive the compile.',
+    body: 'Compiles the negotiated envelope into one spend policy. You install it from the mandate panel, and the Suwappu API checks it before it builds a swap for your agent. Honest notes say what stays a desk rule.',
   },
   {
     name: 'navigate_desk',
