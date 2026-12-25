@@ -137,6 +137,22 @@ def _assert_recipient_compliant(
         raise ComplianceBlockedError(result.reason or "Recipient failed compliance screening.")
 
 
+async def _assert_recipient_compliant_remote(to_address: str, chain_name: str) -> None:
+    """On-chain sanctions oracle check, after ``_assert_recipient_compliant``.
+
+    A separate async step because it is network I/O. No-op unless screening is
+    on; MONITOR logs and allows; ENFORCE raises on a sanctioned hit. An
+    unreachable oracle never blocks (``screen_recipient_remote`` fails open).
+    """
+    from bot.services.compliance import compliance_service
+
+    if not compliance_service.enabled:
+        return
+    result = await compliance_service.screen_recipient_remote(to_address, chain=chain_name)
+    if not result.allowed:
+        raise ComplianceBlockedError(result.reason or "Recipient failed compliance screening.")
+
+
 class PostBroadcastAmbiguous(RuntimeError):
     """Raised when the actual node broadcast call (send_raw_transaction /
     send_transaction) itself failed or threw AFTER the transaction may
@@ -1524,6 +1540,7 @@ class HotWalletService:
         """
         _assert_withdrawals_enabled()
         _assert_recipient_compliant(to_address, chain_name)
+        await _assert_recipient_compliant_remote(to_address, chain_name)
         if wallet.chain_type == "solana":
             return await self._send_sol_native(
                 wallet, to_address, amount, claimed_tx_id=claimed_tx_id
@@ -1785,6 +1802,7 @@ class HotWalletService:
         """
         _assert_withdrawals_enabled()
         _assert_recipient_compliant(to_address, chain_name, token_address)
+        await _assert_recipient_compliant_remote(to_address, chain_name)
         if wallet.chain_type == "solana":
             return await self._send_spl_token(
                 wallet, token_address, to_address, amount, decimals, claimed_tx_id=claimed_tx_id

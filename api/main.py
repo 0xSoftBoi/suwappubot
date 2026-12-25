@@ -59,6 +59,7 @@ if project_root not in sys.path:
     sys.path.append(project_root)
 
 from bot.services.wallet import WalletService  # noqa: E402
+from bot.services.compliance import start_sdn_feed, stop_sdn_feed  # noqa: E402
 from bot.config.settings import settings  # noqa: E402
 from bot.services.fee_sweeper import fee_sweeper  # noqa: E402
 from bot.services.alerts import alert_service  # noqa: E402
@@ -188,6 +189,11 @@ async def lifespan(app: FastAPI):
 
     await redis_cache.connect()
     await rpc_manager.start()
+
+    # Live OFAC feed (no-op unless COMPLIANCE_SDN_FEED_ENABLED). The blocklist it
+    # fills is per process and python-api screens swaps and withdrawals too, so
+    # this must not sit behind ENABLE_BACKGROUND_SERVICES. Never blocks boot.
+    start_sdn_feed()
 
     # Initialize database with error handling
     db_success = False
@@ -660,6 +666,8 @@ async def lifespan(app: FastAPI):
 
     # Stop auth challenge cleanup
     auth_cleanup_task.cancel()
+
+    stop_sdn_feed()
 
     # Stop RPC manager
     await rpc_manager.stop()

@@ -52,12 +52,14 @@ We implement **both** PoC stages at the application layer:
   best-effort with a guaranteed public-RPC fallback on any relay error, so it
   can never break a swap. CoW Protocol remains available for batch-auction
   MEV protection.
-- **EVM only.** Only `0x…` addresses are screened. Solana / TRON / Starknet
-  addresses pass through untouched.
-- **Seed sanctions list.** The bundled OFAC list (`ofac_list.py`) is a curated
-  seed subset (Tornado Cash et al.), not exhaustive. Production deployments
-  should point `COMPLIANCE_OFAC_LIST_PATH` at a maintained feed or swap in a
-  commercial screening API (Chainalysis / TRM) behind the same interface.
+- **Address families.** EVM, TRON, Solana, Starknet and Bitcoin bech32
+  addresses are screened against the lists. A recipient of any other family is
+  refused in `enforce`. The on-chain oracle covers EVM recipients only.
+- **No bundled sanctions list.** The 15 Tornado Cash addresses that used to ship
+  in `ofac_list.py` were delisted by OFAC on 2025-03-21 and are gone. With
+  `COMPLIANCE_SDN_FEED_ENABLED=false` and no file or CSV, the local blocklist is
+  empty; `enforce` logs an error at startup in that state.
+- **Not covered:** `bulk_pay` and CCTP bridge legs.
 
 ## Configuration
 
@@ -68,9 +70,13 @@ behaviour is unchanged until explicitly enabled.
 |---|---|---|---|
 | `COMPLIANCE_MODE` | `disabled` / `monitor` / `enforce` | `disabled` | `monitor` logs violations but allows; `enforce` blocks |
 | `COMPLIANCE_POLICY` | `blocklist_only` / `allowlist_only` / `allowlist_and_blocklist` | `blocklist_only` | Which lists apply (blocklist always wins) |
-| `COMPLIANCE_BLOCKLIST` | CSV of `0x…` addresses | `""` | Operator blocklist, merged with the OFAC seed |
+| `COMPLIANCE_BLOCKLIST` | CSV of `0x…` addresses | `""` | Operator blocklist, merged with the OFAC lists |
 | `COMPLIANCE_ALLOWLIST` | CSV of `0x…` addresses | `""` | Pre-approved addresses (allowlist policies only) |
-| `COMPLIANCE_OFAC_LIST_PATH` | file path | `""` | Newline-delimited sanctions file merged with the seed |
+| `COMPLIANCE_OFAC_LIST_PATH` | file path | `""` | Newline-delimited sanctions file, merged in |
+| `COMPLIANCE_ORACLE_ENABLED` | bool | `true` | Ask the free on-chain Chainalysis oracle about EVM recipients (only when the mode is not `disabled`) |
+| `COMPLIANCE_SDN_FEED_ENABLED` | bool | `false` | Keep the blocklist current from the live OFAC SDN address feed |
+| `COMPLIANCE_SDN_FEED_INTERVAL_HOURS` | int | `24` | Hours between feed refreshes |
+| `COMPLIANCE_SDN_FEED_BASE_URL` | URL template (`{ticker}`) | 0xB10C's `ofac-sanctioned-digital-currency-addresses` | Swap in a mirror or an own extraction |
 
 Compliant-routing flags (stage 2):
 
@@ -81,6 +87,26 @@ Compliant-routing flags (stage 2):
 | `FLASHBOTS_SIGNER_KEY` | hex key | `""` | Auth-header identity key (never holds funds; ephemeral if empty) |
 | `COMPLIANCE_ROUTING_CHAIN_IDS` | CSV of ints | `1` | Chain IDs whose swaps route through the relay |
 | `FLASHBOTS_MAX_BLOCK_OFFSET` | int | `25` | Future-block validity window for a routed tx |
+
+### What happens when a source is down
+
+| Situation | `monitor` | `enforce` |
+|---|---|---|
+| Feed on, not every list loaded yet (each process start, normally a few seconds) | logs, allows | **blocks every swap and withdrawal** |
+| One feed download fails, last good copy under 72h old | allows | screens against the last good copy; retried after 1 to 30 minutes |
+| Feed down until a last good copy is older than 72h (or two refresh intervals) | logs, allows | **blocks every swap and withdrawal** until it recovers |
+| `COMPLIANCE_OFAC_LIST_PATH` set but unreadable | logs, allows | **blocks every swap and withdrawal** |
+| On-chain oracle unreachable | allows | allows (the local list already decided) |
+
+The list fails closed because an empty or stale blocklist must not be reported as
+"screened clean". The oracle fails open because it is a second opinion: when it
+was checked on 2026-11-20 it knew 16 of a 25-address sample of the live list.
+
+The feed fills a blocklist in process memory, so set `COMPLIANCE_*` the same on
+every service that signs (`python-api` and `python-worker`). The feed is a
+community extraction on GitHub: whoever controls it can block or unblock
+addresses here, so point `COMPLIANCE_SDN_FEED_BASE_URL` at a copy you control
+before relying on `enforce`.
 
 ### Rollout recommendation
 
@@ -98,7 +124,12 @@ Compliant-routing flags (stage 2):
 - `bot/services/compliance/compliance_service.py` — `AddressComplianceService`
   (global `compliance_service`), `ComplianceMode`, `ScreeningPolicy`,
   `ComplianceResult`, `ComplianceError`.
-- `bot/services/compliance/ofac_list.py` — seed sanctions set + file loader.
+- `bot/services/compliance/ofac_list.py` — operator file loader and address shapes.
+- `bot/services/compliance/sdn_feed.py` — live OFAC lists (`start_sdn_feed()` runs
+  the refresh loop in each process, independent of `ENABLE_BACKGROUND_SERVICES`).
+- `bot/services/compliance/chainalysis_oracle.py` — on-chain oracle client, called
+  through `AddressComplianceService.screen_recipient_remote` from `execute_swap`
+  and the hot-wallet withdrawal path.
 - `bot/services/compliance/flashbots_relay.py` — `FlashbotsRelay` (global
   `flashbots_relay`), `eth_sendPrivateTransaction` submission + signed
   `X-Flashbots-Signature` auth, with `RelayResult`.
@@ -136,5 +167,4 @@ execute_swap()
   relays beyond Ethereum mainnet.
 - **Node-level enforcement:** run/configure a Nethermind node with custom
   tx-pool rules for true EL-level compliance over all orderflow.
-- **Live sanctions feed:** scheduled refresh of the OFAC SDN crypto list, or a
-  Chainalysis/TRM screening adapter behind `AddressComplianceService`.
+- **Remaining surfaces:** screen `bulk_pay` and CCTP bridge legs.

@@ -4332,6 +4332,14 @@ class SwapEngine:
                 if not compliance_result.allowed:
                     raise SwapError(f"🚫 {compliance_result.reason}")
 
+                # On-chain sanctions oracle, recipient only. Fails open, and is
+                # bounded to a few seconds, so an RPC outage cannot block a swap.
+                remote_result = await compliance_service.screen_recipient_remote(
+                    recipient, chain=quote.from_chain, to_chain=quote.to_chain
+                )
+                if not remote_result.allowed:
+                    raise SwapError(f"🚫 {remote_result.reason}")
+
             # Validate balance
             await quote_validator.validate_balance(
                 wallet_id=wallet_id,
