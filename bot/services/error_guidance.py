@@ -30,7 +30,7 @@ import secrets
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from bot.utils.exceptions import ErrorCode, SwapError
+from bot.utils.exceptions import ErrorCode, SwapBroadcastUnknown, SwapError
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +52,19 @@ CAT_NO_ROUTE = "no_route"
 CAT_UNSUPPORTED = "unsupported"
 CAT_ALLOWLIST_GATED = "allowlist_gated"
 CAT_SCREENING_UNAVAILABLE = "screening_unavailable"
+CAT_UNCONFIRMED = "unconfirmed"
 CAT_UNKNOWN = "unknown"
+
+# For a swap that was sent but whose outcome is not known yet. Channel-neutral:
+# it promises no message, because not every channel gets the poller's result.
+SWAP_UNCONFIRMED_TEXT = (
+    "Your swap was sent, but the network hasn't confirmed yet whether it went "
+    "through. We keep checking, usually for a few minutes, and your swap history "
+    "will show the result."
+)
+SWAP_UNCONFIRMED_NEXT = (
+    "Please wait for the result before trying again, so the swap can't go through twice."
+)
 
 
 @dataclass
@@ -241,6 +253,17 @@ _CATEGORY_COPY: dict[str, dict[str, Any]] = {
         "action_payload": {"retry": True, "button_text": "🔄 Try again"},
         "is_fund_loss": False,
     },
+    CAT_UNCONFIRMED: {
+        "title": "We're confirming your swap",
+        "explanation": SWAP_UNCONFIRMED_TEXT,
+        "next_action": SWAP_UNCONFIRMED_NEXT,
+        "action_payload": {
+            "retry": False,
+            "button_text": "📜 History",
+            "button_callback": "history",
+        },
+        "is_fund_loss": False,
+    },
     CAT_UNKNOWN: {
         "title": "We hit a snag completing your swap",
         "explanation": (
@@ -392,8 +415,27 @@ def _is_signing_refusal(exc_or_message: Any) -> bool:
     return False
 
 
+def is_outcome_unknown(exc: Any) -> bool:
+    """True if ``exc`` says a swap was sent and may still land.
+
+    Walks the cause chain, because the engine wraps what its executors raise. An
+    approval or permit with a lost reply does not count: the swap was never sent.
+    """
+    seen: set[int] = set()
+    while isinstance(exc, BaseException) and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, SwapBroadcastUnknown):
+            return exc.leg == "swap"
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 def _classify_category(exc_or_message: Any, message: str) -> str:
     """Decide the category from ErrorCode (preferred) then substrings."""
+    # 0. A swap that may still land is never described as a failure to retry.
+    if is_outcome_unknown(exc_or_message):
+        return CAT_UNCONFIRMED
+
     # 1. Trust an explicit ErrorCode when present and meaningful.
     if isinstance(exc_or_message, SwapError):
         code = getattr(exc_or_message, "code", None)

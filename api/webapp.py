@@ -4428,6 +4428,16 @@ async def execute_terminal_swap(
             idempotency_key=body.quoteId,
         )
     except SwapError as exc:
+        from bot.services.error_guidance import (
+            SWAP_UNCONFIRMED_NEXT,
+            SWAP_UNCONFIRMED_TEXT,
+            is_outcome_unknown,
+        )
+
+        if is_outcome_unknown(exc):
+            raise HTTPException(
+                status_code=400, detail=f"{SWAP_UNCONFIRMED_TEXT} {SWAP_UNCONFIRMED_NEXT}"
+            )
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Swap execution failed: {exc}")

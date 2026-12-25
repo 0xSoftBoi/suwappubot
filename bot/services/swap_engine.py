@@ -21,6 +21,8 @@ Providers:
 import asyncio
 import json
 import logging
+import re
+import time
 from typing import Optional, List
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -96,6 +98,7 @@ from bot.services.swap_nonce import (
     SWAP_LEG,
     enter_swap_nonce_scope,
     exit_swap_nonce_scope,
+    expired_without_landing,
     record_intended_hash,
     record_intended_nonce,
 )
@@ -808,6 +811,38 @@ def _parse_int(value, default: int = 0) -> int:
 # Keyed by (chain_name, address) — decimals are intrinsic to the token, so this
 # never needs invalidation.
 _ONCHAIN_DECIMALS_CACHE: dict[tuple[str, str], int] = {}
+
+
+# How long a sponsored (type-0x76) Tempo transaction stays valid. Covered by both
+# signatures, so a signed transaction that is never broadcast, or is lost in a
+# mempool, expires instead of staying spendable until its nonce is consumed.
+# Leaves room for two Turnkey round-trips (up to ~15s of polling each).
+TEMPO_SPONSORED_TTL_SECONDS = 120
+
+# How nodes word "this nonce is already spent, or already queued". Tempo reports
+# it from its EVM pipeline, so geth's "nonce too low" is not enough there.
+_NONCE_CONFLICT_ERROR = re.compile(
+    r"nonce(?: \d+)? too low|invalid nonce|replacement transaction underpriced"
+)
+
+
+class _TempoSponsoredTxRejected(SwapError):
+    """A node refused the signed gasless Tempo swap.
+
+    Carries the refused transaction's nonce and hash so the user-paid fallback
+    can reuse that nonce: only one of the two can then ever be mined. The signed
+    payload is kept so the swap row can point back at it if the fallback fails,
+    and the expiry because until then another node may still mine it.
+    """
+
+    def __init__(
+        self, nonce: int, tx_hash: str, raw: bytes, valid_before: int, reason: str
+    ) -> None:
+        super().__init__(f"Tempo sponsored tx rejected by node: {reason}")
+        self.nonce = nonce
+        self.tx_hash = tx_hash
+        self.raw = raw
+        self.valid_before = valid_before
 
 
 class SwapEngine:
@@ -5729,9 +5764,7 @@ class SwapEngine:
                 )
             ):
                 return local
-            ambiguous = any(
-                m in text for m in ("nonce too low", "replacement transaction underpriced")
-            )
+            ambiguous = self._is_nonce_conflict(send_exc)
             if self._is_definitive_node_rejection(send_exc) and not ambiguous:
                 send_exc._broadcast_attempted = True  # type: ignore[attr-defined]
                 raise
@@ -5828,6 +5861,15 @@ class SwapEngine:
             ) from send_exc
 
     @staticmethod
+    def _is_nonce_conflict(error: Exception) -> bool:
+        """True if a node refused a send because its nonce is spent or queued.
+
+        That can mean our own earlier send of the same bytes landed (web3's HTTP
+        provider re-sends after a timeout), so it never proves "not broadcast".
+        """
+        return bool(_NONCE_CONFLICT_ERROR.search(str(error).lower()))
+
+    @staticmethod
     def _is_definitive_node_rejection(error: Exception) -> bool:
         """True if the node replied with a JSON-RPC error (not a transport failure)."""
         if type(error).__name__ in {"Web3RPCError", "ContractLogicError"}:
@@ -5870,6 +5912,72 @@ class SwapEngine:
             if i < 3:
                 await asyncio.sleep(1.0)
         return False
+
+    async def _refused_sponsored_tx_fate(
+        self,
+        web3: Web3,
+        sender: str,
+        rejected: _TempoSponsoredTxRejected,
+        own_hashes: list[str],
+        cause: Exception,
+    ) -> str:
+        """What became of a refused gasless swap once its fallback failed on ``cause``.
+
+        - ``"replaced"``: our approval or permit succeeded at the shared nonce, so
+          the gasless swap can never be mined and the fallback may go on.
+        - ``"not_sent"``: the gasless swap can never be mined. Our approval used
+          the nonce and reverted, or the transaction's expiry has provably passed.
+        - ``"still_valid"``: the nonce is unused, so nothing has landed, but the
+          signed transaction has not expired and a node that took it can still
+          mine it. Outcome-unknown: tx_poller settles it after the expiry.
+        - ``"unknown"``: anything else, a query that failed included. An RPC that
+          cannot answer is not evidence that the transaction is missing.
+
+        Polls for a few seconds, so a transaction that is just landing is seen.
+        """
+        from web3.exceptions import TransactionNotFound
+
+        account = Web3.to_checksum_address(sender)
+        # A node that says the nonce is taken contradicts any count that says it is not.
+        nonce_taken = self._is_nonce_conflict(cause)
+
+        def _receipt(tx_hash: str):
+            try:
+                return web3.eth.get_transaction_receipt(rpc_tx_hash(tx_hash))
+            except TransactionNotFound:
+                return None
+
+        def _query() -> tuple[str, bool]:
+            """(fate, final): a receipt settles it, an unused nonce may still change."""
+            if _receipt(rejected.tx_hash) is not None:
+                return "unknown", True
+            for tx_hash in own_hashes:
+                receipt = _receipt(tx_hash)
+                if receipt is not None:
+                    return ("replaced" if receipt["status"] == 1 else "not_sent"), True
+            unused = not nonce_taken and all(
+                web3.eth.get_transaction_count(account, block) == rejected.nonce
+                for block in ("latest", "pending")
+            )
+            return ("still_valid" if unused else "unknown"), False
+
+        fate = "unknown"
+        for i in range(4):
+            if i:
+                await asyncio.sleep(1.0)
+            try:
+                fate, final = await asyncio.to_thread(_query)
+            except Exception as e:
+                # Type only: an HTTP error's text carries the RPC URL and its key.
+                logger.warning("Could not check a refused Tempo gasless swap: %s", type(e).__name__)
+                fate, final = "unknown", False
+            if final:
+                break
+        if fate == "still_valid" and await expired_without_landing(
+            "tempo", rejected.tx_hash, rejected.valid_before
+        ):
+            return "not_sent"
+        return fate
 
     @staticmethod
     def _is_retryable_rpc_error(error: Exception) -> bool:
@@ -6513,8 +6621,10 @@ class SwapEngine:
         Gasless path: when fee sponsorship is enabled and this user is within the
         sponsorship limits, the whole approve+swap is submitted as ONE Tempo
         type-0x76 transaction co-signed by a sponsor (fee payer) so the user pays
-        no gas — see _execute_sponsored_tempo_swap(). ANY failure there falls
-        through to the normal user-paid path below; sponsorship never breaks a swap.
+        no gas — see _execute_sponsored_tempo_swap(). A failure before broadcast, or
+        a node's refusal, falls through to the normal user-paid path below, which
+        then reuses the refused transaction's nonce so only one swap can execute.
+        An unknown broadcast outcome never falls back.
         """
         wallet = await self._get_wallet_for_signing(wallet_data)
         if not wallet:
@@ -6531,6 +6641,23 @@ class SwapEngine:
 
         # --- Gasless (fee-payer) path, best-effort ---------------------------
         # Works for Turnkey wallets (sign via enclave) and local-key wallets alike.
+        rejected: Optional[_TempoSponsoredTxRejected] = None
+
+        def _record_sponsored(sent_hash: str) -> None:
+            # Tempo gas is sub-$0.001; record against the daily budget.
+            # Guarded on its own: the sponsored tx is already broadcast, so a
+            # bookkeeping error here must not reach the fallback below and
+            # send a second, user-paid swap.
+            try:
+                tempo_fee_sponsor.record_sponsored_tx(user_id, fee_usd=0.001)
+            except Exception as budget_exc:
+                logger.error(
+                    "Tempo sponsored swap %s sent, but recording it against the "
+                    "sponsor budget failed: %s",
+                    sent_hash,
+                    budget_exc,
+                )
+
         if user_id is not None and tempo_fee_sponsor.enabled:
             decision = tempo_fee_sponsor.check_sponsorship(user_id, tx_type="swap")
             if decision.should_sponsor:
@@ -6554,24 +6681,17 @@ class SwapEngine:
                         chain_id=chain.chain_id,
                         access_key=access_key,
                     )
-                    # Tempo gas is sub-$0.001; record against the daily budget.
-                    # Guarded on its own: the sponsored tx is already
-                    # broadcast, so a bookkeeping error here must not reach the
-                    # except below and fall back to a second, user-paid swap.
-                    try:
-                        tempo_fee_sponsor.record_sponsored_tx(user_id, fee_usd=0.001)
-                    except Exception as budget_exc:
-                        logger.error(
-                            "Tempo sponsored swap %s sent, but recording it against the "
-                            "sponsor budget failed: %s",
-                            tx_hash,
-                            budget_exc,
-                        )
+                    _record_sponsored(tx_hash)
                     return tx_hash
-                except SwapBroadcastUnknown:
+                except SwapBroadcastUnknown as unknown:
                     # The sponsored tx may be live. Falling back to the
-                    # user-paid path below would broadcast a second swap.
+                    # user-paid path below would broadcast a second swap. Count
+                    # it: the sponsor pays for it if it lands.
+                    _record_sponsored(unknown.tx_hash)
                     raise
+                except _TempoSponsoredTxRejected as e:
+                    rejected = e
+                    logger.warning(f"{e}; falling back to user-paid path at nonce {e.nonce}")
                 except Exception as e:
                     logger.warning(
                         f"Tempo sponsored (gasless) swap failed; "
@@ -6580,19 +6700,63 @@ class SwapEngine:
             else:
                 logger.debug(f"Tempo sponsorship declined for {user_id}: {decision.reason}")
 
-        txs = tempo_dex_api.build_swap_tx(
-            token_in=quote.from_token,
-            token_out=quote.to_token,
-            amount_in=amount_in,
-            min_amount_out=min_amount_out,
-            sender=sender,
-        )
+        prep_hashes: list[str] = []  # approval/permit sent by the user-paid path
 
-        nonce = await asyncio.to_thread(
-            lambda: web3.eth.get_transaction_count(Web3.to_checksum_address(sender))
-        )
+        async def _settle_refusal(cause: Exception) -> bool:
+            """Decide a failed fallback after a refused gasless swap.
+
+            True: our own approval or permit landed, carry on with the swap.
+            False: neither swap can happen, so the plain failure (retryable) is right.
+            Raises SwapBroadcastUnknown when the gasless swap landed or still can.
+            """
+            assert rejected is not None
+            fate = await self._refused_sponsored_tx_fate(web3, sender, rejected, prep_hashes, cause)
+            if fate == "replaced":
+                return True
+            # The approval's hash replaced the gasless swap's on the row. Put the
+            # latter back: it is the one that would mean the swap happened.
+            await record_intended_hash(rejected.raw, leg=SWAP_LEG)
+            if fate == "not_sent":
+                return False
+            if fate == "still_valid":
+                # Not counted against the user's few sponsored swaps: a node refused
+                # it and nothing has landed, so it will most likely just expire.
+                reason = (
+                    "A node refused the gasless swap and it has not been mined, but it stays "
+                    f"valid until {rejected.valid_before} (Unix time). It is marked failed "
+                    "once that has passed without it landing."
+                )
+            else:
+                _record_sponsored(rejected.tx_hash)
+                reason = (
+                    "The Tempo gasless swap was refused by a node, but the chain does not "
+                    "rule out that it landed."
+                )
+            raise SwapBroadcastUnknown(rejected.tx_hash, reason, leg="swap") from cause
+
+        if rejected is not None:
+            # Same nonce as the refused sponsored tx, never a fresh one. If a node
+            # accepted that tx after all, the approval below cannot be mined, so
+            # the swap that waits on its receipt is never sent.
+            nonce = rejected.nonce
+        else:
+            nonce = await asyncio.to_thread(
+                lambda: web3.eth.get_transaction_count(Web3.to_checksum_address(sender))
+            )
         await record_intended_nonce(nonce, Web3.to_checksum_address(sender))
-        gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
+        try:
+            txs = tempo_dex_api.build_swap_tx(
+                token_in=quote.from_token,
+                token_out=quote.to_token,
+                amount_in=amount_in,
+                min_amount_out=min_amount_out,
+                sender=sender,
+            )
+            gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
+        except Exception as e:
+            if rejected is not None:
+                await _settle_refusal(e)
+            raise
 
         async def _send_and_wait(tx: dict, gas: int, label: str) -> None:
             """Sign, broadcast, and confirm a single legacy-gas Tempo tx."""
@@ -6616,9 +6780,9 @@ class SwapEngine:
             await record_intended_nonce(nonce, Web3.to_checksum_address(sender))
             signed = await self.wallet_service.sign_evm_transaction(wallet, tx)
             await record_intended_hash(signed, leg=PREP_LEG)
-            sent = await asyncio.to_thread(
-                lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed.replace("0x", "")))
-            )
+            raw_tx = bytes.fromhex(signed.replace("0x", ""))
+            prep_hashes.append(Web3.to_hex(Web3.keccak(raw_tx)))
+            sent = await asyncio.to_thread(lambda: web3.eth.send_raw_transaction(raw_tx))
             logger.info(f"Tempo {label} tx: {sent.hex()}")
             rcpt = await asyncio.to_thread(
                 lambda: web3.eth.wait_for_transaction_receipt(sent, timeout=120)
@@ -6669,7 +6833,15 @@ class SwapEngine:
                     owner_key = None  # scrub the raw key reference
 
         if not permit_used:
-            await _send_and_wait(txs["approval_tx"], 80_000, "approval")
+            try:
+                await _send_and_wait(txs["approval_tx"], 80_000, "approval")
+            except Exception as e:
+                if rejected is None or not await _settle_refusal(e):
+                    raise
+                # The approval (or the permit before it) did land, only its reply
+                # was lost.
+                nonce = rejected.nonce + 1
+                await record_intended_nonce(nonce, Web3.to_checksum_address(sender))
 
         # Step 2: swapExactAmountIn on the enshrined DEX.
         swap_tx = dict(swap_source["swap_tx"])
@@ -6741,8 +6913,10 @@ class SwapEngine:
         not hand-rolled. Both signatures are produced through _tempo_signature(),
         which signs the pre-computed hash via Turnkey (enclave) for Turnkey wallets
         or a local key otherwise — so this works for production Turnkey users AND
-        local-key dev. Raises on ANY failure so the caller falls back to the
-        user-paid path — sponsorship must never break a swap.
+        local-key dev. Raises on ANY failure: SwapBroadcastUnknown when the tx may
+        be live (the caller must not send another swap), _TempoSponsoredTxRejected
+        when a node refused it (the caller may fall back at the same nonce), and
+        anything else before broadcast (the caller may fall back freely).
         """
         import attrs
         from pytempo import TempoTransaction
@@ -6815,12 +6989,14 @@ class SwapEngine:
             ),
         )
 
+        valid_before = int(time.time()) + TEMPO_SPONSORED_TTL_SECONDS
         tx = TempoTransaction.create(
             chain_id=chain_id,
             gas_limit=400_000,  # approve+swap on precompiles; ample headroom
             max_fee_per_gas=gas_price * 2,
             max_priority_fee_per_gas=gas_price,
             nonce=nonce,
+            valid_before=valid_before,
             awaiting_fee_payer=True,  # sender does NOT commit to a fee token
             calls=calls,
         )
@@ -6839,6 +7015,7 @@ class SwapEngine:
                 is_turnkey=sender_turnkey,
                 raw_key=sender_key,
                 hash32=tx.get_signing_hash(for_fee_payer=False),
+                organization_id=wallet.turnkey_sub_org_id,
             )
             tx = attrs.evolve(tx, sender_signature=sender_sig, sender_address=sender)
 
@@ -6850,11 +7027,12 @@ class SwapEngine:
             is_turnkey=sponsor_turnkey,
             raw_key=sponsor_key,
             hash32=tx.get_signing_hash(for_fee_payer=True),
+            organization_id=None,  # hot wallets live in the parent org
         )
         tx = attrs.evolve(tx, fee_payer_signature=fee_payer_sig)
 
         raw = tx.encode()
-        await record_intended_hash(raw, leg=SWAP_LEG)
+        await record_intended_hash(raw, leg=SWAP_LEG, valid_before=valid_before)
 
         # Recover the tx hash LOCALLY, before broadcasting, so an ambiguous
         # failure below still carries an identifier the tx poller can resolve
@@ -6890,12 +7068,14 @@ class SwapEngine:
             text = str(send_exc).lower()
             if "already known" in text or "already in the pool" in text:
                 tx_hash = precomputed_hash
-            elif self._is_definitive_node_rejection(send_exc) and not any(
-                m in text for m in ("nonce too low", "replacement transaction underpriced")
+            elif self._is_definitive_node_rejection(send_exc) and not self._is_nonce_conflict(
+                send_exc
             ):
-                # The node answered and refused it: nothing was accepted, so the
-                # caller's user-paid fallback is safe.
-                raise
+                # The node answered and refused it, so the user-paid fallback may
+                # run, but at this same nonce in case another node took it.
+                raise _TempoSponsoredTxRejected(
+                    nonce, precomputed_hash, raw, valid_before, str(send_exc)[:200]
+                ) from send_exc
             else:
                 raise SwapBroadcastUnknown(
                     precomputed_hash,
@@ -6909,7 +7089,15 @@ class SwapEngine:
         )
         return tx_hash
 
-    async def _tempo_signature(self, *, address: str, is_turnkey: bool, raw_key, hash32: bytes):
+    async def _tempo_signature(
+        self,
+        *,
+        address: str,
+        is_turnkey: bool,
+        raw_key,
+        hash32: bytes,
+        organization_id: Optional[str],
+    ):
         """Sign a 32-byte Tempo signing hash, returning a pytempo ``Signature``.
 
         Turnkey wallets sign inside the enclave (no key leaves Turnkey); local-key
@@ -6919,7 +7107,7 @@ class SwapEngine:
         if is_turnkey:
             from bot.services.tempo_turnkey_signer import sign_tempo_hash
 
-            return await sign_tempo_hash(address, hash32)
+            return await sign_tempo_hash(address, hash32, organization_id)
 
         from eth_account import Account
         from pytempo.models import Signature
@@ -10027,12 +10215,29 @@ class SwapEngine:
         # Note: exceptions are captured so one failure doesn't stop others
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
+        from bot.services.error_guidance import is_outcome_unknown
+
+        def _load(key: str):
+            with get_session() as session:
+                return (
+                    session.query(SwapTransaction)
+                    .filter(SwapTransaction.idempotency_key == key)
+                    .first()
+                )
+
         swap_transactions = []
-        for res in results:
+        for i, res in enumerate(results):
             if isinstance(res, SwapTransaction):
                 swap_transactions.append(res)
-            else:
-                # Log the error but keep the successful ones
-                logger.error(f"Multi-swap sub-task failed: {res}")
+                continue
+            # Log the error but keep the successful ones
+            logger.error(f"Multi-swap sub-task failed: {res}")
+            if is_outcome_unknown(res):
+                # Not a failure: return its UNKNOWN row so the caller can say so.
+                wallet_id = quotes_with_wallets[i][1]
+                key = f"multi:{user_id}:{wallet_id}:{attempt_id}:{i}"
+                row = await run_in_db(lambda k=key: _load(k))
+                if row is not None:
+                    swap_transactions.append(row)
 
         return swap_transactions

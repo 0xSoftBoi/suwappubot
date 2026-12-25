@@ -1328,6 +1328,17 @@ class TransactionPoller:
             status = await self._check_evm_tx(
                 tx_hash, rpc_url, provider=tx_dict.get("route_provider")
             )
+            if status == SwapStatus.SUBMITTED.value:
+                # No receipt. Usually "not yet", but a transaction signed with an
+                # expiry (Tempo's gasless swap) can be proven dead.
+                from bot.services import swap_nonce
+
+                valid_before = swap_nonce.recorded_expiry(tx_dict.get("route_data"), tx_hash)
+                if valid_before and await swap_nonce.expired_without_landing(
+                    chain.name, tx_hash, valid_before
+                ):
+                    tx_dict["error_message"] = self.TX_EXPIRED_REASON
+                    return SwapStatus.FAILED.value, None
             return status, None
         elif chain.chain_type == ChainType.SOLANA:
             status = await self._check_solana_tx(tx_hash)

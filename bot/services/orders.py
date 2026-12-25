@@ -20,6 +20,7 @@ from bot.models.advanced import (
 from bot.models.swap import SwapStatus, SwapTransaction
 from bot.models.favorites import UserSettings
 from bot.services.compliance import compliance_service
+from bot.services.error_guidance import SWAP_UNCONFIRMED_NEXT, SWAP_UNCONFIRMED_TEXT
 from bot.services.price_service import price_service
 from bot.services.swap_engine import SwapEngine
 from bot.utils.exceptions import ScreeningUnavailableError
@@ -1123,7 +1124,11 @@ class OrderService:
             sent_maybe = existing is not None and (
                 existing[2] is not None or existing[1] == SwapStatus.UNKNOWN.value
             )
-            if sent_maybe:
+            if existing is not None and existing[1] == SwapStatus.UNKNOWN.value and existing[2]:
+                # tx_poller follows this hash to a real outcome, so the user has
+                # something to wait for rather than a chain to go and read.
+                reason = f"{SWAP_UNCONFIRMED_TEXT} {SWAP_UNCONFIRMED_NEXT}"
+            elif sent_maybe:
                 reason = (
                     "The swap could not be completed and its outcome could not be "
                     "verified. Funds may have left your wallet, so do NOT assume nothing "

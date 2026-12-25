@@ -7,6 +7,12 @@ reference-tagged message to users.
 import logging
 import uuid
 
+from bot.services.error_guidance import (
+    SWAP_UNCONFIRMED_NEXT,
+    SWAP_UNCONFIRMED_TEXT,
+    is_outcome_unknown,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -25,6 +31,9 @@ def user_safe_error(exc: Exception, context: str = "") -> str:
     ref_id = uuid.uuid4().hex[:8]
     label = f"[{context}] " if context else ""
     logger.error("%sref=%s %s: %s", label, ref_id, type(exc).__name__, exc, exc_info=True)
+
+    if is_outcome_unknown(exc):
+        return f"⏳ {SWAP_UNCONFIRMED_TEXT} {SWAP_UNCONFIRMED_NEXT}"
     return (
         f"❌ Something went wrong — your funds are safe. " f"Ref: {ref_id}. Try again in a moment."
     )
