@@ -101,8 +101,10 @@ class _Tokens:
 
 
 def _text(value: Any, limit: int) -> Optional[str]:
-    text = str(value).strip() if isinstance(value, (str, int)) else ""
-    return text[:limit] or None
+    text = str(value) if isinstance(value, (str, int)) else ""
+    # Lone surrogates can't be encoded and would fail the whole quote response;
+    # bidi and zero-width marks would garble the label.
+    return "".join(ch for ch in text if ch.isprintable()).strip()[:limit] or None
 
 
 def _int(value: Any) -> Optional[int]:
@@ -140,7 +142,8 @@ def _decimal_str(value: Any, decimals: Optional[int] = 0) -> Optional[str]:
         number = Decimal(str(value)).scaleb(-decimals)
     except (InvalidOperation, ValueError):
         return None
-    if not number.is_finite() or number < 0:
+    # An absurd exponent would print as megabytes of zeros.
+    if not number.is_finite() or number < 0 or abs(number.adjusted()) > 80:
         return None
     text = format(number, "f")
     return text.rstrip("0").rstrip(".") if "." in text else text
@@ -200,7 +203,7 @@ def _lookup(address: str, chain: str, tokens: _Tokens) -> Tuple[Optional[str], O
         if listed and _address_key(listed) == address:
             return symbol, get_token_decimals(symbol, chain)
     symbol, decimals = tokens.known.get(address, (None, None))
-    return symbol or f"{address[:6]}…{address[-4:]}", decimals
+    return symbol or _text(f"{address[:6]}…{address[-4:]}", 16), decimals
 
 
 def _end_decimals(symbol: str, chain: str) -> Optional[int]:
