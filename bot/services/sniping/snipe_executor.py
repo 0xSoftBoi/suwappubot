@@ -22,8 +22,6 @@ from enum import Enum
 
 from solders.keypair import Keypair
 from solders.transaction import Transaction, VersionedTransaction
-from solders.message import Message
-from solders.compute_budget import set_compute_unit_limit, set_compute_unit_price
 
 from bot.services.rpc_manager import rpc_manager
 from bot.services.jito_api import jito_api, TipPriority, JitoError
@@ -37,10 +35,6 @@ logger = logging.getLogger(__name__)
 # Jupiter aggregator
 JUPITER_API = "https://lite-api.jup.ag/swap/v1"
 JUPITER_SWAP_API = "https://lite-api.jup.ag/swap/v1/swap"
-
-# Compute budget settings for speed
-HIGH_PRIORITY_COMPUTE_UNITS = 200_000
-ULTRA_PRIORITY_COMPUTE_PRICE = 1_000_000  # micro-lamports per CU
 
 # Wrapped SOL mint
 WSOL_MINT = "So11111111111111111111111111111111111111112"
@@ -332,50 +326,13 @@ class SnipeExecutor:
         wallet: Keypair,
         slippage_bps: int,
     ) -> Transaction:
-        """Build a pump.fun buy transaction."""
-        # This is a simplified implementation
-        # Real implementation would need to:
-        # 1. Create associated token account if needed
-        # 2. Build the pump.fun buy instruction with proper accounts
-        # 3. Add compute budget instructions
+        """Build a pump.fun buy transaction.
 
-        from solders.hash import Hash
-
-        # Get recent blockhash
-        session = await get_session()
-        rpc_url = rpc_manager.get_rpc_url("solana")
-
-        async with session.post(
-            rpc_url,
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "getLatestBlockhash",
-                "params": [{"commitment": "confirmed"}],
-            },
-        ) as response:
-            data = await response.json()
-            blockhash = Hash.from_string(data["result"]["value"]["blockhash"])
-
-        # Build transaction with compute budget
-        compute_limit_ix = set_compute_unit_limit(HIGH_PRIORITY_COMPUTE_UNITS)
-        compute_price_ix = set_compute_unit_price(ULTRA_PRIORITY_COMPUTE_PRICE)
-
-        # For now, use a placeholder - real implementation needs pump.fun instruction builder
-        # This would integrate with pump.fun SDK or manual instruction building
-        instructions = [
-            compute_limit_ix,
-            compute_price_ix,
-            # pump.fun buy instruction would go here
-        ]
-
-        message = Message.new_with_blockhash(
-            instructions,
-            wallet.pubkey(),
-            blockhash,
-        )
-
-        return Transaction.new_unsigned(message)
+        Not implemented: this used to return an unsigned transaction with no buy
+        instruction in it, which could never land. Refuse at once instead of making
+        the user wait for the Jito retries to run out.
+        """
+        raise SnipeExecutorError("Sniping tokens still on pump.fun is not available yet")
 
     async def _get_jupiter_quote(
         self,

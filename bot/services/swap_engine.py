@@ -23,6 +23,7 @@ import logging
 from typing import Optional, List
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from solders.transaction import VersionedTransaction
 from web3 import Web3
 from sqlalchemy.exc import IntegrityError
 import aiohttp
@@ -47,7 +48,7 @@ from bot.services.across_api import AcrossAPI
 from bot.services.wormhole_api import WormholeAPI
 from bot.services.cow_api import cow_api
 from bot.services.socket_api import socket_api, SocketError
-from bot.services.jito_api import jito_api, TipPriority
+from bot.services.jito_api import jito_api, JitoError, TipPriority
 from bot.services.sunswap_api import SunSwapAPI
 from bot.services.tempo_dex_api import tempo_dex_api
 from bot.services.tempo_fee_sponsor import tempo_fee_sponsor
@@ -782,6 +783,11 @@ class SwapEngine:
     - LayerZero/Stargate: Same-token bridges
     - Chainlink CCIP: Cross-chain messaging
     """
+
+    # How long to wait for a Jito bundle before sending the same transaction over a
+    # normal RPC. Jito allows about one request per second.
+    _JITO_POLL_ATTEMPTS = 5
+    _JITO_POLL_SECONDS = 1.0
 
     def __init__(self):
         # New high-value providers
@@ -5628,32 +5634,71 @@ class SwapEngine:
             if isinstance(quote.raw_quote, dict) and quote.raw_quote.get("platformFee")
             else None
         )
+        # Off by default. Jupiter bakes the tip into the transaction in place of the
+        # normal priority fee, so it is also paid when we fall back to a plain RPC.
+        mev_tip = settings.solana_mev_tip_lamports if settings.solana_mev_protect_enabled else None
         swap_tx = await self.jupiter.get_swap_transaction(
             quote_response=quote.raw_quote,
             user_public_key=wallet_data["address"],
             fee_account=jup_fee_account,
+            jito_tip_lamports=mev_tip,
         )
 
         # Decode and sign transaction
         tx_bytes = base64.b64decode(swap_tx.swap_transaction)
         signed_tx = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
 
-        # Submit to Solana
-        session = await get_http_session()
+        return await self._send_signed_solana_tx(signed_tx, via_jito=mev_tip is not None)
+
+    async def _send_signed_solana_tx(self, signed_tx: bytes, via_jito: bool = False) -> str:
+        """Broadcast a signed Solana transaction and return its signature.
+
+        With ``via_jito`` it goes to the Jito block engine first and to a normal RPC
+        only if it has not landed within a few seconds. Both sends carry the same
+        bytes, so the same signature: the swap can execute at most once.
+        """
+        signed_b64 = base64.b64encode(signed_tx).decode()
+        jito_signature = ""  # set while Jito may hold the transaction
+        if via_jito:
+            jito_signature = str(VersionedTransaction.from_bytes(signed_tx).signatures[0])
+            bundle_id = ""
+            try:
+                bundle_id, _ = await self.jito.submit_swap_bundle(signed_b64)
+                for _ in range(self._JITO_POLL_ATTEMPTS if bundle_id else 0):
+                    await asyncio.sleep(self._JITO_POLL_SECONDS)
+                    status = (await self.jito.get_bundle_statuses([bundle_id]))[0].status
+                    if status == "landed":
+                        logger.info(f"Jito bundle {bundle_id} landed: {jito_signature}")
+                        return jito_signature
+                    if status == "failed":
+                        break
+                logger.warning(f"Jito bundle {bundle_id} did not land in time; sending via RPC")
+            except Exception as e:
+                logger.warning(f"Jito submission failed, sending via RPC: {e}")
+                if isinstance(e, JitoError) and not bundle_id:
+                    jito_signature = ""  # rejected outright, so only the RPC send counts
+
         payload = {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "sendTransaction",
-            "params": [
-                base64.b64encode(signed_tx).decode(),
-                {"encoding": "base64", "skipPreflight": False},
-            ],
+            "params": [signed_b64, {"encoding": "base64", "skipPreflight": False}],
         }
-        async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
-            result = await resp.json()
+        try:
+            session = await get_http_session()
+            async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
+                result = await resp.json()
             if "error" in result:
                 raise SwapError(f"Transaction failed: {result['error']}")
             return result["result"]
+        except Exception as e:
+            if not jito_signature:
+                raise
+            # Jito may hold these bytes: they may have landed after the last poll (the
+            # RPC then answers "already processed") or may still land. A plain failure
+            # reads as safe to retry, so report the outcome as unknown instead; the tx
+            # poller settles it from the signature.
+            raise SwapBroadcastUnknown(jito_signature, f"RPC send after Jito: {e}") from e
 
     async def _execute_cow_swap(self, quote: SwapQuote, wallet_data: dict) -> str:
         """Execute a swap via CoW Protocol (MEV-protected batch auction).
@@ -5837,20 +5882,18 @@ class SwapEngine:
         return tx_hash.hex()
 
     async def _execute_jito_swap(self, quote: SwapQuote, wallet_data: dict) -> str:
-        """Execute a Solana swap via Jupiter with Jito MEV protection.
-
-        Jito protects swaps from sandwich attacks by:
-        1. Building a Jupiter swap transaction
-        2. Adding a Jito tip instruction
-        3. Submitting as a bundle to Jito block engine
-        """
+        """Execute a Solana swap via Jupiter, submitted as a tipped Jito bundle."""
         wallet = await self._get_wallet_for_signing(wallet_data)
         if not wallet:
             raise SwapError("Wallet not found for signing")
 
         raw_quote = quote.raw_quote
         jupiter_quote = raw_quote.get("jupiter_quote", {})
-        jito_tip = raw_quote.get("jito_tip", TipPriority.MEDIUM.value)
+        # The quote can come from a client: bound the tip it asks for.
+        jito_tip = min(
+            max(int(raw_quote.get("jito_tip") or TipPriority.MEDIUM.value), 1_000),
+            TipPriority.HIGH.value,
+        )
 
         # Attach feeAccount only when the (jito-wrapped) jupiter quote reserved a
         # platformFee — same ground-truth gate as the standard path, so we never
@@ -5864,47 +5907,12 @@ class SwapEngine:
             quote_response=jupiter_quote,
             user_public_key=wallet_data["address"],
             fee_account=jup_fee_account,
+            jito_tip_lamports=jito_tip,
         )
 
-        try:
-            # Decode and sign the transaction
-            tx_bytes = base64.b64decode(swap_tx.swap_transaction)
-            signed_tx_bytes = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
-            signed_tx_b64 = base64.b64encode(signed_tx_bytes).decode()
-
-            # Submit to Jito
-            bundle_id, tx_sig = await self.jito.submit_swap_bundle(
-                swap_transaction=signed_tx_b64,
-                tip_amount=jito_tip,
-            )
-
-            logger.info(f"Jito bundle submitted: {bundle_id}, signature: {tx_sig}")
-
-            # Return the transaction signature
-            return tx_sig if tx_sig else bundle_id
-
-        except Exception as e:
-            logger.warning(f"Jito submission failed, falling back to standard RPC: {e}")
-
-            # Fallback to standard Jupiter execution
-            tx_bytes = base64.b64decode(swap_tx.swap_transaction)
-            signed_tx = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
-
-            session = await get_http_session()
-            payload = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "sendTransaction",
-                "params": [
-                    base64.b64encode(signed_tx).decode(),
-                    {"encoding": "base64", "skipPreflight": False},
-                ],
-            }
-            async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
-                result = await resp.json()
-                if "error" in result:
-                    raise SwapError(f"Transaction failed: {result['error']}")
-                return result["result"]
+        tx_bytes = base64.b64decode(swap_tx.swap_transaction)
+        signed_tx = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
+        return await self._send_signed_solana_tx(signed_tx, via_jito=True)
 
     async def _execute_ccip_swap(self, quote: SwapQuote, wallet_data: dict) -> str:
         """Execute a cross-chain transfer via Chainlink CCIP."""

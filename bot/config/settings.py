@@ -583,6 +583,22 @@ class Settings(BaseSettings):
         default="https://api.mainnet-beta.solana.com,https://solana-rpc.publicnode.com",
         description="Solana mainnet RPC URL(s)",
     )
+    solana_mev_protect_enabled: bool = Field(
+        default=False,
+        description=(
+            "Send server-signed Jupiter swaps through Jito first (sandwich protection), "
+            "falling back to a normal RPC send of the same transaction"
+        ),
+    )
+    solana_mev_tip_lamports: int = Field(
+        default=100_000,
+        ge=1_000,
+        le=10_000_000,
+        description=(
+            "Jito tip per swap when solana_mev_protect_enabled is on, paid by the user's "
+            "wallet in place of the priority fee (100000 = 0.0001 SOL; Jito minimum 1000)"
+        ),
+    )
 
     # TRON RPC
     tron_rpc_url: str = Field(
