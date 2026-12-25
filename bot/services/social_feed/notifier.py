@@ -70,7 +70,7 @@ from bot.services.social_feed.notifications import (
     trader_follows,
 )
 from bot.services.social_feed.stream import head_cursor
-from bot.services.social_feed.switch import current_switch
+from bot.services.social_feed.switch import current_switch, read_switch
 from bot.services.social_feed.visibility import (
     ROOT_TYPES,
     TOKEN_MOMENTUM,
@@ -101,9 +101,13 @@ MAX_ATTEMPTS = 4
 RETRY_DELAY = timedelta(seconds=15)
 
 CAP_WINDOW = timedelta(hours=1)
+# One trader's further trades within the hour stay on the feed but alert nobody, so
+# a burst can't fill an inbox or use up a follower's own hourly limit.
+MAX_ALERTS_PER_TRADER = 5
 DIGEST_AFTER = timedelta(minutes=30)
 DIGEST_MAX_AGE = timedelta(hours=3)
 DIGEST_RETRY = timedelta(minutes=5)
+PAUSED_RETRY = timedelta(minutes=1)
 KEEP_FOR = timedelta(days=30)
 PRUNE_EVERY_SECONDS = 3600
 
@@ -286,6 +290,7 @@ class SocialNotifier:
             )
             done = int(rows[-1][0].id) if len(rows) == EVENT_BATCH else head
             rows = drop_thin_momentum(session, rows)
+            rows = [row for row in rows if not self._is_burst(session, row[0])]
 
         queued = 0
         for event, _profile, preference in rows:
@@ -304,6 +309,22 @@ class SocialNotifier:
                     SocialNotificationCursor.last_event_id < done,
                 ).update({"last_event_id": done, "updated_at": now}, synchronize_session=False)
         return queued
+
+    @staticmethod
+    def _is_burst(session: Session, event: SocialTradeEvent) -> bool:
+        if event.actor_user_id is None:
+            return False
+        earlier = (
+            session.query(func.count(SocialTradeEvent.id))
+            .filter(
+                SocialTradeEvent.actor_user_id == event.actor_user_id,
+                SocialTradeEvent.id < event.id,
+                SocialTradeEvent.event_type.in_(ROOT_TYPES),
+                SocialTradeEvent.published_at > event.published_at - CAP_WINDOW,
+            )
+            .scalar()
+        )
+        return int(earlier or 0) >= MAX_ALERTS_PER_TRADER
 
     def _queue_for(
         self,
@@ -480,6 +501,12 @@ class SocialNotifier:
             )
             if note is None:
                 return None  # The lease ran out and someone else has the row.
+            if read_switch(session).mode == "off":
+                # Turned off in the middle of a pass. The row waits; by the time the
+                # feed is back it is sent, or kept in the app if it is too old.
+                note.state, note.next_attempt_at = "pending", now + PAUSED_RETRY
+                note.lease_token = note.lease_until = None
+                return None
             note.lease_until = now + LEASE
 
             def keep_in_app(reason: str) -> None:

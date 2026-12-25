@@ -130,7 +130,10 @@ def _consented_trade() -> tuple:
         or_(
             SwapTransaction.idempotency_key.is_(None),
             SwapTransaction.idempotency_key.notlike("ext:%"),
-            SwapTransaction.created_at >= SocialPreference.share_web_trades_since,
+            and_(
+                literal(bool(settings.SOCIAL_FEED_WEB_WALLET_TRADES)),
+                SwapTransaction.created_at >= SocialPreference.share_web_trades_since,
+            ),
         ),
         # An agent key can act for an organization; its trades are not covered by
         # one person's sharing switch.
@@ -236,6 +239,9 @@ class SocialEventPublisher:
                 with get_session() as session:
                     _lock_stream(session)
                     counts[name] = step(session)
+            except SQLAlchemyError as exc:
+                logger.error("[social_feed] step %s failed: %s", name, type(exc).__name__)
+                counts[name] = 0
             except Exception:
                 logger.exception("[social_feed] step %s failed", name)
                 counts[name] = 0
@@ -259,8 +265,9 @@ class SocialEventPublisher:
             with session.begin_nested():
                 session.add(event)
                 session.flush()
-        except SQLAlchemyError:
-            logger.exception("[social_feed] could not write %s", event.idempotency_key)
+        except SQLAlchemyError as exc:
+            # The error's own text lists the row's values, which include user ids.
+            logger.error("[social_feed] could not write an event: %s", type(exc).__name__)
             return False
         return True
 

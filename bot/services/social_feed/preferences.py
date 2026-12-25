@@ -9,6 +9,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from bot.config.settings import settings
 from bot.models.copy_trading import TraderProfile
 from bot.models.social_feed import SocialPreference
 from bot.services.social_feed import names
@@ -58,6 +59,8 @@ def sharing_state(session: Session, user_id: int) -> dict:
         # the switch says, and the person is told so.
         "suspended": is_suspended,
         "suspendedUntil": iso(until),
+        # Trades signed in the person's own wallet are left out unless this is true.
+        "sharesWebWalletTrades": bool(settings.SOCIAL_FEED_WEB_WALLET_TRADES),
     }
 
 

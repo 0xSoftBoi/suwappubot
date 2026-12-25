@@ -140,11 +140,11 @@ back, and nothing they started before the end is published.
 | State | Effect |
 |---|---|
 | `publishingPaused: true` | No new cards. Withdrawals and removals still go out. Waiting trades are published afterwards |
-| `mode: read_only` | Also no new follows, and nobody can start sharing |
-| `mode: off` | Reads answer 503 and open streams end |
+| `mode: read_only` | Also no new follows or paper trades, and nobody can start sharing |
+| `mode: off` | Reads answer 503, open streams end, and no alert is sent, even in the middle of a batch |
 
-In every state people can stop sharing, block, mute and report, and operators can
-work. A change takes about 3 seconds on other servers and up to 8 more to end a
+In every state people can stop sharing, block, mute, report and change their alert
+settings, and operators can work. Alerts already queued still go out in `read_only`. A change takes about 3 seconds on other servers and up to 8 more to end a
 quiet stream.
 
 ## Runbooks

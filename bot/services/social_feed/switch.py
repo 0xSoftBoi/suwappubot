@@ -39,8 +39,11 @@ class SwitchState:
 
 
 # Nobody may be left unable to protect themselves, so these work in every mode:
-# seeing and reducing what is shared, blocks, mutes and reports.
-_ALWAYS = re.compile(r"/webapp/social/(me/sharing|blocks|signals|reports)(/|$)")
+# seeing and reducing what is shared, blocks, mutes, reports, and what alerts they get.
+_ALWAYS = re.compile(
+    r"/webapp/social/(me/sharing|blocks|signals|reports"
+    r"|notifications/(settings|traders|tokens|read-all|[0-9a-f-]{36}/read))(/|$)"
+)
 
 _lock = threading.Lock()
 _cached: Optional[tuple[float, SwitchState]] = None

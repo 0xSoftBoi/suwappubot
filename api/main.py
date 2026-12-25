@@ -498,6 +498,13 @@ async def lifespan(app: FastAPI):
 
             await social_intent_linker.start()
 
+        # Simulated copies for people who follow a trader in paper mode.
+        with _track_degraded("social_paper_follower", "⚠️ Social paper follower failed"):
+            from api.routes.social_feed import token_risk
+            from bot.services.social_feed.paper_follow import social_paper_follower
+
+            await social_paper_follower.start(read_risk=token_risk)
+
         # Alerts about followed trades. Also needs SOCIAL_NOTIFICATIONS_ENABLED.
         with _track_degraded("social_notifier", "⚠️ Social notifier failed"):
             from bot.services.social_feed.notifier import social_notifier
@@ -686,6 +693,12 @@ async def lifespan(app: FastAPI):
             await social_intent_linker.stop()
         except Exception as e:  # noqa: BLE001 - shutdown must not raise
             logger.warning(f"Social intent linker stop failed: {e}")
+        try:
+            from bot.services.social_feed.paper_follow import social_paper_follower
+
+            await social_paper_follower.stop()
+        except Exception as e:  # noqa: BLE001 - shutdown must not raise
+            logger.warning(f"Social paper follower stop failed: {e}")
         try:
             from bot.services.social_feed.notifier import social_notifier
 

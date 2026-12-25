@@ -23,6 +23,7 @@ from bot.models.social_feed import SocialSignal
 from bot.services.social_feed import feed, gates, names, preferences, stream, switch
 from bot.services.social_feed.actions import apply_risk
 from bot.services.social_feed.metric_events import metrics_ready
+from bot.services.social_feed.paper import COPY_TRADE_USD
 from bot.services.social_feed.serialize import iso
 from bot.services.social_feed.visibility import (
     MUTE_TOKEN,
@@ -92,6 +93,7 @@ async def social_config() -> dict:
             "notifications": False,
             "paper": False,
             "metrics": False,
+            "installed": bool(settings.SOCIAL_FEED_ENABLED),
         }
 
     def _features() -> dict[str, bool]:
@@ -108,6 +110,10 @@ async def social_config() -> dict:
         "notifications": state.mode != "off" and bool(settings.SOCIAL_NOTIFICATIONS_ENABLED),
         "paper": state.mode != "off" and bool(settings.SOCIAL_PAPER_TRADING_ENABLED),
         "metrics": state.mode != "off" and metrics_ready(),
+        # Set apart from ``feed`` so that people keep their sharing, block and report
+        # settings while an operator has the feed turned off.
+        "installed": True,
+        "paperCopyUsd": float(COPY_TRADE_USD),
         **features,
     }
 

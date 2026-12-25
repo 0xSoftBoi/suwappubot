@@ -14,7 +14,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security
 from fastapi.security import APIKeyHeader
 
-from api.routes.social_feed import current_user_id, require_feed
+from api.routes.social_feed import current_user_id, require_enabled, require_feed
 from bot.services.social_feed import metric_events, metrics
 from bot.utils.rate_limiter import RateLimitExceeded, UserRateLimiter
 from database.db import get_session, run_in_db
@@ -95,7 +95,7 @@ async def require_admin(
 async def social_metrics(
     window: str = Query(default="24h", pattern=r"^[0-9]{1,3}[hd]$"),
     _admin: None = Depends(require_admin),
-    _enabled: None = Depends(require_feed),
+    _enabled: None = Depends(require_enabled),
 ) -> dict:
     """Numbers for one window, up to 28 days. Definitions: docs/architecture/SOCIAL_METRICS.md."""
     amount, unit = re.fullmatch(r"([0-9]+)([hd])", window).groups()
