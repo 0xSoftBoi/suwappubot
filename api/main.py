@@ -12,6 +12,8 @@ except ImportError:
     pass
 
 import re
+import signal
+import threading
 import time
 import uuid
 from contextvars import ContextVar
@@ -187,16 +189,26 @@ class _Runtime:
     services_started: bool = False
     bot_app: Any = None
     bot_initialized: bool = False
+    # Send-only Telegram client for worker mode. Whatever creates one records it
+    # here: startup and shutdown are separate functions and share no locals.
+    send_only_bot: Any = None
     polling_task: Optional[asyncio.Task] = None
     discord_bot: Any = None
     recovery_task: Optional[asyncio.Task] = None
     auth_cleanup_task: Optional[asyncio.Task] = None
+    # A late startup raised part-way: shut down and exit non-zero.
+    late_startup_failed: bool = False
 
 
 # Railway fails a deploy whose /health is not 200 within 300s (healthcheckTimeout),
 # so the first few retries have to land well inside that.
 DB_RECOVERY_INITIAL_DELAY_SECONDS = 10.0
 DB_RECOVERY_MAX_DELAY_SECONDS = 60.0
+
+# How long a process whose late startup failed may take to shut down before it is
+# killed. Same as Railway's drainingSeconds, which does not apply here because the
+# process ends itself.
+FAILED_STARTUP_EXIT_SECONDS = 30.0
 
 
 # --- Lifespan Manager ---
@@ -270,7 +282,23 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    await _shutdown(rt)
+    try:
+        await _shutdown(rt)
+    finally:
+        if rt.late_startup_failed:
+            # A clean uvicorn shutdown exits 0, which Railway's ON_FAILURE policy
+            # does not restart. Requests have drained and the services are stopped.
+            _exit_failed()
+
+
+def _exit_failed() -> None:
+    """End the process with a non-zero code so the platform restarts it."""
+    for handler in logging.getLogger().handlers:
+        try:
+            handler.flush()
+        except Exception:  # noqa: BLE001 - nothing may stop the exit
+            pass
+    os._exit(1)
 
 
 async def _recover_database(app: FastAPI, rt: _Runtime) -> None:
@@ -281,8 +309,12 @@ async def _recover_database(app: FastAPI, rt: _Runtime) -> None:
     Reconnecting alone would be worse: /health would turn 200 on a process whose
     bot and deposit/settlement loops never started, and Railway would promote it.
     So this runs the same startup a normal boot runs, and /health stays 503
-    (db_recovery_pending) until that has finished. If that startup raises,
-    _watch_task logs it and /health stays 503.
+    (db_recovery_pending) until that has finished.
+
+    If that startup raises, some loops are running and others are not. A normal
+    boot that raises ends the process, so this does too: it asks uvicorn for the
+    usual graceful shutdown (requests drain, _shutdown stops what started) and
+    lifespan then exits non-zero, so Railway restarts the service.
     """
     from database import db as db_module
 
@@ -304,7 +336,18 @@ async def _recover_database(app: FastAPI, rt: _Runtime) -> None:
         delay = min(delay * 2, DB_RECOVERY_MAX_DELAY_SECONDS)
 
     logger.info("✓ Database is back, finishing startup")
-    await _start_db_dependents(app, rt)
+    try:
+        await _start_db_dependents(app, rt)
+    except Exception as e:
+        logger.critical("Startup after database recovery failed, restarting: %s", e, exc_info=True)
+        _mark_degraded("database_startup", RuntimeError(f"startup failed: {type(e).__name__}"))
+        rt.late_startup_failed = True
+        # A thread, so a stuck request or stop() cannot keep a half-started process alive.
+        watchdog = threading.Timer(FAILED_STARTUP_EXIT_SECONDS, _exit_failed)
+        watchdog.daemon = True
+        watchdog.start()
+        os.kill(os.getpid(), signal.SIGTERM)
+        return
     app.state.db_recovery_pending = False
     _clear_degraded("database_startup")
     logger.info("✓ Startup completed after database recovery")
@@ -713,6 +756,10 @@ async def _shutdown(rt: _Runtime) -> None:
     """Stop what startup recorded in `rt`."""
     from bot.utils.redis_cache import redis_cache
 
+    # Nothing creates one yet: the worker's send-only client (#1190) is closed below
+    # under this name.
+    send_only_bot = rt.send_only_bot  # noqa: F841
+
     logger.info("🛑 Shutting down Suwappu Monolith...")
     # First, so a late startup cannot start services while they are being stopped.
     if rt.recovery_task and not rt.recovery_task.done():
@@ -734,7 +781,10 @@ async def _shutdown(rt: _Runtime) -> None:
 
     # Stop bot polling if it was started
     if rt.polling_task:
-        await rt.bot_app.updater.stop()
+        try:
+            await rt.bot_app.updater.stop()
+        except Exception as e:  # noqa: BLE001 - e.g. polling never got running
+            logger.warning(f"Telegram polling stop failed: {e}")
 
     # NOTE: Do NOT delete the webhook on shutdown. In ECS rolling deployments the new
     # task sets the webhook before the old task shuts down, so deleting it here would
@@ -776,6 +826,13 @@ async def _shutdown(rt: _Runtime) -> None:
         await predict_monitor.stop()
         await hl_ws_alerts.stop()
         await cctp_generic_relayer.stop()
+        await cctp_relayer.stop()
+        try:
+            from bot.services.deposit_watcher import deposit_watcher
+
+            await deposit_watcher.stop()
+        except Exception as e:  # noqa: BLE001 - shutdown must not raise
+            logger.warning(f"Deposit watcher stop failed: {e}")
         if getattr(settings, "starknet_btc_bridge_enabled", False):
             from bot.services.btc_bridge_poller import btc_bridge_poller
 
