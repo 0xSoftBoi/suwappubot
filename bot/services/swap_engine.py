@@ -5203,6 +5203,9 @@ class SwapEngine:
             tx_bytes = base64.b64decode(tx_data)
             signed_tx = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
 
+            # Li.Fi does not return the blockhash's expiry. If it becomes known, pass it
+            # as last_valid_block_height, and tx_poller settles a same-chain swap that
+            # never landed. A cross-chain row goes by Li.Fi's own status instead.
             return await self._send_signed_solana_tx(signed_tx)
         elif chain.chain_type == ChainType.TRON:
             # TRON transaction via Li.Fi
@@ -7595,6 +7598,7 @@ class SwapEngine:
             # Solana: OKX returns base64-encoded transaction
             tx_bytes = base64.b64decode(tx_data.get("data", ""))
             signed_tx = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
+            # OKX does not return the blockhash's expiry; see _execute_lifi_swap.
             return await self._send_signed_solana_tx(signed_tx)
 
         elif chain.chain_type == ChainType.TRON:
