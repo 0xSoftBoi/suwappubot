@@ -590,14 +590,15 @@ function WithdrawView({
         amount: amountNum,
         toAddress: toAddress.trim(),
       })
-      if (res.ok) {
-        setDone({ txHash: res.txHash, chain: selected.chain })
-        toast.success('Withdrawal submitted')
-      } else {
-        toast.error('Withdrawal could not be submitted')
-      }
+      setDone({ txHash: res.txHash, chain: selected.chain })
+      toast.success('Withdrawal submitted')
     } catch (e) {
-      toast.error((e as { detail?: string })?.detail || 'Withdrawal failed. Your balance is unchanged.')
+      const err = e as { status?: number; detail?: string }
+      if (err?.status === 202) {
+        toast(err.detail ?? 'Your withdrawal is being checked.', { duration: 10_000 })
+      } else {
+        toast.error(err?.detail || 'We could not confirm this withdrawal. Check your balance before trying again.')
+      }
       setReview(false)
     }
   }, [selected, amountNum, toAddress, withdraw])

@@ -81,7 +81,21 @@ export function useWithdraw() {
       }
 
       try {
-        return await api.withdrawFunds(payload)
+        const res = await api.withdrawFunds(payload)
+        if (!res?.ok) {
+          // 202: it may already be on the network and the server is checking.
+          // Throwing keeps the same key, so trying the same withdrawal again
+          // returns this one instead of sending a second.
+          qc.invalidateQueries({ queryKey: ['wallet-summary'] })
+          qc.invalidateQueries({ queryKey: ['portfolio'] })
+          throw {
+            status: 202,
+            detail:
+              (res as { detail?: string } | undefined)?.detail ??
+              'Your withdrawal was submitted and is being checked. Do not send it again.',
+          }
+        }
+        return res
       } catch (error) {
         const e = error as WithdrawError
 
