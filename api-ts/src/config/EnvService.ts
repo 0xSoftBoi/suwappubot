@@ -346,6 +346,9 @@ export const EnvSchema = Schema.Struct({
 	// When unset, the exporter's own default (http://localhost:4318) is used.
 	OTEL_EXPORTER_OTLP_ENDPOINT: Schema.optional(Schema.String),
 
+	// Simulated order book at /v1/clob: no funds, in-memory only. Ignored in production.
+	CLOB_SIM_ENABLED: Schema.optionalWith(Schema.String, { default: () => 'false' }),
+
 	// ETHGlobal Tokyo 2026 hackathon trust layer — additive, default OFF.
 	// The master flag gates the whole layer; per-sponsor flags default to the
 	// master and can be toggled independently. Uniswap comparison is an

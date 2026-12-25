@@ -5,6 +5,7 @@ export { arbiterRoutes } from './arbiter'
 export { agentRoutes } from './agent'
 export { autopilotAdminRoutes, autopilotRoutes } from './autopilot'
 export { billingRoutes } from './billing'
+export { clobRoutes } from './clob'
 export { dataRoutes, stopDataLiveTicker } from './data'
 export { enterpriseRoutes } from './enterprise'
 // HACKATHON (Tokyo 2026): trust-layer demo routes. Mounted in app.ts only

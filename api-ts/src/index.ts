@@ -78,6 +78,7 @@ async function main() {
 		otelEnabled: env.OTEL_ENABLED,
 		hackathonTrustLayer: trustLayerEnabled(env),
 		hackathonArbiter: arbiterEnabled(env),
+		clobSim: env.CLOB_SIM_ENABLED === 'true' && env.NODE_ENV !== 'production',
 	})
 
 	// Start server. `websocket` (from hono/bun) wires the Bun-native WS upgrade
