@@ -54,6 +54,14 @@ const nextConfig = {
       ],
     },
     {
+      // The dashboard is a client component behind sign-in, so it cannot export
+      // robots metadata: without this, crawlers index its sign-in card. A header
+      // and not a robots.txt rule, because a crawler that may not fetch the page
+      // never sees the noindex.
+      source: '/dashboard/:path*',
+      headers: [{ key: 'X-Robots-Tag', value: 'noindex' }],
+    },
+    {
       // Hero media (see docs/design/hero-media.md). Next serves everything in
       // public/ as `max-age=0`, so without this every repeat visit revalidates
       // a 1.3 MB video and a 200 KB poster. Verified against production before
