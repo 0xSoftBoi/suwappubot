@@ -66,7 +66,7 @@ terminal/
       portfolio/
         PortfolioPanel.tsx      # Holdings | History tabs
         HoldingsTable.tsx       # Multi-chain token balances
-        TradeHistory.tsx        # Past swaps with status
+        TradeHistory.tsx        # Past swaps: filters (in the URL), totals, realized PnL, details
       watchlist/
         WatchlistPanel.tsx      # Token watchlist with add/remove, localStorage
         WatchlistItem.tsx       # Compact row with chain badge

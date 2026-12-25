@@ -6,6 +6,7 @@ import { OrderBookPanel } from '../orderbook/OrderBookPanel'
 import { RecentTradesPanel } from '../orderbook/RecentTradesPanel'
 import { SwapPanel } from '../trade/SwapPanel'
 import { PortfolioPanel } from '../portfolio/PortfolioPanel'
+import { hasFilterParams } from '../../lib/swapHistoryFilters'
 import { ErrorBoundary } from '../ErrorBoundary'
 import { useLayoutSizes } from '../../hooks/useLayoutSizes'
 import { useBottomTab, type BottomTab } from '../../contexts/BottomTabContext'
@@ -166,7 +167,10 @@ const MOBILE_NAV_TABS: { id: MobileTab; label: string; icon: JSX.Element }[] = [
 const MOBILE_MORE_TABS = BOTTOM_TABS.filter((t) => t.id !== 'curve' && t.id !== 'portfolio')
 
 function MobileLayout() {
-  const [mobileTab, setMobileTab] = useState<MobileTab>('chart')
+  const [mobileTab, setMobileTab] = useState<MobileTab>(() =>
+    // Reloading a filtered swap history should land back on it.
+    hasFilterParams(new URLSearchParams(window.location.search)) ? 'portfolio' : 'chart',
+  )
   const { activeTab: persistedBottomTab, setActiveTab: setBottomTab } = useBottomTab()
   // Curve and Portfolio live in the main mobile nav, not the More strip; if the
   // persisted tab is one of those (e.g. the 'portfolio' default), fall back to
