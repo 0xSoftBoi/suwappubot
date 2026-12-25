@@ -3,6 +3,7 @@
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes, CommandHandler, CallbackQueryHandler
 
+from bot.services.loop_lag_monitor import loop_lag_monitor
 from bot.utils.performance import perf_tracker, MetricNames
 from bot.utils.db_monitor import query_monitor
 from bot.config.settings import settings
@@ -20,17 +21,11 @@ def is_admin(user_id: int) -> bool:
     return len(ADMIN_IDS) > 0 and user_id in ADMIN_IDS
 
 
-async def perf_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /perf command - show performance metrics."""
-    user = update.effective_user
-
-    if not is_admin(user.id):
-        await update.message.reply_text("❌ Admin access required.")
-        return
-
-    # Get performance stats
+async def _perf_text() -> str:
+    """Render the metrics shown by /perf and its Refresh button."""
     summary = perf_tracker.get_summary()
     db_stats = query_monitor.get_stats()
+    lag = await loop_lag_monitor.report()
 
     lines = ["📊 *Performance Metrics*\n"]
 
@@ -47,7 +42,8 @@ async def perf_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         if key in summary:
             s = summary[key]
             lines.append(
-                f"• {display_name}: avg {s['avg']:.0f}ms "
+                f"• {display_name}: avg {s['avg']:.0f}ms, "
+                f"p95 {s['p95']:.0f}, p99 {s['p99']:.0f} "
                 f"(min {s['min']:.0f}, max {s['max']:.0f}) "
                 f"[{s['count']} calls, {s['error_rate']:.1f}% errors]"
             )
@@ -61,9 +57,23 @@ async def perf_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         if key in summary:
             s = summary[key]
             lines.append(
-                f"• {metric.replace('_', ' ').title()}: {s['avg']:.0f}ms avg "
+                f"• {metric.replace('_', ' ').title()}: {s['avg']:.0f}ms avg, "
+                f"p95 {s['p95']:.0f}, p99 {s['p99']:.0f} "
                 f"({s['count']} ops, {s['error_rate']:.1f}% errors)"
             )
+
+    lines.append("")
+
+    # Event loop lag, last ~5 minutes
+    lines.append("*Event Loop Lag (ms)*")
+    for display_name, stats in [("This process", lag), ("Worker", lag["worker"])]:
+        if stats:
+            lines.append(
+                f"• {display_name}: p95 {stats['p95_ms']:.0f}, "
+                f"p99 {stats['p99_ms']:.0f}, max {stats['max_ms']:.0f}"
+            )
+        else:
+            lines.append(f"• {display_name}: no recent data")
 
     lines.append("")
 
@@ -73,7 +83,18 @@ async def perf_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     lines.append(f"• Avg query time: {db_stats['avg_query_ms']:.1f}ms")
     lines.append(f"• Slow queries: {db_stats['slow_query_count']}")
 
-    text = "\n".join(lines)
+    return "\n".join(lines)
+
+
+async def perf_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /perf command - show performance metrics."""
+    user = update.effective_user
+
+    if not is_admin(user.id):
+        await update.message.reply_text("❌ Admin access required.")
+        return
+
+    text = await _perf_text()
 
     keyboard = [
         [
@@ -99,34 +120,7 @@ async def perf_refresh_callback(update: Update, context: ContextTypes.DEFAULT_TY
     if not is_admin(user.id):
         return
 
-    # Get performance stats
-    summary = perf_tracker.get_summary()
-    db_stats = query_monitor.get_stats()
-
-    lines = ["📊 *Performance Metrics*\n"]
-
-    # API metrics
-    lines.append("*API Latency (ms)*")
-    api_metrics = [
-        (MetricNames.API_LIFI, "Li.Fi"),
-        (MetricNames.API_JUPITER, "Jupiter"),
-        (MetricNames.API_COINGECKO, "CoinGecko"),
-    ]
-
-    for metric_name, display_name in api_metrics:
-        key = f"{metric_name}_ms"
-        if key in summary:
-            s = summary[key]
-            lines.append(
-                f"• {display_name}: avg {s['avg']:.0f}ms "
-                f"[{s['count']} calls, {s['error_rate']:.1f}% errors]"
-            )
-
-    lines.append("")
-    lines.append("*Database*")
-    lines.append(f"• Queries: {db_stats['total_queries']}, Avg: {db_stats['avg_query_ms']:.1f}ms")
-
-    text = "\n".join(lines)
+    text = await _perf_text()
 
     keyboard = [
         [
