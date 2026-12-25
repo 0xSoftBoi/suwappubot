@@ -622,19 +622,22 @@ class MorphoAPI:
         try:
             import aiohttp
 
-            timeout = aiohttp.ClientTimeout(total=10)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(
-                    GRAPHQL_URL, json={"query": query, "variables": variables or {}}
-                ) as resp:
-                    if resp.status != 200:
-                        logger.warning(f"morpho graphql HTTP {resp.status}")
-                        return None
-                    body = await resp.json()
-                    if body.get("errors"):
-                        logger.warning(f"morpho graphql errors: {str(body['errors'])[:200]}")
-                        return None
-                    return body.get("data")
+            from bot.utils.http_client import get_session
+
+            session = await get_session()
+            async with session.post(
+                GRAPHQL_URL,
+                json={"query": query, "variables": variables or {}},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status != 200:
+                    logger.warning(f"morpho graphql HTTP {resp.status}")
+                    return None
+                body = await resp.json()
+                if body.get("errors"):
+                    logger.warning(f"morpho graphql errors: {str(body['errors'])[:200]}")
+                    return None
+                return body.get("data")
         except Exception as e:
             logger.warning(f"morpho graphql unavailable: {str(e)[:200]}")
             return None
