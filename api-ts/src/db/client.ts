@@ -2,9 +2,17 @@ import { drizzle } from 'drizzle-orm/postgres-js'
 import postgres from 'postgres'
 import * as schema from './schema'
 
+const DEFAULT_POOL_SIZE = 20
+
+// Budget across services: docs/deployment/railway.md, "Postgres connection budget".
+function poolSize(): number {
+	const size = Number(process.env.DB_POOL_SIZE)
+	return Number.isInteger(size) && size > 0 ? size : DEFAULT_POOL_SIZE
+}
+
 export function createDbClient(databaseUrl: string) {
 	const queryClient = postgres(databaseUrl, {
-		max: 20,
+		max: poolSize(),
 		idle_timeout: 60,
 		connect_timeout: 10,
 		ssl: 'require',
