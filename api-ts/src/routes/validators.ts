@@ -213,6 +213,52 @@ export const CreatePolicySchema = z.object({
 	}),
 })
 
+const policyList = (max: number) => z.array(z.string().trim().min(1).max(100)).min(1).max(max).optional()
+const usdLimit = () => z.number().finite().positive().max(1_000_000_000).optional()
+
+/**
+ * POST /v1/agent/policies body: a spend policy on the calling agent. Every field
+ * maps 1:1 onto a `policies` column (db/schema/policies.ts) that PolicyService
+ * evaluates. Strict, so a misspelled limit is refused instead of ignored.
+ */
+export const CreateSpendPolicySchema = z
+	.strictObject({
+		name: z.string().trim().min(1).max(120),
+		// Per transaction.
+		max_tx_usd: usdLimit(),
+		max_slippage_bps: z.number().int().min(0).max(10_000).optional(),
+		max_gas_usd: usdLimit(),
+		// Rolling totals: daily = trailing 24h, session = trailing hour.
+		daily_cap_usd: usdLimit(),
+		session_cap_usd: usdLimit(),
+		max_tx_per_hour: z.number().int().positive().max(1_000_000).optional(),
+		allowed_chains: policyList(50),
+		blocked_chains: policyList(50),
+		allowed_tokens: policyList(200),
+		blocked_tokens: policyList(200),
+		allowed_contracts: policyList(100),
+		destination_allowlist: policyList(100),
+		// Human approval. 'above_limit' (default) needs require_approval_above_usd.
+		approval_mode: z.enum(['always_ask', 'above_limit', 'autonomous']).optional(),
+		require_approval_above_usd: z.number().finite().min(0).max(1_000_000_000).optional(),
+		expires_at: z.string().datetime({ offset: true }).optional(),
+		priority: z.number().int().min(0).max(1000).optional(),
+		replaces: z.array(z.string().uuid()).max(20).optional(),
+	})
+	.refine(
+		({ name, priority, replaces, expires_at, approval_mode, ...limits }) =>
+			approval_mode === 'always_ask' || Object.values(limits).some((v) => v !== undefined),
+		'At least one limit must be set',
+	)
+	.refine((p) => p.require_approval_above_usd === undefined || (p.approval_mode ?? 'above_limit') === 'above_limit', {
+		message: "require_approval_above_usd only applies when approval_mode is 'above_limit'",
+		path: ['require_approval_above_usd'],
+	})
+	.refine((p) => !p.expires_at || Date.parse(p.expires_at) > Date.now(), {
+		message: 'expires_at must be in the future',
+		path: ['expires_at'],
+	})
+
 /** POST /v1/agent/wallets body. Defaults to 'evm' so bodyless calls keep working. */
 export const CreateWalletSchema = z.object({
 	chain_type: z.enum(['evm', 'solana']).optional().default('evm'),
