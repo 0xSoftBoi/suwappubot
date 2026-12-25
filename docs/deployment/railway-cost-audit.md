@@ -1,5 +1,17 @@
 # Railway Cost & Efficiency Audit
 
+> **Re-measured 2026-11-20: F1 and F2 below no longer matched production.**
+> `python-worker` had been recreated and ran with the memory guard on. Over the 7
+> days to that date (10,081 samples) it averaged 0.881 GB with a 0.977 GB peak
+> (August: 1.618 GB, 31.7 GB peak), at 0.277 vCPU. Read the August figures as
+> history.
+>
+> **A recreated service loses its resource cap.** The new `python-worker` came up
+> with a 32 GB ceiling although `railway.python-worker.json` asks for 2 vCPU /
+> 8 GiB, and nothing failed or logged. The cap was set again by hand that day
+> (service limits 2 vCPU / 8 GB). After recreating a service, check its live
+> limits; the JSON file is not evidence of them.
+
 **Project**: `suwappu` (`428680a3-dd24-4f7c-8349-e66d791b5104`)
 **Environments**: `production` (`99bf10c1…`), `dev` (`ebbeb375…`)
 **Data window**: 7 days (168h), 10,081 samples per series, pulled 2026-08-27 via Railway MCP.
