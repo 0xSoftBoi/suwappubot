@@ -2,6 +2,7 @@
 
 import logging
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 from sqlalchemy import func
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -12,6 +13,7 @@ from bot.models.predict import PredictionPosition
 from bot.models.swap import SwapTransaction, SwapStatus
 from bot.models.fees import FeeTransaction
 from bot.models.subscription import SubscriptionTier
+from bot.services.savings_service import savings_service
 from bot.services.wallet import WalletService
 from bot.services.price_service import PriceService
 from bot.services.x402_service import x402_service, TIER_LIMITS
@@ -176,6 +178,14 @@ async def _build_portfolio_text(wallet_infos, user_id=None):
                 )
             else:
                 lines.append(f"  {format_amount(amount, symbol=token)}")
+
+    # USDC in Savings has left the wallet balances above but is still the user's.
+    saved = await savings_service.total_saved({w[0]: w[1] for w in wallet_infos if w[2] == "evm"})
+    if saved is None:
+        lines.append("\n*Savings*\n  Couldn't load, so not in the total")
+    elif saved >= Decimal("0.01"):
+        lines.append(f"\n*Savings*\n  {format_amount(float(saved), symbol='USDC')}")
+        total_usd += float(saved)
 
     # Prediction market positions
     if user_id:
