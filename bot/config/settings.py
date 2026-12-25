@@ -826,12 +826,19 @@ class Settings(BaseSettings):
     # HyperLiquid real-time WebSocket alert feed (fills / liquidations / funding / whales).
     # Connects to wss://api.hyperliquid.xyz/ws and pushes Telegram alerts. OFF by default.
     hl_ws_alerts_enabled: bool = Field(
-        default=True,
-        description="Enable the HyperLiquid WebSocket alert feed (per-user fills/liquidations/funding).",
+        default=False,
+        description=(
+            "Enable the HyperLiquid WebSocket alert feed (per-user fills/liquidations/funding). "
+            "Off by default: every partial fill is its own DM, with no per-user opt-out."
+        ),
     )
     hl_whale_alerts_enabled: bool = Field(
-        default=True,
-        description="Enable HyperLiquid whale-trade alerts (large single trades on major coins).",
+        default=False,
+        description=(
+            "Enable HyperLiquid whale-trade alerts (large single trades on major coins). "
+            "Off by default: each one is DMed to every user with an active HyperLiquid "
+            "account, with no per-user opt-out."
+        ),
     )
     hl_whale_alert_threshold_usd: float = Field(
         default=1_000_000.0,
@@ -1151,6 +1158,10 @@ class Settings(BaseSettings):
     )
     admin_telegram_ids: str = Field(
         default="", description="Comma-separated Telegram user IDs for admin access"
+    )
+    support_group_chat_id: Optional[str] = Field(
+        default=None,
+        description="Telegram group that also gets admin alerts and tickets; empty = admin DMs only",
     )
 
     # Natural-language trade intent parsing (Anthropic). OFF by default — NL

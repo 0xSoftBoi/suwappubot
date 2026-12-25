@@ -132,7 +132,7 @@ capabilities:
         required_to_enable: false
       - name: HL_WHALE_ALERT_COINS
         required_to_enable: false
-    enabled_when: "HL_WS_ALERTS_ENABLED=true (default true) — also gated behind ENABLE_BACKGROUND_SERVICES."
+    enabled_when: "HL_WS_ALERTS_ENABLED=true (default false) — also gated behind ENABLE_BACKGROUND_SERVICES."
     evidence: "bot/main.py:868 (if settings.hl_ws_alerts_enabled); api/main.py:1066 (health/ready watches hl_ws_alerts heartbeat when either flag is true)"
     verify: "curl -s https://<python-api-host>/health/ready | python3 -m json.tool  # checks.background_services.hl_ws_alerts"
 
