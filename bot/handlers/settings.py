@@ -104,6 +104,8 @@ def _build_settings_text(user_settings: UserSettings) -> str:
 def _build_settings_keyboard(user_settings: UserSettings) -> InlineKeyboardMarkup:
     if rug_service.is_running:
         panic_label = f"{'Disable' if user_settings.panic_sell_enabled else 'Enable'} Panic Sell"
+    elif user_settings.panic_sell_enabled:
+        panic_label = "Turn off Panic Sell"
     else:
         panic_label = "Panic Sell: Unavailable"
     notify_complete = user_settings.notify_on_complete
@@ -262,12 +264,28 @@ async def toggle_panic_sell_callback(update: Update, context: ContextTypes.DEFAU
     """Toggle Panic Sell protection (Pro tier required)."""
     query = update.callback_query
     if not rug_service.is_running:
-        # Leave the stored preference alone. Re-render so an older message that
-        # still says "Enabled" is corrected. Answered first because Telegram only
-        # shows the first answer to a callback.
+        # Turning it off always works, on any plan: a stored "on" would arm
+        # Panic Sell by itself if the service is started later. Turning it on is
+        # refused. Re-render so an older message that still says "Enabled" is
+        # corrected.
+        turned_off = False
+        with get_session() as session:
+            db_user, user_settings = _get_or_create_settings(session, update.effective_user.id)
+            if user_settings and user_settings.panic_sell_enabled:
+                _toggle_synced_setting(
+                    db_user,
+                    user_settings,
+                    "panic_sell_enabled",
+                    also_user_field="panic_sell_enabled",
+                )
+                turned_off = True
         await query.answer(
-            "Panic Sell isn't available right now. Nothing will be sold for you. "
-            "Your setting was not changed.",
+            (
+                "Panic Sell is now off."
+                if turned_off
+                else "Panic Sell isn't available right now. Nothing will be sold for you. "
+                "Your setting was not changed."
+            ),
             show_alert=True,
         )
         await settings_callback(update, context)

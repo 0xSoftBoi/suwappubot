@@ -3,7 +3,7 @@
 Covers:
   - Slippage (existing, preserved)
   - Notifications toggle (existing, preserved)
-  - Panic Sell toggle (shown as unavailable while the service isn't running)
+  - Panic Sell toggle (while the service isn't running it can only be turned off)
   - MEV Protection toggle (Pro-gated)
   - Transaction speed preset (slow / normal / fast)
   - Default chain
@@ -140,7 +140,7 @@ class SettingsFlow(BaseWhatsAppFlow):
         if _panic_sell_running():
             panic_icon = "On" if d["panic"] else "Off"
         else:
-            panic_icon = "not active" if d["panic"] else "unavailable"
+            panic_icon = "not active (select to turn off)" if d["panic"] else "unavailable"
         mev_icon = "On" if d["mev"] else "Off"
         speed = d["speed"].capitalize()
         chain = d["chain"].capitalize()
@@ -248,7 +248,10 @@ class SettingsFlow(BaseWhatsAppFlow):
             )
 
         elif text == "toggle_panic":
-            if not _panic_sell_running():
+            # Turning it off always works: a stored "on" would arm Panic Sell by
+            # itself if the service is started later.
+            turned_on = _load_full_settings(db_uid).get("panic")
+            if not turned_on and not _panic_sell_running():
                 await self._clear(user_id)
                 return FlowResponse(
                     "Automatic Panic Sell isn't available right now. "
@@ -600,7 +603,7 @@ class SettingsFlow(BaseWhatsAppFlow):
                     setattr(user, also_user_field, not current)
 
                 session.commit()
-                label = us_field.replace("_", " ").title()
+                label = us_field.removesuffix("_enabled").replace("_", " ").title()
                 state_word = "enabled" if not current else "disabled"
                 return FlowResponse(f"{label} {state_word}")
         except Exception as e:
