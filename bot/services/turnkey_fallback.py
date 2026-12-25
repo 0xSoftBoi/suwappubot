@@ -267,7 +267,7 @@ def _sign_solana_local(wallet_service, wallet, transaction_bytes: bytes) -> byte
     import json
     import base58
     from solders.keypair import Keypair
-    from solders.transaction import VersionedTransaction
+    from bot.services.wallet import sign_versioned_solana_transaction
 
     private_key = _get_backup_private_key(wallet)
 
@@ -280,9 +280,7 @@ def _sign_solana_local(wallet_service, wallet, transaction_bytes: bytes) -> byte
 
         logger.info(f"Signing Solana tx locally (fallback) for wallet {wallet.address[:10]}...")
         keypair = Keypair.from_bytes(bytes(key_buf))
-        tx = VersionedTransaction.from_bytes(transaction_bytes)
-        tx.sign([keypair])
-        return bytes(tx)
+        return sign_versioned_solana_transaction(transaction_bytes, keypair)
     finally:
         # Wipe the decoded key material in place (bytearray is mutable, unlike
         # the str) and scrub the string form, even if signing raises.

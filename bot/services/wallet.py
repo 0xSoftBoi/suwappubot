@@ -1988,8 +1988,6 @@ class WalletService:
 
     def _sign_solana_local(self, wallet: Wallet, transaction_bytes: bytes) -> bytes:
         """Sign Solana transaction with local private key."""
-        from solders.transaction import VersionedTransaction
-
         private_key = self.get_private_key(wallet)
         # Hold the decoded key in a mutable bytearray so it can actually be
         # wiped afterwards. base58.b58decode returns immutable bytes, so the
@@ -2003,9 +2001,7 @@ class WalletService:
                 key_bytes = bytearray(json.loads(private_key))
 
             keypair = Keypair.from_bytes(bytes(key_bytes))
-            tx = VersionedTransaction.from_bytes(transaction_bytes)
-            tx.sign([keypair])
-            return bytes(tx)
+            return sign_versioned_solana_transaction(transaction_bytes, keypair)
         finally:
             _zeroize_str(private_key)
             if key_bytes is not None:
@@ -2173,7 +2169,6 @@ class WalletService:
                 "Cannot sign with raw method for Turnkey wallets. "
                 "Use sign_solana_transaction() with a Wallet object instead."
             )
-        from solders.transaction import VersionedTransaction
         from bot.utils.envelope_crypto import decrypt_wallet_key
 
         # R4: throttle + log every backup-key decryption (exfiltration guard).
@@ -2195,11 +2190,7 @@ class WalletService:
 
         keypair = Keypair.from_bytes(key_bytes)
 
-        # Deserialize, sign, and serialize
-        tx = VersionedTransaction.from_bytes(transaction_bytes)
-        tx.sign([keypair])
-
-        return bytes(tx)
+        return sign_versioned_solana_transaction(transaction_bytes, keypair)
 
 
 # Cap on concurrent balance RPC calls across all wallets in this process. The
@@ -2223,6 +2214,27 @@ class BalanceUnavailableError(Exception):
 
 class InvalidTransactionError(ValueError):
     """The transaction itself is unsignable (e.g. no chainId). Never retried/fallen back."""
+
+
+def sign_versioned_solana_transaction(transaction_bytes: bytes, keypair: Keypair) -> bytes:
+    """Return the serialized transaction with ``keypair``'s signature filled in. MONEY-PATH.
+
+    solders' ``VersionedTransaction`` is immutable and has no ``sign`` method, so
+    the signature is computed over the message and placed in the signer's own
+    slot. Signatures already present for other signers are kept.
+    """
+    from solders.message import to_bytes_versioned
+    from solders.transaction import VersionedTransaction
+
+    tx = VersionedTransaction.from_bytes(transaction_bytes)
+    signers = tx.message.account_keys[: tx.message.header.num_required_signatures]
+    if keypair.pubkey() not in signers:
+        raise InvalidTransactionError("This wallet is not a signer of the transaction")
+    signatures = list(tx.signatures)
+    signatures[signers.index(keypair.pubkey())] = keypair.sign_message(
+        to_bytes_versioned(tx.message)
+    )
+    return bytes(VersionedTransaction.populate(tx.message, signatures))
 
 
 def _to_int(value) -> int | None:
