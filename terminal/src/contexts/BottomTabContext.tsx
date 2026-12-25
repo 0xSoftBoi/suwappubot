@@ -1,7 +1,10 @@
 import { createContext, useContext, useCallback, type ReactNode } from 'react'
 import { usePersistentState } from '../lib/persist'
 
-export type BottomTab = 'portfolio' | 'signals' | 'discovery' | 'watchlist' | 'copy-trading' | 'wallet-tracker' | 'tweets' | 'defi' | 'curve' | 'copilot' | 'referrals' | 'rewards' | 'intel' | 'approvals' | 'audit' | 'data'
+// Protocol venues listed in components/layout/venueTabs.tsx.
+export type VenueTab = 'lido' | 'aave' | 'compound' | 'euler' | 'yearn' | 'uniswap' | 'pancakeswap'
+
+export type BottomTab = 'portfolio' | 'signals' | 'discovery' | 'watchlist' | 'copy-trading' | 'wallet-tracker' | 'tweets' | 'defi' | 'curve' | 'copilot' | 'referrals' | 'rewards' | 'intel' | 'approvals' | 'audit' | 'data' | VenueTab
 
 interface BottomTabContextType {
   activeTab: BottomTab
