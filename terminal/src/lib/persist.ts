@@ -22,8 +22,12 @@ export function savePersisted<T>(key: string, value: T): void {
 
 // useState that survives reloads via localStorage. Drop-in for the bits of UI
 // state that should be remembered (pair, mode, chart interval, slippage, …).
-export function usePersistentState<T>(key: string, initial: T) {
-  const [state, setState] = useState<T>(() => loadPersisted(key, initial))
+// `repair` fixes a value an older build saved; it runs once, on load.
+export function usePersistentState<T>(key: string, initial: T, repair?: (saved: T) => T) {
+  const [state, setState] = useState<T>(() => {
+    const saved = loadPersisted(key, initial)
+    return repair ? repair(saved) : saved
+  })
   useEffect(() => {
     savePersisted(key, state)
   }, [key, state])

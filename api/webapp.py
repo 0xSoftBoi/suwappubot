@@ -780,11 +780,18 @@ def _token_symbol_for_address(chain: str, address_or_symbol: str) -> str:
     value = address_or_symbol.strip()
     if value.upper() in TOKENS:
         return value.upper()
-    if value.lower() in {
-        "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-        "0x0000000000000000000000000000000000000000",
-    }:
-        return "ETH"
+    if _is_native_token_address(value):
+        # The placeholder means "this chain's own coin", not ETH. Only a chain
+        # whose coin the registry lists at a native address qualifies: Polygon's
+        # is registered as the ERC-20 style 0x…1010, which the swap engine would
+        # try to approve like a token.
+        for symbol, token in TOKENS.items():
+            if _is_native_token_address(token.addresses.get(chain.lower()) or ""):
+                return symbol
+        raise HTTPException(
+            status_code=400,
+            detail=f"{chain.title()}'s own coin can't be swapped here yet. Choose another token.",
+        )
 
     for symbol, token in TOKENS.items():
         token_address = token.addresses.get(chain.lower())
@@ -831,6 +838,45 @@ def _human_min_received(quote) -> str:
         return format(round(human, 12).normalize(), "f")
     except Exception:
         return raw_min
+
+
+def _iso_utc(dt: datetime) -> str:
+    """Serialize a server timestamp with an explicit UTC offset.
+
+    `datetime.utcnow().isoformat()` yields a *naive* string ("...T11:25:49").
+    Browsers parse a naive ISO string as LOCAL time, so every client east of
+    UTC saw quotes/sessions as already expired the instant they arrived.
+    """
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _plain_amount(value) -> str:
+    """Render a token amount as a plain decimal string — never `4.2e-05`."""
+    try:
+        d = Decimal(str(value))
+    except Exception:
+        return str(value)
+    if not d.is_finite():
+        return str(value)
+    text = format(d, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _quote_expires_at(quote) -> str:
+    """When this quote stops being executable, as the engine judges it.
+
+    The engine measures freshness from the quote's own creation time. A quote
+    replayed from its cache is already some seconds old, so counting from "now"
+    told the user they had longer than they did.
+    """
+    created = getattr(quote, "timestamp", None) or datetime.now(timezone.utc)
+    return _iso_utc(
+        created + timedelta(seconds=getattr(quote, "expires_in", None) or _QUOTE_TTL_SECONDS)
+    )
 
 
 def _webapp_swap_token(symbol: str, chain: str) -> WebAppSwapToken:
@@ -4063,32 +4109,6 @@ def _bridge_transfer_response(db, transfer) -> WebAppBridgeTransferResponse:
     )
 
 
-def _iso_utc(dt: datetime) -> str:
-    """Serialize a server timestamp with an explicit UTC offset.
-
-    `datetime.utcnow().isoformat()` yields a *naive* string ("...T11:25:49").
-    Browsers parse a naive ISO string as LOCAL time, so every client east of
-    UTC saw quotes/sessions as already expired the instant they arrived.
-    """
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-
-
-def _plain_amount(value) -> str:
-    """Render a token amount as a plain decimal string — never `4.2e-05`."""
-    try:
-        d = Decimal(str(value))
-    except Exception:
-        return str(value)
-    if not d.is_finite():
-        return str(value)
-    text = format(d, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return text or "0"
-
-
 @router.post("/swap/quote", response_model=WebAppSwapQuoteResponse)
 async def create_terminal_swap_quote(
     body: WebAppSwapQuoteRequest,
@@ -4150,10 +4170,6 @@ async def create_terminal_swap_quote(
 
     from_token = _webapp_swap_token(from_symbol, body.fromChain)
     to_token = _webapp_swap_token(to_symbol, body.toChain)
-    expires_at = datetime.utcnow() + timedelta(
-        seconds=getattr(quote, "expires_in", _QUOTE_TTL_SECONDS)
-    )
-
     # Real USD values (was: `float(quote.to_amount_human)` — a TOKEN amount
     # reported as if it were USD, e.g. quoting 1000 PEPE would have shown
     # "$1000"). Priced via the same cached price service used for balances/
@@ -4196,7 +4212,7 @@ async def create_terminal_swap_quote(
         route=quote.provider,
         priceImprovementUsd=getattr(quote, "price_improvement_usd", None),
         runnerUpProvider=getattr(quote, "runner_up_provider", None),
-        expiresAt=_iso_utc(expires_at),
+        expiresAt=_quote_expires_at(quote),
         minReceived=_human_min_received(quote),
         slippage=body.slippage or 0.5,
         estimatedDuration=quote.estimated_time,
@@ -4357,10 +4373,6 @@ async def build_terminal_swap(
         "to_symbol": to_symbol,
     }
 
-    expires_at = datetime.utcnow() + timedelta(
-        seconds=getattr(quote, "expires_in", _QUOTE_TTL_SECONDS)
-    )
-
     common = dict(
         quoteId=quote_id,
         fromToken=_webapp_swap_token(from_symbol, body.fromChain),
@@ -4373,7 +4385,7 @@ async def build_terminal_swap(
         route=quote.provider,
         priceImprovementUsd=getattr(quote, "price_improvement_usd", None),
         runnerUpProvider=getattr(quote, "runner_up_provider", None),
-        expiresAt=_iso_utc(expires_at),
+        expiresAt=_quote_expires_at(quote),
     )
 
     if is_solana:

@@ -26,11 +26,11 @@ export function WatchlistPanel() {
     setBusy(true)
     try {
       const results = await api.searchTokens(q, selectedChain)
-      const exact = results.find((t) => t.symbol.toLowerCase() === q.toLowerCase())
+      // Exact matches only: the closest partial match can be another token.
+      const pick = results.find((t) => t.symbol.toLowerCase() === q.toLowerCase())
         ?? results.find((t) => t.address.toLowerCase() === q.toLowerCase())
-      const pick = exact ?? results[0]
       if (!pick) {
-        toast.error(`No token matching "${q}" on ${selectedChain}`)
+        toast.error(`No token called "${q}" on ${selectedChain}. Enter its exact symbol or address.`)
         return
       }
       addToken({ symbol: pick.symbol, name: pick.name, address: pick.address, chain: pick.chain || selectedChain })

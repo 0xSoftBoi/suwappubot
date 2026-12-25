@@ -70,10 +70,11 @@ const CURATED_SEARCH_TIMEOUT_MS = 3_000
  * does not carry the canonical PEPE at all, so a symbol-only search handed the
  * Terminal's command palette the wrong contract as its top hit. The curated
  * registry is what the Python quote/execute path already treats as canonical,
- * so it ranks first and Li.Fi fills in behind it. Best-effort: any failure or
- * a missing INTERNAL_API_URL just yields the Li.Fi-only result.
+ * so it ranks first and Li.Fi fills in behind it. Best-effort: a missing
+ * INTERNAL_API_URL yields the Li.Fi-only result. A failed call yields null, so
+ * the caller can serve that result without caching it.
  */
-async function fetchCuratedTerminalTokens(query: string, chain: string): Promise<TerminalToken[]> {
+async function fetchCuratedTerminalTokens(query: string, chain: string): Promise<TerminalToken[] | null> {
 	const base = process.env.INTERNAL_API_URL
 	if (!base) return []
 	try {
@@ -82,9 +83,12 @@ async function fetchCuratedTerminalTokens(query: string, chain: string): Promise
 			headers: { Accept: 'application/json' },
 			signal: AbortSignal.timeout(CURATED_SEARCH_TIMEOUT_MS),
 		})
-		if (!response.ok) return []
+		if (!response.ok) {
+			logger.warn({ status: response.status, query, chain }, '[TokenRoutes] Curated token search unavailable')
+			return null
+		}
 		const rows = (await response.json()) as unknown
-		if (!Array.isArray(rows)) return []
+		if (!Array.isArray(rows)) return null
 		return rows
 			.filter(
 				(row): row is Record<string, unknown> =>
@@ -103,7 +107,7 @@ async function fetchCuratedTerminalTokens(query: string, chain: string): Promise
 			}))
 	} catch (error) {
 		logger.warn({ err: error, query, chain }, '[TokenRoutes] Curated token search unavailable')
-		return []
+		return null
 	}
 }
 
@@ -160,7 +164,11 @@ tokenRoutes.get('/search', async (c) => {
 
 		for (const tokens of Object.values(data.tokens)) {
 			for (const token of tokens) {
-				if (token.symbol.toLowerCase().includes(q) || token.name.toLowerCase().includes(q)) {
+				if (
+					token.symbol.toLowerCase().includes(q) ||
+					token.name.toLowerCase().includes(q) ||
+					token.address.toLowerCase() === q
+				) {
 					results.push(token)
 				}
 			}
@@ -182,7 +190,7 @@ tokenRoutes.get('/search', async (c) => {
 			// Curated registry first, then Li.Fi, deduped by address.
 			const seen = new Set<string>()
 			const merged: TerminalToken[] = []
-			for (const token of [...curated, ...results.map((token) => toTerminalToken(token, terminalChain))]) {
+			for (const token of [...(curated ?? []), ...results.map((token) => toTerminalToken(token, terminalChain))]) {
 				const key = token.address.toLowerCase()
 				if (seen.has(key)) continue
 				seen.add(key)
@@ -194,7 +202,11 @@ tokenRoutes.get('/search', async (c) => {
 			responseData = { tokens: results.slice(0, 25), query, chains }
 		}
 
-		tokenSearchCache.set(cacheKey, { data: responseData, expiry: Date.now() + SEARCH_CACHE_TTL })
+		// Without the curated registry the ranking can put a look-alike first, so
+		// one failed call must not pin that order for the whole cache TTL.
+		if (curated !== null) {
+			tokenSearchCache.set(cacheKey, { data: responseData, expiry: Date.now() + SEARCH_CACHE_TTL })
+		}
 		return c.json(responseData)
 	} catch (error) {
 		logger.error({ err: error, query, terminalChain, chains }, '[TokenRoutes] Search error')
