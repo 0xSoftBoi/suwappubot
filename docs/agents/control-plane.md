@@ -100,9 +100,11 @@ window and is per-process) into `approval_requests`
 }
 ```
 
-Solana quotes carry no USD value at this layer (`termsFromSolanaQuote`
-hard-codes `valueUsd=0`), so an approved Solana trade would silently bypass
-USD-based caps — the gate refuses Solana `require_approval` outright with a
+Solana quotes carry no USD value of their own, so the gate prices the input
+mint (`solanaMintUsdValue`, tokens in the `SOLANA_TOKENS` registry). A trade it
+cannot price is blocked when a policy with a USD limit applies, and is otherwise
+unaffected. The approval record is not priced (`termsFromSolanaQuote` hard-codes
+`valueUsd=0`), so the gate refuses Solana `require_approval` outright with a
 `403` rather than creating an unpriced approval.
 
 **Owner resolution (`ApprovalService.create()`,

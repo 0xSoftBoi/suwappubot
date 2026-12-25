@@ -47,6 +47,12 @@ export interface PolicyIntent {
 	contractAddress?: string | null
 	/** USD value of the trade. */
 	valueUsd: number
+	/**
+	 * True when the caller could not price the trade (valueUsd is then a
+	 * placeholder 0). Any USD limit fails CLOSED: counting the trade as $0 would
+	 * let it slip under every cap.
+	 */
+	valueUnpriced?: boolean
 	slippageBps?: number | null
 	gasUsd?: number | null
 }
@@ -113,6 +119,13 @@ export class PolicyService extends Context.Tag('PolicyService')<
 const lc = (s: string | null | undefined): string | null =>
 	s == null ? null : s.toLowerCase()
 
+/** True when the policy sets any limit that needs a USD value to evaluate. */
+const hasUsdLimit = (p: Policy): boolean =>
+	p.maxTxUsd != null ||
+	p.dailyCapUsd != null ||
+	p.sessionCapUsd != null ||
+	(p.approvalMode !== 'autonomous' && p.requireApprovalAboveUsd != null)
+
 /**
  * Evaluate the per-transaction (stateless) rules of a single policy.
  * Returns a block reason, an approval reason, or null (passes).
@@ -126,6 +139,9 @@ function evalStateless(
 	const toTok = lc(intent.toToken)
 	const dest = lc(intent.destinationAddress)
 
+	if (intent.valueUnpriced && hasUsdLimit(p)) {
+		return { block: 'trade has no USD price, so USD limits cannot be checked' }
+	}
 	if (p.maxTxUsd != null && intent.valueUsd > p.maxTxUsd) {
 		return { block: `tx $${intent.valueUsd.toFixed(2)} exceeds per-tx limit $${p.maxTxUsd}` }
 	}

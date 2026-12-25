@@ -56,7 +56,7 @@ import { findActiveSessionDelegation, parseSignedDelegation } from '../lib/agent
 import { buildRedeemSwapTx, delegationExpiry, SessionDelegationError } from '../lib/sessionDelegation'
 import type { AgentSessionDelegation } from '../db/schema/agentSessionDelegations'
 import { cacheAgentQuote, getCachedQuote } from '../lib/quoteCache'
-import { fetchTokenPrices, SUPPORTED_PRICE_SYMBOLS } from '../lib/prices'
+import { fetchTokenPrices, solanaMintUsdValue, SUPPORTED_PRICE_SYMBOLS } from '../lib/prices'
 import { buildEvmSimulationReport, buildSolanaSimulationReport } from '../lib/swapSimulation'
 import { verifyAuditChain, writeAuditLog } from '../services/audit'
 import type { PolicyIntent } from '../services'
@@ -1501,15 +1501,18 @@ export async function enforcePolicyGateForFreshQuote(
 	let policyIntent: PolicyIntent
 	if (isSolana) {
 		const jq = quote as JupiterQuote
+		const solanaValueUsd = await solanaMintUsdValue(jq.inputMint, jq.inAmount)
 		policyIntent = {
 			organizationId: orgId,
 			agentId: agentIdentifier,
 			chain: 'solana',
 			fromToken: jq.inputMint ?? null,
 			toToken: jq.outputMint ?? null,
-			// TODO: Solana quote carries no USD value; USD-based caps are
-			// skipped until we price the input mint. Chain/token rules apply.
-			valueUsd: 0,
+			// Jupiter quotes carry no USD value, so the input leg is priced here.
+			// Without a price, any policy with a USD limit blocks the trade; an
+			// agent with no USD limit is unaffected.
+			valueUsd: solanaValueUsd ?? 0,
+			valueUnpriced: solanaValueUsd == null,
 		}
 	} else {
 		const evmQuote = quote as SwapQuote
@@ -1591,9 +1594,9 @@ export async function enforcePolicyGateForFreshQuote(
 	})
 
 	if (decision === 'require_approval') {
-		// Solana quotes carry no USD value at this layer (termsFromSolanaQuote
-		// hard-codes valueUsd=0), so an approved Solana trade would silently
-		// bypass daily/session USD caps. Refuse rather than write a $0 cap row.
+		// The approval record and its resubmit do not price Solana trades yet
+		// (termsFromSolanaQuote hard-codes valueUsd=0), so an approved one could
+		// not be counted against daily/session USD caps. Refuse it.
 		if (isSolana) {
 			writeAuditLog({
 				userId: 0,
@@ -1607,7 +1610,7 @@ export async function enforcePolicyGateForFreshQuote(
 					success: false,
 					status: 'block',
 					error:
-						'This trade requires org approval, but Solana approvals are not yet supported (no USD pricing at this layer) — blocking rather than silently bypassing USD caps.',
+						'This trade requires org approval, but Solana approvals are not yet supported (the approval record carries no USD value) — blocking rather than silently bypassing USD caps.',
 					reason: reason ?? null,
 				},
 				403,
@@ -1919,6 +1922,8 @@ async function resolveApprovalResubmit(
 			fromToken: freshTerms.fromToken,
 			toToken: freshTerms.toToken,
 			valueUsd: freshTerms.valueUsd,
+			// termsFromSolanaQuote carries no USD value, so USD limits must fail closed.
+			valueUnpriced: isSolana,
 			gasUsd: freshGasUsd,
 			// The router/contract this trade would actually call. Without it an
 			// operator's allowedContracts allowlist can never match on resubmit —
