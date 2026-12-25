@@ -299,7 +299,11 @@ async def share_pnl_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     except ValueError:
         await query.message.reply_text("❌ Invalid swap reference.")
         return
-    data = await pnl_service.get_swap_pnl_data(swap_id)
+    with get_session() as session:
+        db_user = session.query(User).filter(User.telegram_id == update.effective_user.id).first()
+        user_id = db_user.id if db_user else None
+
+    data = await pnl_service.get_swap_pnl_data(swap_id, user_id) if user_id is not None else None
 
     if not data:
         await query.message.reply_text(
