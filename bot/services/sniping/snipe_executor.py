@@ -314,11 +314,13 @@ class SnipeExecutor:
         else:
             return SnipeResult(
                 success=False,
-                status=SnipeStatus.FAILED,
+                # A signature here means the buy may still go through.
+                status=SnipeStatus.SUBMITTED if result.get("signature") else SnipeStatus.FAILED,
                 token_mint=launch.token_mint,
                 sol_spent=0,
                 tokens_received=0,
                 price_per_token=0,
+                signature=result.get("signature"),
                 error=result.get("error"),
                 execution_time_ms=execution_time,
                 retries=result.get("retries", 0),
@@ -453,8 +455,13 @@ class SnipeExecutor:
         max_retries: int,
         is_versioned: bool = False,
     ) -> Dict:
-        """Submit transaction via Jito bundle."""
+        """Submit transaction via Jito bundle.
+
+        A failed result carries ``signature`` when the buy may still go through.
+        """
         retries = 0
+        signature = str(transaction.signatures[0])
+        maybe_sent = False
 
         while retries <= max_retries:
             try:
@@ -467,10 +474,11 @@ class SnipeExecutor:
                 tx_base64 = base64.b64encode(tx_bytes).decode()
 
                 # Submit bundle
-                bundle_id, signature = await jito_api.submit_swap_bundle(
+                bundle_id, _ = await jito_api.submit_swap_bundle(
                     swap_transaction=tx_base64,
                     tip_amount=tip_lamports,
                 )
+                maybe_sent = True
 
                 # Poll for confirmation
                 confirmed = await self._wait_for_confirmation(bundle_id, signature)
@@ -488,6 +496,9 @@ class SnipeExecutor:
                 tip_lamports = int(tip_lamports * 1.5)
 
             except JitoError as e:
+                # A 5xx or a timeout doesn't say whether Jito took the bundle.
+                http_status = e.data.get("http_status", 0)
+                maybe_sent = maybe_sent or http_status >= 500 or http_status == 408
                 logger.warning(f"Jito submission error (retry {retries}): {e}")
                 retries += 1
 
@@ -497,12 +508,14 @@ class SnipeExecutor:
                     "success": False,
                     "error": str(e),
                     "retries": retries,
+                    "signature": signature,  # the reply was lost, not necessarily the bundle
                 }
 
         return {
             "success": False,
             "error": f"Max retries ({max_retries}) exceeded",
             "retries": retries,
+            "signature": signature if maybe_sent else None,
         }
 
     async def _submit_direct(
@@ -512,22 +525,20 @@ class SnipeExecutor:
         max_retries: int,
         is_versioned: bool = False,
     ) -> Dict:
-        """Submit transaction directly to RPC."""
+        """Submit transaction directly to RPC.
+
+        Every retry sends the same signed bytes, so at most one buy can execute. A
+        failed result carries ``signature`` when the buy may still go through.
+        """
         retries = 0
         session = await get_session()
+        signature = str(transaction.signatures[0])
+        tx_base64 = base64.b64encode(bytes(transaction)).decode()
+        maybe_sent = False
 
         while retries <= max_retries:
             try:
                 rpc_url = rpc_manager.get_rpc_url("solana")
-
-                # Encode transaction
-                if is_versioned:
-                    tx_bytes = bytes(transaction)
-                else:
-                    tx_bytes = bytes(transaction)
-
-                tx_base64 = base64.b64encode(tx_bytes).decode()
-
                 async with session.post(
                     rpc_url,
                     json={
@@ -546,33 +557,31 @@ class SnipeExecutor:
                 ) as response:
                     data = await response.json()
 
-                    if "error" in data:
-                        raise SnipeExecutorError(
-                            f"RPC error: {data['error'].get('message', 'Unknown')}"
-                        )
-
-                    signature = data.get("result")
-
-                    # Wait for confirmation
-                    confirmed = await self._wait_for_signature_confirmation(signature)
-
-                    if confirmed:
-                        return {
-                            "success": True,
-                            "signature": signature,
-                            "retries": retries,
-                        }
-
-                retries += 1
-
+                if "error" in data:
+                    logger.warning(f"Direct submission refused (retry {retries}): {data['error']}")
+                else:
+                    maybe_sent = True
             except Exception as e:
+                maybe_sent = True  # the reply was lost, not necessarily the transaction
                 logger.warning(f"Direct submission error (retry {retries}): {e}")
-                retries += 1
+
+            if maybe_sent:
+                confirmed = await self._wait_for_signature_confirmation(signature, timeout=10.0)
+                if confirmed:
+                    return {"success": True, "signature": signature, "retries": retries}
+                if confirmed is False:
+                    return {
+                        "success": False,
+                        "error": "The transaction failed on-chain",
+                        "retries": retries,
+                    }
+            retries += 1
 
         return {
             "success": False,
             "error": f"Max retries ({max_retries}) exceeded",
-            "retries": retries,
+            "retries": max_retries,
+            "signature": signature if maybe_sent else None,
         }
 
     async def _wait_for_confirmation(
@@ -604,8 +613,8 @@ class SnipeExecutor:
         self,
         signature: str,
         timeout: float = 30.0,
-    ) -> bool:
-        """Wait for transaction confirmation."""
+    ) -> Optional[bool]:
+        """True once confirmed, False if it failed on-chain, None if neither in time."""
         start = asyncio.get_event_loop().time()
         session = await get_session()
 
@@ -627,17 +636,18 @@ class SnipeExecutor:
 
                     if result and result[0]:
                         status = result[0]
-                        if status.get("confirmationStatus") in ("confirmed", "finalized"):
-                            return True
+                        # Both are reported together: a failed one gets confirmed too.
                         if status.get("err"):
                             return False
+                        if status.get("confirmationStatus") in ("confirmed", "finalized"):
+                            return True
 
             except Exception as e:
                 logger.debug(f"Error checking signature status: {e}")
 
             await asyncio.sleep(0.5)
 
-        return False
+        return None
 
     async def cancel_pending_snipe(self, token_mint: str) -> bool:
         """Cancel a pending snipe order."""

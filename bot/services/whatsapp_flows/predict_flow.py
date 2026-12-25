@@ -636,7 +636,11 @@ class PredictFlow(BaseWhatsAppFlow):
         price: float,
         token_id: str,
     ) -> FlowResponse:
-        from bot.services.polymarket_api import polymarket_client, record_accepted_order
+        from bot.services.polymarket_api import (
+            ORDER_UNCONFIRMED,
+            polymarket_client,
+            record_sent_order,
+        )
         from bot.services.wallet import WalletService
         from bot.models.user import Wallet
         from bot.models.predict import PredictionOrder, PredictionPosition
@@ -749,7 +753,7 @@ class PredictFlow(BaseWhatsAppFlow):
                             )
                             session.add(pos)
                     else:
-                        db_order.status = "failed"
+                        db_order.status = "unconfirmed" if result.outcome_unknown else "failed"
                         db_order.error_message = result.error
                     session.commit()
 
@@ -766,6 +770,8 @@ class PredictFlow(BaseWhatsAppFlow):
                         f"Type *predict* to view your positions."
                     ),
                 )
+            elif result.outcome_unknown:
+                return FlowResponse(f"⚠️ {ORDER_UNCONFIRMED}")
             else:
                 return FlowResponse(
                     text=(
@@ -778,8 +784,11 @@ class PredictFlow(BaseWhatsAppFlow):
         except Exception as exc:
             logger.error(f"PredictFlow _execute_buy error: {exc}")
             if result is not None and result.success:
-                record_accepted_order(order_id, result.order_id)
+                record_sent_order(order_id, result)
                 return FlowResponse(_ACCEPTED_BUT_UNSAVED.format(result.order_id))
+            if result is not None and result.outcome_unknown:
+                record_sent_order(order_id, result)
+                return FlowResponse(f"⚠️ {ORDER_UNCONFIRMED}")
             with get_session() as session:
                 db_order = (
                     session.query(PredictionOrder).filter(PredictionOrder.id == order_id).first()
@@ -949,7 +958,7 @@ class PredictFlow(BaseWhatsAppFlow):
         sell_market_id: str = "",
         wallet_id=None,
     ) -> FlowResponse:
-        from bot.services.polymarket_api import polymarket_client
+        from bot.services.polymarket_api import ORDER_UNCONFIRMED, polymarket_client
         from bot.services.wallet import WalletService
         from bot.models.user import Wallet
         from bot.models.predict import PredictionOrder, PredictionPosition
@@ -1000,7 +1009,7 @@ class PredictFlow(BaseWhatsAppFlow):
                 price=price,
             )
 
-            if result.success:
+            if result.success or result.outcome_unknown:
                 with get_session() as session:
                     sell_order = PredictionOrder(
                         user_id=user_db_id,
@@ -1012,8 +1021,9 @@ class PredictFlow(BaseWhatsAppFlow):
                         shares=Decimal(str(shares)),
                         price=Decimal(str(price)),
                         amount_usdc=Decimal(str(shares * price)),
-                        status="placed",
-                        clob_order_id=result.order_id,
+                        status="placed" if result.success else "unconfirmed",
+                        clob_order_id=result.order_id or None,
+                        error_message=result.error or None,
                         market_question=sell_question,
                     )
                     session.add(sell_order)
@@ -1022,10 +1032,11 @@ class PredictFlow(BaseWhatsAppFlow):
                         .filter(PredictionPosition.id == pos_id)
                         .first()
                     )
-                    if pos:
+                    if pos and result.success:
                         pos.total_shares = Decimal("0")
                     session.commit()
 
+            if result.success:
                 return FlowResponse(
                     text=(
                         f"*Position Sold!*\n\n"
@@ -1034,6 +1045,8 @@ class PredictFlow(BaseWhatsAppFlow):
                         f"Type *predict* to continue trading."
                     ),
                 )
+            elif result.outcome_unknown:
+                return FlowResponse(f"⚠️ {ORDER_UNCONFIRMED}")
             else:
                 return FlowResponse(
                     text=f"*Sell Failed*\n\nError: {result.error}\n\nType *predict* to try again."
@@ -1043,6 +1056,9 @@ class PredictFlow(BaseWhatsAppFlow):
             logger.error(f"PredictFlow _execute_sell error: {exc}")
             if result is not None and result.success:
                 return FlowResponse(_ACCEPTED_BUT_UNSAVED.format(result.order_id))
+            if result is not None and result.outcome_unknown:
+                logger.error("An unconfirmed Polymarket sell wasn't saved")
+                return FlowResponse(f"⚠️ {ORDER_UNCONFIRMED}")
             return FlowResponse(
                 "Sell failed due to an unexpected error. Type *predict* to try again."
             )
@@ -1076,6 +1092,7 @@ class PredictFlow(BaseWhatsAppFlow):
                 "filled": "[v]",
                 "cancelled": "[-]",
                 "failed": "[x]",
+                "unconfirmed": "[!]",
             }
 
             lines = []

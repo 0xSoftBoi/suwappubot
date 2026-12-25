@@ -39,7 +39,9 @@ class PredictionOrder(Base):
     price = Column(Numeric(10, 4), nullable=True)
 
     # Status
-    status = Column(String(20), default="pending")  # pending/placed/filled/cancelled/failed
+    # pending/placed/filled/cancelled/failed, or unconfirmed: sent, but Polymarket gave no
+    # clear answer, so the order may be live.
+    status = Column(String(20), default="pending")
 
     # Execution
     clob_order_id = Column(String(255), nullable=True)

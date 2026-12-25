@@ -38,7 +38,12 @@ from telegram.ext import (
 from bot.config.settings import settings
 from bot.models.user import User, Wallet
 from bot.models.predict import PredictionOrder, PredictionPosition
-from bot.services.polymarket_api import polymarket_client, MarketInfo, record_accepted_order
+from bot.services.polymarket_api import (
+    ORDER_UNCONFIRMED,
+    MarketInfo,
+    polymarket_client,
+    record_sent_order,
+)
 from bot.services.wallet import WalletService
 from bot.utils.rate_limiter import UserRateLimiter
 from bot.utils.region_gate import derivatives_region_allowed, derivatives_blocked_message
@@ -888,7 +893,7 @@ async def confirm_order_callback(update: Update, context: ContextTypes.DEFAULT_T
                         )
                         session.add(position)
                 else:
-                    db_order.status = "failed"
+                    db_order.status = "unconfirmed" if result.outcome_unknown else "failed"
                     db_order.error_message = result.error
                 session.commit()
 
@@ -927,6 +932,8 @@ async def confirm_order_callback(update: Update, context: ContextTypes.DEFAULT_T
                 plain=f"Order placed. Order ID: {result.order_id}",
                 parse_mode="Markdown",
             )
+        elif result.outcome_unknown:
+            await edit_after_send(query, f"⚠️ {ORDER_UNCONFIRMED}")
         else:
             await query.edit_message_text(
                 f"*Order Failed*\n\n"
@@ -940,8 +947,14 @@ async def confirm_order_callback(update: Update, context: ContextTypes.DEFAULT_T
         logger.error(f"Predict order execution error: {e}")
 
         if result is not None and result.success:
-            record_accepted_order(order_id, result.order_id)
+            record_sent_order(order_id, result)
             await edit_after_send(query, _accepted_but_unsaved(result.order_id))
+            context.user_data.pop("predict", None)
+            return ConversationHandler.END
+
+        if result is not None and result.outcome_unknown:
+            record_sent_order(order_id, result)
+            await edit_after_send(query, f"⚠️ {ORDER_UNCONFIRMED}")
             context.user_data.pop("predict", None)
             return ConversationHandler.END
 
@@ -1190,7 +1203,7 @@ async def confirm_sell_callback(update: Update, context: ContextTypes.DEFAULT_TY
             price=price,
         )
 
-        if result.success:
+        if result.success or result.outcome_unknown:
             # Create sell order record
             with get_session() as session:
                 sell_order = PredictionOrder(
@@ -1203,8 +1216,9 @@ async def confirm_sell_callback(update: Update, context: ContextTypes.DEFAULT_TY
                     shares=Decimal(str(shares)),
                     price=Decimal(str(price)),
                     amount_usdc=Decimal(str(shares * price)),
-                    status="placed",
-                    clob_order_id=result.order_id,
+                    status="placed" if result.success else "unconfirmed",
+                    clob_order_id=result.order_id or None,
+                    error_message=result.error or None,
                     market_question=pred_data.get("sell_market_question"),
                 )
                 session.add(sell_order)
@@ -1217,11 +1231,12 @@ async def confirm_sell_callback(update: Update, context: ContextTypes.DEFAULT_TY
                     )
                     .first()
                 )
-                if pos:
+                if pos and result.success:
                     pos.total_shares = Decimal("0")
 
                 session.commit()
 
+        if result.success:
             await edit_after_send(
                 query,
                 f"*Position Sold!*\n\n"
@@ -1231,6 +1246,8 @@ async def confirm_sell_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 plain=f"Position sold. Order ID: {result.order_id}",
                 parse_mode="Markdown",
             )
+        elif result.outcome_unknown:
+            await edit_after_send(query, f"⚠️ {ORDER_UNCONFIRMED}")
         else:
             await query.edit_message_text(
                 f"*Sell Failed*\n\n"
@@ -1244,6 +1261,9 @@ async def confirm_sell_callback(update: Update, context: ContextTypes.DEFAULT_TY
         if result is not None and result.success:
             logger.error("Polymarket accepted sell %s but it wasn't saved", result.order_id)
             await edit_after_send(query, _accepted_but_unsaved(result.order_id))
+        elif result is not None and result.outcome_unknown:
+            logger.error("An unconfirmed Polymarket sell for user %s wasn't saved", user_id)
+            await edit_after_send(query, f"⚠️ {ORDER_UNCONFIRMED}")
         else:
             await query.edit_message_text(
                 "*Sell Failed*\n\n" "An unexpected error occurred.",
@@ -1504,6 +1524,7 @@ async def history_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 "filled": "\U0001f7e2",
                 "cancelled": "\u26aa",
                 "failed": "\U0001f534",
+                "unconfirmed": "\u26a0\ufe0f",
             }.get(order.status, "\u2753")
 
             amount_str = format_usdc(order.amount_usdc) if order.amount_usdc else "N/A"

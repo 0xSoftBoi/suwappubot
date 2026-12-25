@@ -1891,7 +1891,7 @@ async def terminal_predict_order(request: Request, body: PredictOrderBody):
     from bot.models.user import Wallet
     from bot.models.predict import PredictionOrder, PredictionPosition
     from bot.services.wallet import WalletService
-    from bot.services.polymarket_api import polymarket_client
+    from bot.services.polymarket_api import ORDER_UNCONFIRMED, polymarket_client
 
     wallet_service = WalletService()
 
@@ -2010,13 +2010,15 @@ async def terminal_predict_order(request: Request, body: PredictOrderBody):
                         )
                     )
             else:
-                db_order.status = "failed"
+                db_order.status = "unconfirmed" if result.outcome_unknown else "failed"
                 db_order.error_message = result.error
 
     return {
         "ok": result.success,
         "orderId": result.order_id,
-        "error": getattr(result, "error", None) or None,
+        "error": (
+            ORDER_UNCONFIRMED if result.outcome_unknown else getattr(result, "error", None) or None
+        ),
     }
 
 

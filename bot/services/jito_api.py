@@ -221,7 +221,9 @@ class JitoAPI:
         ) as response:
             if response.status != 200:
                 error_text = await response.text()
-                raise JitoError(f"Jito send_bundle error: {error_text}")
+                raise JitoError(
+                    f"Jito send_bundle error: {error_text}", {"http_status": response.status}
+                )
 
             data = await response.json()
 
