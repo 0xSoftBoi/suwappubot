@@ -301,6 +301,7 @@ class TransactionPoller:
     OLD_BRIDGE_MAX_AGE = timedelta(days=14)
     OLD_BRIDGE_RECHECK_SECONDS = 30 * 60
     OLD_BRIDGE_BATCH = 5
+    _OPEN_BRIDGE_STATUSES = (SwapStatus.CONFIRMING.value, SwapStatus.UNKNOWN.value)
 
     async def _recheck_old_bridges(self) -> None:
         """Keep checking direct bridges that outlived the main pass's window.
@@ -315,7 +316,8 @@ class TransactionPoller:
                 row.id
                 for row in session.query(SwapTransaction.id)
                 .filter(
-                    SwapTransaction.status == SwapStatus.CONFIRMING.value,
+                    # UNKNOWN too: a lost answer keeps that status until it settles.
+                    SwapTransaction.status.in_(self._OPEN_BRIDGE_STATUSES),
                     SwapTransaction.route_provider.in_(self.DIRECT_BRIDGE_PROVIDERS),
                     SwapTransaction.from_chain != SwapTransaction.to_chain,
                     SwapTransaction.tx_hash.isnot(None),
@@ -381,7 +383,7 @@ class TransactionPoller:
                 .with_for_update()
                 .first()
             )
-            if not tx or tx.status != SwapStatus.CONFIRMING.value:
+            if not tx or tx.status not in self._OPEN_BRIDGE_STATUSES:
                 return
             if session.query(SupportTicket.id).filter(SupportTicket.idempotency_key == key).first():
                 return

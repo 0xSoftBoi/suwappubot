@@ -935,6 +935,8 @@ async def _run_bulk_swap(edit, ctx: ContextTypes.DEFAULT_TYPE) -> int:
             SwapStatus.COMPLETED.value,
         ):
             continue
+        if fee_service.has_fee(swap_tx.id):
+            continue  # a replay of a swap that was already accounted for
 
         any_success = True
         fee_amount = leg.get("_fee_amount", 0)

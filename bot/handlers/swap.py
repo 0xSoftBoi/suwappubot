@@ -1561,6 +1561,7 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
 
         # Process results
         num_success = 0
+        num_new = 0  # successes whose fee and points are not recorded yet
         total_fee_usd = 0
         total_points = 0
 
@@ -1572,6 +1573,9 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
                 SwapStatus.COMPLETED.value,
             ):
                 num_success += 1
+                if fee_service.has_fee(swap_tx.id):
+                    continue  # a replay of a swap that was already accounted for
+                num_new += 1
                 fee_amount = swap_data.get("fee_amount", 0)
                 fee_percentage = swap_data.get("fee_percentage", 1.0)
                 fee_usd = swap_data.get("fee_usd", 0)
@@ -1631,10 +1635,10 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
         # so it can rebate a single swap and never re-applies. Floor the displayed
         # net gas at 0 — a rebate can offset the gas shown but never go negative.
         gas_rebate_usd = 0.0
-        if num_success > 0:
+        if num_new > 0:
             gas_rebate_usd = points_service.consume_gas_rebate(user_id)
 
-        total_gas_usd = (quote.gas_cost_usd or 0.0) * num_success
+        total_gas_usd = (quote.gas_cost_usd or 0.0) * num_new
         net_gas_usd = max(0.0, total_gas_usd - gas_rebate_usd)
         rebate_line = ""
         if gas_rebate_usd > 0:

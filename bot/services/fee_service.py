@@ -488,6 +488,14 @@ class FeeService:
 
         return True, ""
 
+    def has_fee(self, swap_id: Optional[int]) -> bool:
+        """True if this swap's fee is already recorded, so a replay is not charged again."""
+        with get_session() as session:
+            return (
+                session.query(FeeTransaction.id).filter(FeeTransaction.swap_id == swap_id).first()
+                is not None
+            )
+
     def record_fee(
         self,
         swap_id: int,
