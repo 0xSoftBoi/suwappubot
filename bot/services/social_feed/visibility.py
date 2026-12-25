@@ -16,7 +16,7 @@ from sqlalchemy import and_, exists, func, or_
 from sqlalchemy.orm import Query, Session, aliased
 
 from bot.models.copy_trading import TraderProfile
-from bot.models.social_feed import SocialPreference, SocialTradeEvent
+from bot.models.social_feed import SocialPreference, SocialSignal, SocialTradeEvent
 
 SWAP_COMPLETED = "swap.completed"
 COPY_COMPLETED = "copy.completed"
@@ -28,6 +28,10 @@ ACTOR_WITHDRAWN = "actor.withdrawn"
 ROOT_TYPES = (SWAP_COMPLETED, COPY_COMPLETED, TOKEN_MOMENTUM)
 TRADE_TYPES = (SWAP_COMPLETED, COPY_COMPLETED)
 
+
+MUTE_TRADER = "mute_trader"
+MUTE_TOKEN = "mute_token"
+NOT_INTERESTED = "not_interested"
 
 MOMENTUM_WINDOW = timedelta(minutes=60)
 # Below three people a "several traders bought X" card would describe one or two
@@ -139,4 +143,15 @@ class ViewerScope:
 
 
 def load_viewer_scope(session: Session, viewer_id: int) -> ViewerScope:
-    return ViewerScope(viewer_id=viewer_id)
+    scope = ViewerScope(viewer_id=viewer_id)
+    rows = session.query(SocialSignal.kind, SocialSignal.target).filter(
+        SocialSignal.viewer_id == viewer_id
+    )
+    for kind, target in rows:
+        if kind == MUTE_TRADER:
+            scope.hidden_actor_ids.add(int(target))
+        elif kind == MUTE_TOKEN:
+            scope.hidden_tokens.add(target)
+        elif kind == NOT_INTERESTED:
+            scope.hidden_roots.add(target)
+    return scope

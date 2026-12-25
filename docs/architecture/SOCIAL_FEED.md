@@ -56,5 +56,35 @@ into this table from anywhere else.
   `event`, `resync` (reload the feed), `reconnect` (open again from `cursor`).
   Send the session as a bearer header, so use `fetch`, not `EventSource`.
 
+## Feeds
+
+`GET /webapp/social/feed/{for-you|following|latest}?cursor=&limit=` returns
+whole cards, so a client needs no second request. The first page also returns
+`liveCursor`, which is where to open the stream.
+
+For You adds up capped parts: following 0.30, recency 0.30, trader quality 0.20,
+token relevance 0.10, trade size 0.10, minus a safety penalty and a penalty for
+each further card by the same trader. Size can never outweigh the rest, and a
+hidden size counts as average. The order is fixed on the first page and kept for
+the scroll, but consent and mutes are checked again on every page. `explain=true`
+returns each part.
+
+Each card has:
+
+- `action`: whether it can be traded, and why not. `market` names a chain and a
+  token only. It never carries the original route, amount or calldata.
+- `risk`: a link to `GET /webapp/social/events/{id}/risk`. The best result is
+  `no_warnings`. There is no "safe".
+
+`PUT` and `DELETE /webapp/social/follows/{traderId}` follow and unfollow on the
+feed (`social_follows`). A follow never starts copying and never reads or writes
+copy settings. The Following feed also includes traders being copied already.
+
+`POST /webapp/social/signals` mutes a trader or token, or marks one card as not
+interesting. Mutes apply to every feed, the replay and the live stream.
+
+The terminal reaches these routes through the explicit allowlist in
+`api-ts/src/routes/pythonProxy.ts`. A new route needs an entry there.
+
 New readers must go through `visibility.visible_events` and
 `ViewerScope.allows`, and pass rows through `drop_thin_momentum`. Querying the table directly skips consent.

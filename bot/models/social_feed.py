@@ -24,6 +24,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    UniqueConstraint,
 )
 
 from database.db import Base
@@ -96,4 +97,40 @@ class SocialTradeEvent(Base):
         Index("ix_social_trade_events_actor_id", "actor_user_id", "id"),
         Index("ix_social_trade_events_type_occurred", "event_type", "occurred_at"),
         Index("ix_social_trade_events_token_occurred", "chain", "token", "occurred_at"),
+    )
+
+
+class SocialFollow(Base):
+    """Following a trader on the feed. It carries no permission to trade.
+
+    Kept apart from ``CopyFollow`` on purpose: that row holds copy settings and
+    limits, and following someone must never create or change them.
+    """
+
+    __tablename__ = "social_follows"
+
+    id = Column(BigIntPK, primary_key=True, autoincrement=True)
+    follower_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    trader_user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (UniqueConstraint("follower_id", "trader_user_id", name="uq_social_follows"),)
+
+
+class SocialSignal(Base):
+    """Something one viewer asked to see less of. Private to that viewer."""
+
+    __tablename__ = "social_signals"
+
+    id = Column(BigIntPK, primary_key=True, autoincrement=True)
+    viewer_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    kind = Column(String(16), nullable=False)  # mute_trader | mute_token | not_interested
+    # A user id, a "chain:token" key or an event root id, depending on ``kind``.
+    target = Column(String(128), nullable=False)
+    # What the viewer muted, as they saw it, so it can be listed and undone.
+    label = Column(String(80), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("viewer_id", "kind", "target", name="uq_social_signals_target"),
     )

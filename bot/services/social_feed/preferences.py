@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from bot.models.copy_trading import TraderProfile
 from bot.models.social_feed import SocialPreference
+from bot.services.social_feed.serialize import public_name
 
 
 class InvalidPublicName(Exception):
@@ -49,6 +50,12 @@ def sharing_state(session: Session, user_id: int) -> dict:
         "traderId": str(profile.id) if profile else None,
         "publicName": pref.public_name if pref else None,
     }
+
+
+def feed_name(session: Session, user_id: int) -> str:
+    pref = session.get(SocialPreference, user_id)
+    profile = session.query(TraderProfile).filter(TraderProfile.user_id == user_id).first()
+    return public_name(profile, pref) if profile else "Trader"
 
 
 def set_sharing(

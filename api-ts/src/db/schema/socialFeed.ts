@@ -6,6 +6,7 @@ import {
 	pgTable,
 	doublePrecision,
 	timestamp,
+	unique,
 	varchar,
 } from 'drizzle-orm/pg-core'
 import { swapTransactions } from './swaps'
@@ -64,4 +65,39 @@ export const socialTradeEvents = pgTable(
 		index('ix_social_trade_events_type_occurred').on(table.eventType, table.occurredAt),
 		index('ix_social_trade_events_token_occurred').on(table.chain, table.token, table.occurredAt),
 	],
+)
+
+// Following on the feed. Separate from copy_follows: it never permits a trade.
+export const socialFollows = pgTable(
+	'social_follows',
+	{
+		id: bigserial('id', { mode: 'number' }).primaryKey(),
+		followerId: integer('follower_id')
+			.notNull()
+			.references(() => users.id),
+		traderUserId: integer('trader_user_id')
+			.notNull()
+			.references(() => users.id),
+		createdAt: timestamp('created_at').notNull(),
+	},
+	(table) => [
+		unique('uq_social_follows').on(table.followerId, table.traderUserId),
+		index('ix_social_follows_trader_user_id').on(table.traderUserId),
+	],
+)
+
+// One viewer's mutes and "not interested" marks. Private to that viewer.
+export const socialSignals = pgTable(
+	'social_signals',
+	{
+		id: bigserial('id', { mode: 'number' }).primaryKey(),
+		viewerId: integer('viewer_id')
+			.notNull()
+			.references(() => users.id),
+		kind: varchar('kind', { length: 16 }).notNull(),
+		target: varchar('target', { length: 128 }).notNull(),
+		label: varchar('label', { length: 80 }),
+		createdAt: timestamp('created_at').notNull(),
+	},
+	(table) => [unique('uq_social_signals_target').on(table.viewerId, table.kind, table.target)],
 )

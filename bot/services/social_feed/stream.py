@@ -34,11 +34,12 @@ TICK_SECONDS = 1.5
 PAGE_SIZE = 200
 MAX_REPLAY_EVENTS = 1000
 QUEUE_SIZE = 500
-PING_SECONDS = 15
+# Bun closes a connection that is silent for 10 seconds, and api-ts sits in between.
+PING_SECONDS = 8
 SCOPE_REFRESH_SECONDS = 20
 # The session token is checked when a stream opens. Ending it regularly makes the
 # client reconnect from its cursor, which checks the token again.
-MAX_CONNECTION_SECONDS = 600
+MAX_CONNECTION_SECONDS = 240
 MAX_STREAMS_PER_VIEWER = 5
 MAX_STREAMS_PER_PROCESS = 2000
 
