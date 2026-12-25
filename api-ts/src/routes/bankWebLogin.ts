@@ -37,7 +37,7 @@ export const bankWebLoginRoutes = new Hono()
  * its post-realip $remote_addr). Anything left of the real client is attacker-controlled and the entry after it is nginx's (forgeable) leftmost,
  * so the only unforgeable entry is a FIXED distance from the RIGHT: BANK_WEB_LOGIN_PROXY_HOPS (default 3). Shorter or non-IP chains fall back to the socket peer.
  */
-const WEB_LOGIN_PROXY_HOPS = Math.max(1, Number(process.env.BANK_WEB_LOGIN_PROXY_HOPS) || 3)
+export const WEB_LOGIN_PROXY_HOPS = Math.max(1, Number(process.env.BANK_WEB_LOGIN_PROXY_HOPS) || 3)
 const looksLikeIp = (s: string): boolean => s.length <= 45 && (/^\d{1,3}(\.\d{1,3}){3}$/.test(s) || /^[0-9a-fA-F:]+$/.test(s) && s.includes(':'))
 export type WebLoginIpSource = 'cf' | 'xff' | 'socket' | 'none'
 /**

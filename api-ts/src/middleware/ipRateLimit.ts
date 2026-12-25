@@ -117,11 +117,15 @@ function cleanupExpired() {
 
 /**
  * IP-based sliding window rate limiter for public endpoints.
- * Keyed by client IP from x-forwarded-for header.
+ * Keyed by client IP from x-forwarded-for header, or by `resolveIp` for a route whose
+ * proxy chain the default does not fit.
  */
 let nextLimiterId = 0
 
-export function ipRateLimit(limit: number = DEFAULT_LIMIT) {
+export function ipRateLimit(
+	limit: number = DEFAULT_LIMIT,
+	resolveIp: (c: Context) => string | Promise<string> = resolveRequestIp,
+) {
 	// Each limiter keeps its OWN per-IP window. They used to share one bucket
 	// keyed by IP alone, so traffic to a high-limit route counted against every
 	// low-limit route: a visitor whose page views posted a handful of events to
@@ -129,22 +133,7 @@ export function ipRateLimit(limit: number = DEFAULT_LIMIT) {
 	// (limit 5) and got a 429 on their first sign-up attempt.
 	const scope = nextLimiterId++
 	return async (c: Context, next: Next) => {
-		const cfIp = c.req.header('cf-connecting-ip')
-		const forwarded = c.req.header('x-forwarded-for')
-		let socketIp: string | undefined
-		try {
-			socketIp = getConnInfo(c).remote.address
-		} catch {
-			// Connection info unavailable (e.g. non-Bun runtime in tests); fall back below.
-			socketIp = undefined
-		}
-		const ip = resolveTrustedClientIp(
-			cfIp,
-			forwarded,
-			socketIp,
-			undefined,
-			c.req.header('cf-provenance'),
-		)
+		const ip = await resolveIp(c)
 		const key = `ip:${scope}:${ip}`
 		const now = Date.now()
 
