@@ -18,7 +18,8 @@ import sys
 # token IN the path, so a plain INFO log level published the full token to the
 # platform logs on every API call. Keyed RPC providers (Alchemy, Helius) ride
 # their credentials in the URL too. Pin these regardless of LOG_LEVEL.
-_NOISY_LOGGERS = ("httpx", "httpcore", "urllib3", "telegram.request")
+# httpx2 is what the solana client uses.
+_NOISY_LOGGERS = ("httpx", "httpx2", "httpcore", "httpcore2", "urllib3", "telegram.request")
 
 _FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 

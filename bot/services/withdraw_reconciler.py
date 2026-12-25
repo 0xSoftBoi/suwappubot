@@ -22,6 +22,8 @@ resolves each one against real chain state:
       * Confirmed/mined -> mark COMPLETED. Never refund.
       * Definitively failed/reverted on-chain -> refund + mark FAILED (no
         value moved, so this is safe).
+      * A Solana transaction that is not on-chain and whose blockhash has
+        expired can never land -> refund + mark FAILED.
       * Not found yet / RPC error / unknown -> leave PENDING; try again next
         cycle. We never refund a row with an unresolved tx_hash purely due to
         age, because doing so risks a double-spend if the tx later confirms.
@@ -157,7 +159,7 @@ class WithdrawReconciler:
         if row["tx_hash"]:
             # Every ambiguous send now stamps a deterministic hash onto the
             # placeholder BEFORE broadcasting (see hot_wallet._broadcast_evm_raw_tx
-            # / _send_sol_native / _send_spl_token, plus the request-path
+            # / _sign_and_send_solana, plus the request-path
             # record_pending_tx_hash backstop). So any row that reaches here
             # with a hash is resolved purely via chain lookup — never by age.
             confirmed = await self._check_chain_status(row["chain"], row["tx_hash"])
@@ -176,6 +178,9 @@ class WithdrawReconciler:
             if confirmed is False:
                 # Definitively reverted/failed on-chain — no value moved, safe
                 # to refund.
+                self._refund_and_fail(row)
+                return
+            if await self._can_never_land(row):
                 self._refund_and_fail(row)
                 return
             # Unknown/still pending/RPC error — never refund a row with a
@@ -265,6 +270,16 @@ class WithdrawReconciler:
             row["token_symbol"],
         )
 
+    async def _can_never_land(self, row: dict) -> bool:
+        """True if the row's transaction is provably absent and expired. Only Solana
+        transactions expire, and only rows that recorded when can be judged."""
+        if (row["chain"] or "").lower() not in ("solana", "sol"):
+            return False
+        from bot.utils.solana_send import can_never_land, noted_expiry
+
+        expiry = noted_expiry(row.get("notes"))
+        return expiry is not None and await can_never_land(row["tx_hash"], expiry)
+
     async def _check_chain_status(self, chain: str, tx_hash: str) -> Optional[bool]:
         """Returns True if confirmed/mined successfully, False if
         definitively failed/reverted, None if unknown/still pending/error."""
@@ -297,34 +312,33 @@ class WithdrawReconciler:
         return None
 
     async def _check_solana_status(self, signature: str) -> Optional[bool]:
-        from bot.config.settings import settings
+        """Only a finalized result counts: until then the block can still be dropped,
+        and a transaction that failed in it could yet succeed in another one."""
+        from solders.signature import Signature
+        from solders.transaction_status import TransactionConfirmationStatus
 
-        rpc_url = getattr(settings, "solana_rpc_url", None)
-        if not rpc_url:
-            return None
-
-        from solana.rpc.async_api import AsyncClient
-
-        try:
-            async with AsyncClient(rpc_url) as client:
-                resp = await client.get_signature_statuses([signature])
-        except Exception:
-            return None
+        from bot.utils.solana_send import solana_client
 
         try:
-            value = resp.value[0]
-        except (AttributeError, IndexError, TypeError):
+            async with solana_client() as client:
+                # Without the history search a node only knows the last couple of
+                # minutes, and rows are not looked at before they are older than that.
+                resp = await client.get_signature_statuses(
+                    [Signature.from_string(signature)], search_transaction_history=True
+                )
+        except Exception as e:
+            # Type only: HTTP errors carry the RPC URL and its key.
+            logger.warning(
+                "Withdraw reconciler could not read Solana status of %s: %s",
+                signature,
+                type(e).__name__,
+            )
             return None
-        if value is None:
+
+        status = resp.value[0]
+        if status is None or status.confirmation_status != TransactionConfirmationStatus.Finalized:
             return None
-        err = getattr(value, "err", None)
-        if err is not None:
-            return False
-        confirmation_status = getattr(value, "confirmation_status", None)
-        if confirmation_status is not None:
-            # confirmed/finalized with no error -> success
-            return True
-        return None
+        return status.err is None
 
 
 class _ReconciliationServiceGroup:

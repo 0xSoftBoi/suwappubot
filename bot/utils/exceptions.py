@@ -118,3 +118,7 @@ class APIError(Exception):
 
 class RateLimitError(Exception):
     """Rate limit exceeded."""
+
+
+class WithdrawalRejected(ValueError):
+    """The withdrawal breaks a rule and nothing was sent. The message is for the user."""

@@ -653,6 +653,16 @@ class Settings(BaseSettings):
         default="https://api.mainnet-beta.solana.com",
         description="Solana mainnet RPC URL(s)",
     )
+    # A withdrawal to a wallet that never held the token makes our hot wallet pay
+    # about 0.002 SOL for its token account, which the recipient can close and keep.
+    solana_new_account_min_usd: float = Field(
+        default=5.0,
+        description="Smallest token withdrawal (USD) that may open a recipient token account.",
+    )
+    solana_new_accounts_per_user_per_day: int = Field(
+        default=3,
+        description="Recipient token accounts we pay for per user in 24 hours. 0 allows none.",
+    )
 
     # TRON RPC
     tron_rpc_url: str = Field(
