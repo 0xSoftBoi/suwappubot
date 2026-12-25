@@ -169,7 +169,7 @@ export function BridgeTransferCard({
   );
 }
 
-function TxLink({
+export function TxLink({
   label,
   chain,
   txHash,
@@ -200,7 +200,7 @@ function TxLink({
   );
 }
 
-function CopyButton({ value, label }: { value: string; label: string }) {
+export function CopyButton({ value, label }: { value: string; label: string }) {
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
