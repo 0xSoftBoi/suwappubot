@@ -27,6 +27,7 @@ import {
 	wallets,
 } from '../../db'
 import type { DbClient, DbTransaction, DrizzleService } from '../../db'
+import { agentInternalTelegramId, agentInternalUsername } from '../../lib/agentInternalUser'
 import { type BankAsset, findAsset } from './assets'
 import { evmTokenBalance, solTokenBalance } from './chain'
 import { type BankOwner, bankDb, isUniqueViolation, newId } from './db'
@@ -285,8 +286,27 @@ export const BankLedgerServiceLive = Layer.succeed(BankLedgerService, {
 				const internalUser = md[`internal_user_id${sfx}`]
 				if (typeof walletId !== 'number' || typeof internalUser !== 'number')
 					throw bankErr('WALLET_UNAVAILABLE', `Agent has no managed ${family} wallet (POST /v1/agent/wallets first)`)
-				const [w] = await db.select().from(wallets).where(eq(wallets.id, walletId)).limit(1)
-				if (!w || w.userId !== internalUser || !w.isActive || !w.turnkeySubOrgId)
+				// The ids come from agent metadata: accept only the row python's
+				// /agent/provision-wallet created for this agent (same rule as its
+				// _verify_agent_owns_wallet before a swap).
+				const label = agentInternalUsername(agent.uuid)
+				const [row] = await db
+					.select({ w: wallets })
+					.from(wallets)
+					.innerJoin(users, eq(users.id, wallets.userId))
+					.where(
+						and(
+							eq(wallets.id, walletId),
+							eq(wallets.userId, internalUser),
+							eq(wallets.name, label),
+							eq(wallets.walletProvider, 'turnkey'),
+							eq(users.username, label),
+							sql`${users.telegramId} = ${agentInternalTelegramId(agent.uuid)}::bigint`,
+						),
+					)
+					.limit(1)
+				const w = row?.w
+				if (!w || !w.isActive || !w.turnkeySubOrgId)
 					throw bankErr('WALLET_UNAVAILABLE', 'Agent managed wallet is not usable for signing')
 				return { walletId: w.id, walletUserId: w.userId, address: w.address }
 			}

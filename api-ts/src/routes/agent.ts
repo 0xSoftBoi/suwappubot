@@ -2929,6 +2929,10 @@ async function createManagedWallet(
 			await runEffectEither(
 				Effect.gen(function* () {
 					const env = yield* EnvService
+					// Python signs with whatever is registered here, so register only a
+					// wallet Turnkey confirms is this agent's.
+					const turnkeyService = yield* TurnkeyService
+					yield* turnkeyService.verifyAgentWallet(agent.id, subOrgId, address, chainType)
 					const provisioned = yield* provisionInternalWallet(
 						env,
 						agent.uuid,
@@ -4224,6 +4228,7 @@ agentRoutes.post('/wallet/policy', async (c) => {
 		Effect.gen(function* () {
 			const turnkeyService = yield* TurnkeyService
 
+			yield* turnkeyService.verifyAgentWallet(agent.id, subOrgId, String(metadata.wallet_address), 'evm')
 			const existing = yield* turnkeyService.listPolicies(subOrgId)
 			if (existing.filter((p) => p.policyName.startsWith(AGENT_POLICY_PREFIX)).length >= MAX_AGENT_POLICIES) {
 				return { limitReached: true as const }
@@ -4319,6 +4324,7 @@ agentRoutes.delete('/wallet/policy/:policyId', async (c) => {
 			// Only allow deleting agent-created policies. An agent must not be able to
 			// remove admin/guardrail policies (spending caps, address whitelists) on its
 			// own sub-org and then swap freely. Identify by the agent name-prefix.
+			yield* turnkeyService.verifyAgentWallet(agent.id, subOrgId, String(metadata.wallet_address), 'evm')
 			const policies = yield* turnkeyService.listPolicies(subOrgId)
 			const target = policies.find((p) => p.policyId === policyId)
 			if (!target) {
