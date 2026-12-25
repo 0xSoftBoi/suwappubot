@@ -89,7 +89,14 @@ class TestRedeemDispatch:
         called = {}
 
         def fake_spend_points(
-            *, user_id, amount, reward_type, reward_value, duration_days=None, idempotency_key=None
+            *,
+            user_id,
+            amount,
+            reward_type,
+            reward_value,
+            duration_days=None,
+            idempotency_key=None,
+            reward_id=None,
         ):
             called["args"] = dict(
                 user_id=user_id, amount=amount, reward_type=reward_type, reward_value=reward_value
@@ -172,7 +179,14 @@ class TestRedeemDispatch:
         _make_reward(5, reward_type="fee_discount")
 
         def fake_spend_points(
-            *, user_id, amount, reward_type, reward_value, duration_days=None, idempotency_key=None
+            *,
+            user_id,
+            amount,
+            reward_type,
+            reward_value,
+            duration_days=None,
+            idempotency_key=None,
+            reward_id=None,
         ):
             return False, "Not enough points. You have 10, need 100."
 
@@ -276,7 +290,14 @@ class TestRedeemIdempotency:
         call_count = {"n": 0}
 
         def fake_spend_points(
-            *, user_id, amount, reward_type, reward_value, duration_days=None, idempotency_key=None
+            *,
+            user_id,
+            amount,
+            reward_type,
+            reward_value,
+            duration_days=None,
+            idempotency_key=None,
+            reward_id=None,
         ):
             call_count["n"] += 1
             return True, f"Redeemed (call #{call_count['n']})"
@@ -305,7 +326,14 @@ class TestRedeemIdempotency:
         call_count = {"n": 0}
 
         def fake_spend_points(
-            *, user_id, amount, reward_type, reward_value, duration_days=None, idempotency_key=None
+            *,
+            user_id,
+            amount,
+            reward_type,
+            reward_value,
+            duration_days=None,
+            idempotency_key=None,
+            reward_id=None,
         ):
             call_count["n"] += 1
             return True, f"Redeemed (call #{call_count['n']})"
@@ -333,7 +361,14 @@ class TestRedeemIdempotency:
         call_count = {"n": 0}
 
         def fake_spend_points(
-            *, user_id, amount, reward_type, reward_value, duration_days=None, idempotency_key=None
+            *,
+            user_id,
+            amount,
+            reward_type,
+            reward_value,
+            duration_days=None,
+            idempotency_key=None,
+            reward_id=None,
         ):
             call_count["n"] += 1
             return False, "Not enough points. You have 10, need 100."
@@ -371,7 +406,14 @@ class TestRedeemIdempotency:
         call_count = {"n": 0}
 
         def fake_spend_points(
-            *, user_id, amount, reward_type, reward_value, duration_days=None, idempotency_key=None
+            *,
+            user_id,
+            amount,
+            reward_type,
+            reward_value,
+            duration_days=None,
+            idempotency_key=None,
+            reward_id=None,
         ):
             call_count["n"] += 1
             return True, f"Redeemed (call #{call_count['n']})"
@@ -562,7 +604,14 @@ class TestRedeemIsSyncNotAsync:
         _make_reward(80, reward_type="fee_discount", reward_value="0.5")
 
         def fake_spend_points(
-            *, user_id, amount, reward_type, reward_value, duration_days=None, idempotency_key=None
+            *,
+            user_id,
+            amount,
+            reward_type,
+            reward_value,
+            duration_days=None,
+            idempotency_key=None,
+            reward_id=None,
         ):
             return True, "Fee discount active."
 
@@ -590,7 +639,14 @@ class TestRedeemNoCacheOnTransientFailure:
         call_count = {"n": 0}
 
         def flaky_spend_points(
-            *, user_id, amount, reward_type, reward_value, duration_days=None, idempotency_key=None
+            *,
+            user_id,
+            amount,
+            reward_type,
+            reward_value,
+            duration_days=None,
+            idempotency_key=None,
+            reward_id=None,
         ):
             call_count["n"] += 1
             if call_count["n"] == 1:
@@ -625,7 +681,14 @@ class TestRedeemNoCacheOnTransientFailure:
         call_count = {"n": 0}
 
         def fake_spend_points(
-            *, user_id, amount, reward_type, reward_value, duration_days=None, idempotency_key=None
+            *,
+            user_id,
+            amount,
+            reward_type,
+            reward_value,
+            duration_days=None,
+            idempotency_key=None,
+            reward_id=None,
         ):
             call_count["n"] += 1
             return False, "Not enough points. You have 10, need 100."
@@ -658,7 +721,14 @@ class TestRedeemDurableIdempotencyKeyThreaded:
         captured = {}
 
         def fake_spend_points(
-            *, user_id, amount, reward_type, reward_value, duration_days=None, idempotency_key=None
+            *,
+            user_id,
+            amount,
+            reward_type,
+            reward_value,
+            duration_days=None,
+            idempotency_key=None,
+            reward_id=None,
         ):
             captured["idempotency_key"] = idempotency_key
             return True, "Fee discount active."

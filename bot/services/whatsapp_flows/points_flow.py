@@ -172,6 +172,7 @@ class PointsFlow(BaseWhatsAppFlow):
             reward_type=reward_type,
             reward_value=reward_value,
             duration_days=reward_duration_days,
+            reward_id=reward_id,
         )
 
         await self._clear(user_id)
