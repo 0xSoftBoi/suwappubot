@@ -16,9 +16,10 @@ from sqlalchemy.orm import Session, aliased
 
 from bot.models.copy_trading import CopyFollow, TraderProfile
 from bot.models.positions import UserPosition
-from bot.models.social_feed import SocialFollow, SocialTradeEvent
+from bot.models.social_feed import SocialFollow, SocialPreference, SocialTradeEvent
 from bot.services.social_feed.actions import actions_paused, card_action, risk_reference
 from bot.services.social_feed.ranking import Signals, score, spread
+from bot.services.social_feed.safeguards import Penalties, notices
 from bot.services.social_feed.serialize import related_profiles, serialize_event
 from bot.services.social_feed.stream import head_cursor
 from bot.services.social_feed.visibility import (
@@ -26,8 +27,11 @@ from bot.services.social_feed.visibility import (
     SWAP_CORRECTED,
     SWAP_RETRACTED,
     ViewerScope,
+    blocked_ids,
     drop_thin_momentum,
     load_viewer_scope,
+    on_feed,
+    sharing_trader,
     visible_events,
 )
 from bot.utils.redis_cache import redis_cache
@@ -117,6 +121,8 @@ def _hydrate(session: Session, viewer_id: int, rows: list, followed: set[int]) -
     paused = actions_paused(session)
     events = [event for event, _p, _s in rows]
     related = related_profiles(session, events)
+    for user_id in blocked_ids(session, viewer_id):
+        related.pop(user_id, None)
     received: dict[str, float] = {}
     if events:
         fixes = (
@@ -137,7 +143,7 @@ def _hydrate(session: Session, viewer_id: int, rows: list, followed: set[int]) -
             card["actor"]["isFollowed"] = event.actor_user_id in followed
             card["actor"]["isYou"] = event.actor_user_id == viewer_id
         card["action"] = card_action(event, now, paused=paused)
-        card["risk"] = risk_reference(event)
+        card["risk"] = {**risk_reference(event), "notices": notices(session, event)}
         cards.append(card)
     return cards
 
@@ -147,7 +153,9 @@ def _by_time(viewer_id: int, kind: FeedKind, before: Optional[int], limit: int) 
     with get_session() as session:
         scope = load_viewer_scope(session, viewer_id)
         followed = followed_user_ids(session, viewer_id)
-        if kind == "following" and not followed:
+        # Counts only traders who are on the feed for this viewer. Otherwise the
+        # reason would change when a block removes a follow, and give it away.
+        if kind == "following" and not on_feed(session, followed - scope.blocked_ids):
             return {"items": [], "nextCursor": None, "emptyReason": "not_following_anyone"}
 
         query = _roots(session, scope)
@@ -200,6 +208,7 @@ def _rank(viewer_id: int, ceiling: int, as_of: datetime) -> tuple[list, dict[str
             .all()
         )
         ranked, reasons = [], {}
+        penalties = Penalties(session, [row[0] for row in rows])
         for event, profile, preference in rows:
             if not scope.allows(event):
                 continue
@@ -213,8 +222,11 @@ def _rank(viewer_id: int, ceiling: int, as_of: datetime) -> tuple[list, dict[str
                     holds_token=((event.chain or "").lower(), (event.token or "").upper()) in held,
                     amount_usd=event.amount_usd if shows_amount else None,
                     trader_count=int(event.trader_count or 0),
+                    safety_penalty=penalties.of(event),
                 )
             )
+            # Reports are part of it, so nobody is told that a card was lowered.
+            why.pop("safety", None)
             ranked.append((value, int(event.id), event.actor_user_id))
             reasons[str(event.id)] = why
         return [list(pair) for pair in spread(ranked)], reasons
@@ -332,6 +344,48 @@ def read_card(viewer_id: int, event_id: str) -> Optional[dict]:
         return _hydrate(session, viewer_id, [row], followed_user_ids(session, viewer_id))[0]
 
 
+def visible_cards(session: Session, viewer_id: int, event_ids: list[str]) -> dict[str, dict]:
+    """Cards for the ids this viewer may see right now, keyed by id."""
+    if not event_ids:
+        return {}
+    scope = load_viewer_scope(session, viewer_id)
+    rows = _roots(session, scope).filter(SocialTradeEvent.event_id.in_(event_ids)).all()
+    rows = drop_thin_momentum(session, [row for row in rows if scope.allows(row[0])])
+    followed = followed_user_ids(session, viewer_id)
+    return {card["id"]: card for card in _hydrate(session, viewer_id, rows, followed)}
+
+
+def reported_card(session: Session, viewer_id: int, event_id: str) -> tuple[Optional[dict], bool]:
+    """A card for a report's evidence, and whether the viewer could still see it.
+
+    The viewer's own mutes and blocks are ignored: muting first must not prevent a
+    report. The payload is built even for a card that was just taken down.
+    """
+    row = (
+        session.query(SocialTradeEvent, TraderProfile, SocialPreference)
+        .outerjoin(TraderProfile, TraderProfile.user_id == SocialTradeEvent.actor_user_id)
+        .outerjoin(SocialPreference, SocialPreference.user_id == SocialTradeEvent.actor_user_id)
+        .filter(SocialTradeEvent.event_id == event_id, SocialTradeEvent.event_type.in_(ROOT_TYPES))
+        .first()
+    )
+    if row is None:
+        return None, False
+    event, profile, _preference = row
+    shown = (
+        _roots(session, ViewerScope(viewer_id=viewer_id))
+        .filter(SocialTradeEvent.event_id == event_id)
+        .first()
+    )
+    visible = bool(shown and drop_thin_momentum(session, [shown]))
+    if visible and profile is not None:
+        visible = bool(sharing_trader(session, viewer_id, profile.id, through_own_block=True))
+    return card_payloads(session, viewer_id, [row])[0], visible
+
+
+def card_payloads(session: Session, viewer_id: int, rows: list) -> list[dict]:
+    return _hydrate(session, viewer_id, rows, followed_user_ids(session, viewer_id))
+
+
 MAX_FOLLOWS = 500
 
 
@@ -361,6 +415,12 @@ def set_follow(session: Session, viewer_id: int, trader_user: int, follow: bool)
         session.add(SocialFollow(follower_id=viewer_id, trader_user_id=trader_user))
         session.flush()
     return follow_state(session, viewer_id, trader_user)
+
+
+def followable_user_id(session: Session, viewer_id: int, trader_id: int) -> Optional[int]:
+    """A trader this viewer may start following: one who is on the feed for them."""
+    found = sharing_trader(session, viewer_id, trader_id)
+    return found[0].user_id if found else None
 
 
 def trader_user_id(session: Session, trader_id: int, require_public: bool = True) -> Optional[int]:

@@ -18,6 +18,7 @@ from bot.config.settings import settings
 from bot.config.tokens import TOKENS, get_token_address
 from bot.models.social_feed import SocialTradeEvent
 from bot.services.market_data import GECKO_NETWORK
+from bot.services.social_feed.switch import read_switch
 
 STALE_AFTER = timedelta(hours=24)
 
@@ -75,9 +76,10 @@ def actions_paused(session: Session) -> bool:
     """Whether an operator has paused acting on cards.
 
     The one hook for the operator switch. Cards, previews, fills, copies and
-    intents all call it, each time, inside the session that does the work.
+    intents all call it, each time, inside the session that does the work. Pausing
+    only the publishing of new trades leaves the cards already shown usable.
     """
-    return False
+    return read_switch(session).mode != "on"
 
 
 def _refused(code: str) -> dict:

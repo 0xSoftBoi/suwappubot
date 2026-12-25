@@ -234,12 +234,35 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
             SocialSignal,
             SocialTradeEvent,
         )
+        from bot.models.social_notifications import (
+            SocialFollowPreference,
+            SocialNotification,
+            SocialNotificationAttempt,
+            SocialNotificationCursor,
+            SocialNotificationSettings,
+            SocialTokenFollow,
+        )
+
+        # Social feed paper trading and the notes that link a tap to a later swap.
         from bot.models.social_paper import (
             SocialPaperAccount,
             SocialPaperFill,
             SocialPaperPosition,
             SocialPaperPreview,
             SocialTradeIntent,
+        )
+
+        # Social feed safety: blocks, reports, moderation, kill switch, launch gates.
+        from bot.models.social_safety import (
+            SocialBlock,
+            SocialGateRecord,
+            SocialHiddenEvent,
+            SocialModerationAction,
+            SocialPublicName,
+            SocialReport,
+            SocialReportState,
+            SocialSuspension,
+            SocialSwitch,
         )
 
         # Agent registration models

@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Optional
 
-from sqlalchemy import and_, case, exists, func, or_, text
+from sqlalchemy import String, and_, case, cast, exists, func, literal, or_, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 
@@ -27,9 +27,14 @@ from bot.config.settings import settings
 from bot.config.tokens import TOKENS
 from bot.models.copy_trading import CopyTrade, TraderProfile
 from bot.models.social_feed import SocialPreference, SocialTradeEvent
+from bot.models.social_safety import SocialBlock, SocialHiddenEvent, SocialSuspension
 from bot.models.swap import SwapStatus, SwapTransaction
+from bot.services.social_feed.safeguards import unusual_now
+from bot.services.social_feed.switch import read_switch
 from bot.services.social_feed.visibility import (
+    ACTOR_SUSPENDED,
     ACTOR_WITHDRAWN,
+    CARD_REMOVED,
     COPY_COMPLETED,
     MOMENTUM_MIN_TRADERS,
     MOMENTUM_WINDOW,
@@ -38,7 +43,10 @@ from bot.services.social_feed.visibility import (
     SWAP_RETRACTED,
     TOKEN_MOMENTUM,
     TRADE_TYPES,
+    VIEWER_WITHDRAWN,
+    before_suspension_end,
     public_buyers,
+    suspended,
 )
 from database.db import get_session, run_in_db
 
@@ -50,9 +58,6 @@ PUBLISH_WINDOW = timedelta(days=7)
 CORRECTION_WINDOW = timedelta(hours=48)
 
 MOMENTUM_COOLDOWN = timedelta(hours=6)
-# A web wallet's swap is recorded when the client reports it, up to a quote's
-# lifetime after it was signed, so consent has to be older than that.
-EXTERNAL_RECORD_LAG = timedelta(seconds=60)
 
 STABLES = frozenset(
     {symbol.upper() for symbol, token in TOKENS.items() if token.is_stablecoin}
@@ -122,9 +127,16 @@ def _consented_trade() -> tuple:
         TraderProfile.is_public.is_(True),
         SocialPreference.share_trades.is_(True),
         SwapTransaction.created_at >= SocialPreference.share_trades_since,
+        or_(
+            SwapTransaction.idempotency_key.is_(None),
+            SwapTransaction.idempotency_key.notlike("ext:%"),
+            SwapTransaction.created_at >= SocialPreference.share_web_trades_since,
+        ),
         # An agent key can act for an organization; its trades are not covered by
         # one person's sharing switch.
         SwapTransaction.agent_id.is_(None),
+        # Neither during a suspension nor afterwards as a backlog.
+        ~before_suspension_end(SwapTransaction.user_id, SwapTransaction.created_at),
     )
 
 
@@ -172,12 +184,19 @@ class SocialEventPublisher:
     def run_once(self) -> dict[str, int]:
         """One pass. Each step commits by itself so one failure cannot undo another."""
         counts: dict[str, int] = {}
-        for name, step in (
-            ("withdrawn", self._publish_withdrawals),
-            ("trades", self._publish_trades),
-            ("corrections", self._publish_corrections),
-            ("momentum", self._publish_momentum),
+        # Taking cards down never stops. New cards wait until the switch allows
+        # them; with no answer from the database there is nothing to publish.
+        with get_session() as session:
+            publishes = read_switch(session).publishes
+        for name, step, adds_cards in (
+            ("withdrawn", self._publish_withdrawals, False),
+            ("removed", self._publish_removals, False),
+            ("trades", self._publish_trades, True),
+            ("corrections", self._publish_corrections, False),
+            ("momentum", self._publish_momentum, True),
         ):
+            if adds_cards and not publishes:
+                continue
             try:
                 with get_session() as session:
                     _lock_stream(session)
@@ -271,10 +290,6 @@ class SocialEventPublisher:
 
         count = 0
         for swap, pref in rows:
-            if (swap.idempotency_key or "").startswith(
-                "ext:"
-            ) and swap.created_at < pref.share_trades_since + EXTERNAL_RECORD_LAG:
-                continue
             is_copy, credit = self._copied_from(session, swap)
             side = classify_side(swap.from_token, swap.to_token)
             is_sell = side == "sell"
@@ -337,6 +352,7 @@ class SocialEventPublisher:
                         SocialTradeEvent.amount_usd.isnot(None),
                         SocialTradeEvent.received_usd.is_(None),
                         SwapTransaction.realized_to_amount_usd.isnot(None),
+                        ~suspended(SocialTradeEvent.actor_user_id),
                         ~exists().where(
                             and_(
                                 later.root_id == SocialTradeEvent.root_id,
@@ -436,6 +452,98 @@ class SocialEventPublisher:
             )
         return count
 
+    def _publish_removals(self, session: Session) -> int:
+        """Tell open clients about suspensions, hidden cards and blocks.
+
+        Each notice is keyed by the row that caused it, and readers see it only
+        while that row is in force.
+        """
+        now = datetime.utcnow()
+        since = now - PUBLISH_WINDOW
+
+        def announced(prefix: str, row_id):
+            key = literal(prefix) + cast(row_id, String)
+            return exists().where(SocialTradeEvent.idempotency_key == key)
+
+        notices: list[SocialTradeEvent] = []
+
+        def notice(event_type: str, key: str, root_id: Optional[str] = None, **who) -> None:
+            event_id = str(uuid.uuid4())
+            notices.append(
+                SocialTradeEvent(
+                    event_id=event_id,
+                    root_id=root_id or event_id,
+                    revision=0,
+                    idempotency_key=key,
+                    event_type=event_type,
+                    occurred_at=now,
+                    published_at=now,
+                    **who,
+                )
+            )
+
+        for row in (
+            session.query(SocialSuspension)
+            .filter(
+                SocialSuspension.ended_at.is_(None),
+                SocialSuspension.started_at >= since,
+                exists().where(
+                    and_(
+                        SocialTradeEvent.actor_user_id == SocialSuspension.user_id,
+                        SocialTradeEvent.event_type.in_(TRADE_TYPES),
+                    )
+                ),
+                ~announced("suspended:", SocialSuspension.id),
+            )
+            .limit(BATCH_SIZE)
+        ):
+            notice(ACTOR_SUSPENDED, f"suspended:{row.id}", actor_user_id=row.user_id)
+
+        root = aliased(SocialTradeEvent)
+        for row, author in (
+            session.query(SocialHiddenEvent, root.actor_user_id)
+            .join(root, root.event_id == SocialHiddenEvent.root_id)
+            .filter(
+                SocialHiddenEvent.lifted_at.is_(None),
+                SocialHiddenEvent.hidden_at >= since,
+                ~announced("hidden:", SocialHiddenEvent.id),
+            )
+            .limit(BATCH_SIZE)
+        ):
+            # The author is stored so that blocks apply to the notice. It is not sent.
+            notice(CARD_REMOVED, f"hidden:{row.id}", root_id=row.root_id, actor_user_id=author)
+
+        for flag, prefix, author, audience in (
+            (
+                SocialBlock.notify_blocked,
+                "blocked:",
+                SocialBlock.blocker_id,
+                SocialBlock.blocked_id,
+            ),
+            (
+                SocialBlock.notify_blocker,
+                "blocker:",
+                SocialBlock.blocked_id,
+                SocialBlock.blocker_id,
+            ),
+        ):
+            for row_id, author_id, viewer_id in (
+                session.query(SocialBlock.id, author, audience)
+                .filter(
+                    flag.is_(True),
+                    SocialBlock.created_at >= since,
+                    ~announced(prefix, SocialBlock.id),
+                )
+                .limit(BATCH_SIZE)
+            ):
+                notice(
+                    VIEWER_WITHDRAWN,
+                    f"{prefix}{row_id}",
+                    actor_user_id=author_id,
+                    related_user_id=viewer_id,
+                )
+        return sum(self._add(session, event) for event in notices)
+
     def _publish_momentum(self, session: Session) -> int:
         """Several public traders buying one token, counted from the stream itself."""
         now = datetime.utcnow()
@@ -449,7 +557,10 @@ class SocialEventPublisher:
             .all()
         )
         count = 0
+        unusual = unusual_now(session, now) if rows else set()
         for chain, token, trader_count in rows:
+            if (chain, token) in unusual:
+                continue
             recent = session.query(
                 exists().where(
                     and_(
