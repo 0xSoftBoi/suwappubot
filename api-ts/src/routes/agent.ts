@@ -2684,11 +2684,10 @@ agentRoutes.post('/execute', async (c) => {
 		// Without wallet_address this is only a price quote, so nothing is gated
 		// (an allowed evaluation counts toward the agent's rolling limits).
 		if (wallet_address) {
-			const apiKeyCtx = c.get('apiKeyAuth') as { orgId: string } | undefined
 			const gateResponse = await enforcePolicyGateForFreshQuote(
 				c,
 				agentIdentifierOf(agent),
-				apiKeyCtx?.orgId ?? null,
+				null, // requireAgentKey: an organisation key never reaches this route
 				quote,
 				false,
 				wallet_address,
