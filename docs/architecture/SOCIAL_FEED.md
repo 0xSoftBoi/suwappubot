@@ -244,7 +244,7 @@ the main nav, on the desk it is a bottom tab. `webapp/` and `mobile/` have none.
 
 - `lib/socialStream.ts` keeps one connection while the feed is on screen. It
   pauses with the page, treats 25 seconds of silence as a dead connection, waits
-  as long as `Retry-After` says and stops on 401 and 404. A `resync` with reason
+  as long as `Retry-After` says and stops on 401, 404 and when the feed is turned off. A `resync` with reason
   `busy` only waits, because nothing was missed.
 - `lib/socialFeedStore.ts` holds the lists, outside the query cache: an event that
   lands while the next page loads must not be lost. It outlives the panel, so
@@ -257,6 +257,21 @@ the main nav, on the desk it is a bottom tab. `webapp/` and `mobile/` have none.
 - A trade button takes a chain and a token from `action.market` and nothing else.
 - `?social=<event id>` opens one card. The id is taken out of the address and kept
   for 15 minutes so that it survives signing in.
+
+- The operator switch reaches the screen through a refused request (503 with
+  `Retry-After`) or a `resync` with reason `off`. While the feed is off or read-only
+  the client asks `/config` about once a minute, otherwise never again after the
+  first time. Off empties the lists and keeps the tab, because settings, blocks and
+  reports still work. `/config` cannot tell "off for now" from "not deployed", so a
+  page opened while the feed is off has no Feed tab.
+- `BlockSheet` changes nothing before the server has stored the block. `copying: true`
+  keeps it open to say that copy trading goes on and to link to the trader's profile.
+- `ReportSheet` holds its own copy of the card, so it survives the card's removal.
+- Usage events need `metrics: true` in `/config`. `useSeenCards` counts a card once
+  half of it was in view for a second, on a visible page with no sheet over it. `open`
+  is the card's details sheet, `action` is a press on trade. `lib/socialQuotes.ts`
+  listens to the ticket's quote queries for 30 minutes after that press. The terminal
+  sends no `trade_failed` or `trade_cancelled`. Nothing here goes to PostHog.
 
 To add an action to a card's menu, add an entry in `actionsFor` in
 `SocialHome.tsx`. There is no "save", because the API has nowhere to keep it.

@@ -1,6 +1,7 @@
 import { memo, useEffect, useId, useRef, useState } from 'react'
 import { useCardRisk } from '../../hooks/useSocialFeed'
 import type { SocialCard } from '../../lib/socialApi'
+import { CardNotices } from './CardNotices'
 import { chainLabel, describeCard, formatUsd, timeAgo } from './format'
 import { RiskChip, riskState } from './RiskChip'
 
@@ -200,6 +201,7 @@ export const SocialCardRow = memo(function SocialCardRow({
 
       <div className={compact ? 'col-span-2 min-w-0' : 'min-w-0'}>
         <TradeLine card={card} onTrader={handlers.onTrader} />
+        <CardNotices card={card} />
         {!action.eligible && action.reason && (
           <p id={reasonId} className="mt-0.5 text-[11px] text-terminal-text-secondary">
             {action.reason}

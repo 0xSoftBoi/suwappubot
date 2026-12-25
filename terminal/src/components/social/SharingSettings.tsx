@@ -1,8 +1,9 @@
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useSharing, useUpdateSharing } from '../../hooks/useSocialFeed'
 import { errorMessage, errorStatus, type SharingUpdate } from '../../lib/socialApi'
 import { WalletConnect } from '../auth/WalletConnect'
 import { TerminalSkeletonText } from '../foundation'
+import { SuspendedNotice } from './SuspendedNotice'
 
 function Switch({
   label,
@@ -55,8 +56,11 @@ function Switch({
   )
 }
 
-/** Whether, and as whom, this person's trades appear on the feed. */
-export function SharingSettings() {
+/**
+ * Whether, and as whom, this person's trades appear on the feed. `paused` means
+ * the server refuses to publish more for now. Publishing less always works.
+ */
+export function SharingSettings({ paused = false }: { paused?: boolean }) {
   const { data, isError, refetch } = useSharing()
   const update = useUpdateSharing()
   const nameId = useId()
@@ -64,6 +68,8 @@ export function SharingSettings() {
   const [confirmPublic, setConfirmPublic] = useState(false)
   const [needsProof, setNeedsProof] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [nameError, setNameError] = useState<string | null>(null)
+  const nameInput = useRef<HTMLInputElement>(null)
   const [notice, setNotice] = useState<string | null>(null)
 
   const savedName = data?.publicName ?? ''
@@ -95,13 +101,22 @@ export function SharingSettings() {
     setError(null)
     setNotice(null)
     setNeedsProof(false)
+    setNameError(null)
     try {
       await update.mutateAsync(body)
       setConfirmPublic(false)
       setNotice(done)
     } catch (cause) {
       const status = errorStatus(cause)
-      if (status === 409 && body.shareTrades) setConfirmPublic(true)
+      // 409 is about the profile or about the name. The server looks at the profile first.
+      if (status === 409 && body.shareTrades && !data.profilePublic && !body.makeProfilePublic) {
+        setConfirmPublic(true)
+      } else if (status === 409 || (status === 422 && body.publicName)) {
+        setConfirmPublic(false)
+        setNameError(errorMessage(cause, "That name can't be used. Choose another one."))
+        nameInput.current?.focus()
+        void refetch()
+      }
       else if (status === 403) setNeedsProof(true)
       else setError(errorMessage(cause, "Couldn't save that. Try again."))
     }
@@ -119,7 +134,9 @@ export function SharingSettings() {
         ...(nameChanged ? { publicName: trimmed } : {}),
         ...(makeProfilePublic ? { makeProfilePublic: true } : {}),
       },
-      'Sharing is on. Trades you start from now on will appear on the feed.',
+      data.suspended
+        ? 'Sharing is on, but your trades stay off the feed for now.'
+        : 'Sharing is on. Trades you start from now on will appear on the feed.',
     )
   }
 
@@ -131,10 +148,17 @@ export function SharingSettings() {
 
   return (
     <section aria-label="Sharing" className="space-y-4 px-4 pb-4 pt-2">
+      <SuspendedNotice sharing={data} />
+      {paused && (
+        <p className="pt-2 text-xs text-terminal-text-secondary">
+          Starting to share, showing sizes and choosing a name are paused for now. Turning things off
+          still works.
+        </p>
+      )}
       <Switch
         label="Share my trades"
         checked={data.shareTrades}
-        disabled={update.isPending}
+        disabled={update.isPending || (paused && !data.shareTrades)}
         onChange={(next) => {
           if (next) startSharing(false)
           else {
@@ -220,24 +244,33 @@ export function SharingSettings() {
         </label>
         <div className="mt-1.5 flex gap-2">
           <input
+            ref={nameInput}
             id={nameId}
             value={name}
             maxLength={30}
             autoComplete="off"
             placeholder={defaultName}
-            aria-describedby={`${nameId}-hint`}
-            aria-invalid={!nameFits || undefined}
-            onChange={(event) => setName(event.target.value)}
+            aria-describedby={`${nameId}-hint${nameError ? ` ${nameId}-error` : ''}`}
+            aria-invalid={!nameFits || !!nameError || undefined}
+            onChange={(event) => {
+              setName(event.target.value)
+              setNameError(null)
+            }}
             className="terminal-input min-h-11 min-w-0 flex-1 text-sm"
           />
           <button
             type="submit"
-            disabled={!nameChanged || !nameFits || update.isPending}
+            disabled={!nameChanged || !nameFits || update.isPending || (paused && !!trimmed)}
             className="terminal-button-secondary min-h-11 text-xs"
           >
             Save
           </button>
         </div>
+        {nameError && (
+          <p id={`${nameId}-error`} role="alert" className="mt-1 text-xs text-bear">
+            {nameError}
+          </p>
+        )}
         <p
           id={`${nameId}-hint`}
           className={`mt-1 text-xs ${nameFits ? 'text-terminal-text-secondary' : 'text-bear'}`}
@@ -249,7 +282,7 @@ export function SharingSettings() {
       <Switch
         label="Show trade size"
         checked={data.showAmounts}
-        disabled={update.isPending}
+        disabled={update.isPending || (paused && !data.showAmounts)}
         onChange={(next) =>
           void send(
             { showAmounts: next },

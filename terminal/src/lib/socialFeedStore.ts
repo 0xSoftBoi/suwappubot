@@ -1,6 +1,7 @@
 import {
   errorMessage,
   errorStatus,
+  isSwitchedOff,
   socialApi,
   type FeedKind,
   type FeedPage,
@@ -37,6 +38,9 @@ export interface FeedState {
   loadId: number
 }
 
+/** The operator switch. Only an answer from the server moves it. */
+export type FeedSwitch = 'on' | 'read_only' | 'off'
+
 export interface SocialState {
   active: FeedKind
   feeds: Record<FeedKind, FeedState>
@@ -47,6 +51,7 @@ export interface SocialState {
   hidden: ReadonlySet<string>
   linked: { id: string; status: 'loading' | 'ready' | 'gone' | 'error' } | null
   connection: StreamStatus
+  switch: FeedSwitch
   /** When the feed stopped being live, or null while it is. */
   staleSince: number | null
 }
@@ -83,6 +88,7 @@ const isAfter = (a: string, b: string) => BigInt(a) > BigInt(b)
 
 export const hiddenTrader = (traderId: string) => `trader:${traderId}`
 export const hiddenToken = (chain: string, token: string) => `token:${chain}:${token}`.toLowerCase()
+export const hiddenBlock = (traderId: string) => `block:${traderId}`
 export const hiddenCard = (rootId: string) => `card:${rootId}`
 
 type Market = { chain: string; token: string }
@@ -96,7 +102,8 @@ export function isHidden(event: SocialEvent, hidden: ReadonlySet<string>): boole
   const market = marketOf(event)
   return (
     hidden.has(hiddenCard(event.rootId)) ||
-    (!!event.actor && hidden.has(hiddenTrader(event.actor.traderId))) ||
+    (!!event.actor &&
+      (hidden.has(hiddenTrader(event.actor.traderId)) || hidden.has(hiddenBlock(event.actor.traderId)))) ||
     (!!market && hidden.has(hiddenToken(market.chain, market.token)))
   )
 }
@@ -115,6 +122,7 @@ export class SocialFeedStore {
     hidden: new Set(),
     linked: null,
     connection: 'connecting',
+    switch: 'on',
     staleSince: null,
   }
   private listeners = new Set<() => void>()
@@ -173,6 +181,7 @@ export class SocialFeedStore {
 
   activate(kind: FeedKind) {
     if (this.state.active !== kind) this.update((s) => void (s.active = kind))
+    if (this.state.switch === 'off') return
     const { status } = this.state.feeds[kind]
     if (status === 'idle' || status === 'error') void this.reload(kind).catch(() => {})
     else this.scheduleHydrate()
@@ -205,6 +214,7 @@ export class SocialFeedStore {
           if (feed.status !== 'ready') feed.status = 'error'
           if (errorStatus(error) === 401) s.connection = 'signed-out'
         })
+        if (isSwitchedOff(error)) this.setSwitch('off')
       }
       throw error
     }
@@ -254,6 +264,7 @@ export class SocialFeedStore {
       })
     } catch (error) {
       if (load !== this.loads[kind]) return
+      if (isSwitchedOff(error)) return this.setSwitch('off')
       if (errorStatus(error) === 422) return this.reload(kind).catch(() => {})
       this.update((s) => {
         s.feeds[kind].loadingMore = false
@@ -273,7 +284,7 @@ export class SocialFeedStore {
     try {
       await this.reload(active)
     } catch (error) {
-      this.cursor = before
+      if (this.state.switch !== 'off') this.cursor = before
       throw error
     }
   }
@@ -317,7 +328,32 @@ export class SocialFeedStore {
 
   // ── Live events ────────────────────────────────────────────────────────
 
+  /**
+   * Off empties the lists, because the feed may have been turned off over what is
+   * in them. Back on loads them again.
+   */
+  setSwitch(next: FeedSwitch) {
+    const before = this.state.switch
+    if (next === before) return
+    if (next === 'off') {
+      this.cursor = null
+      this.log = []
+      this.incoming = []
+      for (const kind of FEED_KINDS) this.expire(kind)
+      this.update((s) => {
+        s.cards = {}
+        s.raw = {}
+        if (s.linked) s.linked = { id: s.linked.id, status: 'loading' }
+      })
+    }
+    this.update((s) => void (s.switch = next))
+    if (before !== 'off') return
+    this.activate(this.state.active)
+    if (this.state.linked) void this.openLinked(this.state.linked.id)
+  }
+
   setConnection = (connection: StreamStatus) => {
+    if (connection === 'off') this.setSwitch('off')
     this.update((s) => {
       s.connection = connection
       s.staleSince = connection === 'live' ? null : (s.staleSince ?? Date.now())
@@ -358,26 +394,32 @@ export class SocialFeedStore {
         return
       }
       case 'swap.retracted':
+      case 'card.removed':
         this.remove(s, (known) => known.rootId === event.rootId)
         this.checkMomentum()
         return
       case 'actor.withdrawn': {
         const traderId = event.actor?.traderId
         if (!traderId) return
-        const older = (known: SocialEvent) => isAfter(event.cursor, known.cursor)
-        this.remove(s, (known) => known.actor?.traderId === traderId && older(known))
-        for (const map of [s.cards, s.raw] as Record<string, SocialEvent>[]) {
-          for (const [id, known] of Object.entries(map)) {
-            if (known.copiedFrom?.traderId === traderId && older(known)) {
-              map[id] = { ...known, copiedFrom: null }
-            }
-          }
-        }
+        this.dropTrader(s, traderId, (known) => isAfter(event.cursor, known.cursor))
         this.checkMomentum()
         return
       }
-      default:
+      case 'swap.completed':
+      case 'copy.completed':
+      case 'token.momentum':
         this.arrive(s, event)
+    }
+  }
+
+  private dropTrader(s: SocialState, traderId: string, which: (event: SocialEvent) => boolean) {
+    this.remove(s, (known) => known.actor?.traderId === traderId && which(known))
+    for (const map of [s.cards, s.raw] as Record<string, SocialEvent>[]) {
+      for (const [id, known] of Object.entries(map)) {
+        if (known.copiedFrom?.traderId === traderId && which(known)) {
+          map[id] = { ...known, copiedFrom: null }
+        }
+      }
     }
   }
 
@@ -483,6 +525,7 @@ export class SocialFeedStore {
       this.nextHydrateAt = Date.now() + HYDRATE_RETRY_MS
       // Signed out or switched off. The stream reports it.
       if (errorStatus(error) === 401 || errorStatus(error) === 404) this.incoming = []
+      if (isSwitchedOff(error)) this.setSwitch('off')
     } finally {
       this.hydrating = false
       this.scheduleHydrate()
@@ -661,9 +704,28 @@ export class SocialFeedStore {
       this.signals.delete(key)
       this.setHidden(key, false)
     }
+    this.startOver()
+  }
+
+  private startOver() {
     const { active } = this.state
     for (const kind of FEED_KINDS) if (kind !== active) this.expire(kind)
-    void this.reload(active).catch(() => {})
+    if (this.state.switch !== 'off') void this.reload(active).catch(() => {})
+  }
+
+  /** The server stored a block. The stream says the same later, for other screens. */
+  blocked(traderId: string) {
+    this.setHidden(hiddenBlock(traderId), true)
+    this.update((s) => {
+      const linked = s.linked && s.cards[s.linked.id]
+      if (linked?.actor?.traderId === traderId) s.linked = null
+      this.dropTrader(s, traderId, () => true)
+    })
+  }
+
+  unblocked(traderId: string) {
+    this.setHidden(hiddenBlock(traderId), false)
+    this.startOver()
   }
 
   // ── Shared links ───────────────────────────────────────────────────────
@@ -681,8 +743,10 @@ export class SocialFeedStore {
       if (this.state.linked?.id !== id) return
       set(card ? 'ready' : 'gone', card)
       this.update((s) => this.replay(s, since))
-    } catch {
-      if (this.state.linked?.id === id) set('error')
+    } catch (error) {
+      if (this.state.linked?.id !== id) return
+      if (isSwitchedOff(error)) this.setSwitch('off')
+      else set('error')
     }
   }
 

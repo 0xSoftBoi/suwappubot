@@ -5,7 +5,6 @@ import { useAuth } from '../contexts/AuthContext'
 import { usePair } from '../contexts/PairContext'
 import { useTrading } from '../contexts/TradingContext'
 import { api } from '../lib/api'
-import { captureTerminalEvent } from '../lib/posthog'
 import { pairFromToken } from '../lib/quoteTokens'
 import {
   errorMessage,
@@ -96,7 +95,9 @@ export function useMutedSignals() {
  * Load a card's token into the trade ticket. Only the chain and token come from
  * the card. The amount, the quote and the review are the viewer's own.
  */
-export function useOpenMarket(onOpened: () => void) {
+export function useOpenMarket(
+  onOpened: (card: SocialCard, market: { chain: string; address: string }) => void,
+) {
   const { setSelectedPair } = usePair()
   const { setTradingMode, setSide } = useTrading()
   const [openingId, setOpeningId] = useState<string | null>(null)
@@ -111,11 +112,6 @@ export function useOpenMarket(onOpened: () => void) {
           match.symbol.toLowerCase() === market.token.toLowerCase() && match.chain === market.chain,
       )
       if (matches.length !== 1) {
-        captureTerminalEvent('social_ticket_blocked', {
-          token: market.token,
-          chain: market.chain,
-          reason: matches.length ? 'ambiguous_symbol' : 'not_found',
-        })
         toast.error(
           matches.length
             ? `More than one token is called ${market.token}. Search for its address to pick the right one.`
@@ -126,9 +122,8 @@ export function useOpenMarket(onOpened: () => void) {
       setSelectedPair(pairFromToken(matches[0]))
       setTradingMode('spot')
       setSide(card.trade?.side === 'sell' ? 'sell' : 'buy')
-      captureTerminalEvent('social_ticket_loaded', { token: market.token, chain: market.chain })
       toast.success(`${market.token} loaded in the trade ticket. Review before confirming.`)
-      onOpened()
+      onOpened(card, matches[0])
     } catch (error) {
       toast.error(errorMessage(error, `Couldn't load ${market.token}. Try again.`))
     } finally {

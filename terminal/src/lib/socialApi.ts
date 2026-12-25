@@ -32,6 +32,7 @@ export type SocialEventType =
   | 'swap.retracted'
   | 'token.momentum'
   | 'actor.withdrawn'
+  | 'card.removed'
 
 /** What the live stream sends. */
 export interface SocialEvent {
@@ -42,7 +43,7 @@ export interface SocialEvent {
   revision: number
   occurredAt: string
   publishedAt: string
-  /** `actor.withdrawn` carries the trader id alone. */
+  /** `actor.withdrawn` carries the trader id alone, `card.removed` nobody. */
   actor: SocialActor | null
   trade: SocialTrade | null
   copiedFrom: { traderId: string; name: string } | null
@@ -57,7 +58,8 @@ export interface SocialCard extends SocialEvent {
     reason: string | null
     market: { chain: string; token: string } | null
   }
-  risk: { status: string; href: string }
+  /** `notices` are neutral remarks about activity in the feed, in the API's own words. */
+  risk: { status: string; href: string; notices?: { code: string; text: string }[] }
 }
 
 export interface FeedPage {
@@ -81,6 +83,10 @@ export interface SharingState {
   profilePublic: boolean
   traderId: string | null
   publicName: string | null
+  /** An operator took this person's trades off the feed. */
+  suspended?: boolean
+  /** Null while suspended means that no end is set. */
+  suspendedUntil?: string | null
 }
 
 export interface SharingUpdate {
@@ -102,10 +108,19 @@ export interface MutedSignal {
   createdAt: string
 }
 
+/** Which parts of the feed are on. An operator can change `readOnly` at any time. */
+export interface SocialConfig {
+  feed?: boolean
+  readOnly?: boolean
+  notifications?: boolean
+  paper?: boolean
+  metrics?: boolean
+}
+
 const BASE = '/webapp/social'
 
 export const socialApi = {
-  config: () => request<{ feed?: boolean }>(`${BASE}/config`),
+  config: () => request<SocialConfig>(`${BASE}/config`),
 
   feed(kind: FeedKind, cursor?: string | null, limit = 20) {
     const params = new URLSearchParams({ limit: String(limit) })
@@ -137,6 +152,11 @@ export type SocialApi = typeof socialApi
 export function errorStatus(error: unknown): number | undefined {
   const status = (error as { status?: unknown } | null)?.status
   return typeof status === 'number' ? status : undefined
+}
+
+/** The operator switch refused this. A database outage also answers 503, but names no wait. */
+export function isSwitchedOff(error: unknown): boolean {
+  return errorStatus(error) === 503 && (error as { retryAfter?: unknown }).retryAfter !== undefined
 }
 
 export function errorMessage(error: unknown, fallback: string): string {

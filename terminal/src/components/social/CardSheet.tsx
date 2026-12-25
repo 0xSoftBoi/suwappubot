@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { useCardRisk } from '../../hooks/useSocialFeed'
 import type { SocialCard } from '../../lib/socialApi'
+import { CardNotices } from './CardNotices'
 import { describeCard } from './format'
 import { RiskChip, riskState } from './RiskChip'
 import { SocialSheet } from './SocialSheet'
@@ -54,6 +55,7 @@ export function CardSheet({
             ))}
           </ul>
         )}
+        <CardNotices card={card} className="mt-2" />
       </section>
       <ul className="py-1">
         {actions.map((action) => (

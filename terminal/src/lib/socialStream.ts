@@ -20,6 +20,8 @@ export type StreamStatus =
   | 'paused'
   | 'signed-out'
   | 'unavailable'
+  /** An operator turned the feed off for now. Whoever opened the stream decides when to ask again. */
+  | 'off'
 
 export interface StreamHandlers {
   getCursor: () => string | null
@@ -166,7 +168,7 @@ export function openSocialStream(handlers: StreamHandlers): SocialStream {
     }
 
     let readyAt = 0
-    let next = 'retry' as 'retry' | 'resync' | 'reconnect'
+    let next = 'retry' as 'retry' | 'resync' | 'reconnect' | 'off'
     // The server ends every connection after a few minutes. That is not news.
     if (attempt === 0 && status !== 'live') report('connecting')
     try {
@@ -181,6 +183,7 @@ export function openSocialStream(handlers: StreamHandlers): SocialStream {
       if (!isCurrent()) return
       if (res.status === 401) return stop('signed-out')
       if (res.status === 404) return stop('unavailable')
+      if (res.status === 503 && res.headers.has('Retry-After')) return stop('off')
       const isStream = res.headers.get('Content-Type')?.includes('text/event-stream')
       if (!res.ok || !res.body || !isStream) {
         notBefore = Date.now() + retryAfterMs(res.headers.get('Retry-After'))
@@ -206,7 +209,8 @@ export function openSocialStream(handlers: StreamHandlers): SocialStream {
         } else if (event === 'resync') {
           // "busy" is about room on the server. Nothing was missed, so the
           // cursor still works and the reader keeps their place.
-          if (body.reason !== 'busy') next = 'resync'
+          if (body.reason === 'off') next = 'off'
+          else if (body.reason !== 'busy') next = 'resync'
           ended = true
         }
       })
@@ -223,6 +227,7 @@ export function openSocialStream(handlers: StreamHandlers): SocialStream {
     }
     if (!isCurrent()) return
 
+    if (next === 'off') return stop('off')
     drop()
     const wasStable = readyAt > 0 && Date.now() - readyAt >= STABLE_MS
     if (wasStable) attempt = 0

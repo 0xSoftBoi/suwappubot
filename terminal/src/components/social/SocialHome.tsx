@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import toast from 'react-hot-toast'
 import { useAuth } from '../../contexts/AuthContext'
 import { useIsMobile } from '../../hooks/useIsMobile'
@@ -17,7 +18,10 @@ import {
   useSocialStore,
   useSocialStream,
 } from '../../hooks/useSocialFeed'
-import { captureTerminalEvent } from '../../lib/posthog'
+import { useSocialConfig } from '../../hooks/useSocialFeedEnabled'
+import { findPlace, useMetricsFor, useSeenCards } from '../../hooks/useSocialMetrics'
+import { useSocialSwitch } from '../../hooks/useSocialSwitch'
+import { trackSocial } from '../../lib/socialAnalytics'
 import { errorMessage, type FeedKind, type SignalRequest, type SocialCard } from '../../lib/socialApi'
 import {
   hiddenCard,
@@ -29,16 +33,22 @@ import {
   type SocialFeedStore,
   type SocialState,
 } from '../../lib/socialFeedStore'
+import { watchTicketQuotes } from '../../lib/socialQuotes'
 import { shareSocialLink, takeSocialLink } from '../../lib/socialShare'
 import { WalletConnect } from '../auth/WalletConnect'
 import { CopyTradingDashboard } from '../copy/CopyTradingDashboard'
 import { TerminalSkeleton } from '../foundation'
+import { BlockedList } from './BlockedList'
+import { BlockSheet } from './BlockSheet'
 import { CardSheet, type CardAction } from './CardSheet'
 import { chainLabel, describeCard, timeAgo } from './format'
 import { MutedList } from './MutedList'
+import { ReportList } from './ReportList'
+import { ReportSheet } from './ReportSheet'
 import { SharingSettings } from './SharingSettings'
 import { SocialCardRow, type CardHandlers } from './SocialCardRow'
 import { SocialSheet } from './SocialSheet'
+import { FeedOff, StandingNotice } from './SwitchNotice'
 
 const TABS: { id: FeedKind; label: string }[] = [
   { id: 'for-you', label: 'For You' },
@@ -52,6 +62,7 @@ const STALE_NOTICE_MS = 8_000
 
 export function SocialHome({ onOpenTicket }: { onOpenTicket: () => void }) {
   const { isAuthenticated, isLoading, userId } = useAuth()
+  useMetricsFor(isAuthenticated ? userId : null, useSocialConfig()?.metrics === true)
   if (isLoading) return <CardSkeletons />
   if (!isAuthenticated || userId === null) return <SignIn>See what other traders share, live.</SignIn>
   return <Feed key={userId} store={socialStoreFor(userId)} onOpenTicket={onOpenTicket} />
@@ -80,12 +91,22 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
   const [sheetCard, setSheetCard] = useState<SocialCard | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [signInOpen, setSignInOpen] = useState(false)
+  // Its own copy of the card, because a report has to work after the card is gone.
+  const [safety, setSafety] = useState<{ step: 'report' | 'block'; card: SocialCard } | null>(null)
   const [undo, setUndo] = useState<{ key: string; text: string } | null>(null)
   const [now, setNow] = useState(() => Date.now())
   const list = useRef<HTMLDivElement>(null)
 
   const { data: sharing } = useSharing()
-  const openMarket = useOpenMarket(onOpenTicket)
+  const client = useQueryClient()
+  const openMarket = useOpenMarket((card, market) => {
+    const place = findPlace(list.current, card.rootId)
+    if (place) watchTicketQuotes(client, place, market)
+    onOpenTicket()
+  })
+  const { check, checking, refused } = useSocialSwitch(store, state.switch)
+  const isOff = state.switch === 'off'
+  const readOnly = state.switch === 'read_only'
   const { isWalletConnecting } = useAuth()
 
   const signedOut = state.connection === 'signed-out'
@@ -125,9 +146,16 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
     store.setView({ atTop: element.scrollTop < 8 })
   }, [store, kind, feed.loadId, traderId])
 
-  const sheetOpen = !!sheetCard || settingsOpen || signInOpen
+  const sheetOpen = !!sheetCard || settingsOpen || signInOpen || !!safety
   const [pointed, setPointed] = useState(false)
   useEffect(() => store.setView({ busy: sheetOpen || pointed }), [store, sheetOpen, pointed])
+  useSeenCards({
+    on: useSocialConfig()?.metrics === true,
+    kind,
+    ready: feed.status === 'ready' && !traderId,
+    covered: sheetOpen,
+    list,
+  })
 
   const toTop = () => {
     if (list.current) list.current.scrollTop = 0
@@ -140,7 +168,6 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
       if (feed.pending.length || feed.behind) store.showNew(kind)
       return
     }
-    captureTerminalEvent('social_tab_selected', { tab: next })
     setPointed(false)
     store.activate(next)
   }
@@ -150,7 +177,10 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
       const { actor } = card
       if (!actor) return
       const want = !actor.isFollowed
-      captureTerminalEvent('social_follow', { follow: want })
+      if (want && store.getState().switch === 'read_only') {
+        toast('The feed is read-only for now. You can follow again when it is back.')
+        return
+      }
       try {
         const result = await store.setFollow(actor.traderId, want)
         if (!want && result.copying) {
@@ -158,13 +188,13 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
         }
       } catch (error) {
         toast.error(errorMessage(error, `Couldn't ${want ? 'follow' : 'unfollow'} ${actor.name}.`))
+        refused(error)
       }
     },
-    [store],
+    [store, refused],
   )
 
   const hide = async (key: string, body: SignalRequest, text: string) => {
-    captureTerminalEvent('social_signal', { kind: body.kind })
     setUndo({ key, text })
     // The card that had focus is gone, so keep keyboard users in the feed.
     list.current?.focus({ preventScroll: true })
@@ -188,7 +218,6 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
   const share = async (card: SocialCard) => {
     try {
       const how = await shareSocialLink(`${describeCard(card)} on Suwappu`, card.rootId)
-      if (how) captureTerminalEvent('social_shared', { how })
       if (how === 'copied') toast.success('Link copied')
     } catch {
       toast.error("Couldn't copy the link")
@@ -244,6 +273,22 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
             `Muted ${actor.name}`,
           ),
       })
+      actions.push({
+        id: 'block',
+        label: `Block ${actor.name}`,
+        hint: "You won't see each other on the feed",
+        tone: 'danger',
+        onSelect: () => setSafety({ step: 'block', card }),
+      })
+    }
+    if (!actor?.isYou) {
+      actions.push({
+        id: 'report',
+        label: 'Report',
+        hint: actor ? `Tell us about this trade or ${actor.name}` : 'Tell us what is wrong with this',
+        tone: 'danger',
+        onSelect: () => setSafety({ step: 'report', card }),
+      })
     }
     return actions
   }
@@ -253,15 +298,22 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
   openTicket.current = openMarket.open
   const handlers = useMemo<CardHandlers>(
     () => ({
-      onTrade: (card) => void openTicket.current(card),
+      onTrade: (card) => {
+        const place = findPlace(list.current, card.rootId)
+        if (place) trackSocial({ name: 'action', ...place })
+        void openTicket.current(card)
+      },
       onTrader: (id) => {
-        captureTerminalEvent('social_trader_opened')
         // The list goes away without the pointer ever leaving it.
         setPointed(false)
         setTraderId(id)
       },
       onFollow: (card) => void follow(card),
-      onMore: setSheetCard,
+      onMore: (card) => {
+        const place = findPlace(list.current, card.rootId)
+        if (place) trackSocial({ name: 'open', ...place })
+        setSheetCard(card)
+      },
     }),
     [follow],
   )
@@ -269,6 +321,12 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
   if (traderId) {
     return <CopyTradingDashboard traderId={traderId} onBack={() => setTraderId(null)} />
   }
+
+  /** The menu button these sheets were opened from, or the feed if the card has gone. */
+  const focusAfter = (card: SocialCard) =>
+    list.current?.querySelector<HTMLElement>(
+      `[data-card="${card.rootId}"] [aria-label^="More options"]`,
+    ) ?? list.current
 
   const row = (card: SocialCard) => (
     <SocialCardRow
@@ -290,7 +348,7 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
       <div className="flex shrink-0 items-center border-b border-terminal-border px-1">
         <FeedTabs kind={kind} compact={compact} onSelect={selectTab} />
         <div className="ml-auto flex items-center">
-          <Connection state={state} />
+          {!isOff && <Connection state={state} />}
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
@@ -301,17 +359,20 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
           >
             <SlidersIcon />
             <span className="max-[350px]:sr-only">
-              {sharing?.shareTrades ? 'Sharing on' : 'Share trades'}
+              {sharing?.suspended ? 'Settings' : sharing?.shareTrades ? 'Sharing on' : 'Share trades'}
             </span>
           </button>
         </div>
       </div>
 
-      <Notice
-        state={state}
-        compact={compact}
-        onRetry={signedOut ? () => setSignInOpen(true) : retry}
-      />
+      <StandingNotice readOnly={readOnly} sharing={sharing} onDetails={() => setSettingsOpen(true)} />
+      {!isOff && (
+        <Notice
+          state={state}
+          compact={compact}
+          onRetry={signedOut ? () => setSignInOpen(true) : retry}
+        />
+      )}
 
       <div
         ref={list}
@@ -337,8 +398,11 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
           }}
         />
         <div className="mx-auto w-full max-w-5xl">
-          <LinkedCard state={state} store={store} row={row} />
-          {(feed.status === 'loading' || feed.status === 'idle') && <CardSkeletons compact={compact} />}
+          {isOff && <FeedOff checking={checking} onCheck={() => void check()} />}
+          {!isOff && <LinkedCard state={state} store={store} row={row} />}
+          {!isOff && (feed.status === 'loading' || feed.status === 'idle') && (
+            <CardSkeletons compact={compact} />
+          )}
           {feed.status === 'error' && (
             <Message title={feed.error ?? "Couldn't load the feed"}>
               <button
@@ -357,7 +421,7 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
                   {feed.error}
                 </p>
               )}
-              <ul className="divide-y divide-terminal-border/60">
+              <ul data-feed={kind} className="divide-y divide-terminal-border/60">
                 {cards.map((card) => (
                   <li key={card.rootId}>{row(card)}</li>
                 ))}
@@ -367,7 +431,8 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
                 <Empty
                   kind={kind}
                   reason={feed.emptyReason}
-                  isSharing={!!sharing?.shareTrades}
+                  isSharing={!!sharing?.shareTrades && !sharing.suspended}
+                  canShare={!sharing?.shareTrades && !sharing?.suspended && !readOnly}
                   onShare={() => setSettingsOpen(true)}
                   onBrowse={() => selectTab('latest')}
                 />
@@ -400,6 +465,26 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
           onClose={() => setSheetCard(null)}
         />
       )}
+      {safety?.step === 'report' && (
+        <ReportSheet
+          card={safety.card}
+          compact={compact}
+          returnFocus={() => focusAfter(safety.card)}
+          onBlock={() => setSafety({ step: 'block', card: safety.card })}
+          onClose={() => setSafety(null)}
+        />
+      )}
+      {safety?.step === 'block' && safety.card.actor && (
+        <BlockSheet
+          card={safety.card}
+          actor={safety.card.actor}
+          store={store}
+          compact={compact}
+          returnFocus={() => focusAfter(safety.card)}
+          onOpenTrader={handlers.onTrader}
+          onClose={() => setSafety(null)}
+        />
+      )}
       {signInOpen && signedOut && (
         <SocialSheet title="Sign in again" compact={compact} onClose={resume}>
           <div className="px-4 py-4">
@@ -409,8 +494,10 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
       )}
       {settingsOpen && (
         <SocialSheet title="Feed settings" compact={compact} onClose={() => setSettingsOpen(false)}>
-          <SharingSettings />
+          <SharingSettings paused={state.switch !== 'on'} />
           <MutedList store={store} />
+          <BlockedList store={store} />
+          <ReportList />
         </SocialSheet>
       )}
     </div>
@@ -557,7 +644,7 @@ function LinkedCard({
   const card = state.cards[linked.id]
   if (card && isHidden(card, state.hidden)) return null
   return (
-    <section aria-label="Shared trade" className="border-b-4 border-terminal-border">
+    <section aria-label="Shared trade" data-feed="link" className="border-b-4 border-terminal-border">
       <div className="flex items-center justify-between pl-3 pr-1">
         <h2 className="text-xs font-semibold text-terminal-text-secondary">Shared with you</h2>
         <button
@@ -642,12 +729,14 @@ function Empty({
   kind,
   reason,
   isSharing,
+  canShare,
   onShare,
   onBrowse,
 }: {
   kind: FeedKind
   reason: string | null
   isSharing: boolean
+  canShare: boolean
   onShare: () => void
   onBrowse: () => void
 }) {
@@ -672,10 +761,12 @@ function Empty({
       text={
         isSharing
           ? 'Only trades people choose to share appear here. Yours will show up under Live after your next trade.'
-          : 'Only trades people choose to share appear here. You can be one of the first.'
+          : canShare
+            ? 'Only trades people choose to share appear here. You can be one of the first.'
+            : 'Only trades people choose to share appear here.'
       }
     >
-      {!isSharing && (
+      {canShare && (
         <button type="button" onClick={onShare} className="terminal-button min-h-11 text-xs">
           Share my trades
         </button>
