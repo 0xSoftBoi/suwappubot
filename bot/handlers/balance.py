@@ -2,10 +2,13 @@
 
 import asyncio
 import logging
+from decimal import Decimal
+
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes, CommandHandler
 
 from bot.models.user import User, Wallet
+from bot.services.savings_service import savings_service
 from bot.services.wallet import WalletService
 from bot.utils.formatters import format_amount, format_chain_name
 from bot.utils.telegram_safe import safe_md
@@ -66,12 +69,15 @@ async def balance_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 logger.warning(f"Failed to fetch balance for {address} on {chain_type}: {e}")
                 return {}
 
-        balance_results = await asyncio.gather(
-            *[fetch_wallet_balance(w) for w in wallet_infos], return_exceptions=True
+        balance_results, savings = await asyncio.gather(
+            asyncio.gather(
+                *[fetch_wallet_balance(w) for w in wallet_infos], return_exceptions=True
+            ),
+            _savings_line(wallet_infos),
         )
 
         # Build per-wallet display with full addresses
-        text = _format_wallet_balances(wallet_infos, balance_results)
+        text = _format_wallet_balances(wallet_infos, balance_results) + savings
 
         await loading_msg.edit_text(
             text,
@@ -147,12 +153,15 @@ async def balance_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 logger.warning(f"Failed to fetch balance for {address} on {chain_type}: {e}")
                 return {}
 
-        balance_results = await asyncio.gather(
-            *[fetch_wallet_balance(w) for w in wallet_infos], return_exceptions=True
+        balance_results, savings = await asyncio.gather(
+            asyncio.gather(
+                *[fetch_wallet_balance(w) for w in wallet_infos], return_exceptions=True
+            ),
+            _savings_line(wallet_infos),
         )
 
         # Build per-wallet display with full addresses
-        text = _format_wallet_balances(wallet_infos, balance_results)
+        text = _format_wallet_balances(wallet_infos, balance_results) + savings
 
         keyboard = [
             [
@@ -182,6 +191,14 @@ async def balance_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 ]
             ),
         )
+
+
+async def _savings_line(wallet_infos) -> str:
+    """What the user has in Savings, which is no longer in the balances above."""
+    saved = await savings_service.total_saved({w[0]: w[1] for w in wallet_infos if w[2] == "evm"})
+    if saved is None:
+        return "\n\n🏦 Savings: couldn't load, see /save"
+    return f"\n\n🏦 Savings: `{saved:.2f}` USDC, see /save" if saved >= Decimal("0.01") else ""
 
 
 def _format_wallet_balances(wallet_infos, balance_results) -> str:

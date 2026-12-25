@@ -11,15 +11,18 @@ wait_for_receipt). All web3 calls are blocking, so callers run this service via
 asyncio.to_thread from async handlers.
 """
 
+import asyncio
 import logging
 import time
 from decimal import Decimal
-from typing import Callable, Optional, TypeVar
+from typing import Callable, Dict, Optional, TypeVar
 
 from web3 import Web3
 
 from bot.services.evm_broadcast import broadcast_signed_tx, unconfirmed_message
 from bot.services.hot_wallet import PostBroadcastAmbiguous
+from bot.models.savings import SavingsEvent
+from database.db import get_session, run_in_db
 
 T = TypeVar("T")
 
@@ -145,7 +148,7 @@ class SavingsService:
 
         return rpc_manager.get_web3("base")
 
-    def _failover(self, op: Callable[[Web3], T], attempts: int = 4) -> T:
+    def _failover(self, op: Callable[[Web3], T], attempts: int = 4, timeout: float = 15) -> T:
         """Run `op(web3)` against Base RPCs, failing over across endpoints.
 
         Some public Base endpoints reject eth_call or rate-limit (429), and a
@@ -162,7 +165,7 @@ class SavingsService:
 
         last_exc: Optional[Exception] = None
         for url in urls:
-            web3 = Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": 15}))
+            web3 = Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": timeout}))
             started = time.monotonic()
             try:
                 result = op(web3)
@@ -273,16 +276,20 @@ class SavingsService:
                 "Could not fetch the current savings rate. Try again shortly."
             ) from e
 
-    def get_position(self, wallet_address: str) -> Decimal:
+    def get_position(self, wallet_address: str, *, quick: bool = False) -> Decimal:
         """Return the user's savings balance (aToken = principal + accrued interest).
 
         The aToken rebases, so its balance IS the redeemable USDC amount.
+        ``quick`` gives up after about 8 seconds, for screens that show the
+        balance beside other things.
         """
+        limits = {"attempts": 2, "timeout": 4} if quick else {}
         try:
             balance_wei = self._failover(
                 lambda web3: self._erc20(web3, ABASUSDC_ADDRESS)
                 .functions.balanceOf(Web3.to_checksum_address(wallet_address))
-                .call()
+                .call(),
+                **limits,
             )
             return self._wei_to_usdc(balance_wei)
         except Exception as e:
@@ -301,6 +308,41 @@ class SavingsService:
         except Exception as e:
             logger.warning(f"Failed to read USDC balance for {wallet_address[:8]}: {e}")
             raise SavingsError("Could not fetch your USDC balance. Try again shortly.") from e
+
+    async def total_saved(self, wallets: Dict[int, str]) -> Optional[Decimal]:
+        """USDC held in Aave across a user's wallets (id -> address).
+
+        Reads the chain only for wallets that have used Savings, so most users
+        cost no RPC call. Returns None when a balance could not be read: callers
+        must say so rather than show a smaller total.
+        """
+
+        def _used_savings() -> list:
+            with get_session() as session:
+                rows = (
+                    session.query(SavingsEvent.wallet_id)
+                    .filter(
+                        SavingsEvent.wallet_id.in_(wallets),
+                        SavingsEvent.action == "deposit",
+                        SavingsEvent.token == "USDC",
+                        SavingsEvent.venue.is_(None),
+                    )
+                    .distinct()
+                    .all()
+                )
+                return [wallet_id for (wallet_id,) in rows]
+
+        try:
+            positions = await asyncio.gather(
+                *(
+                    asyncio.to_thread(self.get_position, wallets[wallet_id], quick=True)
+                    for wallet_id in await run_in_db(_used_savings)
+                )
+            )
+        except Exception as e:
+            logger.warning(f"Could not total savings: {e}")
+            return None
+        return sum(positions, Decimal(0))
 
     # ── writes ────────────────────────────────────────────────────────────────
 
