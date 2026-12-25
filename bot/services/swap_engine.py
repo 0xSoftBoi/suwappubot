@@ -1007,7 +1007,18 @@ class SwapEngine:
     def _is_across_route(
         self, from_chain: str, to_chain: str, from_token: str, to_token: str
     ) -> bool:
-        """Across: fast intent-based same-token cross-chain on supported EVM chains."""
+        """Across: fast intent-based same-token cross-chain on supported EVM chains.
+
+        Gated behind `settings.across_bridge_enabled` (default False): the deposit
+        path has never completed a live transfer. execute_swap applies this same
+        check, so the switch covers execution as well as quoting. Tracking of
+        transfers already sent must not depend on it.
+
+        WETH to a chain whose native token is ETH reaches an ordinary wallet as
+        native ETH, because the SpokePool unwraps it; the quote still says WETH.
+        """
+        if not settings.across_bridge_enabled:
+            return False
         if from_token != to_token:
             return False
         # Native ETH: depositV3 wants the wrapped token as inputToken with
@@ -1263,6 +1274,7 @@ class SwapEngine:
         gas_price: int,
         nonce: int,
         wallet,
+        always_exact: bool = False,
     ) -> int:
         """For USDT-style reset-required tokens in 'exact' mode, approve 0 first.
 
@@ -1271,8 +1283,11 @@ class SwapEngine:
         'exact' mode, where a re-approval can start from a leftover non-zero
         allowance. Sends a 0-approval tx (waiting for the receipt) and returns
         the next nonce to use. No-op (returns the same nonce) otherwise.
+
+        ``always_exact``: the caller approves an exact amount whatever the mode.
         """
-        if str(getattr(settings, "approval_mode", "unlimited")).lower() != "exact":
+        mode = str(getattr(settings, "approval_mode", "unlimited")).lower()
+        if mode != "exact" and not always_exact:
             return nonce
         if current_allowance <= 0:
             return nonce
@@ -4200,6 +4215,14 @@ class SwapEngine:
                 f"Execution through '{quote.provider}' is not available yet. "
                 "Please request a fresh quote."
             )
+        # Same rules as quoting (switch on, same token, not native ETH, known
+        # chains), because the quote may be caller-supplied.
+        if quote.provider == "across" and not self._is_across_route(
+            quote.from_chain, quote.to_chain, quote.from_token, quote.to_token
+        ):
+            raise SwapError(
+                "This route is not available through Across. Please request a fresh quote."
+            )
 
         # Hard backstop BEFORE any provider dispatch: allowlist-gated tokens
         # (e.g. Superstate RWA funds) quote fine but settlement reverts for
@@ -7119,47 +7142,64 @@ class SwapEngine:
             to_address=recipient,
         )
 
-        # Check if token needs approval (not ETH)
-        if (
-            quote.from_token.upper() not in ["ETH", "WETH"]
-            or self.across.get_token_address(quote.from_token, quote.from_chain)
-            != "0x0000000000000000000000000000000000000000"
-        ):
-            # Approve token for SpokePool
-            token_address = self.across.get_token_address(quote.from_token, quote.from_chain)
+        # Approve the SpokePool. Always an ERC-20: native ETH never gets here.
+        sender = Web3.to_checksum_address(wallet_data["address"])
+        spender = Web3.to_checksum_address(across_quote.spoke_pool)
+        token_addr = Web3.to_checksum_address(
+            self.across.get_token_address(quote.from_token, quote.from_chain)
+        )
+        amount_needed = int(quote.from_amount)
+        erc20_abi = [
+            {
+                "inputs": [
+                    {"name": "owner", "type": "address"},
+                    {"name": "spender", "type": "address"},
+                ],
+                "name": "allowance",
+                "outputs": [{"name": "", "type": "uint256"}],
+                "stateMutability": "view",
+                "type": "function",
+            },
+            {
+                "inputs": [
+                    {"name": "spender", "type": "address"},
+                    {"name": "amount", "type": "uint256"},
+                ],
+                "name": "approve",
+                "outputs": [{"name": "", "type": "bool"}],
+                "stateMutability": "nonpayable",
+                "type": "function",
+            },
+        ]
+        token_contract = web3.eth.contract(address=token_addr, abi=erc20_abi)
+        current_allowance = await asyncio.to_thread(
+            lambda: token_contract.functions.allowance(sender, spender).call()
+        )
 
-            erc20_approve_abi = [
-                {
-                    "inputs": [
-                        {"name": "spender", "type": "address"},
-                        {"name": "amount", "type": "uint256"},
-                    ],
-                    "name": "approve",
-                    "outputs": [{"name": "", "type": "bool"}],
-                    "stateMutability": "nonpayable",
-                    "type": "function",
-                }
-            ]
-
-            token_contract = web3.eth.contract(
-                address=Web3.to_checksum_address(token_address), abi=erc20_approve_abi
+        if current_allowance < amount_needed:
+            nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+            gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
+            # USDT mainnet: approve() reverts non-zero -> non-zero.
+            nonce = await self._send_reset_approval_if_needed(
+                web3=web3,
+                token_contract=token_contract,
+                token_addr=token_addr,
+                spender=spender,
+                current_allowance=current_allowance,
+                sender=sender,
+                chain_id=chain.chain_id,
+                gas_price=gas_price,
+                nonce=nonce,
+                wallet=wallet,
+                always_exact=True,
             )
-
-            approve_data = token_contract.encode_abi(
-                "approve",
-                args=[Web3.to_checksum_address(across_quote.spoke_pool), int(quote.from_amount)],
-            )
-
-            nonce = await asyncio.to_thread(
-                lambda: web3.eth.get_transaction_count(wallet_data["address"])
-            )
-            await record_intended_nonce(nonce, wallet_data["address"])
+            await record_intended_nonce(nonce, sender)
             approve_tx = {
-                "to": Web3.to_checksum_address(token_address),
-                "data": approve_data,
+                "to": token_addr,
+                "data": token_contract.encode_abi("approve", args=[spender, amount_needed]),
                 "value": 0,
                 "gas": 60000,
-                "gasPrice": await asyncio.to_thread(lambda: web3.eth.gas_price),
+                "gasPrice": gas_price,
                 "nonce": nonce,
                 "chainId": chain.chain_id,
             }
@@ -7173,15 +7213,15 @@ class SwapEngine:
             )
             logger.info(f"Across approval tx: {approve_hash.hex()}")
 
-            # Wait for approval
-            await asyncio.to_thread(
+            receipt = await asyncio.to_thread(
                 lambda: web3.eth.wait_for_transaction_receipt(approve_hash, timeout=120)
             )
+            if receipt["status"] != 1:
+                # Abort before the deposit, which would only revert and burn gas.
+                raise SwapError(f"Across ERC20 approval failed (tx: {approve_hash.hex()})")
 
-        nonce = await asyncio.to_thread(
-            lambda: web3.eth.get_transaction_count(wallet_data["address"])
-        )
-        await record_intended_nonce(nonce, wallet_data["address"])
+        nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+        await record_intended_nonce(nonce, sender)
         deposit_tx["gas"] = 300000
         deposit_tx["gasPrice"] = await asyncio.to_thread(lambda: web3.eth.gas_price)
         deposit_tx["nonce"] = nonce

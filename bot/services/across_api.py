@@ -274,7 +274,8 @@ class AcrossAPI:
 
         from_chain_id = self.get_chain_id(from_chain)
         to_chain_id = self.get_chain_id(to_chain)
-        token_address = self.get_token_address(token, from_chain)
+        input_token = self.get_token_address(token, from_chain)
+        output_token = self.get_token_address(token, to_chain)
 
         await api_limiter.wait_and_acquire("across")
 
@@ -282,7 +283,8 @@ class AcrossAPI:
 
         # Get suggested fees from Across API
         params = {
-            "token": token_address,
+            "inputToken": input_token,
+            "outputToken": output_token,
             "originChainId": from_chain_id,
             "destinationChainId": to_chain_id,
             "amount": amount,
@@ -290,7 +292,14 @@ class AcrossAPI:
             "message": "0x",  # No message
         }
 
-        async with session.get(f"{self.api_url}/suggested-fees", params=params) as response:
+        headers = {}
+        api_key = getattr(settings, "across_api_key", None)
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        async with session.get(
+            f"{self.api_url}/suggested-fees", params=params, headers=headers
+        ) as response:
             if response.status != 200:
                 error_text = await response.text()
                 raise AcrossError(f"Across API error: {error_text}")
@@ -308,6 +317,20 @@ class AcrossAPI:
         # Calculate output amount
         input_amount = int(amount)
         output_amount = input_amount - total_relay_fee
+
+        # The deposit is built from our own token and SpokePool tables, so a fee
+        # quoted for anything else must not price it.
+        spoke_pool = self.get_spoke_pool(from_chain)
+        quoted_token = data.get("outputToken")
+        if isinstance(quoted_token, dict):
+            quoted_token = quoted_token.get("address")
+        for field, quoted, ours in (
+            ("outputToken", quoted_token, output_token),
+            ("outputAmount", data.get("outputAmount"), output_amount),
+            ("spokePoolAddress", data.get("spokePoolAddress"), spoke_pool),
+        ):
+            if quoted is not None and str(quoted).lower() != str(ours).lower():
+                raise AcrossError(f"Across quote mismatch: {field} is {quoted}, expected {ours}")
 
         # Get decimals for human-readable amounts
         decimals = get_token_decimals(token, from_chain) or 18
@@ -355,7 +378,7 @@ class AcrossAPI:
             gas_cost_usd=gas_cost,
             total_cost_usd=relay_fee_usd + gas_cost,
             estimated_fill_time=data.get("estimatedFillTimeSec", 120),
-            spoke_pool=self.get_spoke_pool(from_chain),
+            spoke_pool=spoke_pool,
             deposit_id=None,  # Assigned after deposit
             raw_quote=data,
         )
