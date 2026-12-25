@@ -6,6 +6,7 @@ from decimal import Decimal
 from bot.services.whatsapp_flows.base import BaseWhatsAppFlow, FlowResponse
 from bot.services.whatsapp_flows import register_flow
 from bot.services.whatsapp_conversation import ConversationState
+from bot.utils.envelope_crypto import run_key_op
 
 logger = logging.getLogger(__name__)
 
@@ -680,11 +681,15 @@ class PredictFlow(BaseWhatsAppFlow):
                 w = session.query(Wallet).filter(Wallet.id == wallet_id).first()
                 if not w:
                     raise Exception("Wallet not found")
-                private_key = (
-                    wallet_service.get_backup_private_key(w)
+
+            private_key = await run_key_op(
+                (
+                    wallet_service.get_backup_private_key
                     if is_turnkey
-                    else wallet_service.get_private_key(w)
-                )
+                    else wallet_service.get_private_key
+                ),
+                w,
+            )
 
             result = await polymarket_client.place_order(
                 private_key=private_key,
@@ -972,12 +977,16 @@ class PredictFlow(BaseWhatsAppFlow):
                     )
                 if not w:
                     raise Exception("Wallet not found")
-                private_key = (
-                    wallet_service.get_backup_private_key(w)
-                    if w.is_turnkey_wallet
-                    else wallet_service.get_private_key(w)
-                )
                 wid = w.id
+
+            private_key = await run_key_op(
+                (
+                    wallet_service.get_backup_private_key
+                    if w.is_turnkey_wallet
+                    else wallet_service.get_private_key
+                ),
+                w,
+            )
 
             midpoint = await polymarket_client.get_midpoint(token_id)
             price = midpoint if midpoint else 0.5

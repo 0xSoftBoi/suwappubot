@@ -11,6 +11,7 @@ Supports multiple providers:
 import os
 import base64
 import logging
+import threading
 from abc import ABC, abstractmethod
 from typing import Optional
 from dataclasses import dataclass
@@ -389,8 +390,10 @@ class GcpKmsClient(KmsClientBase):
         return response.plaintext
 
 
-# Global KMS client instance (initialized lazily)
+# Global KMS client instance (initialized lazily). The lock matters because key
+# operations run on worker threads, and creating a boto3 client is not thread-safe.
 _kms_client: Optional[KmsClientBase] = None
+_kms_client_lock = threading.Lock()
 
 
 def get_kms_client() -> KmsClientBase:
@@ -401,16 +404,22 @@ def get_kms_client() -> KmsClientBase:
     """
     global _kms_client
 
-    if _kms_client is not None:
-        return _kms_client
+    if _kms_client is None:
+        with _kms_client_lock:
+            if _kms_client is None:
+                _kms_client = _create_kms_client()
+    return _kms_client
 
+
+def _create_kms_client() -> KmsClientBase:
+    """Build the KMS client for the configured provider."""
     from bot.config.settings import settings
 
     provider = settings.kms_provider.lower()
 
     if provider == "dev":
         logger.info("Using DevMockKmsClient (local encryption)")
-        _kms_client = DevMockKmsClient(settings.encryption_key)
+        return DevMockKmsClient(settings.encryption_key)
 
     elif provider == "local":
         if not settings.wallet_master_kek:
@@ -418,13 +427,13 @@ def get_kms_client() -> KmsClientBase:
                 "Local KMS requires wallet_master_kek (env WALLET_MASTER_KEK) to be set"
             )
         logger.info("Using LocalKmsClient (env-var KEK)")
-        _kms_client = LocalKmsClient(settings.wallet_master_kek)
+        return LocalKmsClient(settings.wallet_master_kek)
 
     elif provider == "aws":
         if not settings.kms_key_id:
             raise ValueError("AWS KMS requires kms_key_id to be set")
         logger.info(f"Using AwsKmsClient with key {settings.kms_key_id}")
-        _kms_client = AwsKmsClient(
+        return AwsKmsClient(
             key_id=settings.kms_key_id,
             region=settings.kms_region,
         )
@@ -433,7 +442,7 @@ def get_kms_client() -> KmsClientBase:
         if not all([settings.gcp_project_id, settings.gcp_kms_keyring, settings.kms_key_id]):
             raise ValueError("GCP KMS requires gcp_project_id, gcp_kms_keyring, and kms_key_id")
         logger.info(f"Using GcpKmsClient with key {settings.kms_key_id}")
-        _kms_client = GcpKmsClient(
+        return GcpKmsClient(
             project_id=settings.gcp_project_id,
             location=settings.gcp_kms_location,
             keyring=settings.gcp_kms_keyring,
@@ -442,8 +451,6 @@ def get_kms_client() -> KmsClientBase:
 
     else:
         raise ValueError(f"Unknown KMS provider: {provider}")
-
-    return _kms_client
 
 
 def reset_kms_client() -> None:

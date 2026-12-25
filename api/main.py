@@ -91,6 +91,7 @@ from bot.models.swap import SwapTransaction, SwapStatus  # noqa: E402
 from bot.models.agent import RegisteredAgent  # noqa: E402
 from bot.utils.db_monitor import setup_db_monitoring  # noqa: E402
 from bot.utils.rate_limiter import UserRateLimiter, RateLimitExceeded  # noqa: E402
+from bot.utils.envelope_crypto import shutdown_key_executor  # noqa: E402
 from bot.utils.telegram_safe import safe_md  # noqa: E402
 
 # NOT `from bot.main import add_handlers` at module level: that pulls the entire
@@ -667,6 +668,7 @@ async def lifespan(app: FastAPI):
     # Stop cross-service integrations
     await event_bus.close()
     await api_client.close()
+    shutdown_key_executor()
 
     logger.info("✓ Cleanup complete")
 

@@ -1891,6 +1891,7 @@ async def terminal_predict_order(request: Request, body: PredictOrderBody):
     from bot.models.predict import PredictionOrder, PredictionPosition
     from bot.services.wallet import WalletService
     from bot.services.polymarket_api import polymarket_client
+    from bot.utils.envelope_crypto import run_key_op
 
     wallet_service = WalletService()
 
@@ -1911,14 +1912,15 @@ async def terminal_predict_order(request: Request, body: PredictOrderBody):
                 detail="You need a default EVM wallet to trade prediction markets.",
             )
         wallet_id = wallet.id
-        try:
-            if wallet.is_turnkey_wallet:
-                private_key = wallet_service.get_backup_private_key(wallet)
-            else:
-                private_key = wallet_service.get_private_key(wallet)
-        except Exception as e:
-            logger.error("terminal predict wallet key resolution failed: %s", e)
-            raise HTTPException(status_code=400, detail="Could not access your wallet key.") from e
+
+    try:
+        if wallet.is_turnkey_wallet:
+            private_key = await run_key_op(wallet_service.get_backup_private_key, wallet)
+        else:
+            private_key = await run_key_op(wallet_service.get_private_key, wallet)
+    except Exception as e:
+        logger.error("terminal predict wallet key resolution failed: %s", e)
+        raise HTTPException(status_code=400, detail="Could not access your wallet key.") from e
 
     if not private_key:
         raise HTTPException(status_code=400, detail="Could not access your wallet key.")

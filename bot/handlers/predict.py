@@ -40,6 +40,7 @@ from bot.models.user import User, Wallet
 from bot.models.predict import PredictionOrder, PredictionPosition
 from bot.services.polymarket_api import polymarket_client, MarketInfo
 from bot.services.wallet import WalletService
+from bot.utils.envelope_crypto import run_key_op
 from bot.utils.rate_limiter import UserRateLimiter
 from bot.utils.region_gate import derivatives_region_allowed, derivatives_blocked_message
 from bot.utils.telegram_safe import safe_md
@@ -818,10 +819,11 @@ async def confirm_order_callback(update: Update, context: ContextTypes.DEFAULT_T
             )
             if not wallet:
                 raise Exception("Wallet not found")
-            if wallet.is_turnkey_wallet:
-                private_key = wallet_service.get_backup_private_key(wallet)
-            else:
-                private_key = wallet_service.get_private_key(wallet)
+
+        if wallet.is_turnkey_wallet:
+            private_key = await run_key_op(wallet_service.get_backup_private_key, wallet)
+        else:
+            private_key = await run_key_op(wallet_service.get_private_key, wallet)
 
         # Place order via official Polymarket SDK
         result = await polymarket_client.place_order(
@@ -1154,10 +1156,11 @@ async def confirm_sell_callback(update: Update, context: ContextTypes.DEFAULT_TY
             )
             if not wallet:
                 raise Exception("Wallet not found")
-            if wallet.is_turnkey_wallet:
-                private_key = wallet_service.get_backup_private_key(wallet)
-            else:
-                private_key = wallet_service.get_private_key(wallet)
+
+        if wallet.is_turnkey_wallet:
+            private_key = await run_key_op(wallet_service.get_backup_private_key, wallet)
+        else:
+            private_key = await run_key_op(wallet_service.get_private_key, wallet)
 
         # Get current midpoint for pricing
         midpoint = await polymarket_client.get_midpoint(token_id)

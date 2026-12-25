@@ -4,16 +4,22 @@ Envelope encryption utilities for wallet private keys.
 Uses AES-256-GCM with KMS-wrapped data encryption keys (DEKs).
 """
 
+import asyncio
 import os
 import base64
+import contextvars
 import logging
 import ctypes
-from typing import Optional
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Optional, TypeVar
 from dataclasses import dataclass
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 
 # Encryption scheme identifiers
@@ -143,6 +149,69 @@ def decrypt_private_key_v2(
     finally:
         # Best-effort zeroize
         zeroize(plaintext_dek)
+
+
+# A key operation that has not finished by then fails. It must stay far below the
+# withdraw reconciler's never_broadcast_after (30 min): past that, a claimed
+# withdrawal with no hash is refunded, and a late decrypt would still broadcast it.
+KEY_OP_TIMEOUT_SECONDS = 120.0
+
+# Own small pool, so that hung KMS calls cannot use up the shared DB workers.
+_KEY_OP_WORKERS = 8
+_key_executor: Optional[ThreadPoolExecutor] = None
+_key_executor_lock = threading.Lock()
+
+
+def _get_key_executor() -> ThreadPoolExecutor:
+    global _key_executor
+    with _key_executor_lock:
+        if _key_executor is None:
+            _key_executor = ThreadPoolExecutor(
+                max_workers=_KEY_OP_WORKERS, thread_name_prefix="key-op"
+            )
+        return _key_executor
+
+
+def shutdown_key_executor() -> None:
+    """Drop queued key operations at process shutdown; running ones finish on their own."""
+    global _key_executor
+    with _key_executor_lock:
+        executor, _key_executor = _key_executor, None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+async def run_key_op(fn: Callable[..., T], *args) -> T:
+    """
+    Run a blocking key operation (a decrypt, or a decrypt + sign) off the event loop.
+
+    Decrypting costs a KMS round-trip or a 480k-iteration PBKDF2, plus a wallet row
+    read, so async code must not call it directly. Uses a small executor of its own,
+    and keeps the caller's context variables.
+
+    Raises TimeoutError after KEY_OP_TIMEOUT_SECONDS, queueing included. `fn` may
+    still finish in its thread, but its result is discarded, so nothing it signed can
+    be broadcast. Any other exception of `fn` reaches the caller unchanged.
+
+    - Prefer a `fn` that decrypts, signs and scrubs in one go, so only the signature
+      comes back to the event loop. The result is never cached here.
+    - `fn` must stay synchronous, must not broadcast (a timeout has to mean that nothing
+      was sent), and must not wait on run_key_op() itself, which can deadlock the pool.
+    - Pass loaded, detached wallet rows, and do not await this inside an open
+      get_session() block: `fn` checks out its own connection.
+    - This is a suspension point. Read a nonce that has to stay valid until broadcast
+      after it, or read it again.
+    """
+    future = asyncio.get_running_loop().run_in_executor(
+        _get_key_executor(), contextvars.copy_context().run, fn, *args
+    )
+    try:
+        return await asyncio.wait_for(future, KEY_OP_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError as e:
+        # Worded without "timeout": swap code retries on that word as an RPC fault.
+        raise TimeoutError(
+            f"Wallet key operation abandoned: not finished after {KEY_OP_TIMEOUT_SECONDS:.0f} s"
+        ) from e
 
 
 # --- Database field encoding/decoding ---
