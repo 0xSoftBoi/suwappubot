@@ -1294,6 +1294,7 @@ def redeem_reward(request: Request, reward_id: int):
                     reward_value=reward_value,
                     duration_days=reward_duration_days,
                     idempotency_key=idempotency_key,
+                    reward_id=reward_id,
                 )
                 result = {"success": success, "message": message}
         except HTTPException as he:
