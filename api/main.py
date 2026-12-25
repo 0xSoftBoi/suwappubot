@@ -1490,7 +1490,7 @@ async def auth_challenge(body: AuthChallengeRequest, request: Request):
     domain, uri = _wallet_auth_origin(request)
     # Pass chainId through as-is: None means "client didn't say", which tells the
     # verifier to probe the major chains instead of assuming mainnet.
-    result = generate_auth_challenge(address, domain=domain, uri=uri, chain_id=body.chainId)
+    result = await generate_auth_challenge(address, domain=domain, uri=uri, chain_id=body.chainId)
 
     return AuthChallengeResponse(
         challenge=result["challenge"],
@@ -1612,6 +1612,7 @@ async def auth_verify(
     Verify the signed challenge and create a session.
     Returns a JWT token for subsequent authenticated requests.
     """
+    from bot.services.auth_challenge_store import ChallengeStoreUnavailable
     from bot.services.turnkey_client import verify_wallet_auth_signature_with_proof
 
     address = request.address.strip().lower()
@@ -1619,9 +1620,13 @@ async def auth_verify(
     # Verify the signature. Handles both EOAs (65-byte ECDSA) and smart accounts
     # (EIP-1271 / ERC-6492 — Coinbase Smart Wallet, Safe, passkey/4337 wallets),
     # whose signatures are not recoverable and must be checked on-chain.
-    is_valid, proof_kind, proof_chain_id = await verify_wallet_auth_signature_with_proof(
-        address=address, signature=request.signature, nonce=request.nonce
-    )
+    try:
+        is_valid, proof_kind, proof_chain_id = await verify_wallet_auth_signature_with_proof(
+            address=address, signature=request.signature, nonce=request.nonce
+        )
+    except ChallengeStoreUnavailable:
+        # Redis error mid-verification: fail closed rather than risk a replay.
+        raise HTTPException(status_code=503, detail="Authentication temporarily unavailable")
 
     if not is_valid:
         raise HTTPException(status_code=401, detail="Invalid signature or expired challenge")
@@ -1685,7 +1690,7 @@ async def auth_solana_challenge(body: AuthChallengeRequest, request: Request):
         raise HTTPException(status_code=400, detail="Invalid Solana address format")
 
     domain, uri = _wallet_auth_origin(request)
-    result = generate_solana_auth_challenge(address, domain=domain, uri=uri)
+    result = await generate_solana_auth_challenge(address, domain=domain, uri=uri)
 
     return AuthChallengeResponse(
         challenge=result["challenge"],
@@ -1705,15 +1710,19 @@ async def auth_solana_verify(
     wallet is stored keyless (wallet_provider="external", chain_type="solana").
     NOTE: the base58 address is CASE-SENSITIVE — do not lowercase it.
     """
+    from bot.services.auth_challenge_store import ChallengeStoreUnavailable
     from bot.services.turnkey_client import verify_solana_auth_signature
 
     address = request.address.strip()
     if not _is_valid_solana_address(address):
         raise HTTPException(status_code=400, detail="Invalid Solana address format")
 
-    is_valid = verify_solana_auth_signature(
-        address=address, signature=request.signature, nonce=request.nonce
-    )
+    try:
+        is_valid = await verify_solana_auth_signature(
+            address=address, signature=request.signature, nonce=request.nonce
+        )
+    except ChallengeStoreUnavailable:
+        raise HTTPException(status_code=503, detail="Authentication temporarily unavailable")
     if not is_valid:
         raise HTTPException(status_code=401, detail="Invalid signature or expired challenge")
 

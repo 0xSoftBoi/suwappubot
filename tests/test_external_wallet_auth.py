@@ -19,9 +19,9 @@ from bot.services.turnkey_client import (
 )
 
 
-def test_evm_challenge_is_origin_bound_and_one_time():
+async def test_evm_challenge_is_origin_bound_and_one_time():
     account = Account.create()
-    challenge = generate_auth_challenge(
+    challenge = await generate_auth_challenge(
         account.address,
         domain="terminal.suwappu.bot",
         uri="https://terminal.suwappu.bot",
@@ -38,15 +38,17 @@ def test_evm_challenge_is_origin_bound_and_one_time():
         encode_defunct(text=challenge["challenge"]),
         account.key,
     )
-    assert verify_auth_signature(account.address, signed.signature.hex(), challenge["nonce"])
-    assert not verify_auth_signature(account.address, signed.signature.hex(), challenge["nonce"])
+    assert await verify_auth_signature(account.address, signed.signature.hex(), challenge["nonce"])
+    assert not await verify_auth_signature(
+        account.address, signed.signature.hex(), challenge["nonce"]
+    )
 
 
-def test_phantom_ed25519_challenge_verifies_without_pynacl():
+async def test_phantom_ed25519_challenge_verifies_without_pynacl():
     private_key = Ed25519PrivateKey.generate()
     public_key = private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     address = base58.b58encode(public_key).decode("ascii")
-    challenge = generate_solana_auth_challenge(
+    challenge = await generate_solana_auth_challenge(
         address,
         domain="terminal.suwappu.bot",
         uri="https://terminal.suwappu.bot",
@@ -57,8 +59,8 @@ def test_phantom_ed25519_challenge_verifies_without_pynacl():
     signature = private_key.sign(challenge["challenge"].encode("utf-8"))
     signature_b58 = base58.b58encode(signature).decode("ascii")
 
-    assert verify_solana_auth_signature(address, signature_b58, challenge["nonce"])
-    assert not verify_solana_auth_signature(address, signature_b58, challenge["nonce"])
+    assert await verify_solana_auth_signature(address, signature_b58, challenge["nonce"])
+    assert not await verify_solana_auth_signature(address, signature_b58, challenge["nonce"])
 
 
 # --- Smart-contract accounts (EIP-1271 / ERC-6492) -------------------------
@@ -74,8 +76,8 @@ SMART_WALLET = "0x1234567890AbcdEF1234567890aBcdef12345678"
 SMART_WALLET_SIG = "0x" + ("ab" * 608)
 
 
-def _challenge_for(address: str, chain_id: int = 8453) -> dict:
-    return generate_auth_challenge(
+async def _challenge_for(address: str, chain_id: int = 8453) -> dict:
+    return await generate_auth_challenge(
         address,
         domain="terminal.suwappu.bot",
         uri="https://terminal.suwappu.bot",
@@ -83,16 +85,16 @@ def _challenge_for(address: str, chain_id: int = 8453) -> dict:
     )
 
 
-def test_challenge_binds_the_connected_chain_id():
-    challenge = _challenge_for(SMART_WALLET, chain_id=8453)
+async def test_challenge_binds_the_connected_chain_id():
+    challenge = await _challenge_for(SMART_WALLET, chain_id=8453)
     assert "Chain ID: 8453" in challenge["challenge"]
     # A bogus chain id must not land in the signed message.
-    assert "Chain ID: 1\n" in _challenge_for(SMART_WALLET, chain_id="nonsense")["challenge"]
+    assert "Chain ID: 1\n" in (await _challenge_for(SMART_WALLET, chain_id="nonsense"))["challenge"]
 
 
 async def test_eoa_still_verifies_through_the_async_entrypoint():
     account = Account.create()
-    challenge = _challenge_for(account.address, chain_id=1)
+    challenge = await _challenge_for(account.address, chain_id=1)
     signed = Account.sign_message(encode_defunct(text=challenge["challenge"]), account.key)
 
     assert await verify_wallet_auth_signature(
@@ -118,7 +120,7 @@ async def test_smart_account_signature_verifies_via_eip1271(monkeypatch):
         lambda chain: f"https://rpc.test/{chain}",
     )
 
-    challenge = _challenge_for(SMART_WALLET, chain_id=8453)
+    challenge = await _challenge_for(SMART_WALLET, chain_id=8453)
     assert await verify_wallet_auth_signature(SMART_WALLET, SMART_WALLET_SIG, challenge["nonce"])
     # Verified on the chain the wallet said it was connected to, not mainnet.
     assert calls and calls[0][0] == "https://rpc.test/base"
@@ -143,7 +145,7 @@ async def test_smart_account_signature_rejected_when_contract_declines(monkeypat
         lambda chain: f"https://rpc.test/{chain}",
     )
 
-    challenge = _challenge_for(SMART_WALLET, chain_id=8453)
+    challenge = await _challenge_for(SMART_WALLET, chain_id=8453)
     assert not await verify_wallet_auth_signature(
         SMART_WALLET, SMART_WALLET_SIG, challenge["nonce"]
     )
@@ -163,7 +165,7 @@ async def test_smart_account_probes_fallback_chains_without_a_chain_id(monkeypat
         lambda chain: f"https://rpc.test/{chain}",
     )
 
-    challenge = generate_auth_challenge(SMART_WALLET, domain="terminal.suwappu.bot")
+    challenge = await generate_auth_challenge(SMART_WALLET, domain="terminal.suwappu.bot")
     assert await verify_wallet_auth_signature(SMART_WALLET, SMART_WALLET_SIG, challenge["nonce"])
     assert any(url.endswith("/optimism") for url in seen)
 
@@ -178,7 +180,7 @@ async def test_smart_account_cannot_borrow_another_addresss_challenge(monkeypatc
         lambda chain: f"https://rpc.test/{chain}",
     )
 
-    challenge = _challenge_for(SMART_WALLET, chain_id=8453)
+    challenge = await _challenge_for(SMART_WALLET, chain_id=8453)
     attacker = "0x000000000000000000000000000000000000dEaD"
     assert not await verify_wallet_auth_signature(attacker, SMART_WALLET_SIG, challenge["nonce"])
 
