@@ -22,6 +22,7 @@ export const socialPreferences = pgTable('social_preferences', {
 		.references(() => users.id),
 	shareTrades: boolean('share_trades').notNull(),
 	showAmounts: boolean('show_amounts').notNull(),
+	publicName: varchar('public_name', { length: 30 }),
 	shareEpoch: integer('share_epoch').notNull(),
 	shareTradesSince: timestamp('share_trades_since'),
 	updatedAt: timestamp('updated_at').notNull(),
@@ -39,6 +40,7 @@ export const socialTradeEvents = pgTable(
 		actorUserId: integer('actor_user_id').references(() => users.id),
 		relatedUserId: integer('related_user_id').references(() => users.id),
 		shareEpoch: integer('share_epoch'),
+		relatedEpoch: integer('related_epoch'),
 		sourceSwapId: integer('source_swap_id').references(() => swapTransactions.id),
 		side: varchar('side', { length: 8 }),
 		token: varchar('token', { length: 64 }),
@@ -57,6 +59,7 @@ export const socialTradeEvents = pgTable(
 	(table) => [
 		index('ix_social_trade_events_root_id').on(table.rootId),
 		index('ix_social_trade_events_source_swap_id').on(table.sourceSwapId),
+		index('ix_social_trade_events_published_at').on(table.publishedAt),
 		index('ix_social_trade_events_actor_id').on(table.actorUserId, table.id),
 		index('ix_social_trade_events_type_occurred').on(table.eventType, table.occurredAt),
 		index('ix_social_trade_events_token_occurred').on(table.chain, table.token, table.occurredAt),

@@ -11,8 +11,9 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from api.authz import require_proof_of_possession
 from bot.config.settings import settings
 from bot.services.social_feed import preferences, stream
 from database import db as db_module
@@ -31,8 +32,8 @@ def require_feed() -> None:
         raise HTTPException(status_code=503, detail="The feed is temporarily unavailable")
 
 
-def current_user_id(request: Request, _enabled: None = Depends(require_feed)) -> int:
-    """Signed-in Suwappu user. An explicit bearer token wins over the cookie."""
+def current_session(request: Request, _enabled: None = Depends(require_feed)) -> dict:
+    """Signed-in Suwappu session. An explicit bearer token wins over the cookie."""
     from api.main import decode_jwt_token
 
     header = request.headers.get("Authorization", "")
@@ -40,6 +41,10 @@ def current_user_id(request: Request, _enabled: None = Depends(require_feed)) ->
     payload = decode_jwt_token(token) if token else None
     if not payload or not payload.get("user_id"):
         raise HTTPException(status_code=401, detail="Sign in to see the feed")
+    return payload
+
+
+def current_user_id(payload: dict = Depends(current_session)) -> int:
     try:
         return int(payload["user_id"])
     except (TypeError, ValueError) as exc:
@@ -49,7 +54,7 @@ def current_user_id(request: Request, _enabled: None = Depends(require_feed)) ->
 def parse_cursor(raw: Optional[str]) -> Optional[int]:
     if raw is None or raw == "":
         return None
-    if not raw.isascii() or not raw.isdigit() or int(raw) > MAX_CURSOR:
+    if len(raw) > 19 or not raw.isascii() or not raw.isdigit() or int(raw) > MAX_CURSOR:
         raise HTTPException(status_code=422, detail="Invalid cursor")
     return int(raw)
 
@@ -63,6 +68,8 @@ async def social_config() -> dict:
 class SharingUpdate(BaseModel):
     shareTrades: Optional[bool] = None
     showAmounts: Optional[bool] = None
+    # The name shown on the feed. Blank goes back to "Trader <number>".
+    publicName: Optional[str] = Field(default=None, max_length=60)
     # Set only after the person has been told that sharing makes their trader
     # profile, including its wallet address, public.
     makeProfilePublic: bool = False
@@ -78,7 +85,16 @@ async def get_sharing(user_id: int = Depends(current_user_id)) -> dict:
 
 
 @router.put("/me/sharing")
-async def update_sharing(body: SharingUpdate, user_id: int = Depends(current_user_id)) -> dict:
+async def update_sharing(
+    body: SharingUpdate,
+    payload: dict = Depends(current_session),
+    user_id: int = Depends(current_user_id),
+) -> dict:
+    # Publishing more needs the same proof as trading does. Publishing less never
+    # does, so switching off works from any session.
+    if body.shareTrades or body.showAmounts or body.makeProfilePublic:
+        require_proof_of_possession(payload)
+
     def _write() -> dict:
         with get_session() as session:
             return preferences.set_sharing(
@@ -86,11 +102,16 @@ async def update_sharing(body: SharingUpdate, user_id: int = Depends(current_use
                 user_id,
                 share_trades=body.shareTrades,
                 show_amounts=body.showAmounts,
+                public_name=body.publicName,
                 make_profile_public=body.makeProfilePublic,
             )
 
     try:
         return await run_in_db(_write)
+    except preferences.InvalidPublicName as exc:
+        raise HTTPException(
+            status_code=422, detail="Use 2 to 30 letters, numbers or spaces for your public name"
+        ) from exc
     except preferences.ProfileNotPublic as exc:
         raise HTTPException(
             status_code=409,

@@ -13,27 +13,32 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Optional
 
-from sqlalchemy import and_, exists, func, or_, text
+from sqlalchemy import and_, case, exists, func, or_, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, aliased
 
 from bot.config.settings import settings
+from bot.config.tokens import TOKENS
 from bot.models.copy_trading import CopyTrade, TraderProfile
 from bot.models.social_feed import SocialPreference, SocialTradeEvent
 from bot.models.swap import SwapStatus, SwapTransaction
 from bot.services.social_feed.visibility import (
     ACTOR_WITHDRAWN,
     COPY_COMPLETED,
+    MOMENTUM_MIN_TRADERS,
+    MOMENTUM_WINDOW,
     SWAP_COMPLETED,
     SWAP_CORRECTED,
     SWAP_RETRACTED,
     TOKEN_MOMENTUM,
     TRADE_TYPES,
-    consent_filter,
+    public_buyers,
 )
 from database.db import get_session, run_in_db
 
@@ -44,31 +49,55 @@ BATCH_SIZE = 200
 PUBLISH_WINDOW = timedelta(days=7)
 CORRECTION_WINDOW = timedelta(hours=48)
 
-MOMENTUM_WINDOW = timedelta(minutes=60)
-MOMENTUM_COOLDOWN_SECONDS = 6 * 3600
-# Below three people a "several traders bought X" card would describe one or two
-# identifiable ones.
-MOMENTUM_MIN_TRADERS = 3
+MOMENTUM_COOLDOWN = timedelta(hours=6)
+# A web wallet's swap is recorded when the client reports it, up to a quote's
+# lifetime after it was signed, so consent has to be older than that.
+EXTERNAL_RECORD_LAG = timedelta(seconds=60)
 
-STABLES = ("USDC", "USDT", "DAI", "USDS", "USDG", "USDC.E", "USDE", "PYUSD")
-FUNDING = ("ETH", "WETH", "SOL", "WSOL", "BNB", "WBNB", "POL", "MATIC", "AVAX", "TRX")
-FUNDING_BTC = ("BTC", "WBTC", "CBBTC")
+STABLES = frozenset(
+    {symbol.upper() for symbol, token in TOKENS.items() if token.is_stablecoin}
+    | {"USDC", "USDT", "DAI", "USDS", "USDG", "USDC.E", "USDE", "PYUSD", "USDT0", "FDUSD"}
+)
+WRAPPED = {
+    "WETH": "ETH",
+    "WSOL": "SOL",
+    "WBNB": "BNB",
+    "WPOL": "POL",
+    "MATIC": "POL",
+    "WMATIC": "POL",
+    "WAVAX": "AVAX",
+    "WTRX": "TRX",
+    "WBTC": "BTC",
+    "CBBTC": "BTC",
+}
+FUNDING = frozenset({"ETH", "SOL", "BNB", "POL", "AVAX", "TRX", "BTC"})
+
+_COPY_KEY = re.compile(r"copy_(\d+)_(\d+)")
 
 # Arbitrary, app-wide constant for pg_advisory_xact_lock.
 STREAM_LOCK_KEY = 0x50C1A1FEED
 
 
+def _asset(symbol: Optional[str]) -> str:
+    upper = (symbol or "").upper()
+    return WRAPPED.get(upper, upper)
+
+
+def _asset_sql(column):
+    upper = func.upper(column)
+    return case(WRAPPED, value=upper, else_=upper)
+
+
 def classify_side(from_token: str, to_token: str) -> str:
     """Buy or sell from the point of view of the non-funding asset."""
-    src, dst = (from_token or "").upper(), (to_token or "").upper()
-    funding = FUNDING + FUNDING_BTC
+    src, dst = _asset(from_token), _asset(to_token)
     if src in STABLES and dst not in STABLES:
         return "buy"
     if dst in STABLES and src not in STABLES:
         return "sell"
-    if src in funding and dst not in funding:
+    if src in FUNDING and dst not in FUNDING:
         return "buy"
-    if dst in funding and src not in funding:
+    if dst in FUNDING and src not in FUNDING:
         return "sell"
     return "swap"
 
@@ -85,6 +114,18 @@ def _lock_stream(session: Session) -> None:
     """
     if session.get_bind().dialect.name == "postgresql":
         session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": STREAM_LOCK_KEY})
+
+
+def _consented_trade() -> tuple:
+    """The swap's owner shares trades and had said so before this one started."""
+    return (
+        TraderProfile.is_public.is_(True),
+        SocialPreference.share_trades.is_(True),
+        SwapTransaction.created_at >= SocialPreference.share_trades_since,
+        # An agent key can act for an organization; its trades are not covered by
+        # one person's sharing switch.
+        SwapTransaction.agent_id.is_(None),
+    )
 
 
 class SocialEventPublisher:
@@ -149,40 +190,69 @@ class SocialEventPublisher:
     # -- steps -------------------------------------------------------------
 
     def _add(self, session: Session, event: SocialTradeEvent) -> bool:
-        """Insert unless this fact is already in the stream."""
+        """Insert unless this fact is already in the stream.
+
+        A row that cannot be written is rolled back to its savepoint and skipped,
+        so it cannot hold up the rest of the batch on every pass.
+        """
         already = session.query(
             exists().where(SocialTradeEvent.idempotency_key == event.idempotency_key)
         ).scalar()
         if already:
             self.duplicates += 1
             return False
-        session.add(event)
-        session.flush()
+        try:
+            with session.begin_nested():
+                session.add(event)
+                session.flush()
+        except SQLAlchemyError:
+            logger.exception("[social_feed] could not write %s", event.idempotency_key)
+            return False
         return True
+
+    def _copied_from(self, session: Session, swap: SwapTransaction) -> tuple[bool, dict]:
+        """Whether this swap is a copy, and who to credit if they agreed to it.
+
+        Read from the engine's idempotency key, which exists before the swap is
+        broadcast. ``CopyTrade.copy_swap_id`` is written only after the engine
+        returns, which can be later than the swap settling, or never.
+        """
+        match = _COPY_KEY.fullmatch(swap.idempotency_key or "")
+        if not match or int(match.group(2)) != swap.user_id:
+            return False, {}
+        row = (
+            session.query(CopyTrade.trader_id, SocialPreference.share_epoch)
+            .join(SwapTransaction, SwapTransaction.id == CopyTrade.original_swap_id)
+            .join(SocialPreference, SocialPreference.user_id == CopyTrade.trader_id)
+            .join(TraderProfile, TraderProfile.user_id == CopyTrade.trader_id)
+            .filter(
+                CopyTrade.id == int(match.group(1)),
+                CopyTrade.copier_id == swap.user_id,
+                *_consented_trade(),
+            )
+            .first()
+        )
+        if row is None:
+            return True, {}
+        return True, {"related_user_id": row.trader_id, "related_epoch": row.share_epoch}
 
     def _publish_trades(self, session: Session) -> int:
         now = datetime.utcnow()
         published = aliased(SocialTradeEvent)
-        src, dst = func.upper(SwapTransaction.from_token), func.upper(SwapTransaction.to_token)
+        src, dst = _asset_sql(SwapTransaction.from_token), _asset_sql(SwapTransaction.to_token)
         settled_at = func.coalesce(
             SwapTransaction.completed_at, SwapTransaction.updated_at, SwapTransaction.created_at
         )
         rows = (
-            session.query(SwapTransaction, SocialPreference, CopyTrade)
+            session.query(SwapTransaction, SocialPreference)
             .join(SocialPreference, SocialPreference.user_id == SwapTransaction.user_id)
             .join(TraderProfile, TraderProfile.user_id == SwapTransaction.user_id)
-            .outerjoin(CopyTrade, CopyTrade.copy_swap_id == SwapTransaction.id)
             .filter(
-                TraderProfile.is_public.is_(True),
-                SocialPreference.share_trades.is_(True),
-                # Consent covers trades started after it was given, not trades
-                # that merely settled after it.
-                SwapTransaction.created_at >= SocialPreference.share_trades_since,
+                *_consented_trade(),
+                # Bounded so this stays an index range scan as the table grows.
+                SwapTransaction.created_at >= now - 2 * PUBLISH_WINDOW,
                 SwapTransaction.status == SwapStatus.COMPLETED.value,
                 settled_at >= now - PUBLISH_WINDOW,
-                # An agent key can act for an organization; its trades are not
-                # covered by one person's sharing switch.
-                SwapTransaction.agent_id.is_(None),
                 # Bridging one asset or moving between stablecoins is not a trade
                 # anyone can follow, and it reveals treasury movements.
                 src != dst,
@@ -200,11 +270,12 @@ class SocialEventPublisher:
         )
 
         count = 0
-        seen: set[int] = set()
-        for swap, pref, copy in rows:
-            if swap.id in seen:
+        for swap, pref in rows:
+            if (swap.idempotency_key or "").startswith(
+                "ext:"
+            ) and swap.created_at < pref.share_trades_since + EXTERNAL_RECORD_LAG:
                 continue
-            seen.add(swap.id)
+            is_copy, credit = self._copied_from(session, swap)
             side = classify_side(swap.from_token, swap.to_token)
             is_sell = side == "sell"
             event_id = str(uuid.uuid4())
@@ -215,9 +286,9 @@ class SocialEventPublisher:
                     root_id=event_id,
                     revision=0,
                     idempotency_key=f"swap:{swap.id}:completed",
-                    event_type=COPY_COMPLETED if copy else SWAP_COMPLETED,
+                    event_type=COPY_COMPLETED if is_copy else SWAP_COMPLETED,
                     actor_user_id=swap.user_id,
-                    related_user_id=copy.trader_id if copy else None,
+                    **credit,
                     share_epoch=pref.share_epoch,
                     source_swap_id=swap.id,
                     side=side,
@@ -300,6 +371,7 @@ class SocialEventPublisher:
                     event_type=SWAP_RETRACTED if retracted else SWAP_CORRECTED,
                     actor_user_id=root.actor_user_id,
                     related_user_id=root.related_user_id,
+                    related_epoch=root.related_epoch,
                     share_epoch=root.share_epoch,
                     source_swap_id=root.source_swap_id,
                     side=root.side,
@@ -367,34 +439,30 @@ class SocialEventPublisher:
     def _publish_momentum(self, session: Session) -> int:
         """Several public traders buying one token, counted from the stream itself."""
         now = datetime.utcnow()
-        retraction = aliased(SocialTradeEvent)
         traders = func.count(func.distinct(SocialTradeEvent.actor_user_id))
         rows = (
-            session.query(SocialTradeEvent.chain, SocialTradeEvent.token, traders)
-            .join(TraderProfile, TraderProfile.user_id == SocialTradeEvent.actor_user_id)
-            .join(SocialPreference, SocialPreference.user_id == SocialTradeEvent.actor_user_id)
-            .filter(
-                SocialTradeEvent.event_type.in_(TRADE_TYPES),
-                SocialTradeEvent.side == "buy",
-                SocialTradeEvent.occurred_at >= now - MOMENTUM_WINDOW,
-                consent_filter(),
-                ~exists().where(
-                    and_(
-                        retraction.root_id == SocialTradeEvent.root_id,
-                        retraction.event_type == SWAP_RETRACTED,
-                    )
-                ),
-            )
+            public_buyers(session)
+            .filter(SocialTradeEvent.occurred_at >= now - MOMENTUM_WINDOW)
+            .with_entities(SocialTradeEvent.chain, SocialTradeEvent.token, traders)
             .group_by(SocialTradeEvent.chain, SocialTradeEvent.token)
             .having(traders >= MOMENTUM_MIN_TRADERS)
             .all()
         )
-        window = int(time.time()) // MOMENTUM_COOLDOWN_SECONDS
         count = 0
         for chain, token, trader_count in rows:
-            key = f"momentum:{chain}:{token}:{window}"
-            if session.query(exists().where(SocialTradeEvent.idempotency_key == key)).scalar():
-                continue  # expected on every pass inside the cooldown; not a duplicate
+            recent = session.query(
+                exists().where(
+                    and_(
+                        SocialTradeEvent.event_type == TOKEN_MOMENTUM,
+                        SocialTradeEvent.chain == chain,
+                        SocialTradeEvent.token == token,
+                        SocialTradeEvent.occurred_at >= now - MOMENTUM_COOLDOWN,
+                    )
+                )
+            ).scalar()
+            if recent:
+                continue
+            key = f"momentum:{chain}:{token}:{int(now.timestamp())}"
             event_id = str(uuid.uuid4())
             count += self._add(
                 session,

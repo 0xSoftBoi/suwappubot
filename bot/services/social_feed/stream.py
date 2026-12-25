@@ -22,6 +22,7 @@ from bot.models.social_feed import SocialTradeEvent
 from bot.services.social_feed.serialize import related_profiles, serialize_event
 from bot.services.social_feed.visibility import (
     ViewerScope,
+    drop_thin_momentum,
     load_viewer_scope,
     visible_events,
 )
@@ -70,9 +71,11 @@ def read_after(session: Session, cursor: int, limit: int) -> tuple[list[Delivery
     )
     has_more = len(rows) > limit
     rows = rows[:limit]
+    last_seen = int(rows[-1][0].id) if rows else cursor
+    rows = drop_thin_momentum(session, rows)
     related = related_profiles(session, [event for event, _p, _s in rows])
     out = [Delivery(event, serialize_event(event, p, s, related)) for event, p, s in rows]
-    next_cursor = int(rows[-1][0].id) if has_more else max(head, cursor)
+    next_cursor = last_seen if has_more else max(head, cursor)
     return out, next_cursor, has_more
 
 
@@ -80,13 +83,18 @@ def replay(viewer_id: int, cursor: Optional[int], limit: int) -> dict:
     with get_session() as session:
         scope = load_viewer_scope(session, viewer_id)
         if cursor is None:
-            rows = visible_events(session).order_by(SocialTradeEvent.id.desc()).limit(limit).all()
-            rows.reverse()
             head = head_cursor(session)
+            rows = (
+                visible_events(session)
+                .filter(SocialTradeEvent.id <= head)
+                .order_by(SocialTradeEvent.id.desc())
+                .limit(limit)
+                .all()
+            )
+            rows = drop_thin_momentum(session, rows[::-1])
             related = related_profiles(session, [event for event, _p, _s in rows])
             items = [serialize_event(e, p, s, related) for e, p, s in rows if scope.allows(e)]
-            last = int(rows[-1][0].id) if rows else 0
-            return {"items": items, "nextCursor": str(max(head, last)), "hasMore": False}
+            return {"items": items, "nextCursor": str(head), "hasMore": False}
         batch, next_cursor, has_more = read_after(session, cursor, limit)
         return {
             "items": [d.payload for d in batch if scope.allows(d.event)],
@@ -100,6 +108,10 @@ class Subscriber:
     viewer_id: int
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=QUEUE_SIZE))
     overflowed: bool = False
+
+
+class TooManyStreams(Exception):
+    """Raced past the check in the route."""
 
 
 class SocialEventHub:
@@ -118,10 +130,12 @@ class SocialEventHub:
         The order matters. A caller reads the table head only after this returns,
         so its head is at or past the tail's and no event falls between them.
         """
+        if not self.has_room(subscriber.viewer_id):
+            raise TooManyStreams()
         self._subscribers.add(subscriber)
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._tail())
-        await self._positioned.wait()
+        await asyncio.wait_for(self._positioned.wait(), timeout=PING_SECONDS)
 
     def unsubscribe(self, subscriber: Subscriber) -> None:
         self._subscribers.discard(subscriber)
@@ -193,7 +207,11 @@ async def sse_stream(viewer_id: int, cursor: Optional[int]) -> AsyncIterator[str
 
     subscriber = Subscriber(viewer_id=viewer_id)
     try:
-        await hub.subscribe(subscriber)
+        try:
+            await hub.subscribe(subscriber)
+        except (TooManyStreams, asyncio.TimeoutError):
+            yield _frame("resync", {"reason": "busy"})
+            return
         scope = await run_in_db(_scope)
         sent = await run_in_db(_head) if cursor is None else cursor
         yield _frame("ready", {"cursor": str(sent)}, sent)

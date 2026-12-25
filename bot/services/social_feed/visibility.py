@@ -9,10 +9,11 @@ off hides past events on the next read, not on the next publish.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Optional
 
-from sqlalchemy import and_, or_
-from sqlalchemy.orm import Query, Session
+from sqlalchemy import and_, exists, func, or_
+from sqlalchemy.orm import Query, Session, aliased
 
 from bot.models.copy_trading import TraderProfile
 from bot.models.social_feed import SocialPreference, SocialTradeEvent
@@ -26,6 +27,12 @@ ACTOR_WITHDRAWN = "actor.withdrawn"
 
 ROOT_TYPES = (SWAP_COMPLETED, COPY_COMPLETED, TOKEN_MOMENTUM)
 TRADE_TYPES = (SWAP_COMPLETED, COPY_COMPLETED)
+
+
+MOMENTUM_WINDOW = timedelta(minutes=60)
+# Below three people a "several traders bought X" card would describe one or two
+# identifiable ones.
+MOMENTUM_MIN_TRADERS = 3
 
 
 def consent_filter():
@@ -55,6 +62,54 @@ def visible_events(session: Session) -> Query:
             )
         )
     )
+
+
+def public_buyers(session: Session) -> Query:
+    """Shared, unretracted buys, joined and filtered but not yet aggregated."""
+    retraction = aliased(SocialTradeEvent)
+    return (
+        session.query(SocialTradeEvent)
+        .join(TraderProfile, TraderProfile.user_id == SocialTradeEvent.actor_user_id)
+        .join(SocialPreference, SocialPreference.user_id == SocialTradeEvent.actor_user_id)
+        .filter(
+            SocialTradeEvent.event_type.in_(TRADE_TYPES),
+            SocialTradeEvent.side == "buy",
+            consent_filter(),
+            ~exists().where(
+                and_(
+                    retraction.root_id == SocialTradeEvent.root_id,
+                    retraction.event_type == SWAP_RETRACTED,
+                )
+            ),
+        )
+    )
+
+
+def drop_thin_momentum(session: Session, rows: list) -> list:
+    """Remove momentum rows that no longer describe enough sharing traders.
+
+    If one of three buyers stops sharing, a card still saying "3 traders" next to
+    the two visible ones would give the third away.
+    """
+    kept = []
+    for row in rows:
+        event = row[0]
+        if event.event_type == TOKEN_MOMENTUM:
+            still = (
+                public_buyers(session)
+                .filter(
+                    SocialTradeEvent.chain == event.chain,
+                    SocialTradeEvent.token == event.token,
+                    SocialTradeEvent.occurred_at >= event.occurred_at - MOMENTUM_WINDOW,
+                    SocialTradeEvent.occurred_at <= event.occurred_at,
+                )
+                .with_entities(func.count(func.distinct(SocialTradeEvent.actor_user_id)))
+                .scalar()
+            )
+            if int(still or 0) < max(MOMENTUM_MIN_TRADERS, int(event.trader_count or 0)):
+                continue
+        kept.append(row)
+    return kept
 
 
 def token_key(chain: Optional[str], token: Optional[str]) -> str:

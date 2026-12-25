@@ -40,6 +40,9 @@ class SocialPreference(Base):
     user_id = Column(Integer, ForeignKey("users.id"), primary_key=True)
     share_trades = Column(Boolean, nullable=False, default=False)
     show_amounts = Column(Boolean, nullable=False, default=False)
+    # Chosen for the feed. TraderProfile.display_name is not used because it is
+    # filled from the Telegram username or an OAuth name without asking.
+    public_name = Column(String(30), nullable=True)
     # Goes up each time sharing is switched on. Events carry the epoch they were
     # published under, so switching off and on again never brings old trades back.
     share_epoch = Column(Integer, nullable=False, default=0)
@@ -66,6 +69,8 @@ class SocialTradeEvent(Base):
     actor_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     related_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     share_epoch = Column(Integer, nullable=True)
+    # Set only if the copied trader was sharing when they made the original trade.
+    related_epoch = Column(Integer, nullable=True)
 
     # Internal attribution only; never serialized.
     source_swap_id = Column(Integer, ForeignKey("swap_transactions.id"), nullable=True, index=True)
@@ -87,6 +92,7 @@ class SocialTradeEvent(Base):
     published_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
     __table_args__ = (
+        Index("ix_social_trade_events_published_at", "published_at"),
         Index("ix_social_trade_events_actor_id", "actor_user_id", "id"),
         Index("ix_social_trade_events_type_occurred", "event_type", "occurred_at"),
         Index("ix_social_trade_events_token_occurred", "chain", "token", "occurred_at"),

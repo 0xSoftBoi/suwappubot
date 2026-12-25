@@ -650,9 +650,12 @@ async def lifespan(app: FastAPI):
         await approval_notifier.stop()
         await webhook_dispatcher.stop()
         await execution_scorer.stop()
-        from bot.services.social_feed.publisher import social_event_publisher
+        try:
+            from bot.services.social_feed.publisher import social_event_publisher
 
-        await social_event_publisher.stop()
+            await social_event_publisher.stop()
+        except Exception as e:  # noqa: BLE001 - shutdown must not raise
+            logger.warning(f"Social event publisher stop failed: {e}")
         await perps_monitor.stop()
         await hl_ecosystem_monitor.stop()
         await predict_monitor.stop()

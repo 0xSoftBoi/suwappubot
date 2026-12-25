@@ -23,17 +23,18 @@ def iso(value: Optional[datetime]) -> Optional[str]:
     return f"{value.replace(tzinfo=None).isoformat(timespec='seconds')}Z" if value else None
 
 
-def public_name(profile: TraderProfile) -> str:
-    # Never falls back to the Telegram username: the trader did not pick that as
-    # their public name.
-    return (profile.display_name or "").strip() or f"Trader {profile.id}"
+def public_name(profile: TraderProfile, preference: Optional[SocialPreference]) -> str:
+    # Not profile.display_name: that is filled from the Telegram username or an
+    # OAuth name without the trader choosing it.
+    chosen = preference.public_name if preference else None
+    return chosen or f"Trader {profile.id}"
 
 
-def actor_card(profile: TraderProfile) -> dict:
+def actor_card(profile: TraderProfile, preference: Optional[SocialPreference]) -> dict:
     trades = int(profile.total_trades or 0)
     return {
         "traderId": str(profile.id),
-        "name": public_name(profile),
+        "name": public_name(profile, preference),
         "emoji": profile.avatar_emoji or None,
         "trades": trades,
         "winRate": (
@@ -42,13 +43,16 @@ def actor_card(profile: TraderProfile) -> dict:
     }
 
 
-def related_profiles(session: Session, events: list[SocialTradeEvent]) -> dict[int, TraderProfile]:
-    """Copied traders who are themselves sharing. Others stay unnamed."""
+Related = dict[int, tuple[TraderProfile, SocialPreference]]
+
+
+def related_profiles(session: Session, events: list[SocialTradeEvent]) -> Related:
+    """Copied traders who are sharing now. ``serialize_event`` checks the epoch."""
     ids = {event.related_user_id for event in events if event.related_user_id}
     if not ids:
         return {}
     rows = (
-        session.query(TraderProfile)
+        session.query(TraderProfile, SocialPreference)
         .join(SocialPreference, SocialPreference.user_id == TraderProfile.user_id)
         .filter(
             TraderProfile.user_id.in_(ids),
@@ -57,14 +61,14 @@ def related_profiles(session: Session, events: list[SocialTradeEvent]) -> dict[i
         )
         .all()
     )
-    return {profile.user_id: profile for profile in rows}
+    return {profile.user_id: (profile, preference) for profile, preference in rows}
 
 
 def serialize_event(
     event: SocialTradeEvent,
     profile: Optional[TraderProfile],
     preference: Optional[SocialPreference],
-    related: Optional[dict[int, TraderProfile]] = None,
+    related: Optional[Related] = None,
 ) -> dict:
     base = {
         "id": event.event_id,
@@ -92,7 +96,7 @@ def serialize_event(
         }
         return base
 
-    base["actor"] = actor_card(profile) if profile else None
+    base["actor"] = actor_card(profile, preference) if profile else None
     # Checked at read time as well as at publish time, so hiding amounts also
     # hides the ones already published.
     amounts = bool(preference and preference.show_amounts)
@@ -108,6 +112,6 @@ def serialize_event(
         "receivedUsd": event.received_usd if amounts else None,
     }
     copied = (related or {}).get(event.related_user_id) if event.related_user_id else None
-    if copied is not None:
-        base["copiedFrom"] = {"traderId": str(copied.id), "name": public_name(copied)}
+    if copied is not None and copied[1].share_epoch == event.related_epoch:
+        base["copiedFrom"] = {"traderId": str(copied[0].id), "name": public_name(*copied)}
     return base

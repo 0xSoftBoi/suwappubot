@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from datetime import datetime
 from typing import Optional
 
@@ -11,8 +13,29 @@ from bot.models.copy_trading import TraderProfile
 from bot.models.social_feed import SocialPreference
 
 
+class InvalidPublicName(Exception):
+    """The chosen feed name is empty, too long or could pass for something else."""
+
+
 class ProfileNotPublic(Exception):
     """Sharing needs a public trader profile and the caller did not agree to one."""
+
+
+_NAME = re.compile(r"[^\W_][\w .'-]{0,28}[^\W_]")
+
+
+def clean_public_name(raw: str) -> Optional[str]:
+    """Normalize a chosen name. Blank clears it.
+
+    Letters, digits, spaces and a few marks only, so a name cannot hold a link, a
+    handle, a wallet address or invisible characters.
+    """
+    name = " ".join(unicodedata.normalize("NFKC", raw).split())
+    if not name:
+        return None
+    if not _NAME.fullmatch(name) or name.lower().startswith("0x"):
+        raise InvalidPublicName()
+    return name
 
 
 def sharing_state(session: Session, user_id: int) -> dict:
@@ -24,7 +47,7 @@ def sharing_state(session: Session, user_id: int) -> dict:
         "showAmounts": bool(pref and pref.show_amounts),
         "profilePublic": is_public,
         "traderId": str(profile.id) if profile else None,
-        "displayName": profile.display_name if profile else None,
+        "publicName": pref.public_name if pref else None,
     }
 
 
@@ -34,6 +57,7 @@ def set_sharing(
     *,
     share_trades: Optional[bool] = None,
     show_amounts: Optional[bool] = None,
+    public_name: Optional[str] = None,
     make_profile_public: bool = False,
 ) -> dict:
     # Row lock: two concurrent "on" requests must not both read the same epoch.
@@ -68,6 +92,8 @@ def set_sharing(
     elif share_trades is False:
         pref.share_trades = False
 
+    if public_name is not None:
+        pref.public_name = clean_public_name(public_name)
     if show_amounts is not None:
         pref.show_amounts = show_amounts
 
@@ -76,10 +102,12 @@ def set_sharing(
 
 
 def stop_sharing(session: Session, user_id: int) -> None:
-    """Called wherever a trader profile goes private.
+    """Called wherever a trader profile's public switch changes, either way.
 
     Without this, making the profile public again would resume sharing under the
-    old consent and publish trades made while the profile was private.
+    old consent and publish trades made while the profile was private. Running it
+    on the way back to public too closes the race where sharing was being switched
+    on in another request while the profile went private.
     """
     session.query(SocialPreference).filter(
         SocialPreference.user_id == user_id, SocialPreference.share_trades.is_(True)
