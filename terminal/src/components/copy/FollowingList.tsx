@@ -203,7 +203,7 @@ export function FollowingList() {
       {hasCopying && (
         <p className="px-3 pb-3 text-[11px] leading-relaxed text-terminal-text-muted">
           Results count copies that sold tokens bought by copying, estimated from the prices quoted at the time. A dash
-          means nothing has been sold yet.
+          means nothing has been sold yet, or we don’t know what the sold tokens cost.
         </p>
       )}
 
