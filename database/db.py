@@ -69,6 +69,11 @@ def _env_int(name: str, default: int, minimum: int) -> int:
 # Budget across services: docs/deployment/railway.md, "Postgres connection budget".
 DB_POOL_SIZE = _env_int("DB_POOL_SIZE", 15, minimum=1)
 DB_MAX_OVERFLOW = _env_int("DB_MAX_OVERFLOW", 25, minimum=0)
+if DB_POOL_SIZE + DB_MAX_OVERFLOW < 2:
+    # init_db can hold one connection for a lock while it migrates on another, so a
+    # single connection would fail every boot on the pool timeout.
+    logger.warning("DB_POOL_SIZE + DB_MAX_OVERFLOW must allow 2 connections; using overflow 1")
+    DB_MAX_OVERFLOW = 1
 DB_POOL_TIMEOUT_SECONDS = _env_int("DB_POOL_TIMEOUT_SECONDS", 10, minimum=1)
 DB_EXECUTOR_WORKERS = _env_int("DB_EXECUTOR_WORKERS", 24, minimum=1)
 

@@ -92,6 +92,20 @@ class Settings(BaseSettings):
         default=24, ge=1, description="run_in_db threads; keep below pool size + overflow"
     )
 
+    @field_validator(
+        "db_pool_size",
+        "db_max_overflow",
+        "db_pool_timeout_seconds",
+        "db_executor_workers",
+        mode="before",
+    )
+    @classmethod
+    def _blank_db_limit_is_unset(cls, v, info):
+        """Read a blank variable as unset, like database/db.py does."""
+        if isinstance(v, str) and not v.strip():
+            return cls.model_fields[info.field_name].default
+        return v
+
     # Encryption
     encryption_key: str = Field(
         ..., description="32-byte key for encrypting private keys (legacy/fallback)"

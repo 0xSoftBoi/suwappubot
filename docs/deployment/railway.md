@@ -91,6 +91,11 @@ These are ceilings for one replica of each service. Each extra replica adds its 
   `DB_POOL_SIZE=8`, `DB_MAX_OVERFLOW=12` and `DB_EXECUTOR_WORKERS=12` on both Python
   services and `DB_POOL_SIZE=8` on `api-ts`: 20 + 21 + 33 = 74, which leaves 23 of the 97
   usable connections for everything else.
+- `DB_POOL_SIZE + DB_MAX_OVERFLOW` must allow at least 2 connections, because startup can hold
+  one for a lock while it migrates on another. Below that, Python logs a warning and uses an
+  overflow of 1.
+- To go back to a default, delete the variable. Python reads a blank value as unset, but
+  `api-ts` refuses to load a blank `DB_POOL_SIZE`, like its other numeric settings.
 
 Set these per service, not as shared variables: `DB_POOL_SIZE` means a base size in Python
 and a hard limit per pool in `api-ts`. They take effect on the next deploy.
