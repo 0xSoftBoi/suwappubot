@@ -55,6 +55,8 @@ terminal/
         SwapPanel.tsx           # Main trade panel with OrderTabs (Swap|Limit|DCA)
         LimitOrderPanel.tsx     # Price target + expiry
         DCAPanel.tsx            # Dollar-cost averaging scheduler
+      swap/
+        SwapTracker.tsx         # Live progress of the submitted swap, with a reopen chip
       discover/
         DiscoveryPanel.tsx      # 3 tabs: Pulse | New Pairs | Trending
         PulseTab.tsx            # Axiom-style pulse feed with insider metrics
@@ -104,6 +106,7 @@ terminal/
       useRecentTrades.ts        # Mock trade feed
       useSwapQuote.ts           # Multi-provider quote aggregation
       useSwapExecute.ts         # Swap execution
+      useSwapTracker.ts         # Polls GET /webapp/swaps/{id} while a swap is pending
       usePortfolio.ts           # Multi-chain holdings
       useDiscovery.ts           # GeckoTerminal API integration
       usePulse.ts               # Pulse feed with 3 stages + filters

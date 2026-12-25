@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   sendTransaction,
@@ -8,6 +8,14 @@ import {
 } from '@wagmi/core'
 import { config } from '../lib/wagmi'
 import { api } from '../lib/api'
+import {
+  claimSwapRun,
+  failSwapRun,
+  setSwapRunId,
+  setSwapRunQuote,
+  setSwapRunStage,
+  updateSwapRun,
+} from '../lib/swapTracker'
 import type { SwapExecutionStage } from '../lib/swapExecutionStage'
 import type { SwapBuildResult, SwapRecordResult } from '../types/api'
 
@@ -36,16 +44,25 @@ export interface ExternalSwapResult extends SwapRecordResult {
 export function useExternalSwap() {
   const queryClient = useQueryClient()
   const [stage, setStage] = useState<SwapExecutionStage | null>(null)
+  // Which followed swap this mutation reports to (see lib/swapTracker).
+  const trackedRun = useRef(0)
 
   const mutation = useMutation<ExternalSwapResult, unknown, ExternalSwapParams>({
     mutationFn: async (params) => {
+      const run = claimSwapRun()
+      trackedRun.current = run
+      const goTo = (next: SwapExecutionStage) => {
+        setStage(next)
+        setSwapRunStage(run, next)
+      }
+
       const account = getAccount(config)
       const address = account.address
       if (!address) {
         throw { detail: 'Connect your wallet first.', status: 0 }
       }
 
-      setStage('building')
+      goTo('building')
       const build = await api.buildSwap({
         fromToken: params.fromToken,
         toToken: params.toToken,
@@ -58,10 +75,11 @@ export function useExternalSwap() {
       if (!build.tx || build.chainId == null) {
         throw { detail: 'This route can’t be signed by an external wallet.', status: 0 }
       }
+      setSwapRunQuote(run, build.toAmount)
 
       // Make sure the wallet is on the chain the tx targets before signing.
       if (account.chainId !== build.chainId) {
-        setStage('switching-network')
+        goTo('switching-network')
         await switchChain(config, { chainId: build.chainId as ChainId })
       }
 
@@ -69,14 +87,15 @@ export function useExternalSwap() {
       if (build.approval) {
         // wagmi combines the wallet prompt and broadcast as one await. Don't
         // invent a separate submitted state until it returns a hash.
-        setStage('signing-and-submitting-approval')
+        goTo('signing-and-submitting-approval')
         const approvalHash = await sendTransaction(config, {
           to: build.approval.to as `0x${string}`,
           data: build.approval.data as `0x${string}`,
           value: BigInt(build.approval.value || '0x0'),
           chainId: build.chainId as ChainId,
         })
-        setStage('confirming-approval')
+        goTo('confirming-approval')
+        updateSwapRun(run, { approvalHash })
         await waitForTransactionReceipt(config, {
           hash: approvalHash,
           chainId: build.chainId as ChainId,
@@ -84,7 +103,7 @@ export function useExternalSwap() {
       }
 
       // The swap itself.
-      setStage('signing-and-submitting-swap')
+      goTo('signing-and-submitting-swap')
       const txHash = await sendTransaction(config, {
         to: build.tx.to as `0x${string}`,
         data: build.tx.data as `0x${string}`,
@@ -95,11 +114,14 @@ export function useExternalSwap() {
 
       // Log it so it shows in portfolio/history. A record failure must NOT lose
       // the user's tx hash — surface it either way.
-      setStage('recording-submission')
+      goTo('recording-submission')
+      updateSwapRun(run, { txHash })
       try {
         const record = await api.recordSwap({ quoteId: build.quoteId, txHash })
+        setSwapRunId(run, record.swapId)
         return { ...record, build }
       } catch {
+        updateSwapRun(run, { unrecorded: true })
         return {
           success: true,
           swapId: 0,
@@ -112,6 +134,9 @@ export function useExternalSwap() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['portfolio'] })
       queryClient.invalidateQueries({ queryKey: ['swap-history'] })
+    },
+    onError: (err) => {
+      failSwapRun(trackedRun.current, err)
     },
     onSettled: () => {
       setStage(null)
