@@ -1451,21 +1451,29 @@ class CopyService:
                 parts = (swap.idempotency_key or "").split("_") if swap else []
                 if len(parts) != 3 or parts[0] != "copy":
                     return
-                copy_trade = (
-                    session.query(CopyTrade)
-                    .filter(CopyTrade.id == int(parts[1]))
-                    .with_for_update()
-                    .first()
+                copy_trade_id = int(parts[1])
+                # Lock the follow before the trade: execute_copy's write after the
+                # submit updates them in that order, and the reverse can deadlock.
+                follow_id = (
+                    session.query(CopyTrade.follow_id)
+                    .filter(CopyTrade.id == copy_trade_id)
+                    .scalar()
                 )
-                if not copy_trade or is_exit_trade(session, copy_trade):
-                    return
                 follow = (
                     session.query(CopyFollow)
-                    .filter(CopyFollow.id == copy_trade.follow_id)
+                    .filter(CopyFollow.id == follow_id)
                     .with_for_update()
                     .first()
                 )
                 if not follow or follow.copy_mode != "auto":
+                    return
+                copy_trade = (
+                    session.query(CopyTrade)
+                    .filter(CopyTrade.id == copy_trade_id)
+                    .with_for_update()
+                    .first()
+                )
+                if not copy_trade or is_exit_trade(session, copy_trade):
                     return
                 if swap.status == SwapStatus.COMPLETED.value:
                     follow.consecutive_failures = 0
@@ -1477,7 +1485,6 @@ class CopyService:
                 if copy_trade.failure_reason:
                     return
                 copy_trade.failure_reason = "Copy swap failed after it was submitted"
-                copy_trade_id = copy_trade.id
             self._record_auto_copy_failure(copy_trade_id)
         except Exception as exc:
             logger.error("Could not record settlement of copy swap %s: %s", swap_id, exc)
