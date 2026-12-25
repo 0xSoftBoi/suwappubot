@@ -59,8 +59,8 @@ _SOLANA_RPC_MAX_CONCURRENCY = 4
 _SOLANA_RPC_SEMAPHORES: (
     "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]"
 ) = weakref.WeakKeyDictionary()
-# Endpoints that refused a JSON-RPC batch (some plans do not include it). They
-# still serve single calls, so they are asked one call at a time from then on.
+# Endpoints that refused a JSON-RPC batch. They may still serve single calls, so
+# they are asked one call at a time from then on.
 _SOLANA_NO_BATCH_URLS: set[str] = set()
 
 
