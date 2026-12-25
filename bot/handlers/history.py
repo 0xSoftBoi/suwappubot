@@ -11,6 +11,7 @@ from bot.utils.formatters import format_amount, format_usd, format_tx_link
 from database.db import get_session
 from bot.utils.tos_utils import enforce_tos
 from bot.services.pnl import pnl_service
+from bot.services.tx_poller import tx_poller
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +110,31 @@ async def history_command(
             )
         if nav_buttons:
             keyboard.append(nav_buttons)
+
+        # Bridges still waiting for their destination side. Other routes are left
+        # out: the refresh could settle those from a status API that does not
+        # track them.
+        unsettled = [
+            s
+            for s in swaps
+            if s.tx_hash
+            and s.status
+            in (
+                SwapStatus.SUBMITTED.value,
+                SwapStatus.CONFIRMING.value,
+                SwapStatus.UNKNOWN.value,
+            )
+            and tx_poller.is_direct_bridge(s)
+        ]
+        for s in unsettled:
+            keyboard.append(
+                [
+                    InlineKeyboardButton(
+                        f"🔄 Refresh Status: {s.from_token} → {s.to_token}",
+                        callback_data=f"swap_status_{s.id}",
+                    )
+                ]
+            )
 
         # Share PnL buttons for the completed swaps on this page (up to 4), two
         # per row. Each routes to the read-only pnl_share_ callback, which renders

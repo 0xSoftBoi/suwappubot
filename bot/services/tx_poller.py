@@ -11,6 +11,7 @@ from decimal import Decimal, InvalidOperation
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import and_, or_, func
 
+from bot.models.support import SupportTicket, TicketKind
 from bot.models.swap import SwapTransaction, SwapStatus
 from bot.config.chains import get_chain_by_name, ChainType
 from bot.utils.http_client import get_session
@@ -24,7 +25,9 @@ from bot.services.layerzero_api import LayerZeroAPI
 from bot.services.lifi_api import LiFiAPI
 from bot.services.zerox_api import ZeroXAPI, ZEROX_CHAIN_IDS
 from bot.services.legacy_swap_execution_adapter import project_legacy_swap
+from bot.services.support_notifier import post_admin_update
 from bot.utils import ws_confirm
+from bot.utils.telegram_safe import safe_md
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +60,8 @@ class TransactionPoller:
         self._layerzero = LayerZeroAPI()
         # Active Solana websocket watchers keyed by tx id (avoid duplicate subscriptions)
         self._ws_watchers: dict[int, asyncio.Task] = {}
+        # When each old bridge was last re-checked (monotonic), by swap id
+        self._old_bridge_checked_at: dict[int, float] = {}
         logger.info(f"Transaction poller initialized (interval: {poll_interval}s)")
 
     async def start(self, bot=None):
@@ -103,6 +108,11 @@ class TransactionPoller:
                 await self._resolve_hashless_rows()
             except Exception as e:
                 logger.error(f"Hashless swap resolution error: {e}")
+
+            try:
+                await self._recheck_old_bridges()
+            except Exception as e:
+                logger.error(f"Old bridge re-check error: {e}")
 
             # Adaptive interval: poll faster while freshly-submitted txs are pending
             interval = (
@@ -266,6 +276,110 @@ class TransactionPoller:
             if (now - created_at).total_seconds() <= FAST_POLL_AGE_SECONDS:
                 return True
         return False
+
+    # A bridge can deliver long after the main pass has stopped looking at it.
+    OLD_BRIDGE_MAX_AGE = timedelta(days=14)
+    OLD_BRIDGE_RECHECK_SECONDS = 30 * 60
+    OLD_BRIDGE_BATCH = 5
+
+    async def _recheck_old_bridges(self) -> None:
+        """Keep checking direct bridges that outlived the main pass's window.
+
+        A separate pass with its own small batch, so that old rows never take
+        time from fresh ones. Each row is checked about every 30 minutes, the
+        longest-waiting first. One that is still open gets one admin alert.
+        """
+        now = datetime.now(timezone.utc)
+        with get_db_session() as session:
+            ids = [
+                row.id
+                for row in session.query(SwapTransaction.id)
+                .filter(
+                    SwapTransaction.status == SwapStatus.CONFIRMING.value,
+                    SwapTransaction.route_provider.in_(self.DIRECT_BRIDGE_PROVIDERS),
+                    SwapTransaction.from_chain != SwapTransaction.to_chain,
+                    SwapTransaction.tx_hash.isnot(None),
+                    SwapTransaction.created_at < now - timedelta(hours=self._max_age_hours),
+                    SwapTransaction.created_at >= now - self.OLD_BRIDGE_MAX_AGE,
+                )
+                .order_by(SwapTransaction.created_at.desc())
+            ]
+            clock = time.monotonic()
+            open_ids = set(ids)
+            checked_at = {i: t for i, t in self._old_bridge_checked_at.items() if i in open_ids}
+            due = [
+                i
+                for i in ids
+                if i not in checked_at or clock - checked_at[i] >= self.OLD_BRIDGE_RECHECK_SECONDS
+            ]
+            due.sort(key=lambda i: checked_at.get(i, float("-inf")))
+            batch = due[: self.OLD_BRIDGE_BATCH]
+            self._old_bridge_checked_at = {**checked_at, **dict.fromkeys(batch, clock)}
+            if not batch:
+                return
+            tx_dicts = [
+                self.bridge_tx_dict(tx)
+                for tx in session.query(SwapTransaction).filter(SwapTransaction.id.in_(batch))
+            ]
+
+        results = await asyncio.gather(
+            *(self._check_tx_status_dict(tx_dict) for tx_dict in tx_dicts), return_exceptions=True
+        )
+        for tx_dict, result in zip(tx_dicts, results):
+            if isinstance(result, BaseException):
+                logger.error(f"Error checking old bridge {tx_dict['id']}: {result}")
+            elif result[0] in (SwapStatus.COMPLETED.value, SwapStatus.FAILED.value):
+                await self._apply_status_update(tx_dict, *result)
+                continue
+            await self._alert_unsettled_bridge(tx_dict)
+
+    async def _alert_unsettled_bridge(self, tx_dict: dict) -> None:
+        """Tell the admins once that a bridge is still open after the main window."""
+        if self._bot is None:
+            # Nothing is recorded, so the alert goes out once there is a bot.
+            logger.warning(f"Bridge swap {tx_dict['id']} is still open; no bot to alert admins")
+            return
+
+        key = f"bridge_unsettled:{tx_dict['id']}"
+        route = (
+            f"{tx_dict['from_token']} on {tx_dict['from_chain']} → "
+            f"{tx_dict['to_token']} on {tx_dict['to_chain']} via {tx_dict['route_provider']}"
+        )
+        text = (
+            f"⚠️ Bridge swap #{tx_dict['id']} has not been delivered after "
+            f"{self._max_age_hours} hours.\n{safe_md(route)}\n"
+            f"Origin tx: {safe_md(tx_dict['tx_hash'])}\n"
+            f"It is still checked until it is {self.OLD_BRIDGE_MAX_AGE.days} days old, "
+            f"but may need manual recovery."
+        )
+        with get_db_session() as session:
+            # The row lock makes this once only while two workers overlap. The
+            # ticket is the durable record of the alert, and shows in /tickets.
+            tx = (
+                session.query(SwapTransaction)
+                .filter(SwapTransaction.id == tx_dict["id"])
+                .with_for_update()
+                .first()
+            )
+            if not tx or tx.status != SwapStatus.CONFIRMING.value:
+                return
+            if session.query(SupportTicket.id).filter(SupportTicket.idempotency_key == key).first():
+                return
+            session.add(
+                SupportTicket(
+                    kind=TicketKind.BUG,
+                    source="tx_poller",
+                    category="swap",
+                    message=text,
+                    tx_hash=str(tx_dict["tx_hash"])[:120],
+                    idempotency_key=key,
+                    notified_at=datetime.utcnow(),
+                )
+            )
+        try:
+            await post_admin_update(self._bot, text)
+        except Exception as e:
+            logger.error(f"Could not send the alert for bridge swap {tx_dict['id']}: {e}")
 
     async def _resolve_hashless_rows(self) -> None:
         """Resolve swaps that have no tx_hash, from what was recorded before the send.
@@ -1306,9 +1420,9 @@ class TransactionPoller:
 
         Only Across's own answer settles the row after the origin transaction
         mines. If the status API is unreachable the row stays pending and is
-        retried each pass until it ages out of the poll window (max_age_hours);
-        there is deliberately no timeout verdict, because the funds may well
-        have arrived. A manual refresh can still settle an older row.
+        retried each pass, then less often once it is older than max_age_hours
+        (_recheck_old_bridges). There is deliberately no timeout verdict,
+        because the funds may well have arrived.
         """
         try:
             result = await asyncio.wait_for(
@@ -1353,6 +1467,33 @@ class TransactionPoller:
     # pools ("layerzero") and the USDT0 OFT.
     _LAYERZERO_PROVIDERS = frozenset({"layerzero", "usdt0"})
 
+    # Bridges we send directly and settle through their own destination check.
+    DIRECT_BRIDGE_PROVIDERS = frozenset({"across"}) | _LAYERZERO_PROVIDERS
+
+    @classmethod
+    def is_direct_bridge(cls, tx: SwapTransaction) -> bool:
+        return tx.route_provider in cls.DIRECT_BRIDGE_PROVIDERS and tx.from_chain != tx.to_chain
+
+    @staticmethod
+    def bridge_tx_dict(tx: SwapTransaction) -> dict:
+        """The fields the bridge checks and _apply_status_update read."""
+        return {
+            field: getattr(tx, field)
+            for field in (
+                "id",
+                "tx_hash",
+                "from_chain",
+                "to_chain",
+                "route_provider",
+                "status",
+                "user_id",
+                "from_token",
+                "to_token",
+                "from_amount",
+                "error_message",
+            )
+        }
+
     async def _check_layerzero_status_dict(
         self, tx_dict: dict
     ) -> tuple[Optional[str], Optional[str]]:
@@ -1360,7 +1501,7 @@ class TransactionPoller:
 
         Same rules as _check_across_status_dict: only LayerZero's own answer
         completes the row after the origin transaction mines, and an
-        unreachable API leaves it pending until it ages out of the poll window.
+        unreachable API leaves it pending.
 
         LayerZero has no refund. A message that failed or is blocked on the
         destination leaves the funds in the bridge, usually for a later retry,

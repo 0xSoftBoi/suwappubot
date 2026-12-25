@@ -4,6 +4,8 @@ import asyncio
 import logging
 import secrets
 import time
+from datetime import datetime, timezone
+
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import TelegramError
 from telegram.ext import (
@@ -48,7 +50,7 @@ from bot.services.twofa import twofa_service
 from bot.services.x402_service import x402_service
 from bot.utils.quote_validator import quote_validator
 from bot.utils.cache import quote_cache
-from bot.utils.telegram_safe import safe_md
+from bot.utils.telegram_safe import safe_md, send_md_safe
 
 logger = logging.getLogger(__name__)
 
@@ -1957,6 +1959,7 @@ async def check_swap_status(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             keyboard.append(
                 [InlineKeyboardButton("🔄 Refresh Status", callback_data=f"swap_status_{swap_id}")]
             )
+            text += f"_Checked {datetime.now(timezone.utc):%H:%M:%S} UTC_\n"
 
         # Surface the shareable PnL card at the natural moment — right after a
         # swap completes — instead of only behind /hx. Routes to the existing
@@ -1970,9 +1973,9 @@ async def check_swap_status(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         keyboard.append([InlineKeyboardButton("🔄 New Swap", callback_data="swap_start")])
         keyboard.append([InlineKeyboardButton("« Main Menu", callback_data="main_menu")])
 
-        await query.edit_message_text(
-            text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
-        )
+        # Refreshing an unchanged swap would otherwise edit in the same text,
+        # which Telegram rejects.
+        await send_md_safe(update, text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 async def _notify_followers(bot, followers_to_notify, swap_data, swap_tx):

@@ -8910,22 +8910,7 @@ class SwapEngine:
         if swap_tx.status in final:
             return swap_tx
 
-        tx_dict = {
-            field: getattr(swap_tx, field)
-            for field in (
-                "id",
-                "tx_hash",
-                "from_chain",
-                "to_chain",
-                "route_provider",
-                "status",
-                "user_id",
-                "from_token",
-                "to_token",
-                "from_amount",
-                "error_message",
-            )
-        }
+        tx_dict = tx_poller.bridge_tx_dict(swap_tx)
         status, dest_tx_hash = await tx_poller._check_tx_status_dict(tx_dict)
         if status not in final:
             return swap_tx
