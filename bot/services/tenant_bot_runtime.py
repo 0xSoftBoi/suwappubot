@@ -8,6 +8,10 @@ reply goes out with the tenant's own token and branding.
 There is no ``telegram.ext.Application`` per tenant: these bots answer a handful
 of commands, so one dispatch table serves all of them. Config is cached for a
 minute, so a busy group costs one config read a minute, not one per message.
+
+The webhook is a public address, so what a stranger can make it do is bounded:
+a known bot's row is read at most once every few seconds, ids we do not know
+share one allowance of reads, and each bot has its own allowance of replies.
 """
 
 import base64
@@ -27,6 +31,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import text
 
 from bot.config.settings import settings
+from bot.utils.rate_limiter import RateLimitExceeded, UserRateLimiter
 from database.db import get_session, run_in_db
 
 logger = logging.getLogger(__name__)
@@ -34,6 +39,8 @@ logger = logging.getLogger(__name__)
 TELEGRAM_API = "https://api.telegram.org"
 DEXSCREENER_TOKENS = "https://api.dexscreener.com/latest/dex/tokens"
 CONFIG_TTL_SECONDS = 60
+# A wrong secret or a bot that is not live looks past the cache this often at most.
+CONFIG_REFRESH_SECONDS = 5
 # One group spamming /price must not spend our DexScreener allowance.
 MARKET_TTL_SECONDS = 20
 _MAX_CACHED = 2_000
@@ -70,8 +77,16 @@ class TenantBotConfig:
 
 
 # key -> (value, monotonic expiry)
-_configs: Dict[str, Tuple[Optional[TenantBotConfig], float]] = {}
+_configs: Dict[str, Tuple[TenantBotConfig, float]] = {}
 _pairs: Dict[str, Tuple[Optional[dict], float]] = {}
+# Ids with no bot behind them. Apart from _configs, so made-up ids cannot push real bots out.
+_unknown: Dict[str, Tuple[None, float]] = {}
+
+# Reads for ids not seen before, all callers together. Going over raises, the webhook
+# answers 429 and Telegram sends the message again later.
+_first_reads = UserRateLimiter(max_requests=300, window_seconds=60)
+# Commands answered per bot. Telegram itself allows a bot 20 messages a minute per group.
+_replies = UserRateLimiter(max_requests=60, window_seconds=60)
 
 
 def _remember(cache: dict, key: str, value: Any, ttl: float) -> None:
@@ -124,11 +139,23 @@ def _load_config(bot_id: str) -> Optional[TenantBotConfig]:
 
 
 async def _get_config(bot_id: str, fresh: bool = False) -> Optional[TenantBotConfig]:
+    now = time.monotonic()
     cached = _configs.get(bot_id)
-    if cached and not fresh and time.monotonic() < cached[1]:
-        return cached[0]
+    if cached:
+        age = now - (cached[1] - CONFIG_TTL_SECONDS)
+        if age < (CONFIG_REFRESH_SECONDS if fresh else CONFIG_TTL_SECONDS):
+            return cached[0]
+    else:
+        missing = _unknown.get(bot_id)
+        if missing and now < missing[1]:
+            return None
+        await _first_reads.check("all")
     cfg = await run_in_db(_load_config, bot_id)
-    _remember(_configs, bot_id, cfg, CONFIG_TTL_SECONDS)
+    if cfg:
+        _remember(_configs, bot_id, cfg, CONFIG_TTL_SECONDS)
+    else:
+        _configs.pop(bot_id, None)
+        _remember(_unknown, bot_id, None, CONFIG_TTL_SECONDS)
     return cfg
 
 
@@ -310,14 +337,19 @@ def _count_message(bot_id: str) -> None:
 
 
 async def handle_update(bot_id: str, secret: Optional[str], payload: dict) -> str:
-    """Answer one Telegram update for one hosted bot. Returns what was done."""
+    """Answer one Telegram update for one hosted bot. Returns what was done.
+
+    Raises RateLimitExceeded when too many unknown bot ids are being tried.
+    """
+    if not secret:
+        return "forbidden"
     try:
         bot_id = str(uuid.UUID(bot_id))
     except ValueError:
         return "unknown_bot"
 
     cfg = await _get_config(bot_id)
-    presented = (secret or "").encode()
+    presented = secret.encode()
 
     def authentic(c: Optional[TenantBotConfig]) -> bool:
         return bool(c and c.webhook_secret) and hmac.compare_digest(
@@ -325,7 +357,7 @@ async def handle_update(bot_id: str, secret: Optional[str], payload: dict) -> st
         )
 
     # Reconnecting a bot changes its secret and status: look once past the cache.
-    if presented and not (authentic(cfg) and cfg.status == "live"):
+    if cfg and not (authentic(cfg) and cfg.status == "live"):
         cfg = await _get_config(bot_id, fresh=True)
     if not authentic(cfg):
         return "forbidden"
@@ -345,6 +377,10 @@ async def handle_update(bot_id: str, secret: Optional[str], payload: dict) -> st
         handler = _SKILLS[command][0]
     else:
         return "ignored"
+    try:
+        await _replies.check(bot_id)
+    except RateLimitExceeded:
+        return "rate_limited"
     await handler(cfg, chat_id)
     await run_in_db(_count_message, bot_id)
     return "ok"

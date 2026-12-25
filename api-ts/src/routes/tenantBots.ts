@@ -19,6 +19,7 @@ import {
 	tenantBotRuns,
 } from '../db'
 import { mapErrorToResponse } from '../errors'
+import { SlidingWindowRateLimiter } from '../lib/cache'
 import { flexAuth } from '../middleware'
 import { ipRateLimit } from '../middleware/ipRateLimit'
 import { runEffectEither } from '../runtime'
@@ -26,7 +27,7 @@ import { UserService } from '../services'
 import { TenantBotService } from '../services/TenantBotService'
 import { composeBlueprint, SKILL_CATALOG, type SkillKey } from '../services/tenantBots/blueprint'
 import { parseCron } from '../services/tenantBots/cron'
-import { checkBroadcastCopy, checkImpersonation } from '../services/tenantBots/impersonation'
+import { checkBroadcastCopy, checkImpersonation, checkTokenSymbol } from '../services/tenantBots/impersonation'
 
 export const tenantBotRoutes = new Hono()
 
@@ -122,6 +123,14 @@ const CreateBot = BotFields.extend({
 function refusal(p: BotFields): string | null {
 	const name = checkImpersonation(p.name)
 	if (!name.allowed) return name.message ?? 'That name is not allowed.'
+	// The mark leads every message, so "USDC" there would say the same as in the symbol.
+	for (const [label, address] of [
+		[p.token_symbol, p.token_address || null],
+		[p.mark, null],
+	] as const) {
+		const symbol = label ? checkTokenSymbol(label, p.token_chain || null, address) : null
+		if (symbol && !symbol.allowed) return symbol.message ?? 'That symbol is not allowed.'
+	}
 	for (const label of [p.tagline, p.footer, ...(p.links ?? []).map((l) => l.label)]) {
 		const copy = checkBroadcastCopy(label ?? '')
 		if (!copy.allowed) return copy.message ?? 'That text is not allowed.'
@@ -177,16 +186,29 @@ const Compose = z.object({
 	token_symbol: text(32).optional(),
 })
 
-/** Turn a brief into a proposal. Writes nothing. Each call can cost a model request, hence the limit. */
+/** Model-written proposals per organisation, and per person across organisations, in 24 hours. */
+const COMPOSE_PER_DAY = 30
+const composeDaily = new SlidingWindowRateLimiter(24 * 60 * 60 * 1000, 60 * 60 * 1000)
+
+/**
+ * Turn a brief into a proposal. Writes nothing. Each call can cost a model request, hence the
+ * limits. Past the daily one the keyword matcher answers, so nobody is locked out of the page.
+ */
 tenantBotRoutes.post('/:orgId/bots/compose', ipRateLimit(10), async (c) => {
-	if (!(await requireMember(c, c.req.param('orgId') ?? '', WRITE_ROLES))) return forbidden(c)
+	const orgId = c.req.param('orgId') ?? ''
+	const userId = await requireMember(c, orgId, WRITE_ROLES)
+	if (!userId) return forbidden(c)
 	const parsed = Compose.safeParse(await c.req.json().catch(() => null))
 	if (!parsed.success) return invalid(c, 'Describe what the bot should do.')
 	const p = parsed.data
 	const env = await runEffectEither(EnvService)
+	const apiKey = Either.isRight(env) ? env.right.ANTHROPIC_API_KEY : undefined
+	const withinDay =
+		!!apiKey &&
+		[`org:${orgId}`, `user:${userId}`].every((key) => composeDaily.check(key, COMPOSE_PER_DAY).allowed)
 	const blueprint = await composeBlueprint(
 		{ brief: p.brief, projectName: p.project_name, tokenSymbol: p.token_symbol },
-		Either.isRight(env) ? env.right.ANTHROPIC_API_KEY : undefined,
+		withinDay ? apiKey : undefined,
 	)
 	return c.json({ success: true, blueprint, skills: SKILL_CATALOG })
 })

@@ -207,6 +207,39 @@ export const TenantBotServiceLive = Layer.effect(
 				})
 			})
 
+		/**
+		 * Who Telegram says this bot is, refused if it poses as someone. The display name
+		 * and @handle are set in BotFather, not here, and are what members see.
+		 */
+		const identify = (token: string, botId: string) =>
+			Effect.gen(function* () {
+				const me = yield* telegram<{ id: number; first_name?: string; username?: string }>(token, 'getMe')
+				const verdict = checkImpersonation(me.first_name ?? '', me.username)
+				if (!verdict.allowed) {
+					logger.warn(
+						{ botId, name: me.first_name, username: me.username, matched: verdict.matched },
+						'tenant bot: Telegram name refused',
+					)
+					return yield* Effect.fail(
+						new ValidationError({
+							message:
+								`Telegram shows this bot as "${me.first_name ?? ''}" (@${me.username ?? ''}). ` +
+								(verdict.message ?? 'That name is not allowed.'),
+						}),
+					)
+				}
+				return me
+			})
+
+		/** Best effort: a revoked token must not make a bot impossible to pause or delete. */
+		const dropWebhook = (bot: TenantBot) =>
+			readToken(bot).pipe(
+				Effect.flatMap((token) => (token ? telegram(token, 'deleteWebhook') : Effect.void)),
+				Effect.catchAll((e) =>
+					Effect.sync(() => logger.warn({ botId: bot.id, err: e.message }, 'tenant bot: deleteWebhook failed')),
+				),
+			)
+
 		const get = (orgId: string, botId: string) =>
 			Effect.gen(function* () {
 				const db = yield* requireDb
@@ -280,13 +313,7 @@ export const TenantBotServiceLive = Layer.effect(
 			Effect.gen(function* () {
 				const db = yield* requireDb
 				const bot = yield* get(orgId, botId)
-				// Best effort: a revoked token must not make the bot undeletable.
-				yield* readToken(bot).pipe(
-					Effect.flatMap((token) => (token ? telegram(token, 'deleteWebhook') : Effect.void)),
-					Effect.catchAll((e) =>
-						Effect.sync(() => logger.warn({ botId, err: e.message }, 'tenant bot: deleteWebhook failed')),
-					),
-				)
+				yield* dropWebhook(bot)
 				yield* query('delete the bot', () => db.delete(tenantBots).where(eq(tenantBots.id, botId)))
 			})
 
@@ -302,20 +329,12 @@ export const TenantBotServiceLive = Layer.effect(
 					)
 				}
 				const key = yield* encryptionKey
-				const me = yield* telegram<{ id: number; username?: string }>(token, 'getMe')
+				const me = yield* identify(token, botId)
 				if (bot.telegramBotId && bot.telegramBotId !== me.id) {
 					return yield* Effect.fail(
 						new ValidationError({
 							message: 'That token belongs to a different Telegram bot. Create a new bot for it instead.',
 						}),
-					)
-				}
-				// The @handle is chosen in BotFather, so it is only checkable here.
-				const handle = checkImpersonation(me.username ?? '')
-				if (!handle.allowed) {
-					logger.warn({ botId, username: me.username, matched: handle.matched }, 'tenant bot: handle refused')
-					return yield* Effect.fail(
-						new ValidationError({ message: handle.message ?? 'That bot handle is not allowed.' }),
 					)
 				}
 
@@ -348,13 +367,22 @@ export const TenantBotServiceLive = Layer.effect(
 		const setPaused = (orgId: string, botId: string, paused: boolean) =>
 			Effect.gen(function* () {
 				const bot = yield* get(orgId, botId)
-				const token = yield* readToken(bot)
-				if (!token || !bot.webhookSecret) {
+				if (!bot.botTokenCiphertext || !bot.webhookSecret) {
 					return yield* Effect.fail(new ValidationError({ message: 'Connect the bot to Telegram first.' }))
 				}
-				if (paused) yield* telegram(token, 'deleteWebhook')
-				else yield* setWebhook(token, botId, bot.webhookSecret)
-				return yield* save(botId, { status: paused ? 'paused' : 'live' })
+				if (paused) {
+					// The status is what stops replies and posts, so it is saved first.
+					const saved = yield* save(botId, { status: 'paused' })
+					yield* dropWebhook(bot)
+					return saved
+				}
+				const token = yield* readToken(bot)
+				if (!token) {
+					return yield* Effect.fail(new ValidationError({ message: 'Connect the bot to Telegram first.' }))
+				}
+				yield* identify(token, botId)
+				yield* setWebhook(token, botId, bot.webhookSecret)
+				return yield* save(botId, { status: 'live' })
 			})
 
 		const webhookHealth = (orgId: string, botId: string) =>

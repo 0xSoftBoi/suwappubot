@@ -4,7 +4,6 @@ import type { TenantBotBranding } from '../../db'
 const DEXSCREENER_TOKENS = 'https://api.dexscreener.com/latest/dex/tokens'
 
 export interface TokenFacts {
-	symbol: string | null
 	priceUsd: number
 	change24hPct: number | null
 	volume24hUsd: number | null
@@ -13,7 +12,7 @@ export interface TokenFacts {
 
 interface DexPair {
 	chainId?: string
-	baseToken?: { address?: string; symbol?: string }
+	baseToken?: { address?: string }
 	priceUsd?: string
 	priceChange?: { h24?: number }
 	volume?: { h24?: number }
@@ -41,7 +40,6 @@ export async function fetchTokenFacts(
 			.sort((a, b) => (b.liquidity?.usd ?? 0) - (a.liquidity?.usd ?? 0))[0]
 		if (!best) return null
 		return {
-			symbol: best.baseToken?.symbol ?? null,
 			priceUsd: Number(best.priceUsd),
 			change24hPct: best.priceChange?.h24 ?? null,
 			volume24hUsd: best.volume?.h24 ?? null,
@@ -61,14 +59,18 @@ export function formatUsd(value: number): string {
 	return `$${value.toFixed(decimals)}`
 }
 
-/** Plain text on purpose: token symbols and branding can contain Markdown characters. */
+/**
+ * Plain text on purpose: token symbols and branding can contain Markdown characters.
+ * `symbol` is the screened one from the bot's settings, never DexScreener's, which is
+ * whatever the token's deployer typed.
+ */
 export function formatPricePost(
 	facts: TokenFacts,
 	symbol: string | null,
 	branding: TenantBotBranding,
 ): string {
 	const lines = [
-		[branding.mark, symbol ?? facts.symbol ?? 'Token'].filter(Boolean).join(' '),
+		[branding.mark, symbol ?? 'Token'].filter(Boolean).join(' '),
 		'',
 		`Price: ${formatUsd(facts.priceUsd)}`,
 	]

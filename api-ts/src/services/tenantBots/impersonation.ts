@@ -25,6 +25,8 @@
  *   We are refusing the specific naming patterns that make a scam work.
  */
 
+import { COMMON_TOKENS, SOLANA_TOKENS } from '../../config/tokenRegistry'
+
 /** Names that assert a security/verification/support function.
  *
  * This is the pattern that does the damage. A bot called "Verify" is granted
@@ -37,9 +39,14 @@ const AUTHORITY_TERMS = [
 	'verify',
 	'verification',
 	'verifier',
+	'verified',
 	'authenticate',
 	'authentication',
+	'authenticator',
+	'validate',
+	'validation',
 	'validator', // in this position: "OFFICIAL VALIDATOR", not a staking validator
+	'official',
 	'security',
 	'antibot',
 	'anti-bot',
@@ -49,14 +56,15 @@ const AUTHORITY_TERMS = [
 	'administrator',
 	'support',
 	'helpdesk',
+	'help center',
+	'help centre',
 	'customer service',
 	'wallet connect',
 	'walletconnect',
 	'restore',
 	'recovery',
 	'migration',
-	'airdrop claim',
-	'claim portal',
+	'claim', // portal, center, page, airdrop: every one of them ends at a drainer
 	'kyc',
 ]
 
@@ -83,9 +91,16 @@ const PROTECTED_IDENTITIES = [
 	'trust wallet',
 	'ledger',
 	'trezor',
+	'solflare',
+	'rabby wallet',
 	'uniswap',
 	'pancakeswap',
+	'sushiswap',
+	'raydium',
 	'jupiter',
+	'aave',
+	'chainlink',
+	'eigenlayer',
 	'hyperliquid',
 	'tether',
 	'usdt',
@@ -99,7 +114,23 @@ const PROTECTED_IDENTITIES = [
 	'dexscreener',
 	'coingecko',
 	'coinmarketcap',
+	'kucoin',
+	'robinhood',
+	'paypal',
+	'revolut',
 ]
+
+/** Identities too short to look for inside other words ("Solid Octopus" holds "lido"). */
+const PROTECTED_WORDS = ['lido', '1inch']
+
+/** Tickers everyone knows that the token registry has no address for, so no bot may use them. */
+const MAJOR_SYMBOLS = ['BTC', 'SOL', 'XRP', 'STETH', 'WSTETH', 'CBBTC', 'UNI', 'LINK', 'AAVE', 'USDS', 'PYUSD', 'EURC']
+
+/** Small capitals are letters of their own in Unicode, so NFKD leaves them alone. */
+const SMALL_CAPS: Record<string, string> = {
+	ᴀ: 'a', ʙ: 'b', ᴄ: 'c', ᴅ: 'd', ᴇ: 'e', ꜰ: 'f', ɢ: 'g', ʜ: 'h', ɪ: 'i', ᴊ: 'j', ᴋ: 'k', ʟ: 'l', ᴍ: 'm',
+	ɴ: 'n', ᴏ: 'o', ᴘ: 'p', ʀ: 'r', ꜱ: 's', ᴛ: 't', ᴜ: 'u', ᴠ: 'v', ᴡ: 'w', ʏ: 'y', ᴢ: 'z',
+}
 
 export type ImpersonationReason =
 	| 'protected_identity'
@@ -131,6 +162,7 @@ export function normalizeName(input: string): string {
 			// Strip combining marks left by the decomposition.
 			.replace(/[̀-ͯ]/g, '')
 			.toLowerCase()
+			.replace(/[ʀ-ʟɢɪɴᴀ-ᴢꜰꜱ]/g, (ch) => SMALL_CAPS[ch] ?? ch)
 			// Homoglyphs: Cyrillic and Greek letters that render as Latin ones.
 			.replace(/[аӑ]/g, 'a')
 			.replace(/[еёє]/g, 'e')
@@ -151,7 +183,11 @@ export function normalizeName(input: string): string {
 			.replace(/4/g, 'a')
 			.replace(/5/g, 's')
 			.replace(/7/g, 't')
+			.replace(/8/g, 'b')
+			.replace(/9/g, 'g')
 			.replace(/\$/g, 's')
+			.replace(/(?<=[a-z])[!|](?=[a-z])/g, 'i')
+			.replace(/(?<=[a-z])@/g, 'a')
 			// Zero-width and formatting characters used to split words invisibly.
 			.replace(/[​-‏⁠﻿­]/g, '')
 			// Everything that is not a letter or digit becomes a single space, so
@@ -165,6 +201,15 @@ export function normalizeName(input: string): string {
 function squashed(normalized: string): string {
 	return normalized.replace(/\s+/g, '')
 }
+
+/** What two names are compared by: no spaces, and i, l and 1 are one letter ("B1nance"). */
+const fold = (raw: string): string => squashed(normalizeName(raw)).replace(/i/g, 'l')
+
+/** The separate words of a name or @handle, folded, without a "bot"-like ending. */
+const foldedWords = (raw: string): string[] =>
+	normalizeName(raw.replace(/([a-z])([A-Z])/g, '$1 $2'))
+		.split(' ')
+		.map((word) => fold(word).replace(/(?<=.)(bot|app|fl|flnance|dao)$/, ''))
 
 /** True if a name is dominated by characters from a non-Latin script while
  *  still reading as Latin — a strong signal of deliberate spoofing rather than
@@ -205,12 +250,12 @@ export function checkImpersonation(
 			}
 		}
 
-		const norm = normalizeName(raw)
-		const flat = squashed(norm)
+		const flat = fold(raw)
+		const words = foldedWords(raw)
 
-		for (const identity of PROTECTED_IDENTITIES) {
-			const target = squashed(identity)
-			if (flat.includes(target)) {
+		for (const identity of [...PROTECTED_IDENTITIES, ...PROTECTED_WORDS]) {
+			const target = fold(identity)
+			if (PROTECTED_WORDS.includes(identity) ? words.includes(target) : flat.includes(target)) {
 				return {
 					allowed: false,
 					reason: 'protected_identity',
@@ -224,8 +269,7 @@ export function checkImpersonation(
 		}
 
 		for (const term of AUTHORITY_TERMS) {
-			const target = squashed(term)
-			if (flat.includes(target)) {
+			if (flat.replaceAll(fold('unofficial'), '').includes(fold(term))) {
 				return {
 					allowed: false,
 					reason: 'authority_role',
@@ -241,6 +285,62 @@ export function checkImpersonation(
 	}
 
 	return { allowed: true }
+}
+
+/** Chain names as DexScreener and the dashboard spell them. */
+const EVM_CHAIN_IDS: Record<string, number> = {
+	ethereum: 1,
+	optimism: 10,
+	bsc: 56,
+	polygon: 137,
+	arbitrum: 42161,
+	base: 8453,
+	avalanche: 43114,
+}
+
+/** The addresses we know a well-known symbol by, on one chain or (chain null) on any. */
+function canonicalAddresses(symbol: string, chain: string | null): string[] {
+	const target = fold(symbol)
+	const found: string[] = []
+	for (const [id, tokens] of Object.entries(COMMON_TOKENS)) {
+		if (chain && EVM_CHAIN_IDS[chain] !== Number(id)) continue
+		// EVM addresses are case-insensitive, Solana ones are not.
+		for (const [s, address] of Object.entries(tokens)) if (fold(s) === target) found.push(address.toLowerCase())
+	}
+	if (!chain || chain === 'solana') {
+		for (const [s, token] of Object.entries(SOLANA_TOKENS)) if (fold(s) === target) found.push(token.address)
+	}
+	return found
+}
+
+/**
+ * Decide whether a bot may put this symbol on its price posts and buy button.
+ *
+ * Anyone can deploy a token called USDC, so a symbol people already trust is
+ * allowed only for the address we know it by. The symbol DexScreener reports is
+ * no help: it is whatever the token's deployer typed.
+ */
+export function checkTokenSymbol(
+	symbol: string,
+	chain: string | null,
+	address: string | null,
+): ImpersonationVerdict {
+	const ticker = symbol.replace(/^\s*\$/, '')
+	const known = (s: string) =>
+		canonicalAddresses(s, null).length > 0 || MAJOR_SYMBOLS.some((major) => fold(major) === fold(s))
+	// The whole of it, or any word of it: "WETH" and "WETH token" read the same in a chat.
+	const wellKnown = [ticker, ...normalizeName(ticker).split(' ')].some(known)
+	if (!wellKnown && checkImpersonation(ticker).allowed) return { allowed: true }
+	const given = address?.startsWith('0x') ? address.toLowerCase() : address
+	if (given && canonicalAddresses(ticker, chain).includes(given)) return { allowed: true }
+	return {
+		allowed: false,
+		reason: 'protected_identity',
+		matched: symbol,
+		message:
+			`"${symbol}" is a symbol people already trust, and the token address you gave is not one we ` +
+			`know it by. Use your own token's symbol, or leave it empty.`,
+	}
 }
 
 /**
