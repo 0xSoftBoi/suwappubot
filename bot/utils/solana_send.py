@@ -1,7 +1,7 @@
 """Building and broadcasting the Solana transfers the server signs. [MONEY-PATH]"""
 
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Optional
+from typing import Any, AsyncIterator, Optional
 
 from solana.exceptions import SolanaRpcException
 from solana.rpc.async_api import AsyncClient
@@ -44,13 +44,41 @@ _FIELDLESS_REFUSALS = (
 )
 
 
+class SolanaReplyUnreadable(RuntimeError):
+    """The node answered, but not with anything that says what it did."""
+
+
+class _Client(AsyncClient):
+    """AsyncClient whose failures can all be caught with ``except Exception``.
+
+    solders panics on an error reply that lacks the ``data`` it expects, such as
+    HTTP 200 with -32005 "rate limited". pyo3 raises a panic as a BaseException,
+    which would kill the background task or the batch that made the call.
+    """
+
+    def __init__(self, url: str) -> None:
+        super().__init__(url, max_transport_retries=0)
+        make_request = self._provider.make_request
+
+        async def without_panics(body: Any, parser: Any) -> Any:
+            try:
+                return await make_request(body, parser)
+            except BaseException as e:
+                if type(e).__name__ != "PanicException":
+                    raise
+                raise SolanaReplyUnreadable("The Solana node sent an unreadable reply") from None
+
+        self._provider.make_request = without_panics  # type: ignore[method-assign]
+
+
 @asynccontextmanager
-async def solana_send_client() -> AsyncIterator[AsyncClient]:
-    """RPC client for sending. The library's silent second attempt is off: after a
-    lost first reply, a refusal of the second would not mean nothing was sent."""
+async def solana_client(url: Optional[str] = None) -> AsyncIterator[AsyncClient]:
+    """RPC client for every Solana call around a send. The library's silent second
+    attempt is off: after a lost first reply, a refusal of the second would not
+    mean nothing was sent."""
     from bot.services.rpc_manager import rpc_manager
 
-    async with AsyncClient(rpc_manager.get_rpc_url("solana"), max_transport_retries=0) as client:
+    async with _Client(url or rpc_manager.get_rpc_url("solana")) as client:
         try:
             yield client
         except SolanaRpcException as e:
@@ -62,7 +90,7 @@ async def solana_send_client() -> AsyncIterator[AsyncClient]:
 def solana_refusal_reason(exc: Exception) -> Optional[str]:
     """Why the node refused a transaction, or None if it may have reached the network.
 
-    Only valid for a client from ``solana_send_client``.
+    Only valid for a client from ``solana_client``.
     """
     if isinstance(exc, RPCException):
         error = exc.args[0] if exc.args else None

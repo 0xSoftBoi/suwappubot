@@ -384,15 +384,18 @@ async def _send_solana_payment(
         # Same address, amount and blockhash: the network would pay it only once.
         raise ValueError("Identical to an earlier line, not sent")
     signatures.add(signature)
+    # Unknown until the node answers, so that being interrupted during the send
+    # never leaves the line looking unsent.
+    r.status, r.tx_hash = "unknown", signature
     try:
         await client.send_transaction(tx)
     except Exception as exc:
         reason = solana_refusal_reason(exc)
         if reason is not None:
+            r.tx_hash = None
             raise ValueError(f"Refused: {reason}") from None
         _mark_unknown(r, signature)
         return
-    r.tx_hash = signature
     r.status = "ok"
 
 
@@ -407,7 +410,7 @@ async def _execute_solana_sequential(
     from solders.pubkey import Pubkey
     from solders.system_program import TransferParams, transfer as sol_transfer
 
-    from bot.utils.solana_send import solana_send_client, spl_transfer_instructions
+    from bot.utils.solana_send import solana_client, spl_transfer_instructions
 
     private_key_str = wallet_service.get_private_key(wallet)
     try:
@@ -420,7 +423,7 @@ async def _execute_solana_sequential(
     signatures: set[str] = set()
 
     if is_native:
-        async with solana_send_client() as client:
+        async with solana_client() as client:
             for r in recipients:
                 try:
                     lamports = int(r.amount * Decimal(10**9))
@@ -448,7 +451,7 @@ async def _execute_solana_sequential(
         decimals = get_token_decimals(token, "solana")
         mint_pubkey = Pubkey.from_string(token_mint_str)
 
-        async with solana_send_client() as client:
+        async with solana_client() as client:
             for r in recipients:
                 try:
                     instructions = await spl_transfer_instructions(
@@ -1148,15 +1151,19 @@ async def _run_bulk_pay(
         logger.error("bulk_pay: unexpected execution error: %s", exc, exc_info=True)
         await edit(f"Bulk payment encountered an unexpected error: {str(exc)[:200]}")
         return ConversationHandler.END
-
-    # The executors update these same Recipient objects in place, so
-    # all_recipients already holds every result, line by line.
-
-    # Persist updated statuses so a second confirm tap is idempotent
-    context.user_data[_UD_RECIPIENTS] = [
-        {"address": r.address, "amount": str(r.amount), "status": r.status, "tx_hash": r.tx_hash}
-        for r in all_recipients
-    ]
+    finally:
+        # The executors update these same Recipient objects in place, line by line.
+        # Save them however the batch ended, a cancelled task included, so that a
+        # second confirm tap never pays a line again.
+        context.user_data[_UD_RECIPIENTS] = [
+            {
+                "address": r.address,
+                "amount": str(r.amount),
+                "status": r.status,
+                "tx_hash": r.tx_hash,
+            }
+            for r in all_recipients
+        ]
 
     # Build result report
     ok = [r for r in all_recipients if r.status == "ok"]

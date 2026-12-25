@@ -299,14 +299,13 @@ class WithdrawReconciler:
     async def _check_solana_status(self, signature: str) -> Optional[bool]:
         """Only a finalized result counts: until then the block can still be dropped,
         and a transaction that failed in it could yet succeed in another one."""
-        from solana.rpc.async_api import AsyncClient
         from solders.signature import Signature
         from solders.transaction_status import TransactionConfirmationStatus
 
-        from bot.services.rpc_manager import rpc_manager
+        from bot.utils.solana_send import solana_client
 
         try:
-            async with AsyncClient(rpc_manager.get_rpc_url("solana")) as client:
+            async with solana_client() as client:
                 # Without the history search a node only knows the last couple of
                 # minutes, and rows are not looked at before they are older than that.
                 resp = await client.get_signature_statuses(

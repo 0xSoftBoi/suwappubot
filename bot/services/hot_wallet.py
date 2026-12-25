@@ -1653,7 +1653,7 @@ class HotWalletService:
         from solders.keypair import Keypair
         from solders.pubkey import Pubkey
         from solders.system_program import transfer, TransferParams
-        from bot.utils.solana_send import solana_send_client
+        from bot.utils.solana_send import solana_client
 
         # Decrypt private key and restore keypair
         private_key = self.get_private_key(wallet)
@@ -1664,7 +1664,7 @@ class HotWalletService:
         lamports = int(amount * Decimal(10**9))
 
         # Create async client
-        async with solana_send_client() as client:
+        async with solana_client() as client:
             # Build transfer instruction
             transfer_ix = transfer(
                 TransferParams(
@@ -1693,7 +1693,7 @@ class HotWalletService:
         """Send SPL token from hot wallet. Returns transaction signature."""
         from solders.keypair import Keypair
         from solders.pubkey import Pubkey
-        from bot.utils.solana_send import solana_send_client, spl_transfer_instructions
+        from bot.utils.solana_send import solana_client, spl_transfer_instructions
 
         # Decrypt private key and restore keypair
         private_key = self.get_private_key(wallet)
@@ -1704,7 +1704,7 @@ class HotWalletService:
         amount_raw = int(amount * Decimal(10**decimals))
 
         # Create async client
-        async with solana_send_client() as client:
+        async with solana_client() as client:
             instructions = await spl_transfer_instructions(
                 client,
                 sender=keypair.pubkey(),
