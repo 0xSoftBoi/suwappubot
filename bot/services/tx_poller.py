@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 import time
 from typing import Optional
 from datetime import datetime, timezone, timedelta
@@ -11,6 +12,7 @@ from decimal import Decimal, InvalidOperation
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import and_, or_, func
 
+from bot.models.execution import ExecutionIntent
 from bot.models.swap import SwapTransaction, SwapStatus
 from bot.config.chains import get_chain_by_name, ChainType
 from bot.utils.http_client import get_session
@@ -155,6 +157,8 @@ class TransactionPoller:
                         # 0x Cross-Chain: destination fill tracking via
                         # get_cross_chain_status.
                         #
+                        # Relay: fill or refund via /intents/status/v3.
+                        #
                         # Li.Fi cross-chain: get_status, which is what put
                         # the row in CONFIRMING in the first place. Without
                         # this leg a Li.Fi bridge row was terminal-by-
@@ -170,7 +174,7 @@ class TransactionPoller:
                         and_(
                             SwapTransaction.status == SwapStatus.CONFIRMING.value,
                             or_(
-                                SwapTransaction.route_provider == "0x_crosschain",
+                                SwapTransaction.route_provider.in_(["0x_crosschain", "relay"]),
                                 and_(
                                     SwapTransaction.route_provider == "lifi",
                                     SwapTransaction.from_chain != SwapTransaction.to_chain,
@@ -1016,8 +1020,12 @@ class TransactionPoller:
                     # reported one. Absent stays NULL, which downstream reads
                     # as "not observed" — writing 0 here would look like the
                     # user received nothing and would poison fill-vs-quote.
+                    # An amount already on the row is kept: the canonical
+                    # settlement is pinned to it, so replacing it makes the
+                    # projection below refuse and roll this status write back
+                    # on every pass (execution_reconciler refuses it too).
                     realized = tx_dict.get("_realized_to_amount")
-                    if realized is not None:
+                    if realized is not None and not tx.realized_to_amount:
                         tx.realized_to_amount = str(realized)[:78]
                         tx.realized_to_amount_usd = tx_dict.get("_realized_to_amount_usd")
                 if dest_tx_hash:
@@ -1037,22 +1045,47 @@ class TransactionPoller:
                 if new_status == SwapStatus.FAILED.value and tx_dict.get("error_message") in (
                     self.BRIDGE_UNSETTLED_TIMEOUT_REASON,
                     self.LIFI_REFUNDED_REASON,
-                    self.SOLANA_EXPIRED_REASON,
                 ):
                     # Set by _handle_zerox_status_unresolved / the
                     # bridge_pending wall-clock bound (a mined origin receipt
-                    # with no bridge settlement, NOT a revert), by the
+                    # with no bridge settlement, NOT a revert), or by the
                     # Li.Fi DONE/REFUNDED branch (funds returned on the
-                    # origin chain), or by _check_tx_status_dict for a Solana
-                    # transaction that expired without landing.
+                    # origin chain).
                     tx.error_message = tx_dict["error_message"]
+                if new_status == SwapStatus.FAILED.value and str(
+                    tx_dict.get("error_message") or ""
+                ).startswith((self.RELAY_REFUNDED_REASON, self.RELAY_FAILED_REASON)):
+                    # Set by _check_relay_status_dict. The deposit mined, so the
+                    # row must say where the funds are, not just "failed".
+                    tx.error_message = tx_dict["error_message"]
+                expired = (
+                    new_status == SwapStatus.FAILED.value
+                    and tx_dict.get("error_message") == self.TX_EXPIRED_REASON
+                )
+                if expired:
+                    tx.error_message = self.TX_EXPIRED_REASON
 
                 # MONEY-PATH invariant: authoritative legacy status, realized
                 # receive amount, canonical lifecycle event/fill, and outbox
                 # must commit together. If projection fails, this session rolls
                 # back the legacy terminal transition too and the poller retries
                 # the same external identity on the next pass.
-                project_legacy_swap(session, tx)
+                parent = project_legacy_swap(session, tx)
+                if expired and tx.idempotency_key:
+                    # A FAILED row with a hash blocks its idempotency key for good
+                    # (retry guard, resume_dca), because a broadcast usually may
+                    # have moved funds. This one provably did not, so free the key:
+                    # the next attempt gets a row of its own, and this row keeps
+                    # the hash of what was sent.
+                    logger.warning(
+                        "Swap %s expired unmined; releasing idempotency key %s",
+                        tx.id,
+                        tx.idempotency_key,
+                    )
+                    tx.idempotency_key = None
+                    intent = session.get(ExecutionIntent, parent.intent_id)
+                    if intent:
+                        intent.idempotency_key = None
                 session.commit()
 
             logger.info(f"Transaction {tx_dict['id']} status: {old_status} -> {new_status}")
@@ -1139,6 +1172,9 @@ class TransactionPoller:
         if tx_dict.get("route_provider") == "lifi" and tx_dict["from_chain"] != tx_dict["to_chain"]:
             return await self._check_lifi_status_dict(tx_dict)
 
+        if tx_dict.get("route_provider") == "relay":
+            return await self._check_relay_status_dict(tx_dict)
+
         if tx_dict.get("route_provider") == "0x_crosschain":
             return await self._check_zerox_crosschain_status_dict(tx_dict)
 
@@ -1160,14 +1196,18 @@ class TransactionPoller:
             )
             return status, None
         elif chain.chain_type == ChainType.SOLANA:
-            from bot.services import swap_nonce
-
             status = await self._check_solana_tx(tx_hash)
-            if status == SwapStatus.SUBMITTED.value and await swap_nonce.solana_never_landed(
-                tx_hash, tx_dict.get("route_data")
-            ):
-                tx_dict["error_message"] = self.SOLANA_EXPIRED_REASON
-                status = SwapStatus.FAILED.value
+            if status == SwapStatus.SUBMITTED.value:
+                # Not found, or not final. Usually "not yet", but once its
+                # blockhash has expired a missing transaction is proven dead.
+                from bot.services import solana_expiry
+
+                height = solana_expiry.recorded_last_valid_height(
+                    tx_dict.get("route_data"), tx_hash
+                )
+                if height and await solana_expiry.expired_without_landing(tx_hash, height):
+                    tx_dict["error_message"] = self.TX_EXPIRED_REASON
+                    return SwapStatus.FAILED.value, None
             return status, None
         elif chain.chain_type == ChainType.STARKNET:
             status = await self._check_starknet_tx(tx_hash)
@@ -1314,11 +1354,11 @@ class TransactionPoller:
         "never used on-chain — this swap did not execute and no funds moved."
     )
 
-    # Written on Solana rows whose transaction ran out of time to land and is
-    # proven absent from the chain. See swap_nonce.solana_never_landed.
-    SOLANA_EXPIRED_REASON = (
-        "The transaction expired before it was included on-chain. "
-        "This swap did not execute and no funds moved."
+    # Written on rows whose swap transaction carried an expiry that has passed
+    # without it being mined.
+    TX_EXPIRED_REASON = (
+        "The swap transaction expired before it was included in a block. It can no "
+        "longer be executed and no funds moved."
     )
 
     # Ceiling on hashless rows resolved per pass. Each one costs an
@@ -1553,6 +1593,103 @@ class TransactionPoller:
         except Exception as e:
             logger.error(f"Failed to reset 0x first-unknown-at fallback: {e}")
 
+    # Persisted as error_message (followed by Relay's own reason code, if any)
+    # when Relay reports that a mined deposit did not end in a fill.
+    RELAY_REFUNDED_REASON = (
+        "Relay refunded this swap: it did not complete and the funds were returned."
+    )
+    RELAY_FAILED_REASON = (
+        "Relay could not complete this swap after the deposit was sent, and will not "
+        "refund it automatically."
+    )
+
+    async def _check_relay_status_dict(self, tx_dict: dict) -> tuple[Optional[str], Optional[str]]:
+        """Check a Relay (relay.link) intent; return (new_status, dest_tx_hash).
+
+        Relay's status API is the only source for the destination fill. A mined
+        origin deposit is not completion: Relay may refund instead of filling.
+        A refund is terminal but the swap did not happen, so it is FAILED with a
+        reason that says the funds came back, never COMPLETED.
+
+        Relay's "failure" is not terminal by itself: the fill can still be retried
+        or refunded. It settles the row only when Relay also says why no automatic
+        refund will follow. Until then the row stays CONFIRMING, up to the same
+        BRIDGE_PENDING_MAX_AGE ceiling as any other unresolved intent.
+        """
+        # Never COMPLETED here: "relay" is in _PROVIDERS_WITH_DEST_FILL_CHECK.
+        origin_status = await self._check_evm_tx(
+            tx_dict["tx_hash"], rpc_manager.get_rpc_url(tx_dict["from_chain"]), provider="relay"
+        )
+        if origin_status == SwapStatus.FAILED.value:
+            # The deposit itself reverted: nothing left the wallet.
+            return SwapStatus.FAILED.value, None
+
+        created_at = tx_dict.get("created_at")
+        if created_at is not None and created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        age = datetime.now(timezone.utc) - created_at if created_at is not None else timedelta(0)
+
+        try:
+            request_id = (json.loads(tx_dict.get("route_data") or "{}") or {}).get("request_id")
+        except (TypeError, ValueError):
+            request_id = None
+
+        status = None
+        if request_id:
+            try:
+                from bot.services.relay_api import relay_api
+
+                status = await asyncio.wait_for(relay_api.get_status(request_id), timeout=10)
+            except Exception as e:
+                logger.error(f"Relay status check error for {request_id}: {e}")
+
+        if status is not None and status.status != "PENDING":
+            reported = getattr(status, "in_tx_hashes", None) or []
+            ours = tx_hash_variants(tx_dict["tx_hash"])
+            if reported and not any(ours & tx_hash_variants(h) for h in reported):
+                # This outcome belongs to another deposit, so it proves nothing
+                # about ours. Keep waiting; the ceiling below still applies.
+                logger.error(
+                    f"Relay reports {status.status} for {request_id}, but not for the deposit "
+                    f"of swap {tx_dict.get('id')}"
+                )
+                status = None
+
+        if status is not None and status.status == "FILLED":
+            return SwapStatus.COMPLETED.value, (status.tx_hashes[0] if status.tx_hashes else None)
+
+        if status is not None and (
+            status.status == "REFUNDED" or (status.status == "FAILED" and status.refund_fail_reason)
+        ):
+            reason = (
+                self.RELAY_REFUNDED_REASON
+                if status.status == "REFUNDED"
+                else self.RELAY_FAILED_REASON
+            )
+            codes = [(status.raw or {}).get("failReason")]
+            if status.status == "FAILED":
+                codes.append(status.refund_fail_reason)
+            # error_message is shown in Markdown messages, where the "_" in codes
+            # like ORDER_EXPIRED would open italics and break the message.
+            code = ", ".join(
+                re.sub(r"[^A-Za-z0-9]+", " ", str(c))[:60] for c in codes if c and c != "N/A"
+            )
+            tx_dict["error_message"] = f"{reason} ({code})" if code else reason
+            return SwapStatus.FAILED.value, None
+
+        if origin_status == SwapStatus.CONFIRMING.value and age >= self.BRIDGE_PENDING_MAX_AGE:
+            # The deposit mined long ago and nothing has settled it either way.
+            logger.warning(
+                f"Relay intent {request_id} of swap {tx_dict.get('id')} unresolved for {age}; "
+                "marking FAILED as bridge-unsettled timeout."
+            )
+            tx_dict["error_message"] = self.BRIDGE_UNSETTLED_TIMEOUT_REASON
+            return SwapStatus.FAILED.value, None
+
+        # SUBMITTED before the deposit mines, CONFIRMING after, None if the RPC
+        # read failed (no change).
+        return origin_status, None
+
     async def _check_tx_status(self, tx: SwapTransaction) -> Optional[str]:
         """Check transaction status on chain (legacy ORM-object interface)."""
         tx_dict = {
@@ -1572,7 +1709,7 @@ class TransactionPoller:
     # provider (including ones with no dedicated cross-chain status check,
     # e.g. "across") keeps the legacy behavior of completing on a mined
     # receipt, since there is no other path that will ever resolve them.
-    _PROVIDERS_WITH_DEST_FILL_CHECK = frozenset({"0x_crosschain"})
+    _PROVIDERS_WITH_DEST_FILL_CHECK = frozenset({"0x_crosschain", "relay"})
 
     async def _check_evm_tx(
         self, tx_hash: str, rpc_url: str, provider: Optional[str] = None
@@ -1789,7 +1926,24 @@ class TransactionPoller:
                     reply_markup=keyboard,
                 )
             elif new_status == SwapStatus.FAILED.value:
-                if tx_dict.get("error_message") == self.BRIDGE_UNSETTLED_TIMEOUT_REASON:
+                reason = str(tx_dict.get("error_message") or "")
+                if reason.startswith(self.RELAY_REFUNDED_REASON):
+                    text = (
+                        f"↩️ *Swap Refunded*\n\n"
+                        f"Your swap of {tx_dict['from_token']} → {tx_dict['to_token']} "
+                        f"did not complete. The bridge returned your funds, less network "
+                        f"fees.\n\n"
+                        f"Check your balance before you try again."
+                    )
+                    keyboard = InlineKeyboardMarkup(
+                        [
+                            [InlineKeyboardButton("🔄 New Swap", callback_data="swap_start")],
+                            [InlineKeyboardButton("📜 History", callback_data="history")],
+                        ]
+                    )
+                elif reason == self.BRIDGE_UNSETTLED_TIMEOUT_REASON or reason.startswith(
+                    self.RELAY_FAILED_REASON
+                ):
                     # The origin leg mined and the funds already left the
                     # wallet -- this is NOT a revert, so no Retry button
                     # (retrying would risk a double-send) and no "funds

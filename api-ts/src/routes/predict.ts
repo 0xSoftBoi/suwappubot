@@ -293,6 +293,15 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 			const credService = yield* PolymarketCredentialService
 			const turnkey = yield* TurnkeyService
 
+			// MONEY-PATH: everything below signs with this sub-org, so check with
+			// Turnkey that it is this agent's before the first signature.
+			const signer = { address: managedWalletAddress(agent), subOrgId: managedSubOrgId(agent) }
+			if (signer.address && signer.subOrgId) {
+				yield* turnkey.verifyAgentWallet(agent.id, signer.subOrgId, signer.address, 'evm').pipe(
+					Effect.mapError((e) => new ExternalServiceError({ message: e.message, service: 'turnkey' })),
+				)
+			}
+
 			// Step 1: Get or lazy-init CLOB API credentials
 			let credentials = yield* credService.getCredentials(agentId, managedWalletAddress(agent))
 

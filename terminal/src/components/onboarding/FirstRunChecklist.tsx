@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useLocation } from 'react-router-dom'
 import { useAuth } from '../../contexts/AuthContext'
 import { useTrading } from '../../contexts/TradingContext'
 import { useBottomTab } from '../../contexts/BottomTabContext'
@@ -31,6 +32,8 @@ export function FirstRunChecklist() {
   const { setTradingMode } = useTrading()
   const { activeTab, setActiveTab } = useBottomTab()
   const isMobile = useIsMobile()
+  // Alert deep links open a full-width confirm ticket: the card would cover its buttons.
+  const isAlertSwap = /(^|\/)alert-swap(\/|$)/.test(useLocation().pathname)
   const [dismissed, setDismissed] = usePersistentState('onboarding-checklist-dismissed', false)
   const [completed, setCompleted] = useState<Set<Step['id']>>(new Set())
 
@@ -44,7 +47,7 @@ export function FirstRunChecklist() {
   // actions), so leaving it up put a live button underneath the card and
   // swallowed the click. The nudge belongs to the default trading surface it
   // describes.
-  if ((isAuthenticated && !needsTradingProof) || dismissed || isMobile) return null
+  if ((isAuthenticated && !needsTradingProof) || dismissed || isMobile || isAlertSwap) return null
   if (activeTab !== 'portfolio') return null
 
   const markDone = (id: Step['id']) => setCompleted((prev) => new Set(prev).add(id))

@@ -13,11 +13,16 @@ from bot.services.compliance.compliance_service import (
     ScreeningPolicy,
     compliance_service,
 )
+from bot.services.compliance.chainalysis_oracle import (
+    ChainalysisSanctionsOracle,
+    chainalysis_oracle,
+)
 from bot.services.compliance.flashbots_relay import (
     FlashbotsRelay,
     RelayResult,
     flashbots_relay,
 )
+from bot.services.compliance.sdn_feed import SdnFeed, sdn_feed, start_sdn_feed, stop_sdn_feed
 
 __all__ = [
     "AddressComplianceService",
@@ -30,4 +35,10 @@ __all__ = [
     "FlashbotsRelay",
     "RelayResult",
     "flashbots_relay",
+    "ChainalysisSanctionsOracle",
+    "chainalysis_oracle",
+    "SdnFeed",
+    "sdn_feed",
+    "start_sdn_feed",
+    "stop_sdn_feed",
 ]

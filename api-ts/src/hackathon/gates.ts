@@ -27,10 +27,11 @@ import {
 } from './tokyo2026/intercepta/client'
 import { scanResultToPolicySignal } from './tokyo2026/intercepta/policy'
 import { resolveAndCheckPolicy } from './tokyo2026/ensv2/resolver'
-import type {
-	PolicyDecisionResult,
-	PolicyIntent,
-	PolicyVerdict,
+import {
+	canonicalChain,
+	type PolicyDecisionResult,
+	type PolicyIntent,
+	type PolicyVerdict,
 } from '../services/PolicyService'
 import { writeAuditLog } from '../services/audit'
 import { logger } from '../lib/logger'
@@ -94,33 +95,42 @@ export async function applyTrustLayerGates(
 }
 
 /**
- * Screen the trade counterparty before the quote is offered:
+ * Screen the trade counterparty before the quote is offered, both when present:
  *  - destinationAddress (third-party recipient, x402/p2p flows) via scanAddress
- *  - otherwise toToken (the token being bought — honeypot check) via scanToken
- * Returns null when disabled, unconfigured, clean, or on scanner error
- * (fail-open per house convention).
+ *  - toToken (the token being bought — honeypot check) via scanToken
+ * The worst verdict wins. Each scan fails open on its own, so an error in one
+ * never hides what the other found. Returns null when disabled, unconfigured,
+ * or clean.
  */
 async function screenCounterparty(
 	input: TrustGateInput,
 	env: Env,
 ): Promise<{ verdict: PolicyVerdict; reason: string } | null> {
 	if (!interceptaEnabled(env) || !isInterceptaConfigured()) return null
-	const { destinationAddress, toToken, chain } = input.policyIntent
-	try {
-		const cfg = loadInterceptaConfig()
-		const scan = destinationAddress
-			? await scanAddress(cfg, destinationAddress, chain)
-			: toToken
-				? await scanToken(cfg, toToken, chain)
-				: null
-		if (!scan) return null
-		const signal = scanResultToPolicySignal(scan, 'counterparty')
-		if (signal.verdict === 'allow') return null
-		return { verdict: signal.verdict, reason: signal.reason }
-	} catch (e) {
-		logger.warn('[hackathon] Intercepta counterparty screen failed open: %s', String(e))
-		return null
+	const { destinationAddress, toToken, chain, toChain } = input.policyIntent
+	// Recipient and bought token both live on the destination chain.
+	const raw = toChain ?? chain
+	// Li.Fi numbers Solana; the scanner only knows it by name.
+	const landingChain = canonicalChain(raw) === 'solana' ? 'solana' : raw
+	const screen = async (label: string, scan: () => ReturnType<typeof scanAddress>) => {
+		try {
+			return scanResultToPolicySignal(await scan(), label)
+		} catch (e) {
+			logger.warn('[hackathon] Intercepta %s screen failed open: %s', label, String(e))
+			return null
+		}
 	}
+	const signals = await Promise.all([
+		destinationAddress
+			? screen('counterparty', () => scanAddress(loadInterceptaConfig(), destinationAddress, landingChain))
+			: null,
+		toToken ? screen('token', () => scanToken(loadInterceptaConfig(), toToken, landingChain)) : null,
+	])
+	let worst: { verdict: PolicyVerdict; reason: string } | null = null
+	for (const s of signals) {
+		if (s && RANK[s.verdict] > RANK[worst?.verdict ?? 'allow']) worst = { verdict: s.verdict, reason: s.reason }
+	}
+	return worst
 }
 
 /**
@@ -133,6 +143,8 @@ async function checkEnsv2Cap(input: TrustGateInput, env: Env): Promise<string | 
 	const rpcUrl = env.SEPOLIA_RPC_URL
 	const agentName = resolveAgentName(input.agentIdentifier, env)
 	if (!rpcUrl || !agentName) return null
+	// The onchain policy always carries a USD cap, so an unpriced trade cannot pass it.
+	if (input.policyIntent.valueUnpriced) return `trade has no USD price, so the ENSv2 cap on ${agentName} cannot be checked`
 	try {
 		const { blockReason } = await resolveAndCheckPolicy(rpcUrl, agentName, {
 			valueUsd: input.policyIntent.valueUsd,

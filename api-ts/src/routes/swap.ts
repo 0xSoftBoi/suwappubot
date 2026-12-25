@@ -25,6 +25,7 @@ import {
 import type { TelegramUser } from '../services/TelegramAuthService'
 import { withSigningFallback } from '../services/FallbackSigningService'
 import { APPROVAL_MODE, DEFAULT_SLIPPAGE } from '../config/constants'
+import { parseSlippageParam } from './validators'
 
 /** Max downward move of a rebuilt quote's estimate vs the accepted quote (fraction). */
 const MAX_REQUOTE_DRIFT = 0.005
@@ -163,6 +164,13 @@ swapRoutes.get('/quote', ipRateLimit(30), telegramAuth(), async (c) => {
 				)
 			}
 
+			const slippageFraction = parseSlippageParam(slippage, DEFAULT_SLIPPAGE)
+			if (slippageFraction === null) {
+				return yield* Effect.fail(
+					new ValidationError({ message: 'slippage must be a fraction between 0 and 0.5' }),
+				)
+			}
+
 			// Build quote params
 			const quoteParams: QuoteParams = {
 				fromChain,
@@ -171,7 +179,7 @@ swapRoutes.get('/quote', ipRateLimit(30), telegramAuth(), async (c) => {
 				toToken,
 				fromAmount,
 				fromAddress: wallet.address,
-				slippage: slippage ? parseFloat(slippage) : DEFAULT_SLIPPAGE,
+				slippage: slippageFraction,
 				order: order || 'RECOMMENDED',
 				// Attribution — see QuoteParams. Without it the activation
 				// funnel cannot tell who reached the quote stage.
