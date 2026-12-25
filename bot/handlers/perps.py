@@ -14,7 +14,7 @@ from telegram.ext import (
 from bot.services.perps_service import perps_service
 from bot.services.hyperliquid_client import hyperliquid_client
 from bot.utils.region_gate import derivatives_region_allowed, derivatives_blocked_message
-from bot.utils.telegram_safe import safe_md, send_md_safe
+from bot.utils.telegram_safe import edit_after_send, safe_md, send_md_safe
 
 logger = logging.getLogger(__name__)
 
@@ -392,19 +392,24 @@ async def perps_execute_callback(update: Update, context: ContextTypes.DEFAULT_T
         )
 
         if position:
-            await query.edit_message_text(
+            await edit_after_send(
+                query,
                 f"\u2705 **Position Opened!**\n\n"
                 f"Market: {market} {side.upper()} {leverage}x\n"
                 f"Size: {size:.4f}\n"
                 f"Entry: ${float(position.entry_price):,.2f}\n\n"
                 f"Use /perps to manage your positions.",
+                plain=f"\u2705 Position opened: {market} {side.upper()} {leverage}x",
                 parse_mode="Markdown",
             )
         else:
             await query.edit_message_text("\u274c Failed to open position. Please try again.")
     except Exception as e:
         logger.error(f"Error in perps_confirm_position: {e}", exc_info=True)
-        await query.edit_message_text("\u274c An unexpected error occurred. Please try again.")
+        await query.edit_message_text(
+            "\u274c Something went wrong. Check your HyperLiquid account before trying again: "
+            "the order may already have gone through."
+        )
 
     return ConversationHandler.END
 
@@ -529,15 +534,21 @@ async def perps_close_amount_callback(update: Update, context: ContextTypes.DEFA
         if result:
             pnl = result["pnl"]
             pnl_emoji = "\U0001f7e2" if pnl >= 0 else "\U0001f534"
-            await query.edit_message_text(
+            await edit_after_send(
+                query,
                 f"\u2705 **Position Closed ({percent:.0f}%)**\n\n"
                 f"Market: {result['market']} {result['side'].upper()}\n"
                 f"Close Price: ${result['close_price']:,.2f}\n"
                 f"Realized PnL: {pnl_emoji} ${pnl:,.2f}\n",
+                plain=f"\u2705 Position closed: {result['market']}, PnL ${pnl:,.2f}",
                 parse_mode="Markdown",
             )
     except Exception as e:
-        await query.edit_message_text(f"\u274c Error closing position: {str(e)}")
+        logger.error(f"Error closing perps position {position_id}: {e}", exc_info=True)
+        await query.edit_message_text(
+            f"\u274c Error closing position: {str(e)}\n\n"
+            "Check your HyperLiquid account before trying again."
+        )
 
     return PERPS_MENU
 

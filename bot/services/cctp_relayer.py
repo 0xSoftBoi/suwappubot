@@ -6,8 +6,9 @@ user doesn't have:
 
   burned   -> poll Circle attestation
   attested -> receiveMessage (relayer-signed, mints native USDC to the user's
-              HyperEVM address) + a small HYPE gas-drop to that address
-  minted   -> the user's custodial wallet signs the ERC20 transfer to the USDC
+              HyperEVM address)
+  minted   -> a small HYPE gas-drop to that address if it can't pay for gas, then
+              the user's custodial wallet signs the ERC20 transfer to the USDC
               system address, crediting their HyperCore *spot* balance
   credited -> notify the user
 
@@ -30,6 +31,7 @@ from decimal import Decimal
 from typing import Optional
 
 from web3 import Web3
+from web3.exceptions import TransactionNotFound
 
 from bot.config.settings import settings
 from bot.config.chains import get_chain_by_name
@@ -45,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 HYPEREVM_CHAIN = "hyperevm"
 MAX_ATTEMPTS = 8  # per deposit, across loop iterations, before marking failed
+CREDIT_GAS = 120_000  # gas limit of the HyperCore credit the user's wallet signs
 
 
 class CctpRelayer:
@@ -57,6 +60,7 @@ class CctpRelayer:
         self._task = None
         self._bot = None
         self._low_balance_alerted = False  # throttle: one alert per low episode
+        self._gas_drops: dict[str, str] = {}  # recipient -> hash of its last gas drop
         self.wallet_service = WalletService()
 
     # ------------------------------------------------------------------ #
@@ -201,14 +205,14 @@ class CctpRelayer:
             )
             if not att.is_complete:
                 return
-            # Mint on HyperEVM (relayer pays HYPE) + gas-drop to the user.
+            # Mint on HyperEVM (relayer pays HYPE).
             receive_tx = cctp_hypercore.build_receive_tx(att)
             mint_hash = await self._relayer_send(web3, receive_tx, gas=300_000)
-            await self._gas_drop(web3, dep["recipient"])
             self._set_status(dep["id"], "minted", mint_tx_hash=mint_hash)
             dep["status"] = "minted"
 
         if dep["status"] == "minted":
+            await self._gas_drop(web3, dep["recipient"])
             credit_hash = await self._user_credit(web3, dep)
             self._set_status(dep["id"], "credited", credit_tx_hash=credit_hash)
             await self._notify(dep)
@@ -241,24 +245,49 @@ class CctpRelayer:
         return tx_hash.hex()
 
     async def _gas_drop(self, web3, recipient: str):
-        """Send a little HYPE to the user's address so it can sign the credit."""
+        """Send the user's address a little HYPE if it can't pay for the credit.
+
+        Safe to run again: a drop that is still in flight is waited for, and one that
+        landed shows up in the balance.
+        """
+        recipient = Web3.to_checksum_address(recipient)
+        earlier = self._gas_drops.get(recipient)
+        if earlier and await asyncio.to_thread(self._is_in_flight, web3, earlier):
+            raise RuntimeError(f"Gas drop {earlier} is still in flight; will retry")
+
         drop = web3.to_wei(getattr(settings, "cctp_relayer_gas_drop_hype", 0.02), "ether")
         acct = self._relayer_account(web3)
         chain = get_chain_by_name(HYPEREVM_CHAIN)
+        # Nonce before balance: if an earlier drop we no longer know of (a restart) is
+        # still in flight, this one reuses its nonce and only one of them can land.
         nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(acct.address))
+        gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
+        balance = await asyncio.to_thread(lambda: web3.eth.get_balance(recipient))
+        if balance >= 2 * CREDIT_GAS * gas_price:  # twice, in case the price rises
+            return
         tx = {
-            "to": Web3.to_checksum_address(recipient),
+            "to": recipient,
             "value": int(drop),
             "gas": 21_000,
-            "gasPrice": await asyncio.to_thread(lambda: web3.eth.gas_price),
+            "gasPrice": gas_price,
             "nonce": nonce,
             "chainId": chain.chain_id,
         }
         signed = acct.sign_transaction(tx)
+        # Remembered before the send, whose reply can be lost.
+        self._gas_drops[recipient] = Web3.to_hex(signed.hash)
         tx_hash = await asyncio.to_thread(
             lambda: web3.eth.send_raw_transaction(signed.raw_transaction)
         )
         await asyncio.to_thread(lambda: web3.eth.wait_for_transaction_receipt(tx_hash, timeout=180))
+
+    @staticmethod
+    def _is_in_flight(web3, tx_hash: str) -> bool:
+        """True while the node knows the transaction but no block has it yet."""
+        try:
+            return web3.eth.get_transaction(tx_hash).get("blockNumber") is None
+        except TransactionNotFound:
+            return False
 
     async def _user_credit(self, web3, dep: dict) -> str:
         """User's custodial wallet signs the HyperEVM->HyperCore credit transfer."""
@@ -281,7 +310,7 @@ class CctpRelayer:
             "to": Web3.to_checksum_address(credit_tx["to"]),
             "data": credit_tx["data"],
             "value": 0,
-            "gas": 120_000,
+            "gas": CREDIT_GAS,
             "gasPrice": await asyncio.to_thread(lambda: web3.eth.gas_price),
             "nonce": nonce,
             "chainId": chain.chain_id,

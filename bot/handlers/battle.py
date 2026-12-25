@@ -33,6 +33,7 @@ from bot.services.battle_service import (
     BATTLE_MAX_STAKE_USD,
     PREDICTION_WIN_MULTIPLIER,
 )
+from bot.utils.telegram_safe import edit_after_send
 
 logger = logging.getLogger(__name__)
 
@@ -412,7 +413,8 @@ async def battle_execute_callback(update: Update, context: ContextTypes.DEFAULT_
         dur_label = next((k for k, v in BATTLE_DURATIONS.items() if v == minutes), f"{minutes}m")
         expiry_str = battle.expiry_at.replace(tzinfo=_tz.utc).strftime("%H:%M UTC")
 
-        await query.edit_message_text(
+        await edit_after_send(
+            query,
             f"**Battle #{battle.id} opened!**\n\n"
             f"Market:    {_market_display(market)}\n"
             f"Direction: {'UP' if direction == 'up' else 'DOWN'}\n"
@@ -421,13 +423,17 @@ async def battle_execute_callback(update: Update, context: ContextTypes.DEFAULT_
             f"Entry:     ${float(battle.entry_price):,.2f}\n"
             f"Settles:   {expiry_str} ({dur_label})\n\n"
             f"Auto-settled at expiry. Use /battle to track.",
+            plain=f"Battle #{battle.id} opened. Use /battle to track.",
             parse_mode="Markdown",
         )
     except ValueError as e:
         await query.edit_message_text(f"Validation error: {e}")
     except Exception as e:
         logger.error("battle_execute error user=%s: %s", user_id, e, exc_info=True)
-        await query.edit_message_text("Failed to open battle. Please try again later.")
+        await query.edit_message_text(
+            "Failed to open battle. If it was backed by perps, check your HyperLiquid "
+            "account before trying again."
+        )
 
     return ConversationHandler.END
 

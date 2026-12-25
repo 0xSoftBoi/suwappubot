@@ -1831,7 +1831,8 @@ async def terminal_perps_close(request: Request, body: PerpsCloseBody):
     except Exception as e:
         logger.error("terminal perps close failed: %s", e)
         raise HTTPException(
-            status_code=502, detail="Order failed on HyperLiquid. Try again."
+            status_code=502,
+            detail="We couldn't confirm the close. Check your position before trying again.",
         ) from e
 
     return {"ok": True, "result": _jsonify(result)}
@@ -1887,6 +1888,7 @@ async def terminal_predict_order(request: Request, body: PredictOrderBody):
     """
     uid = int(_terminal_user(request)["user_id"])
     from database.db import get_session
+    from bot.services.polymarket_api import ORDER_UNCONFIRMED
     from bot.models.user import Wallet
     from bot.models.predict import PredictionOrder, PredictionPosition
     from bot.services.wallet import WalletService
@@ -2009,13 +2011,15 @@ async def terminal_predict_order(request: Request, body: PredictOrderBody):
                         )
                     )
             else:
-                db_order.status = "failed"
+                db_order.status = "unconfirmed" if result.outcome_unknown else "failed"
                 db_order.error_message = result.error
 
     return {
         "ok": result.success,
         "orderId": result.order_id,
-        "error": getattr(result, "error", None) or None,
+        "error": (
+            ORDER_UNCONFIRMED if result.outcome_unknown else getattr(result, "error", None) or None
+        ),
     }
 
 
