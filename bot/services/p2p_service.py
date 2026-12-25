@@ -32,6 +32,8 @@ from bot.models.p2p import (
     P2POfferStatus,
     P2PTradeStatus,
 )
+from bot.services.evm_broadcast import SignedTx, tx_outcome
+from bot.services.hot_wallet import PostBroadcastAmbiguous
 from bot.services.p2p_providers import (
     P2POfferQuote,
     noones_client,
@@ -73,7 +75,11 @@ class P2PEscrow:
         self.chain = settings.p2p_escrow_chain
         self.token = settings.p2p_escrow_token
         # Injected at startup once the on-chain send path is wired. Signature:
-        #   async def executor(action, *, from_wallet_id, to_address, amount, chain, token) -> str  # tx hash
+        #   async def executor(action, *, from_wallet_id, to_address, amount, chain, token,
+        #                      on_signed) -> str  # tx hash
+        # ``on_signed(SignedTx)`` is awaited before the broadcast; if it raises,
+        # nothing may be sent. PostBroadcastAmbiguous means "may be on-chain";
+        # any other error means nothing moved.
         self._executor = None
 
     def set_executor(self, executor) -> None:
@@ -100,7 +106,9 @@ class P2PEscrow:
         if allowed and target not in allowed:
             raise P2PError(f"Native P2P escrow is not enabled on chain '{target}'.")
 
-    async def lock(self, *, seller_wallet_id: int, amount: str, chain: Optional[str] = None) -> str:
+    async def lock(
+        self, *, seller_wallet_id: int, amount: str, chain: Optional[str] = None, on_signed=None
+    ) -> str:
         if not self._executor:
             raise EscrowNotConfiguredError(
                 "Native P2P escrow is not yet wired to the on-chain signer. "
@@ -114,9 +122,12 @@ class P2PEscrow:
             amount=amount,
             chain=chain or self.chain,
             token=self.token,
+            on_signed=on_signed,
         )
 
-    async def release(self, *, buyer_address: str, amount: str, chain: Optional[str] = None) -> str:
+    async def release(
+        self, *, buyer_address: str, amount: str, chain: Optional[str] = None, on_signed=None
+    ) -> str:
         if not self._executor:
             raise EscrowNotConfiguredError(
                 "Native P2P escrow is not yet wired to the on-chain signer."
@@ -129,9 +140,12 @@ class P2PEscrow:
             amount=amount,
             chain=chain or self.chain,
             token=self.token,
+            on_signed=on_signed,
         )
 
-    async def refund(self, *, seller_address: str, amount: str, chain: Optional[str] = None) -> str:
+    async def refund(
+        self, *, seller_address: str, amount: str, chain: Optional[str] = None, on_signed=None
+    ) -> str:
         if not self._executor:
             raise EscrowNotConfiguredError(
                 "Native P2P escrow is not yet wired to the on-chain signer."
@@ -144,6 +158,7 @@ class P2PEscrow:
             amount=amount,
             chain=chain or self.chain,
             token=self.token,
+            on_signed=on_signed,
         )
 
 
@@ -152,6 +167,14 @@ class P2PService:
 
     # Anti-griefing cap on simultaneously-open disputes per user.
     MAX_OPEN_DISPUTES_PER_USER = 5
+
+    # Column values of a trade with no payout in flight.
+    _NO_PAYOUT = {
+        "escrow_release_tx": None,
+        "escrow_payout": None,
+        "escrow_tx_from": None,
+        "escrow_tx_nonce": None,
+    }
 
     def __init__(self):
         self.escrow = P2PEscrow()
@@ -501,19 +524,61 @@ class P2PService:
         trade = await self.get_trade(trade_id)
         if trade.source != P2PSource.NATIVE.value:
             raise P2PError("Escrow lock only applies to native trades.")
+        if trade.status != P2PTradeStatus.INITIATED.value:
+            raise P2PError("Escrow can only be locked once, on a new trade.")
         resolved_wallet_id = await self._resolve_seller_wallet_id(trade)
         if seller_wallet_id is not None and int(seller_wallet_id) != resolved_wallet_id:
             raise P2PError("Provided seller wallet does not match the trade's seller wallet.")
-        tx_hash = await self.escrow.lock(
-            seller_wallet_id=resolved_wallet_id,
-            amount=trade.crypto_amount,
-            chain=trade.crypto_chain,
-        )
-        return await self._update_trade(
+        # Recorded before the broadcast, in a state nothing treats as funded, so an
+        # unclear result (or a crash) can neither lose the transaction nor lock twice.
+        unconfirmed = P2PTradeStatus.LOCK_UNCONFIRMED.value
+        initiated = P2PTradeStatus.INITIATED.value
+        recorded: list[str] = []
+
+        async def _record(tx: SignedTx) -> None:
+            if not await self._transition(
+                trade_id,
+                (initiated,),
+                status=unconfirmed,
+                escrow_lock_tx=tx.tx_hash,
+                escrow_tx_from=tx.sender,
+                escrow_tx_nonce=tx.nonce,
+            ):
+                raise P2PError("This trade is no longer waiting for escrow.")
+            recorded.append(tx.tx_hash)
+
+        try:
+            tx_hash = await self.escrow.lock(
+                seller_wallet_id=resolved_wallet_id,
+                amount=trade.crypto_amount,
+                chain=trade.crypto_chain,
+                on_signed=_record,
+            )
+        except PostBroadcastAmbiguous as e:
+            await self._transition(
+                trade_id, (initiated, unconfirmed), status=unconfirmed, escrow_lock_tx=e.tx_hash
+            )
+            raise
+        except Exception:
+            # Undo only our own record: a concurrent lock may have won instead.
+            if recorded:
+                await self._transition(
+                    trade_id,
+                    (unconfirmed,),
+                    P2PTrade.escrow_lock_tx == recorded[0],
+                    status=initiated,
+                    escrow_lock_tx=None,
+                    escrow_tx_from=None,
+                    escrow_tx_nonce=None,
+                )
+            raise
+        await self._transition(
             trade_id,
+            (initiated, unconfirmed),
             status=P2PTradeStatus.ESCROW_LOCKED.value,
             escrow_lock_tx=tx_hash,
         )
+        return await self.get_trade(trade_id)
 
     async def mark_fiat_sent(self, *, trade_id: int, payment_ref: Optional[str] = None) -> P2PTrade:
         """Mark the fiat leg sent — only from a pre-settlement state.
@@ -592,41 +657,118 @@ class P2PService:
         if not trade.escrow_lock_tx:
             raise P2PError("Escrow was never locked for this trade — nothing to release.")
         buyer_address = self._resolve_payout(trade.buyer_address, buyer_address, "buyer")
-        # Atomic compare-and-set: only one caller can reserve the trade for release.
-        # Guards against double-release (admin retry / two operators) draining the
-        # omnibus escrow wallet. Reservation is keyed on escrow_release_tx being NULL,
-        # so a recorded release can never be repeated; a transient on-chain failure
-        # leaves the trade RELEASED-but-unrecorded and is safely retryable.
-        if not await self._reserve_for_release(trade_id):
+        # RELEASED without a recorded payout is an earlier release that failed before
+        # anything was sent; it stays releasable.
+        if trade.status not in (
+            P2PTradeStatus.ESCROW_LOCKED.value,
+            P2PTradeStatus.FIAT_SENT.value,
+            P2PTradeStatus.RELEASED.value,
+        ):
             raise P2PError(
                 "Trade is not in a releasable state (already released, cancelled, "
                 "or not yet escrowed)."
             )
-        tx_hash = await self.escrow.release(
-            buyer_address=buyer_address,
-            amount=trade.crypto_amount,
-            chain=trade.crypto_chain,
-        )
-        completed = await self._update_trade(
-            trade_id,
-            status=P2PTradeStatus.COMPLETED.value,
-            escrow_release_tx=tx_hash,
-            completed_at=datetime.utcnow(),
-        )
+        return await self._pay_out(trade, "release", buyer_address)
 
-        # Whole-product points: reward both legs of a completed native P2P trade.
-        # Idempotent — release_escrow runs once per trade (status transitions to
-        # COMPLETED). Trade value proxy = fiat_amount; this is exact when
-        # fiat_currency == USD and an approximation otherwise (no FX conversion
-        # here). No Suwappu platform fee is charged on native P2P, so fee_usd is
-        # None and season accrual uses the volume-derived base. Points failures
-        # must never break the on-chain escrow release.
+    async def _pay_out(
+        self, trade: P2PTrade, action: str, to_address: str, **resolution
+    ) -> P2PTrade:
+        """Move a trade's escrow once: ``release`` to the buyer or ``refund`` to the seller.
+
+        The trade is claimed into RESOLVING first (one winner, see _claim_payout)
+        and the signed transaction is recorded before it is broadcast. Then:
+          - sent: the trade becomes COMPLETED (release) or CANCELLED (refund);
+          - nothing was sent: it returns to the state it came from;
+          - unclear: it stays in RESOLVING, which no payout accepts, until
+            settle_from_chain reads the outcome from the chain.
+        ``resolution`` holds the arbiter's fields when this settles a dispute.
+        """
+        if not await self._claim_payout(trade.id, trade.status, action, **resolution):
+            raise P2PError("Trade is already settled or being settled.")
+
+        resolving = (P2PTradeStatus.RESOLVING.value,)
+        recorded: list[str] = []
+
+        async def _record(tx: SignedTx) -> None:
+            # Compare-and-set on "no payout recorded": at most one signed payout
+            # per claim ever gets past this point to be broadcast.
+            if not await self._transition(
+                trade.id,
+                resolving,
+                P2PTrade.escrow_release_tx.is_(None),
+                P2PTrade.escrow_payout == action,
+                escrow_release_tx=tx.tx_hash,
+                escrow_tx_from=tx.sender,
+                escrow_tx_nonce=tx.nonce,
+            ):
+                raise P2PError("This payout is no longer in progress. Nothing was sent.")
+            recorded.append(tx.tx_hash)
+
+        def _still_ours():
+            if recorded:
+                return P2PTrade.escrow_release_tx == recorded[0]
+            return P2PTrade.escrow_release_tx.is_(None)
+
         try:
-            self._award_p2p_points(completed)
-        except Exception as e:
-            logger.debug("p2p_trade award skipped: %s", e)
+            if action == "release":
+                tx_hash = await self.escrow.release(
+                    buyer_address=to_address,
+                    amount=trade.crypto_amount,
+                    chain=trade.crypto_chain,
+                    on_signed=_record,
+                )
+            else:
+                tx_hash = await self.escrow.refund(
+                    seller_address=to_address,
+                    amount=trade.crypto_amount,
+                    chain=trade.crypto_chain,
+                    on_signed=_record,
+                )
+        except PostBroadcastAmbiguous as e:
+            await self._transition(trade.id, resolving, _still_ours(), escrow_release_tx=e.tx_hash)
+            logger.error("P2P trade %s: %s outcome unknown, tx %s", trade.id, action, e.tx_hash)
+            raise P2PError(
+                f"The {action} for trade {trade.id} was sent but its result is unknown "
+                f"(transaction {e.tx_hash}). The trade is on hold so it can't be paid twice. "
+                f"Run /p2psettle {trade.id} in a few minutes to settle it from the chain."
+            ) from e
+        except Exception:
+            await self._transition(
+                trade.id,
+                resolving,
+                _still_ours(),
+                status=trade.status,
+                **self._NO_PAYOUT,
+                **{field: None for field in resolution},
+            )
+            raise
+        return await self._finish_payout(trade.id, action, tx_hash, _still_ours())
 
-        return completed
+    async def _finish_payout(self, trade_id: int, action: str, tx_hash: str, *where) -> P2PTrade:
+        """Move a paid-out trade from RESOLVING to its final state, once."""
+        released = action == "release"
+        status = P2PTradeStatus.COMPLETED if released else P2PTradeStatus.CANCELLED
+        won = await self._transition(
+            trade_id,
+            (P2PTradeStatus.RESOLVING.value,),
+            *where,
+            status=status.value,
+            escrow_release_tx=tx_hash,
+            completed_at=datetime.utcnow() if released else None,
+        )
+        trade = await self.get_trade(trade_id)
+        # Whole-product points: reward both legs of a completed native P2P trade.
+        # Only the caller that made the transition awards them. Trade value proxy =
+        # fiat_amount; this is exact when fiat_currency == USD and an approximation
+        # otherwise (no FX conversion here). No Suwappu platform fee is charged on
+        # native P2P, so fee_usd is None and season accrual uses the volume-derived
+        # base. Points failures must never break the on-chain escrow release.
+        if won and released:
+            try:
+                self._award_p2p_points(trade)
+            except Exception as e:
+                logger.debug("p2p_trade award skipped: %s", e)
+        return trade
 
     @staticmethod
     def _award_p2p_points(trade: "P2PTrade") -> None:
@@ -676,22 +818,28 @@ class P2PService:
             raise P2PError(
                 "Buyer has marked fiat sent — resolve via dispute, not a unilateral refund."
             )
-        # If crypto is still escrowed, atomically reserve the trade for cancellation
-        # before refunding, so two concurrent refund attempts can't double-spend.
-        if (
-            trade.source == P2PSource.NATIVE.value
-            and trade.status == P2PTradeStatus.ESCROW_LOCKED.value
-        ):
-            seller_address = self._resolve_payout(trade.seller_address, seller_address, "seller")
-            if not await self._reserve_for_cancel(trade_id):
-                raise P2PError("Trade is not in a refundable state (already settled or cancelled).")
-            await self.escrow.refund(
-                seller_address=seller_address,
-                amount=trade.crypto_amount,
-                chain=trade.crypto_chain,
+        if trade.source == P2PSource.NATIVE.value:
+            if trade.status == P2PTradeStatus.LOCK_UNCONFIRMED.value:
+                raise P2PError(
+                    "The escrow lock for this trade is unconfirmed, so the crypto may "
+                    f"already be in escrow. Run /p2psettle {trade_id} first."
+                )
+            if trade.status == P2PTradeStatus.ESCROW_LOCKED.value:
+                seller_address = self._resolve_payout(
+                    trade.seller_address, seller_address, "seller"
+                )
+                return await self._pay_out(trade, "refund", seller_address)
+            cancellable = (P2PTradeStatus.INITIATED.value,)
+        else:
+            cancellable = (
+                P2PTradeStatus.INITIATED.value,
+                P2PTradeStatus.FIAT_PENDING.value,
+                P2PTradeStatus.FIAT_SENT.value,
             )
-            return await self.get_trade(trade_id)
-        return await self._update_trade(trade_id, status=P2PTradeStatus.CANCELLED.value)
+        # Nothing is escrowed here, so there is nothing to refund.
+        if not await self._transition(trade_id, cancellable, status=P2PTradeStatus.CANCELLED.value):
+            raise P2PError(f"This trade can't be cancelled (status: {trade.status}).")
+        return await self.get_trade(trade_id)
 
     async def open_dispute(self, *, trade_id: int, reason: str, opened_by: int) -> P2PTrade:
         """Open a dispute on a native trade whose escrow is locked.
@@ -763,49 +911,91 @@ class P2PService:
         else:
             payout = self._resolve_payout(trade.seller_address, None, "seller")
 
-        # Atomic single-winner claim: DISPUTED → RESOLVING (a dedicated in-flight
-        # marker that no other money-moving path accepts), keyed on
-        # escrow_release_tx IS NULL. Because the source set is strictly {DISPUTED},
-        # concurrent /p2presolve calls (even release vs refund) contend on one row
-        # UPDATE and exactly one wins — no double-spend.
-        if not await self._reserve_from_dispute(trade_id):
-            raise P2PError("Dispute already resolved or being resolved.")
-
-        now = datetime.utcnow()
-        try:
-            if resolution == "release":
-                tx_hash = await self.escrow.release(
-                    buyer_address=payout, amount=trade.crypto_amount, chain=trade.crypto_chain
-                )
-                final_status = P2PTradeStatus.COMPLETED.value
-            else:
-                tx_hash = await self.escrow.refund(
-                    seller_address=payout, amount=trade.crypto_amount, chain=trade.crypto_chain
-                )
-                final_status = P2PTradeStatus.CANCELLED.value
-        except Exception:
-            # On-chain move failed (no funds moved — escrow_release_tx still NULL).
-            # Revert the reservation so the dispute stays resolvable/retryable rather
-            # than stranding the escrow in a terminal state.
-            await self._update_trade(trade_id, status=P2PTradeStatus.DISPUTED.value)
-            raise
-
-        resolved = await self._update_trade(
-            trade_id,
-            status=final_status,
-            escrow_release_tx=tx_hash,
-            completed_at=now if resolution == "release" else None,
+        return await self._pay_out(
+            trade,
+            resolution,
+            payout,
             dispute_resolution=resolution,
             resolved_by=resolver_id,
-            resolved_at=now,
+            resolved_at=datetime.utcnow(),
             resolution_note=note,
         )
-        if resolution == "release":
-            try:
-                self._award_p2p_points(resolved)
-            except Exception as e:
-                logger.debug("p2p_trade award skipped (dispute release): %s", e)
-        return resolved
+
+    async def settle_from_chain(self, *, trade_id: int, admin_id: int) -> tuple[P2PTrade, str]:
+        """Settle a held escrow transaction from what the chain says. Never pays.
+
+        For a payout in RESOLVING: mined means COMPLETED or CANCELLED, by the
+        recorded direction; reverted, or its nonce used by another transaction,
+        means the payout can never happen and the trade goes back to DISPUTED for
+        an arbiter. For a lock in LOCK_UNCONFIRMED: mined means ESCROW_LOCKED,
+        otherwise CANCELLED, since no crypto was escrowed. Returns the trade and
+        the outcome; ``"pending"`` leaves the trade unchanged.
+        """
+        trade = await self.get_trade(trade_id)
+        is_lock = trade.status == P2PTradeStatus.LOCK_UNCONFIRMED.value
+        if not is_lock and trade.status != P2PTradeStatus.RESOLVING.value:
+            raise P2PError(f"Trade {trade_id} is not on hold (status: {trade.status}).")
+
+        tx_hash = trade.escrow_lock_tx if is_lock else trade.escrow_release_tx
+        if not tx_hash and trade.escrow_payout:
+            # Claimed, but no signed transaction was ever recorded, and _record
+            # must succeed before a broadcast. So nothing was sent, and once the
+            # claim is gone nothing can be.
+            outcome = "never_sent"
+        elif not tx_hash or trade.escrow_tx_nonce is None or not trade.escrow_tx_from:
+            raise P2PError(
+                f"Trade {trade_id} has no complete record of its escrow transaction. "
+                "Check the escrow wallet's transfers by hand."
+            )
+        else:
+            outcome = await asyncio.to_thread(
+                tx_outcome,
+                trade.crypto_chain or self.escrow.chain,
+                SignedTx(tx_hash, trade.escrow_tx_from, int(trade.escrow_tx_nonce)),
+            )
+        logger.info(
+            "P2P trade %s settle by admin %s: tx %s is %s", trade_id, admin_id, tx_hash, outcome
+        )
+        if outcome == "pending":
+            return trade, outcome
+
+        if is_lock:
+            landed = outcome == "success"
+            status = P2PTradeStatus.ESCROW_LOCKED if landed else P2PTradeStatus.CANCELLED
+            await self._transition(
+                trade_id,
+                (trade.status,),
+                P2PTrade.escrow_lock_tx == tx_hash,
+                status=status.value,
+                error_message=None if landed else f"Escrow lock {tx_hash}: {outcome}",
+            )
+            return await self.get_trade(trade_id), outcome
+
+        same_payout = (
+            P2PTrade.escrow_release_tx == tx_hash
+            if tx_hash
+            else P2PTrade.escrow_release_tx.is_(None)
+        )
+        if outcome == "success":
+            action = trade.escrow_payout
+            return await self._finish_payout(trade_id, action, tx_hash, same_payout), outcome
+
+        await self._transition(
+            trade_id,
+            (trade.status,),
+            same_payout,
+            status=P2PTradeStatus.DISPUTED.value,
+            disputed_at=trade.disputed_at or datetime.utcnow(),
+            dispute_reason=trade.dispute_reason
+            or f"Escrow {trade.escrow_payout} did not go through",
+            error_message=f"Escrow {trade.escrow_payout} {tx_hash}: {outcome}",
+            dispute_resolution=None,
+            resolved_by=None,
+            resolved_at=None,
+            resolution_note=None,
+            **self._NO_PAYOUT,
+        )
+        return await self.get_trade(trade_id), outcome
 
     # ── Reads ────────────────────────────────────────────────────────────────
 
@@ -832,6 +1022,31 @@ class P2PService:
                     session.query(P2PTrade)
                     .filter(P2PTrade.status == P2PTradeStatus.DISPUTED.value)
                     .order_by(P2PTrade.disputed_at.asc())
+                    .limit(limit)
+                    .all()
+                )
+                for r in rows:
+                    session.expunge(r)
+                return rows
+
+        return await run_in_db(_list)
+
+    async def get_held_trades(self, *, limit: int = 15) -> list[P2PTrade]:
+        """Native trades whose escrow transaction has no confirmed outcome yet."""
+
+        def _list() -> list[P2PTrade]:
+            with get_session() as session:
+                rows = (
+                    session.query(P2PTrade)
+                    .filter(
+                        P2PTrade.status.in_(
+                            [
+                                P2PTradeStatus.RESOLVING.value,
+                                P2PTradeStatus.LOCK_UNCONFIRMED.value,
+                            ]
+                        )
+                    )
+                    .order_by(P2PTrade.id.asc())
                     .limit(limit)
                     .all()
                 )
@@ -904,68 +1119,45 @@ class P2PService:
             raise P2PError(f"Trade {trade_id} not found.")
         return trade
 
-    async def _reserve_for_release(self, trade_id: int) -> bool:
-        """Atomically move a native trade to RELEASED iff it is releasable.
+    async def _transition(self, trade_id: int, from_statuses: tuple, *where, **fields) -> bool:
+        """Compare-and-set: update a trade only while it is in one of these states.
 
-        Single guarded UPDATE (compare-and-set) so concurrent/duplicate release
-        attempts cannot each fire an on-chain transfer. Reservation requires the
-        escrow to be locked and not already released; status RELEASED is included
-        in the source set so a transiently-failed release (no tx recorded) stays
-        retryable. Returns True iff this caller won the reservation.
+        One guarded UPDATE, so of several concurrent callers exactly one wins.
         """
 
-        def _reserve() -> bool:
+        def _update() -> bool:
             with get_session() as session:
                 rows = (
                     session.query(P2PTrade)
-                    .filter(
-                        P2PTrade.id == trade_id,
-                        P2PTrade.source == P2PSource.NATIVE.value,
-                        P2PTrade.escrow_lock_tx.isnot(None),
-                        P2PTrade.escrow_release_tx.is_(None),
-                        P2PTrade.status.in_(
-                            [
-                                P2PTradeStatus.ESCROW_LOCKED.value,
-                                P2PTradeStatus.FIAT_SENT.value,
-                                P2PTradeStatus.RELEASED.value,
-                            ]
-                        ),
-                    )
+                    .filter(P2PTrade.id == trade_id, P2PTrade.status.in_(from_statuses), *where)
                     .update(
-                        {P2PTrade.status: P2PTradeStatus.RELEASED.value},
+                        {getattr(P2PTrade, k): v for k, v in fields.items()},
                         synchronize_session=False,
                     )
                 )
                 session.commit()
                 return rows > 0
 
-        return await run_in_db(_reserve)
+        return await run_in_db(_update)
 
-    async def _reserve_for_cancel(self, trade_id: int) -> bool:
-        """Atomically move a locked native trade to CANCELLED iff still ESCROW_LOCKED.
+    async def _claim_payout(self, trade_id: int, from_status: str, action: str, **fields) -> bool:
+        """Atomically claim an escrowed trade for one payout (→ RESOLVING).
 
-        Compare-and-set guard so two concurrent refund attempts cannot both fire an
-        on-chain refund. Returns True iff this caller won the reservation.
+        RESOLVING is a source state for nothing but this payout and
+        settle_from_chain, so concurrent or repeated release, refund and resolve
+        calls contend on one row UPDATE and exactly one goes on to send. Requires
+        the escrow to be locked and no payout recorded.
         """
-
-        def _reserve() -> bool:
-            with get_session() as session:
-                rows = (
-                    session.query(P2PTrade)
-                    .filter(
-                        P2PTrade.id == trade_id,
-                        P2PTrade.source == P2PSource.NATIVE.value,
-                        P2PTrade.status == P2PTradeStatus.ESCROW_LOCKED.value,
-                    )
-                    .update(
-                        {P2PTrade.status: P2PTradeStatus.CANCELLED.value},
-                        synchronize_session=False,
-                    )
-                )
-                session.commit()
-                return rows > 0
-
-        return await run_in_db(_reserve)
+        return await self._transition(
+            trade_id,
+            (from_status,),
+            P2PTrade.source == P2PSource.NATIVE.value,
+            P2PTrade.escrow_lock_tx.isnot(None),
+            P2PTrade.escrow_release_tx.is_(None),
+            status=P2PTradeStatus.RESOLVING.value,
+            escrow_payout=action,
+            **fields,
+        )
 
     async def _reserve_for_dispute(self, trade_id: int) -> bool:
         """Atomically freeze a locked, unreleased native trade into DISPUTED.
@@ -993,37 +1185,6 @@ class P2PService:
                     )
                     .update(
                         {P2PTrade.status: P2PTradeStatus.DISPUTED.value},
-                        synchronize_session=False,
-                    )
-                )
-                session.commit()
-                return rows > 0
-
-        return await run_in_db(_reserve)
-
-    async def _reserve_from_dispute(self, trade_id: int) -> bool:
-        """Atomically claim a DISPUTED trade for resolution (→ RESOLVING marker).
-
-        Compare-and-set from strictly ``DISPUTED`` (release_tx NULL) → RESOLVING, a
-        dedicated in-flight marker (NOT RELEASED — which release_escrow would pick
-        up and double-fire). Because the source set is only {DISPUTED}, exactly one
-        concurrent resolver wins; the loser sees the trade out of DISPUTED and is
-        rejected, so no double on-chain move. On a transient on-chain failure the
-        caller reverts to DISPUTED (retryable). Returns True iff this caller won.
-        """
-
-        def _reserve() -> bool:
-            with get_session() as session:
-                rows = (
-                    session.query(P2PTrade)
-                    .filter(
-                        P2PTrade.id == trade_id,
-                        P2PTrade.source == P2PSource.NATIVE.value,
-                        P2PTrade.status == P2PTradeStatus.DISPUTED.value,
-                        P2PTrade.escrow_release_tx.is_(None),
-                    )
-                    .update(
-                        {P2PTrade.status: P2PTradeStatus.RESOLVING.value},
                         synchronize_session=False,
                     )
                 )

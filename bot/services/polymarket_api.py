@@ -735,6 +735,9 @@ class PolymarketClient:
         """Blocking redeem: confirm resolution, build, sign, send, await receipt."""
         from web3 import Web3
 
+        from bot.services.evm_broadcast import broadcast_signed_tx
+        from bot.services.hot_wallet import PostBroadcastAmbiguous
+
         # Ground-truth resolution check — refuse to redeem an unresolved market.
         if not self.is_resolved_onchain(condition_id):
             return RedeemResult(
@@ -793,7 +796,15 @@ class PolymarketClient:
                 return RedeemResult(success=False, error=f"Redeem could not be prepared: {e}")
 
             raw = self._sign_evm_tx(wallet, tx)
-            tx_hash = web3.eth.send_raw_transaction(raw)
+            try:
+                tx_hash = broadcast_signed_tx(web3, raw, "polygon")
+            except PostBroadcastAmbiguous as e:
+                return RedeemResult(
+                    success=False,
+                    tx_hash=e.tx_hash,
+                    error="Submitted but the result could not be confirmed.",
+                    error_category="pending",
+                )
             # Point of no return — broadcast. Never re-send on failure below.
             hex_hash = tx_hash.hex()
             if not hex_hash.startswith("0x"):

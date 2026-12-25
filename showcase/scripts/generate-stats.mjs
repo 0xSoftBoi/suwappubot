@@ -88,7 +88,12 @@ const sliceBetween = (src, from, to) => {
   return src.slice(a, b)
 }
 const quoteBuild = sliceBetween(engine, 'async def get_quote(', 'async def _get_lifi_quote(')
-const routerKeys = [...new Set([...quoteBuild.matchAll(/self\._get_([a-z0-9_]+)_quote\(/g)].map((m) => m[1]))]
+// Relay ships switched off (RELAY_ENABLED=false), so it is not a venue the site may
+// advertise. Remove it from this set when the provider is turned on in production.
+const OFF_BY_DEFAULT = new Set(['relay'])
+const routerKeys = [...new Set([...quoteBuild.matchAll(/self\._get_([a-z0-9_]+)_quote\(/g)].map((m) => m[1]))].filter(
+  (k) => !OFF_BY_DEFAULT.has(k)
+)
 
 const DISPLAY = {
   '0x': '0x', '1inch': '1inch', okx_dex: 'OKX', kyberswap: 'KyberSwap', lifi: 'Li.Fi',

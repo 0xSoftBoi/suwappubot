@@ -211,7 +211,8 @@ class JitoAPI:
             "jsonrpc": "2.0",
             "id": self._next_request_id(),
             "method": "sendBundle",
-            "params": [transactions],
+            # Without this Jito decodes as base58 and rejects every bundle.
+            "params": [transactions, {"encoding": "base64"}],
         }
 
         async with session.post(
@@ -221,7 +222,12 @@ class JitoAPI:
         ) as response:
             if response.status != 200:
                 error_text = await response.text()
-                raise JitoError(f"Jito send_bundle error: {error_text}")
+                # ``data`` marks a refusal: a 4xx was never accepted, a 408 or 5xx may have been.
+                refused = response.status < 500 and response.status != 408
+                raise JitoError(
+                    f"Jito send_bundle error: {error_text}",
+                    {"httpStatus": response.status} if refused else None,
+                )
 
             data = await response.json()
 
@@ -319,10 +325,14 @@ class JitoAPI:
                 bundle_data = result[i]
                 status = "pending"
 
-                if bundle_data.get("confirmation_status") == "finalized":
-                    status = "landed"
-                elif bundle_data.get("err"):
+                # Jito reports success as {"Ok": null}, which is a truthy dict.
+                err = bundle_data.get("err")
+                if err and not (isinstance(err, dict) and "Ok" in err):
                     status = "failed"
+                # "confirmed" is a supermajority vote. "processed" is not enough: that
+                # block can still fork out, and Jito does not send a bundle again.
+                elif bundle_data.get("confirmation_status") in ("confirmed", "finalized"):
+                    status = "landed"
 
                 statuses.append(
                     JitoBundleStatus(
@@ -330,7 +340,7 @@ class JitoAPI:
                         status=status,
                         slot=bundle_data.get("slot"),
                         confirmation_status=bundle_data.get("confirmation_status"),
-                        error=bundle_data.get("err"),
+                        error=err if status == "failed" else None,
                         raw_response=bundle_data,
                     )
                 )

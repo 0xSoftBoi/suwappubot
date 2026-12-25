@@ -6,13 +6,22 @@ export const runtime = 'nodejs';
 
 const SIGNAL_LAB_URL = process.env.SIGNAL_LAB_URL || 'https://signal-lab-dev.up.railway.app';
 
-async function isAuthenticated(request: NextRequest): Promise<boolean> {
+type Session = 'signed-in' | 'signed-out' | 'unknown';
+
+/**
+ * Is this browser signed in? Signed in is enough to read signals.
+ *
+ * `/auth/me` returns 200 with `authenticated: false` when there is no session,
+ * so the body is the answer, not the status. A failed or slow request says
+ * nothing about the session and is reported as unknown, never as signed in.
+ */
+async function readSession(request: NextRequest): Promise<Session> {
   const cookie = request.headers.get('cookie') || '';
   const authorization = request.headers.get('authorization') || '';
-  if (!cookie && !authorization) return false;
+  if (!cookie && !authorization) return 'signed-out';
 
   try {
-    const response = await fetch(`${API_BASE_URL}/enterprise/orgs/me`, {
+    const response = await fetch(`${API_BASE_URL}/auth/me`, {
       headers: {
         ...(cookie ? { cookie } : {}),
         ...(authorization ? { authorization } : {}),
@@ -20,9 +29,12 @@ async function isAuthenticated(request: NextRequest): Promise<boolean> {
       cache: 'no-store',
       signal: AbortSignal.timeout(5000),
     });
-    return response.status !== 401 && response.status !== 403;
+    if (!response.ok) return 'unknown';
+    const body = (await response.json()) as { authenticated?: unknown } | null;
+    if (body?.authenticated === true) return 'signed-in';
+    return body?.authenticated === false ? 'signed-out' : 'unknown';
   } catch {
-    return false;
+    return 'unknown';
   }
 }
 
@@ -30,8 +42,15 @@ export async function GET(
   request: NextRequest,
   context: { params: Promise<{ path: string[] }> },
 ) {
-  if (!(await isAuthenticated(request))) {
+  const session = await readSession(request);
+  if (session === 'signed-out') {
     return NextResponse.json({ detail: 'Authentication required' }, { status: 401 });
+  }
+  if (session === 'unknown') {
+    return NextResponse.json(
+      { detail: 'Could not check your session. Please try again shortly.' },
+      { status: 503, headers: { 'cache-control': 'private, no-store' } },
+    );
   }
 
   const { path } = await context.params;

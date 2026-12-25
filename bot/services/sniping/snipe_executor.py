@@ -22,8 +22,6 @@ from enum import Enum
 
 from solders.keypair import Keypair
 from solders.transaction import Transaction, VersionedTransaction
-from solders.message import Message
-from solders.compute_budget import set_compute_unit_limit, set_compute_unit_price
 
 from bot.services.rpc_manager import rpc_manager
 from bot.services.jito_api import jito_api, TipPriority, JitoError
@@ -37,10 +35,6 @@ logger = logging.getLogger(__name__)
 # Jupiter aggregator
 JUPITER_API = "https://lite-api.jup.ag/swap/v1"
 JUPITER_SWAP_API = "https://lite-api.jup.ag/swap/v1/swap"
-
-# Compute budget settings for speed
-HIGH_PRIORITY_COMPUTE_UNITS = 200_000
-ULTRA_PRIORITY_COMPUTE_PRICE = 1_000_000  # micro-lamports per CU
 
 # Wrapped SOL mint
 WSOL_MINT = "So11111111111111111111111111111111111111112"
@@ -274,22 +268,14 @@ class SnipeExecutor:
         transaction = VersionedTransaction.from_bytes(base64.b64decode(swap_tx))
         transaction.sign([wallet_keypair])
 
-        # Submit via Jito if enabled
-        if config.use_jito:
-            result = await self._submit_via_jito(
-                transaction=transaction,
-                wallet=wallet_keypair,
-                tip_lamports=config.jito_tip_lamports,
-                max_retries=config.max_retries,
-                is_versioned=True,
-            )
-        else:
-            result = await self._submit_direct(
-                transaction=transaction,
-                wallet=wallet_keypair,
-                max_retries=config.max_retries,
-                is_versioned=True,
-            )
+        # Never via Jito: Jito ignores a bundle without a tip, and this transaction
+        # carries none, so the snipe would only wait for something that can't happen.
+        result = await self._submit_direct(
+            transaction=transaction,
+            wallet=wallet_keypair,
+            max_retries=config.max_retries,
+            is_versioned=True,
+        )
 
         execution_time = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
 
@@ -314,11 +300,13 @@ class SnipeExecutor:
         else:
             return SnipeResult(
                 success=False,
-                status=SnipeStatus.FAILED,
+                # A signature here means the buy may still go through.
+                status=SnipeStatus.SUBMITTED if result.get("signature") else SnipeStatus.FAILED,
                 token_mint=launch.token_mint,
                 sol_spent=0,
                 tokens_received=0,
                 price_per_token=0,
+                signature=result.get("signature"),
                 error=result.get("error"),
                 execution_time_ms=execution_time,
                 retries=result.get("retries", 0),
@@ -332,50 +320,13 @@ class SnipeExecutor:
         wallet: Keypair,
         slippage_bps: int,
     ) -> Transaction:
-        """Build a pump.fun buy transaction."""
-        # This is a simplified implementation
-        # Real implementation would need to:
-        # 1. Create associated token account if needed
-        # 2. Build the pump.fun buy instruction with proper accounts
-        # 3. Add compute budget instructions
+        """Build a pump.fun buy transaction.
 
-        from solders.hash import Hash
-
-        # Get recent blockhash
-        session = await get_session()
-        rpc_url = rpc_manager.get_rpc_url("solana")
-
-        async with session.post(
-            rpc_url,
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "getLatestBlockhash",
-                "params": [{"commitment": "confirmed"}],
-            },
-        ) as response:
-            data = await response.json()
-            blockhash = Hash.from_string(data["result"]["value"]["blockhash"])
-
-        # Build transaction with compute budget
-        compute_limit_ix = set_compute_unit_limit(HIGH_PRIORITY_COMPUTE_UNITS)
-        compute_price_ix = set_compute_unit_price(ULTRA_PRIORITY_COMPUTE_PRICE)
-
-        # For now, use a placeholder - real implementation needs pump.fun instruction builder
-        # This would integrate with pump.fun SDK or manual instruction building
-        instructions = [
-            compute_limit_ix,
-            compute_price_ix,
-            # pump.fun buy instruction would go here
-        ]
-
-        message = Message.new_with_blockhash(
-            instructions,
-            wallet.pubkey(),
-            blockhash,
-        )
-
-        return Transaction.new_unsigned(message)
+        Not implemented: this used to return an unsigned transaction with no buy
+        instruction in it, which could never land. Refuse at once instead of making
+        the user wait for the Jito retries to run out.
+        """
+        raise SnipeExecutorError("Sniping tokens still on pump.fun is not available yet")
 
     async def _get_jupiter_quote(
         self,
@@ -512,22 +463,20 @@ class SnipeExecutor:
         max_retries: int,
         is_versioned: bool = False,
     ) -> Dict:
-        """Submit transaction directly to RPC."""
+        """Submit transaction directly to RPC.
+
+        Every retry sends the same signed bytes, so at most one buy can execute. A
+        failed result carries ``signature`` when the buy may still go through.
+        """
         retries = 0
         session = await get_session()
+        signature = str(transaction.signatures[0])
+        tx_base64 = base64.b64encode(bytes(transaction)).decode()
+        maybe_sent = False
 
         while retries <= max_retries:
             try:
                 rpc_url = rpc_manager.get_rpc_url("solana")
-
-                # Encode transaction
-                if is_versioned:
-                    tx_bytes = bytes(transaction)
-                else:
-                    tx_bytes = bytes(transaction)
-
-                tx_base64 = base64.b64encode(tx_bytes).decode()
-
                 async with session.post(
                     rpc_url,
                     json={
@@ -546,33 +495,31 @@ class SnipeExecutor:
                 ) as response:
                     data = await response.json()
 
-                    if "error" in data:
-                        raise SnipeExecutorError(
-                            f"RPC error: {data['error'].get('message', 'Unknown')}"
-                        )
-
-                    signature = data.get("result")
-
-                    # Wait for confirmation
-                    confirmed = await self._wait_for_signature_confirmation(signature)
-
-                    if confirmed:
-                        return {
-                            "success": True,
-                            "signature": signature,
-                            "retries": retries,
-                        }
-
-                retries += 1
-
+                if "error" in data:
+                    logger.warning(f"Direct submission refused (retry {retries}): {data['error']}")
+                else:
+                    maybe_sent = True
             except Exception as e:
+                maybe_sent = True  # the reply was lost, not necessarily the transaction
                 logger.warning(f"Direct submission error (retry {retries}): {e}")
-                retries += 1
+
+            if maybe_sent:
+                confirmed = await self._wait_for_signature_confirmation(signature, timeout=10.0)
+                if confirmed:
+                    return {"success": True, "signature": signature, "retries": retries}
+                if confirmed is False:
+                    return {
+                        "success": False,
+                        "error": "The transaction failed on-chain",
+                        "retries": retries,
+                    }
+            retries += 1
 
         return {
             "success": False,
             "error": f"Max retries ({max_retries}) exceeded",
-            "retries": retries,
+            "retries": max_retries,
+            "signature": signature if maybe_sent else None,
         }
 
     async def _wait_for_confirmation(
@@ -604,8 +551,8 @@ class SnipeExecutor:
         self,
         signature: str,
         timeout: float = 30.0,
-    ) -> bool:
-        """Wait for transaction confirmation."""
+    ) -> Optional[bool]:
+        """True once confirmed, False if it failed on-chain, None if neither in time."""
         start = asyncio.get_event_loop().time()
         session = await get_session()
 
@@ -627,17 +574,18 @@ class SnipeExecutor:
 
                     if result and result[0]:
                         status = result[0]
-                        if status.get("confirmationStatus") in ("confirmed", "finalized"):
-                            return True
+                        # Both are reported together: a failed one gets confirmed too.
                         if status.get("err"):
                             return False
+                        if status.get("confirmationStatus") in ("confirmed", "finalized"):
+                            return True
 
             except Exception as e:
                 logger.debug(f"Error checking signature status: {e}")
 
             await asyncio.sleep(0.5)
 
-        return False
+        return None
 
     async def cancel_pending_snipe(self, token_mint: str) -> bool:
         """Cancel a pending snipe order."""

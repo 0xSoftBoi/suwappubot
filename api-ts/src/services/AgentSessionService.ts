@@ -87,8 +87,12 @@ export interface SessionDeps {
 	ttlDays?: number
 	/** Ceiling for daily_cap_wei. Default 1 ETH. */
 	maxDailyCapWei?: bigint
-	/** Turnkey raw signing of a 32-byte digest (HASH_FUNCTION_NO_OP) by the owner key. */
-	signDigest: (subOrgId: string, owner: Address, digest: Hex) => Promise<{ signature: Hex }>
+	/**
+	 * Turnkey raw signing of a 32-byte digest (HASH_FUNCTION_NO_OP) by the owner key.
+	 * `revoking`: the digest only takes a delegation away, so it is signed even when the
+	 * wallet's ownership could not be checked (never when the check found a mismatch).
+	 */
+	signDigest: (subOrgId: string, owner: Address, digest: Hex, opts?: { revoking?: boolean }) => Promise<{ signature: Hex }>
 	client?: PublicClient
 }
 
@@ -607,7 +611,7 @@ export async function revokeSession(deps: SessionDeps, agent: SessionAgent, orgI
 		const tx = buildRevokeTx({ ...base1559, gas })
 		let sig: { r: Hex; s: Hex; yParity: number }
 		try {
-			sig = rsy(await deps.signDigest(subOrgId, owner, txDigest(tx)))
+			sig = rsy(await deps.signDigest(subOrgId, owner, txDigest(tx), { revoking: true }))
 		} catch (e) {
 			return bail('SIGNER_ERROR', e)
 		}

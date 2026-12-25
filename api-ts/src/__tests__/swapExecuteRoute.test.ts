@@ -24,6 +24,10 @@ const TEST_AGENT = {
 		internal_user_id: 1,
 		internal_wallet_id: 2,
 		wallet_address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045',
+		// Solana quotes execute with the Solana managed wallet, not the EVM one.
+		internal_user_id_solana: 1,
+		internal_wallet_id_solana: 3,
+		wallet_address_solana: '9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM',
 	},
 } as any
 
@@ -119,6 +123,8 @@ beforeAll(() => {
 	// @ts-expect-error - test stub
 	global.fetch = async (input: any, ...args: any[]) => {
 		fetchCalls.push(String(input))
+		// The policy gate prices the input mint; keep that off the network.
+		if (String(input).includes('/api/v3/simple/price')) return Response.json({ solana: { usd: 150 } })
 		return originalFetch(input, ...args)
 	}
 })

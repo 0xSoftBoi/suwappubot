@@ -497,6 +497,22 @@ class Settings(BaseSettings):
             "rate limits; quotes work without it in dev/testnet."
         ),
     )
+    relay_enabled: bool = Field(
+        default=False,
+        description="Offer Relay (relay.link) as a cross-chain swap provider. OFF by default: "
+        "no quote is requested and no Relay swap can be executed while it is off.",
+    )
+    relay_api_key: Optional[str] = Field(
+        default=None,
+        description="Relay (relay.link) API key, sent as x-api-key. Required when "
+        "relay_enabled is true: Relay refuses quotes without a key, so the provider stays off.",
+    )
+    relay_app_fee_recipient: Optional[str] = Field(
+        default=None,
+        description="EVM address that accrues our platform fee on Relay swaps. It must be able "
+        "to sign, because Relay fees are claimed later with a signature. Unset = "
+        "fee_collector_address; with neither set, Relay swaps carry no platform fee.",
+    )
 
     # CCTP V2 native-USDC deposit relayer (completes burns on HyperEVM). The
     # relayer wallet pays HYPE gas for the destination mint + a small gas-drop so
@@ -582,6 +598,22 @@ class Settings(BaseSettings):
     solana_rpc_url: str = Field(
         default="https://api.mainnet-beta.solana.com,https://solana-rpc.publicnode.com",
         description="Solana mainnet RPC URL(s)",
+    )
+    solana_mev_protect_enabled: bool = Field(
+        default=False,
+        description=(
+            "Send server-signed Jupiter swaps through Jito first (sandwich protection), "
+            "falling back to a normal RPC send of the same transaction"
+        ),
+    )
+    solana_mev_tip_lamports: int = Field(
+        default=100_000,
+        ge=1_000,
+        le=10_000_000,
+        description=(
+            "Jito tip per swap when solana_mev_protect_enabled is on, paid by the user's "
+            "wallet in place of the priority fee (100000 = 0.0001 SOL; Jito minimum 1000)"
+        ),
     )
 
     # TRON RPC
@@ -705,8 +737,8 @@ class Settings(BaseSettings):
     compliance_blocklist: str = Field(
         default="",
         description=(
-            "Comma-separated EVM addresses to block, in addition to the bundled "
-            "OFAC seed list (recipient/router/token interactions are refused)."
+            "Comma-separated addresses to block, in addition to the OFAC lists "
+            "(recipient/router/token interactions are refused)."
         ),
     )
     compliance_allowlist: str = Field(
@@ -720,8 +752,35 @@ class Settings(BaseSettings):
         default="",
         description=(
             "Optional path to a newline-delimited file of OFAC-sanctioned "
-            "addresses, merged with the bundled seed list at load time."
+            "addresses, merged into the blocklist at load time."
         ),
+    )
+    # All three below do nothing while compliance_mode is 'disabled'.
+    compliance_oracle_enabled: bool = Field(
+        default=True,
+        description=(
+            "Also ask the free on-chain Chainalysis sanctions oracle about EVM "
+            "recipients. Fails open; adds at most ~3s per new recipient."
+        ),
+    )
+    compliance_sdn_feed_enabled: bool = Field(
+        default=False,
+        description=(
+            "Keep the blocklist current from a live OFAC SDN address feed. In "
+            "'enforce' mode, swaps and withdrawals are refused until the feed has "
+            "loaded once and again if it goes stale."
+        ),
+    )
+    compliance_sdn_feed_interval_hours: int = Field(
+        default=24, description="Hours between OFAC SDN feed refreshes."
+    )
+    compliance_sdn_feed_base_url: str = Field(
+        default=(
+            "https://raw.githubusercontent.com/0xB10C/"
+            "ofac-sanctioned-digital-currency-addresses/lists/"
+            "sanctioned_addresses_{ticker}.txt"
+        ),
+        description="OFAC SDN feed URL template; must contain '{ticker}'.",
     )
 
     # Compliant transaction routing (UBS × Nethermind PoC, stage 2): route

@@ -6245,6 +6245,40 @@ policy = res.json()
 
 You can only delete policies your agent created; admin/guardrail policies are protected.
 
+### Spend policies (USD)
+
+A spend policy limits what the API will build for your agent, in dollars and including ERC-20 amounts. It works alongside the wallet policies above: every limit is checked and the strictest wins.
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/v1/agent/policies` | POST | Install a spend policy (at most 20 per agent) |
+| `/v1/agent/policies` | GET | List your agent's spend policies |
+| `/v1/agent/policies/:id` | DELETE | Remove one (only while the agent has no linked owner) |
+| `/v1/agent/owner/policies` | GET | Owner, signed in: list spend policies on your linked agents |
+| `/v1/agent/owner/policies/:id` | DELETE | Owner, signed in: remove one |
+
+```bash
+curl -X POST https://api.suwappu.bot/v1/agent/policies \
+  -H "Authorization: Bearer suwappu_sk_YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Daily limits", "max_tx_usd": 250, "daily_cap_usd": 1000, "max_slippage_bps": 100, "allowed_chains": ["base", "arbitrum"]}'
+```
+
+You can also set `session_cap_usd` (trailing hour), `max_tx_per_hour`, `max_gas_usd`, token, contract and destination lists, `approval_mode`, and `expires_at`. Pass `replaces` with earlier policy ids to swap them out in one step (only while the agent has no linked owner).
+
+**Covered:** swaps through `/v1/agent/swap`, `/v1/agent/swap/execute` and the MCP `execute_swap` tool, and Suwappu Bank transfers and currency exchange by the agent.
+
+**Not covered:** prediction-market orders, Bank earn and credit, and transactions you sign with your own wallet without calling these endpoints.
+
+**Know before you rely on it:**
+
+- While an agent has no linked owner, anyone holding its key, the agent included, can remove a policy. It guards against runaway logic, not a compromised key.
+- Once a human owner is linked (`POST /v1/agent/link/code`, then `/claim` in the Telegram bot), the agent key can only add policies. Removing or replacing one returns `403`; the owner removes it with the owner endpoints above, which accept a signed-in Suwappu session and never an agent key.
+- Quotes default to 3% slippage. With a lower `max_slippage_bps`, set `slippage` on each quote or the swap is blocked.
+- Solana swaps are priced from the token sold; one that cannot be priced (a token outside the known list, or the price feed is down) is blocked by any USD limit.
+- A cross-chain swap needs both chains on `allowed_chains`.
+- Caps count what the API approved, even if a transaction later fails or is never sent.
+
 ### Errors
 
 | Status | Cause |
@@ -7545,7 +7579,7 @@ Get a swap quote for a token pair.
 | `from_chain` | string | No | Source chain for cross-chain swaps |
 | `to_chain` | string | No | Destination chain for cross-chain swaps |
 | `wallet_address` | string | No | Wallet address for the quote |
-| `slippage` | string | No | Slippage tolerance (e.g., "0.5" for 0.5%) |
+| `slippage` | number | No | Fraction, not percent: 0.005 = 0.5%, 0.03 = 3%. Max 0.5 |
 
 **Example call:**
 
@@ -7569,6 +7603,8 @@ Get a swap quote for a token pair.
 ### 2. execute_swap
 
 Prepare an unsigned self-custody transaction from a previously obtained quote. The caller remains responsible for reviewing, signing, and broadcasting the returned transaction.
+
+`execute_swap` prepares one transaction per `quote_id`. Once it returns one, the quote is used up, so a repeat call asks you to get a new quote; a failed or blocked call leaves it usable until it expires. This covers `execute_swap` only: a `get_quote` call with an EVM `wallet_address` already returns a transaction you could sign, so sign the one from `get_quote` or the one from `execute_swap`, never both.
 
 `idempotency_key` on this MCP tool is an optional **correlation value**: the server echoes it with the prepared transaction so your own submission workflow can carry the same intent identifier forward. MCP preparation itself does not submit an on-chain transaction, so this field does not create server-side submission deduplication. For Suwappu-managed execution, use the REST `Idempotency-Key` header on `POST /v1/agent/swap/execute` instead.
 

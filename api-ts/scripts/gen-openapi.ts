@@ -26,6 +26,7 @@ import { z } from 'zod'
 import {
 	CancelOrderSchema,
 	CreatePolicySchema,
+	CreateSpendPolicySchema,
 	ExecuteCommandSchema,
 	ExecuteSwapSchema,
 	PerpsQuoteSchema,
@@ -215,6 +216,46 @@ const SCHEMA_MAP: Record<
 							description: 'Required for whitelist. Max 50 addresses. Recorded only; not enforced.',
 						},
 					},
+				},
+			},
+		},
+	},
+	CreateSpendPolicyRequest: {
+		schema: CreateSpendPolicySchema,
+		manualOverrides: {
+			// .refine()s dropped — re-stated in prose.
+			description:
+				"At least one limit must be set. Unknown fields are refused, so a misspelled limit is never silently ignored.",
+			properties: {
+				max_tx_usd: { description: 'Largest single transaction, in USD (ERC-20 amounts included).' },
+				max_slippage_bps: { description: 'Highest slippage tolerance a swap quote may carry. 100 = 1%.' },
+				max_gas_usd: { description: 'Highest estimated gas cost. EVM swaps only.' },
+				daily_cap_usd: { description: 'Total over the trailing 24 hours.' },
+				session_cap_usd: { description: 'Total over the trailing hour.' },
+				allowed_chains: {
+					description:
+						'Chain keys (base, arbitrum, solana, ...) or numeric EVM chain ids. A cross-chain swap needs both its source and destination chain listed.',
+				},
+				blocked_chains: { description: 'Same spelling as allowed_chains. Matches the source or the destination chain.' },
+				allowed_tokens: {
+					description:
+						'Token contract addresses, not symbols. Applies to BOTH the token sold and the token bought, so list both sides.',
+				},
+				blocked_tokens: { description: 'Token contract addresses. Matches either side of a trade.' },
+				allowed_contracts: { description: 'Router contracts a swap may call. EVM swaps only.' },
+				destination_allowlist: {
+					description:
+						'Addresses funds may be sent to: bank transfers, and swaps whose payout address differs from the sending wallet.',
+				},
+				approval_mode: {
+					description:
+						'always_ask: a human approves every transaction. above_limit (default): only above require_approval_above_usd. autonomous: never. Approval needs a linked human owner (POST /link/code); Solana swaps cannot be approved yet and are blocked instead.',
+				},
+				require_approval_above_usd: { description: "Only with approval_mode 'above_limit'." },
+				expires_at: { description: 'ISO-8601, in the future. An expired policy stops applying.' },
+				priority: { description: 'Lower is checked first; decides which reason is reported. Default 100.' },
+				replaces: {
+					description: "Ids of this agent's own policies to retire in the same transaction. Ids that are not its own are ignored. Refused once the agent has a linked owner, who alone can remove a policy.",
 				},
 			},
 		},
