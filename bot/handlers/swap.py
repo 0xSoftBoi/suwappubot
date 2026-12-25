@@ -48,7 +48,7 @@ from bot.services.twofa import twofa_service
 from bot.services.x402_service import x402_service
 from bot.utils.quote_validator import quote_validator
 from bot.utils.cache import quote_cache
-from bot.utils.telegram_safe import safe_md
+from bot.utils.telegram_safe import safe_md, show_progress
 
 logger = logging.getLogger(__name__)
 
@@ -1523,7 +1523,7 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
                 "🛡️ *Running Deep State Simulation...*\n_Verifying tokens are tradeable and safe._"
             )
 
-    await edit(status_text, parse_mode="Markdown")
+    await show_progress(edit, status_text, parse_mode="Markdown")
 
     try:
         attempt_id = swap_data.get("attempt_id") or "no_attempt"
@@ -1531,7 +1531,8 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
 
         # Progress update: building transactions
         if len(selected_wallet_ids) > 1:
-            await edit(
+            await show_progress(
+                edit,
                 f"⏳ Building transactions for {len(selected_wallet_ids)} wallets...",
                 parse_mode="Markdown",
             )
@@ -1549,7 +1550,7 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
         )
 
         # Progress update: processing results
-        await edit("⏳ Processing results...", parse_mode="Markdown")
+        await show_progress(edit, "⏳ Processing results...", parse_mode="Markdown")
 
         # Process results
         num_success = 0
@@ -1670,7 +1671,10 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
             [InlineKeyboardButton("« Main Menu", callback_data="main_menu")],
         ]
 
-        await edit(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
+        markup = InlineKeyboardMarkup(keyboard)
+        if not await show_progress(edit, text, parse_mode="Markdown", reply_markup=markup):
+            # The swap ran. Only its result card could not be shown: never call that a failure.
+            await show_progress(edit, "Your swap was processed. Check /hx for the result.")
 
     except SwapError as e:
         logger.error(

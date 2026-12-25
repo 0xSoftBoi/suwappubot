@@ -3,6 +3,7 @@
 import logging
 import asyncio
 from telegram import Update, MenuButtonWebApp, WebAppInfo, BotCommand
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -369,8 +370,56 @@ configure_logging()
 logger = logging.getLogger(__name__)
 
 
+# Telegram BadRequests that mean "nothing to do", not "something broke": re-rendering identical
+# content, editing or deleting a message that is gone.
+_BENIGN_TELEGRAM_ERRORS = (
+    "message is not modified",
+    "message to edit not found",
+    "message can't be deleted",
+)
+
+
+def _is_benign_telegram_error(error: BaseException) -> bool:
+    text = str(error).lower()
+    return isinstance(error, BadRequest) and any(m in text for m in _BENIGN_TELEGRAM_ERRORS)
+
+
+# Raised by query.answer() when a tap reaches us after Telegram's callback window. Handlers answer
+# first, so everything after it (a Confirm tap's swap included) did not run and the user must know.
+_LATE_TAP_MARKER = "query is too old"
+_LATE_TAP_MESSAGE = (
+    "⌛ That button timed out before I could act on it. Please tap it again. "
+    "If you were confirming a swap or a transfer, check /hx first."
+)
+
+# The handler stopped at an edit of a deleted message. That can be before or after it moved money.
+_GONE_MARKER = "message to edit not found"
+_GONE_MESSAGE = (
+    "That message was deleted, so I could not show the result there. "
+    "If you were confirming a swap or a transfer, check /hx before you try again."
+)
+
+
 async def error_handler(update: Update, context) -> None:
     """Handle errors with user-friendly messages."""
+    if isinstance(context.error, BadRequest) and _LATE_TAP_MARKER in str(context.error).lower():
+        logger.warning(f"Button tap arrived after its callback window: {context.error}")
+        if update and update.effective_message:
+            try:
+                await update.effective_message.reply_text(_LATE_TAP_MESSAGE)
+            except Exception as reply_err:
+                logger.warning(f"Could not tell the user their tap timed out: {reply_err}")
+        return
+
+    if _is_benign_telegram_error(context.error):
+        logger.warning(f"Ignoring benign Telegram error: {context.error}")
+        if _GONE_MARKER in str(context.error).lower() and update and update.effective_chat:
+            try:
+                await update.effective_chat.send_message(_GONE_MESSAGE)
+            except Exception as reply_err:
+                logger.warning(f"Could not tell the user their message is gone: {reply_err}")
+        return
+
     logger.error(f"Exception while handling an update: {context.error}")
 
     if update and update.effective_message:
