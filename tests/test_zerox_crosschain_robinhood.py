@@ -414,7 +414,8 @@ def test_multi_wallet_crosschain_execution_isolates_fresh_quote_ids():
 def test_poller_only_polls_confirming_for_providers_with_dest_fill_check(tmp_db):
     """CONFIRMING re-polling stays scoped to providers whose
     SUBMITTED->CONFIRMING transition is legitimate (via a dedicated
-    destination-fill check: 0x_crosschain, Across, cross-chain Li.Fi). Other
+    destination-fill check: 0x_crosschain, Across, Stargate/USDT0, cross-chain
+    Li.Fi). Other
     providers, e.g. "cctp", resolve straight
     from SUBMITTED to COMPLETED on a mined receipt (see
     test_evm_receipt_fallback_refuses_completed_for_cross_chain), so they
@@ -465,9 +466,25 @@ def test_poller_only_polls_confirming_for_providers_with_dest_fill_check(tmp_db)
             tx_hash="0xacross",
             route_provider="across",
         )
-        session.add_all([zerox_tx, other_tx, across_tx])
+        lz_tx, usdt0_tx = (
+            SwapTransaction(
+                user_id=user.id,
+                from_chain="base",
+                from_token="USDC",
+                from_amount="1000000",
+                to_chain="arbitrum",
+                to_token="USDC",
+                to_amount="1000000",
+                status=SwapStatus.CONFIRMING.value,
+                tx_hash=f"0x{provider}",
+                route_provider=provider,
+            )
+            for provider in ("layerzero", "usdt0")
+        )
+        session.add_all([zerox_tx, other_tx, across_tx, lz_tx, usdt0_tx])
         session.commit()
         zerox_id, other_id, across_id = zerox_tx.id, other_tx.id, across_tx.id
+        lz_id, usdt0_id = lz_tx.id, usdt0_tx.id
 
     poller = TransactionPoller()
     seen_ids = []
@@ -481,13 +498,15 @@ def test_poller_only_polls_confirming_for_providers_with_dest_fill_check(tmp_db)
 
     assert zerox_id in seen_ids
     assert across_id in seen_ids
+    assert lz_id in seen_ids
+    assert usdt0_id in seen_ids
     assert other_id not in seen_ids
 
 
 def test_evm_receipt_fallback_refuses_completed_for_cross_chain():
     """The generic origin-receipt checker's "stay CONFIRMING on a mined
-    receipt" refusal is scoped to 0x_crosschain and across -- the providers
-    with a real destination-fill status check that falls back to it. Any
+    receipt" refusal is scoped to 0x_crosschain, across, layerzero and usdt0 --
+    the providers with a real destination-fill status check that falls back to it. Any
     other provider (e.g. "cctp", or no provider at all) must keep the legacy
     behavior of completing on a mined receipt, since the poller never
     re-queries CONFIRMING rows for them (see
@@ -522,6 +541,12 @@ def test_evm_receipt_fallback_refuses_completed_for_cross_chain():
         across_status = asyncio.run(
             poller._check_evm_tx("0xhash", "https://rpc.example", provider="across")
         )
+        layerzero_status = asyncio.run(
+            poller._check_evm_tx("0xhash", "https://rpc.example", provider="layerzero")
+        )
+        usdt0_status = asyncio.run(
+            poller._check_evm_tx("0xhash", "https://rpc.example", provider="usdt0")
+        )
         cctp_status = asyncio.run(
             poller._check_evm_tx("0xhash", "https://rpc.example", provider="cctp")
         )
@@ -531,6 +556,8 @@ def test_evm_receipt_fallback_refuses_completed_for_cross_chain():
 
     assert zerox_crosschain_status == SwapStatus.CONFIRMING.value
     assert across_status == SwapStatus.CONFIRMING.value
+    assert layerzero_status == SwapStatus.CONFIRMING.value
+    assert usdt0_status == SwapStatus.CONFIRMING.value
     assert cctp_status == SwapStatus.COMPLETED.value
     assert no_provider_status == SwapStatus.COMPLETED.value
 
