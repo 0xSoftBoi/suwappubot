@@ -383,10 +383,10 @@ export function extractPayerAddress(payload: {
 
 /**
  * Intercepta screening result persisted onto agents.metadata as a running
- * "risk passport" per agent (Phase 2 of the hackathon plan). Read-merge-write
- * on the JSON column: we read current metadata, splice in the new scan under
- * `intercepta.lastScan`, and append to `intercepta.history` capped at the
- * last 20 entries so the column can't grow unbounded. Recording BOTH allowed
+ * "risk passport" per agent (Phase 2 of the hackathon plan). We read the
+ * current history, append the scan (capped at the last 20 entries so the column
+ * can't grow unbounded), and merge just the `intercepta` key into the column in
+ * one statement, so no other metadata key is touched. Recording BOTH allowed
  * and blocked scans (not just blocks) so the history is an honest record of
  * everything that was screened, not just the incidents.
  *
@@ -420,19 +420,24 @@ async function persistInterceptaScan(
 				: []
 			const nextHistory = [...existingHistory, historyEntry].slice(-20)
 
-			const nextMetadata = {
-				...existing,
+			// Merge only our own key in the UPDATE itself. Writing back the whole
+			// snapshot read above would undo a wallet binding (POST /wallets) or a
+			// profile PATCH that landed in between.
+			const patch = JSON.stringify({
 				intercepta: {
 					lastScan: historyEntry,
 					history: nextHistory,
 				},
-			}
+			})
 
 			yield* Effect.tryPromise({
 				try: () =>
 					db
 						.update(agents)
-						.set({ metadata: nextMetadata, updatedAt: new Date() })
+						.set({
+							metadata: sql`coalesce(${agents.metadata}::jsonb, '{}'::jsonb) || ${patch}::jsonb`,
+							updatedAt: new Date(),
+						})
 						.where(eq(agents.id, agentId)),
 				catch: (e) => new Error(`Failed to persist intercepta scan: ${e}`),
 			})

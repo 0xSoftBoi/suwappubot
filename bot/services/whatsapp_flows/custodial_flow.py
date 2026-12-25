@@ -488,6 +488,7 @@ class WithdrawFlow(BaseWhatsAppFlow):
 
         from bot.services.hot_wallet import (
             ComplianceBlockedError,
+            ComplianceUnavailableError,
             PostBroadcastAmbiguous,
             SELF_CUSTODY_NO_LEDGER_REFUND,
             WithdrawalsPausedError,
@@ -857,6 +858,10 @@ class WithdrawFlow(BaseWhatsAppFlow):
                 "⏸️ Withdrawals are temporarily paused for maintenance.\n"
                 "Your funds are safe. Please try again shortly."
             )
+
+        except ComplianceUnavailableError as exc:
+            self._release(hot_wallet_service, claimed_tx_id, broadcast_attempted)
+            return FlowResponse(f"⏸️ {exc}")
 
         except ComplianceBlockedError:
             self._release(hot_wallet_service, claimed_tx_id, broadcast_attempted)

@@ -460,3 +460,31 @@ ADRs 0001–0005.
   underscore separators, while the TS `hexBody` used `/^[0-9a-fA-F]+$/`. Both
   write the same `consumed_payments` table, so `aa_bb` would have been two
   different keys for one value. Both now use the regex.
+
+
+## 2026-11-21 — A broadcast that raised is not a broadcast that failed
+
+- **What**: an exception from `send_raw_transaction` does not prove the
+  transaction failed to reach the network. A client-side read timeout on a
+  congested RPC raises *after* the node already has it. Every `except` around a
+  broadcast treats the outcome as **unknown**, never as "nothing happened".
+- **The rule**: draw a hard line at the broadcast call. Failures before it
+  (quote rejected, no sponsor wallet, signing, encoding) are safe to retry or to
+  fall back from, and that fallback is worth keeping. Failures at or after it
+  raise a distinct type that carries `keccak(signed payload)`, computed locally
+  *before* the send so the hash is known even when the RPC returned nothing.
+  Callers must not retry, re-sign, refund, or fall back to another path that
+  broadcasts.
+- **Where it lives**: `SwapBroadcastUnknown` (`bot/utils/exceptions.py`), raised
+  by `SwapEngine._send_raw_swap_tx` and `_broadcast_evm_tx`;
+  `PostBroadcastAmbiguous` (`bot/services/hot_wallet.py`) for custodial
+  withdrawals; `PaymasterSubmittedError` vs `PaymasterUnavailableError` on the
+  Starknet gasless path. Send every swap leg through `_send_raw_swap_tx`, not
+  through a bare `send_raw_transaction`.
+- **The hash needs its leg**: only a swap-leg hash may be stored as a swap row's
+  `tx_hash`. An approval's hash mines successfully and would settle a swap that
+  was never sent. `SwapBroadcastUnknown.leg` carries this.
+- **Not instances of this** (checked, don't "fix" them): the private-relay to
+  public fallback in `_broadcast_evm_tx` resubmits the *same* signed bytes, so
+  there is only one hash; retrying an ERC20 approval is safe because `approve()`
+  sets an absolute allowance.

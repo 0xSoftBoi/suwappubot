@@ -31,6 +31,8 @@ from bot.services.across_api import (
     across_api,
 )
 from bot.services.cctp_hypercore import CctpBurnQuote, CctpHyperCoreError, cctp_hypercore
+from bot.services.evm_broadcast import broadcast_signed_tx
+from bot.services.hot_wallet import PostBroadcastAmbiguous
 from bot.services.hyperunit_api import (
     HyperUnitDepositAddress,
     get_minimum,
@@ -156,14 +158,26 @@ class HyperLiquidFundingService:
         # Approvals first (ERC-20 -> Across spoke pool). Each must confirm before
         # the next tx so nonces stay correct.
         for approval in quote.approval_txns:
-            await self._sign_and_send(web3, wallet, sender, approval, chain.chain_id, gas=120000)
+            await self._send_approval(web3, wallet, sender, approval, chain)
 
         # The deposit/swap tx.
-        tx_hash = await self._sign_and_send(
-            web3, wallet, sender, quote.swap_tx, chain.chain_id, gas=400000
-        )
+        tx_hash = await self._sign_and_send(web3, wallet, sender, quote.swap_tx, chain, gas=400000)
         logger.info("HyperCore USDC deposit tx: %s (recipient %s)", tx_hash, quote.recipient)
         return tx_hash
+
+    async def _send_approval(
+        self, web3, wallet: Wallet, sender: str, tx: Dict[str, Any], chain
+    ) -> None:
+        """Send the approval that precedes a deposit. An unconfirmed approval
+        moves no funds and the deposit is never sent after it, so this is a
+        plain retryable error rather than an unknown deposit."""
+        try:
+            await self._sign_and_send(web3, wallet, sender, tx, chain, gas=120000)
+        except PostBroadcastAmbiguous as e:
+            raise FundingError(
+                "The USDC approval wasn't confirmed, so your deposit was not sent. "
+                "Try again in a few minutes."
+            ) from e
 
     async def _sign_and_send(
         self,
@@ -171,10 +185,14 @@ class HyperLiquidFundingService:
         wallet: Wallet,
         sender: str,
         tx: Dict[str, Any],
-        chain_id: int,
+        chain,
         gas: int,
     ) -> str:
-        """Fill gas/nonce/chainId, sign with the user's wallet, broadcast, wait."""
+        """Fill gas/nonce/chainId, sign with the user's wallet, broadcast, wait.
+
+        Raises PostBroadcastAmbiguous (with the hash) once the tx may be live but
+        its outcome can't be confirmed.
+        """
         nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
         full_tx = {
             "to": Web3.to_checksum_address(tx["to"]),
@@ -183,13 +201,19 @@ class HyperLiquidFundingService:
             "gas": gas,
             "gasPrice": await asyncio.to_thread(lambda: web3.eth.gas_price),
             "nonce": nonce,
-            "chainId": int(tx.get("chainId") or chain_id),
+            "chainId": int(tx.get("chainId") or chain.chain_id),
         }
         signed_hex = await self.wallet_service.sign_evm_transaction(wallet, full_tx)
-        tx_hash = await asyncio.to_thread(
-            lambda: web3.eth.send_raw_transaction(bytes.fromhex(signed_hex.replace("0x", "")))
-        )
-        await asyncio.to_thread(lambda: web3.eth.wait_for_transaction_receipt(tx_hash, timeout=180))
+        raw = bytes.fromhex(signed_hex.replace("0x", ""))
+        tx_hash = await asyncio.to_thread(broadcast_signed_tx, web3, raw, chain.name)
+        try:
+            await asyncio.to_thread(
+                lambda: web3.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
+            )
+        except Exception as e:
+            raise PostBroadcastAmbiguous(
+                f"No receipt yet on {chain.name}: {e}", tx_hash=Web3.to_hex(tx_hash)
+            ) from e
         return tx_hash.hex()
 
     async def _get_wallet_for_signing(self, wallet_data) -> Optional[Wallet]:
@@ -311,11 +335,9 @@ class HyperLiquidFundingService:
         web3 = rpc_manager.get_web3(quote.from_chain)
         sender = wallet_data["address"]
 
-        await self._sign_and_send(
-            web3, wallet, sender, quote.approve_tx, chain.chain_id, gas=120000
-        )
+        await self._send_approval(web3, wallet, sender, quote.approve_tx, chain)
         burn_hash = await self._sign_and_send(
-            web3, wallet, sender, quote.burn_tx, chain.chain_id, gas=300000
+            web3, wallet, sender, quote.burn_tx, chain, gas=300000
         )
         logger.info("CCTP burn tx: %s (recipient %s)", burn_hash, quote.recipient)
         return burn_hash

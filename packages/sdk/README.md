@@ -38,6 +38,10 @@ The API key falls back to `SUWAPPU_API_KEY` when it is not passed to the
 constructor. The base URL defaults to `https://api.suwappu.bot` and can be
 overridden with `{ baseUrl }`.
 
+GET requests stop after 60 seconds. Other requests, including managed swaps,
+have no time limit unless you set one with `{ timeoutMs }` (`0` turns the limit
+off for every request).
+
 ## API surface
 
 ### Quotes, market data, and custody
@@ -344,7 +348,7 @@ non-zero — no output is written to stderr in JSON mode:
 
 `error.code` is one of: `validation_error`, `unauthorized`,
 `payment_required`, `forbidden`, `not_found`, `rate_limited`, `server_error`,
-`external_service_error`, or a CLI-local code (e.g. `invalid_input`) for
+`external_service_error`, `timeout`, `network_error`, or a CLI-local code (e.g. `invalid_input`) for
 failures that never reached the API.
 
 ## Error handling
@@ -357,6 +361,11 @@ import { Suwappu, SuwappuError } from "@suwappu/sdk";
 try {
   await client.getQuote({ from: "X", to: "Y", chain: "base", amount: "1" });
 } catch (err) {
-  if (err instanceof SuwappuError) console.error(err.status, err.body);
+  if (err instanceof SuwappuError) console.error(err.status, err.code, err.body);
 }
 ```
+
+When no complete response arrives, `.status` is `0` and `.code` is `timeout` or
+`network_error`. For a swap or any other write, the API may still have processed
+the request: check swap status, or retry with the same idempotency key, instead
+of sending it again as new.

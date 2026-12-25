@@ -67,6 +67,10 @@ export const p2pTrades = pgTable('p2p_trades', {
 	escrowAddress: varchar('escrow_address', { length: 255 }),
 	escrowLockTx: varchar('escrow_lock_tx', { length: 255 }),
 	escrowReleaseTx: varchar('escrow_release_tx', { length: 255 }),
+	// The escrow transaction in flight (written by the Python service only).
+	escrowPayout: varchar('escrow_payout', { length: 16 }),
+	escrowTxFrom: varchar('escrow_tx_from', { length: 255 }),
+	escrowTxNonce: bigint('escrow_tx_nonce', { mode: 'number' }),
 	// Resolved payout addresses captured at trade creation (native escrow settlement).
 	buyerAddress: varchar('buyer_address', { length: 255 }),
 	sellerAddress: varchar('seller_address', { length: 255 }),

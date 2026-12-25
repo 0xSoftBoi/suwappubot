@@ -22,6 +22,7 @@ from bot.services.hot_wallet import (
     WithdrawalsPausedError,
     PostBroadcastAmbiguous,
     ComplianceBlockedError,
+    ComplianceUnavailableError,
     quantize_to_decimals,
 )
 from bot.config.chains import get_chain_by_name
@@ -991,7 +992,7 @@ async def withdraw_execute(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 ),
             )
 
-        except ComplianceBlockedError:
+        except ComplianceBlockedError as e:
             # Sanctions screening happens before any node call — safe to
             # fully undo, same as WithdrawalsPausedError above. Distinct
             # message so the user sees a clear compliance block instead of a
@@ -1005,12 +1006,15 @@ async def withdraw_execute(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                     operation="add",
                 )
                 hot_wallet_service.release_claimed_transaction(claimed_tx_id)
-            await query.edit_message_text(
-                "🚫 This withdrawal cannot be completed due to compliance restrictions.",
-                reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("« Back", callback_data="custodial_menu")]]
-                ),
-            )
+            back = [InlineKeyboardButton("« Back", callback_data="custodial_menu")]
+            if isinstance(e, ComplianceUnavailableError):
+                text = f"⏸️ {str(e)}"
+                retry = [InlineKeyboardButton("🔄 Try Again", callback_data="custodial_withdraw")]
+                keyboard = [retry, back]
+            else:
+                text = "🚫 This withdrawal cannot be completed due to compliance restrictions."
+                keyboard = [back]
+            await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
 
         except Exception as e:
             # Everything else here (missing hot wallet, insufficient balance,

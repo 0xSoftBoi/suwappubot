@@ -19,6 +19,7 @@ import { OrderServiceLive } from './OrderService'
 import { P2PServiceLive } from './P2PService'
 import { PointsServiceLive } from './PointsService'
 import { PolicyServiceLive } from './PolicyService'
+import { PolymarketArchiveServiceLive } from './PolymarketArchiveService'
 import { PolymarketCredentialServiceLive } from './PolymarketCredentialService'
 import { PolymarketServiceLive } from './PolymarketService'
 import { RedisServiceLive } from './RedisService'
@@ -29,6 +30,7 @@ import { SmartAccountServiceLive } from './SmartAccountService'
 import { StripeServiceLive } from './StripeService'
 import { SwapServiceLive } from './SwapService'
 import { TelegramAuthServiceLive } from './TelegramAuthService'
+import { TenantBotServiceLive } from './TenantBotService'
 import { TokenServiceLive } from './TokenService'
 import { TurnkeyServiceLive } from './TurnkeyService'
 import { UserServiceLive } from './UserService'
@@ -67,6 +69,9 @@ export const PolymarketCredentialLayer = PolymarketCredentialServiceLive.pipe(
 	Layer.provide(DatabaseLayer),
 )
 
+// Hosted Telegram bots need the config for the token encryption key
+export const TenantBotLayer = TenantBotServiceLive.pipe(Layer.provide(ConfigLayer))
+
 // Service layers (stateless, no dependencies on other services)
 export const ServicesLayer = Layer.mergeAll(
 	WalletServiceLive,
@@ -89,6 +94,7 @@ export const ServicesLayer = Layer.mergeAll(
 	ReferralServiceLive,
 	HyperliquidServiceLive,
 	PolymarketServiceLive,
+	PolymarketArchiveServiceLive,
 	MorphoServiceLive,
 	P2PServiceLive,
 	PolicyServiceLive,
@@ -105,6 +111,7 @@ export const MainLayer = Layer.mergeAll(
 	ServicesLayer,
 	BankLayer,
 	PolymarketCredentialLayer,
+	TenantBotLayer,
 	StripeLayer,
 	SmartAccountLayer,
 	RewardsLayer,

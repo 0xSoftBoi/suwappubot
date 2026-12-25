@@ -50,6 +50,23 @@ export class TTLCache<T> {
 		return this.store.delete(key)
 	}
 
+	/**
+	 * Remove a live entry and return it with a way to put it back under its
+	 * original expiry. Synchronous, so of several concurrent callers only one gets it.
+	 */
+	claim(key: string): { value: T; restore: () => void } | null {
+		const value = this.get(key)
+		const entry = this.store.get(key)
+		if (value === null || !entry) return null
+		this.store.delete(key)
+		return {
+			value,
+			restore: () => {
+				if (Date.now() <= entry.expiry && !this.store.has(key)) this.store.set(key, entry)
+			},
+		}
+	}
+
 	has(key: string): boolean {
 		return this.get(key) !== null
 	}

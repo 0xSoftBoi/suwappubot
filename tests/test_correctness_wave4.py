@@ -71,7 +71,7 @@ def test_pnl_uses_token_decimals_not_hardcoded_6(sqlite_db, monkeypatch):
 
     monkeypatch.setattr(pnl_mod.price_service, "get_prices", fake_get_prices)
 
-    data = asyncio.run(pnl_mod.pnl_service.get_swap_pnl_data(1))
+    data = asyncio.run(pnl_mod.pnl_service.get_swap_pnl_data(1, user_id=1))
     assert data is not None
     # 1.0 WETH for $2000 -> entry price $2000 (the old /1e6 bug gave ~$2e-9).
     assert data["entry_price"] == pytest.approx(2000.0, rel=1e-6)

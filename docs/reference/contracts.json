@@ -1,0 +1,59 @@
+{
+  "note": "Machine-readable twin of docs/reference/contracts.md. Checked by scripts/check_contracts_ref.py.",
+  "networks": {
+    "base-sepolia": {
+      "chain_id": 84532,
+      "contracts": {
+        "SUWP": {
+          "address": "0x0b96a41a2a4c9b50097049d24f43848be3A892e8",
+          "creation_tx": "0x756dd3eb5a5e38cdfb50e93c730488f3755ae122722edbd6aa093e1a49dadb5b"
+        },
+        "SuwppuStaking": {
+          "address": "0xFA1142C788b6BC09CD16490dFEdAcEAFC505bA17",
+          "creation_tx": "0x412f0c72e13cea44292c29203750f0d9deb080e40c2de31f56b414abcbcd8403"
+        },
+        "SuwppuBonds": {
+          "address": "0x9aCCf607AF27327B4940827a5c389F109847562D",
+          "creation_tx": "0x11628d89448587816a354a30ce6e9aafd3042d97f1ce836b69c4cbd48e112d4c"
+        },
+        "SuperfluidGDAPool": {
+          "address": "0x924c4FA120d647B432D1E9F6e9632c2f4CEDfCFf",
+          "creation_tx": "0x412f0c72e13cea44292c29203750f0d9deb080e40c2de31f56b414abcbcd8403"
+        }
+      },
+      "external": {
+        "USDC": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+        "USDCx": "0xC821107bE6E8eD189F3fe05AD06C496243b53B55",
+        "GDAv1Forwarder": "0x6DA13Bde224A05a288748d857b9e7DDEffd1dE08"
+      },
+      "deployer": "0xfbe006d9364Cc59EcAaC0721552014f76354AadB",
+      "deployed_at": "2026-06-07",
+      "deployed_from_commit": "9f4bd65c",
+      "last_onchain_check": {
+        "date": "2026-08-30",
+        "block": 46164700,
+        "method": "Blockscout",
+        "scope": "The four contract addresses have code and were created by the deployer. Behaviour and bytecode-to-source match were not checked."
+      }
+    }
+  },
+  "bot_swap_fees": {
+    "tiers_bps": { "free": 100, "pro": 50, "premium": 30, "enterprise": 10 },
+    "max_points_discount_fraction": 0.6,
+    "floor_after_points_bps": 10,
+    "absolute_floor_bps": 2,
+    "min_swap_usd": 1,
+    "max_swap_usd": 100000
+  },
+  "referrals": {
+    "swap_commission_fraction": 0.3,
+    "perps_tiers": [
+      { "min_volume_14d_usd": 0, "fraction_of_builder_fee": 0.2 },
+      { "min_volume_14d_usd": 10000, "fraction_of_builder_fee": 0.3 },
+      { "min_volume_14d_usd": 50000, "fraction_of_builder_fee": 0.4 },
+      { "min_volume_14d_usd": 250000, "fraction_of_builder_fee": 0.55 },
+      { "min_volume_14d_usd": 1000000, "fraction_of_builder_fee": 0.8 }
+    ],
+    "milestone_bonuses_usd": { "5": 5, "10": 15, "20": 40, "50": 125, "100": 300 }
+  }
+}

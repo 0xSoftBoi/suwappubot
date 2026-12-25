@@ -171,10 +171,14 @@ export interface WalletToken {
 
 export interface WalletPortfolio {
   address: string
+  /** Native coin label — 'SOL' for Helius results, 'ETH'/'POL' for Blockscout. */
+  nativeSymbol?: string
   nativeSol: number
   nativeUsd: number | null
   tokens: WalletToken[]
   tokensUsd: number
+  /** Token balances could not be read, so `tokens` is empty and the total is the native coin only. */
+  tokensFailed?: boolean
   totalUsd: number | null
   assetCount: number
 }

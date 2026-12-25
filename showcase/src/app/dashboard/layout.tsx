@@ -11,6 +11,10 @@ import styles from './dashboard.module.css';
 
 const TOKEN_KEY = 'suwappu_dashboard_token';
 
+// How long the session check may hold the whole dashboard before we stop
+// waiting and show the sign-in card instead.
+const SESSION_CHECK_TIMEOUT_MS = 8000;
+
 function currentDashboardDestination(): string {
   if (typeof window === 'undefined') return 'https://suwappu.bot/dashboard';
   const url = new URL(window.location.href);
@@ -175,7 +179,12 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       return;
     }
     let cancelled = false;
-    fetch(`${API_BASE_URL}/enterprise/orgs/me`, { credentials: 'include' })
+    // `ready` gates the entire dashboard, so a request that never settles would
+    // leave "Checking your session…" on screen for good. Give up after a while:
+    // the sign-in card is always recoverable, a spinner is not.
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), SESSION_CHECK_TIMEOUT_MS);
+    fetch(`${API_BASE_URL}/enterprise/orgs/me`, { credentials: 'include', signal: abort.signal })
       .then((r) => {
         if (cancelled) return;
         if (r.status === 401) {
@@ -189,15 +198,24 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           setAuth({ kind: 'cookie' });
         }
       })
-      .catch(() => { if (!cancelled) setAuth({ kind: 'none' }); })
+      .catch(() => {
+        if (cancelled) return;
+        setAuth({ kind: 'none' });
+        // We don't know whether they are signed in, so say that rather than
+        // presenting a sign-in card as if the session had ended.
+        if (!flags.error) {
+          setLoginError('We couldn’t reach our servers to check your session. Refresh to try again, or sign in again.');
+        }
+      })
       .finally(() => {
+        clearTimeout(timer);
         if (!cancelled) {
           setSigningIn(false);
           setReady(true);
           clearAuthFlags();
         }
       });
-    return () => { cancelled = true; };
+    return () => { cancelled = true; clearTimeout(timer); abort.abort(); };
   }, []);
 
   const handleToken = useCallback((t: string) => {

@@ -9,13 +9,18 @@
 import { z } from 'zod'
 import { mcpInputSchema, toOutputJsonSchema } from '../lib/zodJsonSchema'
 import {
+	McpBrowseMppDirectorySchema,
+	McpExecuteSwapSchema,
 	McpGetPortfolioSchema,
 	McpGetPricesSchema,
 	McpGetSwapHistorySchema,
 	McpGetSwapStatusSchema,
+	McpGetTempoTokensSchema,
 	McpLendMarketSchema,
 	McpLendMarketsSchema,
+	McpListTokensSchema,
 	McpListWalletPoliciesSchema,
+	McpNoArgsSchema,
 	McpPerpsPositionsSchema,
 	McpPredictMarketIdSchema,
 	McpPredictMarketsSchema,
@@ -146,6 +151,28 @@ const GET_SWAP_HISTORY_INPUT = mcpInputSchema(McpGetSwapHistorySchema, {
 
 const LIST_WALLET_POLICIES_INPUT = mcpInputSchema(McpListWalletPoliciesSchema, {
 	"wallet_address": "Wallet address (optional — defaults to the authenticated agent's managed wallet).",
+})
+
+const NO_ARGS_INPUT = mcpInputSchema(McpNoArgsSchema)
+
+const LIST_TOKENS_INPUT = mcpInputSchema(McpListTokensSchema, {
+	chain: 'Chain key from list_chains (e.g. "base", "solana"). If omitted, returns available chain names.',
+	search: 'Filter tokens by symbol substring (optional)',
+})
+
+const EXECUTE_SWAP_INPUT = mcpInputSchema(McpExecuteSwapSchema, {
+	quote_id: 'Quote ID from get_quote, valid about 60 seconds and owned by this agent. The quote must have been made with the same wallet_address.',
+	wallet_address: 'Address that will sign and send the transaction (0x... EVM or base58 Solana); must match the wallet_address used in get_quote',
+	idempotency_key: 'Optional intent key echoed back with the unsigned transaction so the caller can carry it into its submission workflow. MCP preparation itself does not submit or dedupe an on-chain transaction.',
+})
+
+const GET_TEMPO_TOKENS_INPUT = mcpInputSchema(McpGetTempoTokensSchema, {
+	search: 'Filter tokens by symbol substring (optional)',
+})
+
+const BROWSE_MPP_DIRECTORY_INPUT = mcpInputSchema(McpBrowseMppDirectorySchema, {
+	category: 'Filter by category (e.g. "defi", "ai", "data"). Optional.',
+	limit: 'Max results to return (default 20, max 100)',
 })
 
 // ---------------------------------------------------------------
@@ -326,31 +353,17 @@ const TOOLS = [
 	{
 		name: 'list_chains',
 		description: "List every blockchain network Suwappu can quote swaps on, with id, key, name and native token. Read-only, free, no API key. Call this to find valid chain keys (e.g. base, arbitrum, solana) for get_quote, list_tokens and get_portfolio. Takes no arguments.",
-		inputSchema: { type: 'object', properties: {} },
+		inputSchema: NO_ARGS_INPUT,
 	},
 	{
 		name: 'list_tokens',
 		description: "List tokens on a chain, optionally filtered by symbol. Read-only, free, no API key. Solana returns symbol, address and decimals; a known EVM chain returns chain info plus a pointer to GET /v1/agent/tokens for the full list; no chain returns the available chain names. Use list_chains for chain keys, get_tempo_tokens for Tempo.",
-		inputSchema: {
-			type: 'object',
-			properties: {
-				chain: { type: 'string', description: 'Chain key from list_chains (e.g. "base", "solana"). If omitted, returns available chain names.' },
-				search: { type: 'string', description: 'Filter tokens by symbol substring (optional)' },
-			},
-		},
+		inputSchema: LIST_TOKENS_INPUT,
 	},
 	{
 		name: 'execute_swap',
 		description: "Build an UNSIGNED swap transaction from a quote_id; it never signs or broadcasts, so you must sign and submit it yourself. Call after get_quote (and ideally simulate_swap), within about 60 seconds. The quote must have been made with the same wallet_address. The org spend policy is evaluated first and may block the request or require approval, returned as an error. Does not create a managed swap record.",
-		inputSchema: {
-			type: 'object',
-			properties: {
-				quote_id: { type: 'string', description: 'Quote ID from get_quote, valid about 60 seconds and owned by this agent. The quote must have been made with the same wallet_address.' },
-				wallet_address: { type: 'string', description: 'Address that will sign and send the transaction (0x... EVM or base58 Solana); must match the wallet_address used in get_quote' },
-				idempotency_key: { type: 'string', description: 'Optional intent key echoed back with the unsigned transaction so the caller can carry it into its submission workflow. MCP preparation itself does not submit or dedupe an on-chain transaction.' },
-			},
-			required: ['quote_id', 'wallet_address'],
-		},
+		inputSchema: EXECUTE_SWAP_INPUT,
 	},
 	{
 		name: 'simulate_swap',
@@ -360,23 +373,12 @@ const TOOLS = [
 	{
 		name: 'get_tempo_tokens',
 		description: "List TIP-20 tokens on Tempo mainnet (chain ID 4217) with address, decimals and TIP-20 metadata. Read-only, free, no API key. Tempo uses USD-denominated TIP-20 stablecoins with 6 decimals; pathUSD is listed on mainnet. Use list_tokens for other chains.",
-		inputSchema: {
-			type: 'object',
-			properties: {
-				search: { type: 'string', description: 'Filter tokens by symbol substring (optional)' },
-			},
-		},
+		inputSchema: GET_TEMPO_TOKENS_INPUT,
 	},
 	{
 		name: 'browse_mpp_directory',
 		description: "Browse the third-party MPP (Machine Payments Protocol, directory.mpp.dev) directory of paid services and their payment requirements. Read-only, free, no API key. Unrelated to Suwappu swaps and to Suwappu's own pathUSD micropayment auth. Optionally filter by category (e.g. defi, ai, data).",
-		inputSchema: {
-			type: 'object',
-			properties: {
-				category: { type: 'string', description: 'Filter by category (e.g. "defi", "ai", "data"). Optional.' },
-				limit: { type: 'number', description: 'Max results to return (default 20, max 100)' },
-			},
-		},
+		inputSchema: BROWSE_MPP_DIRECTORY_INPUT,
 	},
 	{
 		name: 'predict_markets',
@@ -391,7 +393,7 @@ const TOOLS = [
 	{
 		name: 'perps_markets',
 		description: "List Hyperliquid perpetual futures markets with mark price, funding rate, max leverage and size decimals. Read-only. Use to find valid market names (e.g. ETH-USD) and max leverage before perps_quote.",
-		inputSchema: { type: 'object', properties: {} },
+		inputSchema: NO_ARGS_INPUT,
 	},
 	{
 		name: 'perps_quote',
@@ -514,7 +516,7 @@ const TOOL_ANNOTATIONS: Record<string, ToolAnnotations> = {
 	predict_markets: { title: 'Search Prediction Markets', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	predict_market: { title: 'Prediction Market Detail', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	perps_markets: { title: 'List Perp Markets', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-	perps_quote: { title: 'Quote Perp Position', readOnlyHint: true, idempotentHint: false, openWorldHint: true },
+	perps_quote: { title: 'Quote Perp Position', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	perps_positions: { title: 'List Perp Positions', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	lend_markets: { title: 'List Lending Markets', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	lend_market: { title: 'Lending Market Detail', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
@@ -523,7 +525,7 @@ const TOOL_ANNOTATIONS: Record<string, ToolAnnotations> = {
 	predict_book: { title: 'Prediction Market Order Book', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	predict_price: { title: 'Prediction Market Prices', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	predict_trades: { title: 'Prediction Market Trades', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-	list_wallet_policies: { title: 'List Wallet Policies', readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+	list_wallet_policies: { title: 'List Wallet Policies', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	near_resolve_asset: { title: 'Resolve NEAR Intents Asset', readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 	near_convert_amount: { title: 'Convert NEAR Asset Amount', readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 }

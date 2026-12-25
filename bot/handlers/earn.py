@@ -29,7 +29,9 @@ from bot.services.error_guidance import user_facing_error
 from bot.services.vault_service import VaultError, vault_service
 from bot.services.wallet import WalletService
 from bot.utils.formatters import escape_markdown, format_tx_link
+from bot.utils.telegram_safe import edit_after_send, show_progress
 from bot.utils.tos_utils import enforce_tos
+from bot.utils.tx_hash import canonical_tx_hash
 from bot.utils.validators import validate_amount
 from database.db import get_session
 
@@ -516,7 +518,8 @@ async def earn_execute_callback(update: Update, context: ContextTypes.DEFAULT_TY
             return ConversationHandler.END
         session.expunge(wallet)
 
-    await query.edit_message_text(
+    await show_progress(
+        query.edit_message_text,
         f"⏳ Submitting {escape_markdown(action)}... this can take a moment.",
         parse_mode="Markdown",
     )
@@ -537,6 +540,7 @@ async def earn_execute_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 f"Deposited *{amount:.6f} {cfg.asset_symbol}* into {cfg.display_name}.\n\n"
                 f"*Transactions:*\n{links}"
             )
+            plain = f"Deposit submitted. Tx: {canonical_tx_hash(tx_hashes[-1], cfg.chain)}"
         else:
             if amount is None:
                 # "Withdraw All" button — explicit, unambiguous full redeem of
@@ -574,26 +578,31 @@ async def earn_execute_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 f"Withdrew *{amount_text}* from {cfg.display_name}.\n\n"
                 f"*Transaction:*\n{_tx_link(tx_hashes[-1], cfg.chain)}"
             )
+            plain = f"Withdrawal submitted. Tx: {canonical_tx_hash(tx_hashes[-1], cfg.chain)}"
 
         keyboard = [
             [InlineKeyboardButton("🌾 Back to Earn", callback_data="earn_menu")],
             [InlineKeyboardButton("« Main Menu", callback_data="main_menu")],
         ]
-        await query.edit_message_text(
+        await edit_after_send(
+            query,
             text,
+            plain=plain,
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(keyboard),
             disable_web_page_preview=True,
         )
     except VaultError as e:
         logger.error(f"Earn {action} failed for user {user_id}: {e}", exc_info=True)
-        await query.edit_message_text(
-            user_facing_error(e, safe_exceptions=(VaultError,)), reply_markup=back_keyboard
+        await edit_after_send(
+            query, user_facing_error(e, safe_exceptions=(VaultError,)), reply_markup=back_keyboard
         )
     except Exception as e:
         logger.error(f"Earn {action} unexpected error for user {user_id}: {e}", exc_info=True)
-        await query.edit_message_text(
-            "❌ Something went wrong. Your funds were not moved. Please try again.",
+        await edit_after_send(
+            query,
+            "❌ Something went wrong. Check your wallet before trying again: "
+            "the transaction may already have gone through.",
             reply_markup=back_keyboard,
         )
     return EARN_MENU

@@ -29,8 +29,10 @@ from bot.services.starknet_yield import VENUES as _BTC_VENUES
 from bot.services.wallet import WalletService
 from bot.services.error_guidance import user_facing_error
 from bot.utils.formatters import format_tx_link, escape_markdown
+from bot.utils.telegram_safe import edit_after_send
 from bot.utils.validators import validate_amount
 from bot.utils.tos_utils import enforce_tos
+from bot.utils.tx_hash import canonical_tx_hash
 from database.db import get_session
 
 logger = logging.getLogger(__name__)
@@ -71,6 +73,11 @@ def _basescan_tx(tx_hash: str) -> str:
     if tx_hash and not tx_hash.startswith("0x"):
         tx_hash = "0x" + tx_hash
     return format_tx_link(tx_hash, "base")
+
+
+def _plain_result(label: str, tx_hashes: list, chain: str = "base") -> str:
+    """Result line without formatting, for when Telegram refuses the full message."""
+    return f"{label} submitted. Tx: {canonical_tx_hash(tx_hashes[-1], chain)}"
 
 
 async def _log_event(user_id, wallet_id, action, amount, tx_hash):
@@ -506,6 +513,7 @@ async def save_execute_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 f"Deposited *{amount:.2f} USDC* into Savings.\n\n"
                 f"*Transactions:*\n{links}"
             )
+            plain = _plain_result("Deposit", tx_hashes)
         else:
             amount_dec = None if amount is None else Decimal(str(amount))
             tx_hash = await asyncio.to_thread(savings_service.withdraw, wallet, amount_dec)
@@ -516,20 +524,27 @@ async def save_execute_callback(update: Update, context: ContextTypes.DEFAULT_TY
                 f"Withdrew *{amount_text}* from Savings.\n\n"
                 f"*Transaction:*\n{_basescan_tx(tx_hash)}"
             )
+            plain = _plain_result("Withdrawal", [tx_hash])
 
         keyboard = [
             [InlineKeyboardButton("🏦 Back to Savings", callback_data="save_refresh")],
             [InlineKeyboardButton("« Main Menu", callback_data="main_menu")],
         ]
-        await query.edit_message_text(
+        await edit_after_send(
+            query,
             text,
+            plain=plain,
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(keyboard),
             disable_web_page_preview=True,
         )
     except SavingsError as e:
         logger.error(f"Savings {action} failed for user {user_id}: {e}", exc_info=True)
-        await query.edit_message_text(
+        if action == "deposit" and e.tx_hash:
+            # It may still land, and total_saved() only reads wallets with a deposit row.
+            await _log_event(user_id, wallet_id, "deposit", amount, e.tx_hash)
+        await edit_after_send(
+            query,
             user_facing_error(e, safe_exceptions=(SavingsError,)),
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("« Back to Savings", callback_data="save_refresh")]]
@@ -537,8 +552,10 @@ async def save_execute_callback(update: Update, context: ContextTypes.DEFAULT_TY
         )
     except Exception as e:
         logger.error(f"Savings {action} unexpected error for user {user_id}: {e}", exc_info=True)
-        await query.edit_message_text(
-            "❌ Something went wrong. Your funds were not moved. Please try again.",
+        await edit_after_send(
+            query,
+            "❌ Something went wrong. Check your wallet before trying again: "
+            "the transaction may already have gone through.",
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("« Back to Savings", callback_data="save_refresh")]]
             ),
@@ -923,6 +940,7 @@ async def save_btc_execute_callback(update: Update, context: ContextTypes.DEFAUL
                 f"Deposited *{_fmt_btc(amount_raw)} {venue.underlying_symbol}* "
                 f"into {venue.name}.\n\n*Transaction:*\n{_voyager_tx(tx_hash)}"
             )
+            plain = _plain_result("Deposit", [tx_hash], "starknet")
         else:
             if amount_raw is None:
                 # Full position: the service resolves the live share balance.
@@ -944,20 +962,24 @@ async def save_btc_execute_callback(update: Update, context: ContextTypes.DEFAUL
                 f"Withdrew *{amount_text}* from {venue.name}.\n\n"
                 f"*Transaction:*\n{_voyager_tx(tx_hash)}"
             )
+            plain = _plain_result("Withdrawal", [tx_hash], "starknet")
 
         keyboard = [
             [InlineKeyboardButton("₿ Back to Bitcoin Savings", callback_data="save_btc_menu")],
             [InlineKeyboardButton("« Main Menu", callback_data="main_menu")],
         ]
-        await query.edit_message_text(
+        await edit_after_send(
+            query,
             text,
+            plain=plain,
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(keyboard),
             disable_web_page_preview=True,
         )
     except StarknetYieldError as e:
         logger.error(f"BTC savings {action} failed for user {user_id}: {e}", exc_info=True)
-        await query.edit_message_text(
+        await edit_after_send(
+            query,
             user_facing_error(e, safe_exceptions=(StarknetYieldError,)),
             reply_markup=venue_back,
         )
@@ -965,7 +987,8 @@ async def save_btc_execute_callback(update: Update, context: ContextTypes.DEFAUL
         logger.error(
             f"BTC savings {action} unexpected error for user {user_id}: {e}", exc_info=True
         )
-        await query.edit_message_text(
+        await edit_after_send(
+            query,
             "❌ Something went wrong. Please check your balance before retrying.",
             reply_markup=venue_back,
         )
@@ -1254,6 +1277,7 @@ async def save_morpho_execute_callback(update: Update, context: ContextTypes.DEF
                 f"Deposited *{amount:.2f} USDC* into the Morpho vault.\n\n"
                 f"*Transactions:*\n{links}"
             )
+            plain = _plain_result("Deposit", tx_hashes)
         else:
             shares_raw = None  # full redeem
             if amount is not None:
@@ -1273,20 +1297,24 @@ async def save_morpho_execute_callback(update: Update, context: ContextTypes.DEF
                 f"Withdrew *{amount_text}* from the Morpho vault.\n\n"
                 f"*Transaction:*\n{_basescan_tx(tx_hashes[-1])}"
             )
+            plain = _plain_result("Withdrawal", tx_hashes)
 
         keyboard = [
             [InlineKeyboardButton("🌾 Back to Morpho", callback_data="save_morpho_menu")],
             [InlineKeyboardButton("« Main Menu", callback_data="main_menu")],
         ]
-        await query.edit_message_text(
+        await edit_after_send(
+            query,
             text,
+            plain=plain,
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(keyboard),
             disable_web_page_preview=True,
         )
     except MorphoError as e:
         logger.error(f"Morpho savings {action} failed for user {user_id}: {e}", exc_info=True)
-        await query.edit_message_text(
+        await edit_after_send(
+            query,
             user_facing_error(e, safe_exceptions=(MorphoError,)),
             reply_markup=_MORPHO_RETRY_KEYBOARD,
         )
@@ -1294,7 +1322,8 @@ async def save_morpho_execute_callback(update: Update, context: ContextTypes.DEF
         logger.error(
             f"Morpho savings {action} unexpected error for user {user_id}: {e}", exc_info=True
         )
-        await query.edit_message_text(
+        await edit_after_send(
+            query,
             "❌ Something went wrong. Please check your balance before retrying.",
             reply_markup=_MORPHO_RETRY_KEYBOARD,
         )

@@ -12,6 +12,12 @@ export interface SuwappuConfig {
   apiKey?: string;
   /** API base URL. Defaults to https://api.suwappu.bot. */
   baseUrl?: string;
+  /**
+   * Time limit per HTTP request in milliseconds; `0` means none. When unset,
+   * GET requests stop after 60 seconds and all other requests have no limit.
+   * Does not apply to the live-data WebSocket.
+   */
+  timeoutMs?: number;
 }
 
 // --- Swap ---

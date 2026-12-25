@@ -81,7 +81,8 @@ export function emitError(err: unknown, output: OutputFormat): void {
     code = err.code;
     message = err.message;
   } else if (err instanceof SuwappuError) {
-    code = STATUS_CODES[err.status] ?? `http_${err.status}`;
+    // Status 0: no complete response arrived, `err.code` is timeout or network_error.
+    code = err.status === 0 ? (err.code ?? "network_error") : (STATUS_CODES[err.status] ?? `http_${err.status}`);
     const parsed = parseApiErrorBody(err.body);
     message = parsed?.message || parsed?.error || err.message;
     fields = parsed?.fields;

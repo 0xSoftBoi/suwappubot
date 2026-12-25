@@ -1,7 +1,7 @@
 import { createContext, useContext, useCallback, useEffect, type ReactNode } from 'react'
 import type { SwapToken } from '../types/api'
 import { usePersistentState } from '../lib/persist'
-import { nativeTokenFor, usdcFor } from '../lib/quoteTokens'
+import { nativeTokenFor, repairNativeAddress, usdcFor } from '../lib/quoteTokens'
 
 export interface SelectedPair {
   base: SwapToken | null
@@ -43,14 +43,31 @@ function pairKey(p: SelectedPair): string {
   return `${p.base?.chain}:${p.base?.address}:${p.quote?.symbol}`.toLowerCase()
 }
 
+function repairPair(pair: SelectedPair): SelectedPair {
+  return { base: repairNativeAddress(pair?.base ?? null), quote: repairNativeAddress(pair?.quote ?? null) }
+}
+
+function repairRecentPairs(pairs: SelectedPair[]): SelectedPair[] {
+  if (!Array.isArray(pairs)) return []
+  // A repaired entry can equal one saved with the correct address.
+  const seen = new Set<string>()
+  return pairs.map(repairPair).filter((pair) => {
+    const key = pairKey(pair)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
 export function PairProvider({ children }: { children: ReactNode }) {
   // Persisted so the desk reopens on the pair/chain you left on (no amnesia).
   const [selectedChain, setSelectedChainState] = usePersistentState('chain', DEFAULT_CHAIN)
-  const [selectedPair, setSelectedPairState] = usePersistentState<SelectedPair>('pair', {
-    base: DEFAULT_BASE,
-    quote: DEFAULT_QUOTE,
-  })
-  const [recentPairs, setRecentPairs] = usePersistentState<SelectedPair[]>('recentPairs', [])
+  const [selectedPair, setSelectedPairState] = usePersistentState<SelectedPair>(
+    'pair',
+    { base: DEFAULT_BASE, quote: DEFAULT_QUOTE },
+    repairPair,
+  )
+  const [recentPairs, setRecentPairs] = usePersistentState<SelectedPair[]>('recentPairs', [], repairRecentPairs)
 
   // A direct chain switch is also a market switch. Previously the header could
   // say "Solana" while SwapPanel still traded the persisted ETH/USDC pair,

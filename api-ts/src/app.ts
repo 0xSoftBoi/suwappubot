@@ -36,6 +36,7 @@ import {
 	autopilotAdminRoutes,
 	autopilotRoutes,
 	billingRoutes,
+	clobRoutes,
 	createPythonProxyRoutes,
 	createTerminalSwapProxyRoutes,
 	dataRoutes,
@@ -56,6 +57,7 @@ import {
 	smartAccountRoutes,
 	stakingRoutes,
 	swapRoutes,
+	tenantBotRoutes,
 	tokenRoutes,
 	webappDataRoutes,
 	webappRoutes,
@@ -99,6 +101,10 @@ export interface AppConfig {
 	// is mounted (see index.ts — decoded from EnvService at boot).
 	hackathonTrustLayer?: boolean | undefined
 	hackathonArbiter?: boolean | undefined
+	// Simulated order book at /v1/clob. Decided in index.ts; never true in production.
+	clobSim?: boolean | undefined
+	/** Mounts the hosted-bot API (/v1/orgs/:orgId/bots). */
+	tenantBots?: boolean | undefined
 }
 
 // Per-request context variables set by middleware (see request-ID middleware below).
@@ -232,6 +238,14 @@ export function createApp(config: AppConfig) {
 		app.route('/hackathon/arbiter', arbiterRoutes)
 	}
 
+	// Simulated order book for integration work. Unmounted by default and never mounted
+	// in production: it moves no funds and forgets every order on restart.
+	if (config.clobSim) {
+		app.use('/v1/clob/*', bodyLimit({ maxSize: 4 * 1024 }))
+		app.use('/v1/clob/*', ipRateLimit(240))
+		app.route('/v1/clob', clobRoutes)
+	}
+
 	// MONEY-PATH: standalone Terminal's POST swap contract still lives in Python.
 	// This exact-path gateway must be mounted before swapRoutes; requests carrying
 	// Telegram init-data fall through to the existing api-ts implementation.
@@ -337,6 +351,9 @@ export function createApp(config: AppConfig) {
 	// historical OHLCV, and live WS price ticks. Auth mirrors /v1/agent (org API
 	// key or agent bearer token via agentFlexAuth), enforced inside dataRoutes.
 	app.route('/v1/data', dataRoutes)
+
+	// Hosted white-label Telegram bots. Off unless TENANT_BOTS_ENABLED=true.
+	if (config.tenantBots) app.route('/v1/orgs', tenantBotRoutes)
 
 	// Autopilot — the autonomous trading agent's public transparency surface.
 	// Unauthenticated by design: decisions, refusals, positions and P&L are the
@@ -463,6 +480,8 @@ or subscribe via POST /billing/subscribe for unmetered access.
 - GET /predict/market/{id}/book — Order book
 - POST /predict/order — Place a CLOB order
 - GET /predict/positions — Positions with PnL
+- GET /predict/archive/info — Polymarket historical archive era registry
+- GET /predict/archive/hours?start=&end= — resolve hourly Parquet URLs
 
 ### Lending (Morpho)
 - GET /lend/markets?chainId= — Current APY, USD liquidity, listing status, and warnings
@@ -567,7 +586,8 @@ Authenticated calls use \`Authorization: Bearer suwappu_sk_...\`. Get one from P
 - POST /billing/crypto — Crypto-native subscription for human users (Telegram-authed)
 
 ## Perpetual Futures — HyperLiquid (/v1/agent/perps)
-- GET /v1/agent/perps/markets — List perp markets (live mark/funding, Suwappu quote max, venue max leverage)
+- GET /v1/agent/perps/markets — List perp markets (live mark/funding, Suwappu quote max, venue max leverage). ?dex=<name> or ?includeBuilderDexs=true also lists Hyperliquid builder markets (equities, FX, commodities); those cannot be quoted here
+- GET /v1/agent/perps/dexs — List Hyperliquid perp dexs (default venue plus builder dexs)
 - POST /v1/agent/perps/quote — Quote a leveraged long/short position
 - GET /v1/agent/perps/positions?address= — Open positions for a wallet
 
@@ -582,6 +602,11 @@ Authenticated calls use \`Authorization: Bearer suwappu_sk_...\`. Get one from P
 - DELETE /v1/agent/predict/order/:id — Cancel an order
 - GET /v1/agent/predict/positions — Positions with PnL
 - GET /v1/agent/predict/orders — Open orders
+- GET /v1/agent/predict/archive/info — Polymarket historical archive (archive.pendulumflow.com) era registry, license/attribution (CC BY 4.0)
+- GET /v1/agent/predict/archive/coverage?era= — Coverage sidecar for an archive era (pmxt/v1, pmxt/v2, v3)
+- GET /v1/agent/predict/archive/incidents — Known archive outages/gaps
+- GET /v1/agent/predict/archive/hours?start=&end=&era= — Resolve an hour range to per-hour Parquet file URLs
+- GET /v1/agent/predict/archive/hour/:date/:hour/manifest — v3-only per-hour manifest.json sidecar
 
 ## Lending — Morpho (/v1/agent/lend)
 - GET /v1/agent/lend/markets?chainId= — Current APY/utilization, USD supply/borrow/liquidity, listing status, warnings (public, read-only)
