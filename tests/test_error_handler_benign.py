@@ -20,7 +20,6 @@ from bot.main import _is_benign_telegram_error, error_handler  # noqa: E402
     [
         "Message is not modified: specified new message content and reply markup are exactly the same",
         "Message to edit not found",
-        "Query is too old and response timeout expired or query id is invalid",
     ],
 )
 def test_benign_markers(message):
@@ -30,6 +29,10 @@ def test_benign_markers(message):
 def test_real_errors_are_not_benign():
     assert not _is_benign_telegram_error(RuntimeError("database is on fire"))
     assert not _is_benign_telegram_error(BadRequest("Chat not found"))
+    # A late tap aborted whatever the button was for, so it is not a no-op.
+    assert not _is_benign_telegram_error(
+        BadRequest("Query is too old and response timeout expired or query id is invalid")
+    )
 
 
 async def test_handler_swallows_not_modified_without_replying():

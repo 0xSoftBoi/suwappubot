@@ -4241,10 +4241,16 @@ async def execute_terminal_swap(
         )
     _require_server_signing_wallet(wallet)
 
+    # execute_swap can wait a long time for this wallet's lock and then for the
+    # chain. Give the pooled connection back first: the engine opens its own
+    # short sessions, and nothing below reads from this one.
+    signing_wallet_id = wallet.id
+    db.close()
+
     try:
         swap = await _swap_engine().execute_swap(
             quote=quote,
-            wallet_id=wallet.id,
+            wallet_id=signing_wallet_id,
             user_id=user_id,
             idempotency_key=body.quoteId,
         )
