@@ -497,6 +497,22 @@ class Settings(BaseSettings):
             "rate limits; quotes work without it in dev/testnet."
         ),
     )
+    relay_enabled: bool = Field(
+        default=False,
+        description="Offer Relay (relay.link) as a cross-chain swap provider. OFF by default: "
+        "no quote is requested and no Relay swap can be executed while it is off.",
+    )
+    relay_api_key: Optional[str] = Field(
+        default=None,
+        description="Relay (relay.link) API key, sent as x-api-key. Raises rate limits; "
+        "quotes work without it.",
+    )
+    relay_app_fee_recipient: Optional[str] = Field(
+        default=None,
+        description="EVM address that accrues our platform fee on Relay swaps. It must be able "
+        "to sign, because Relay fees are claimed later with a signature. Unset = "
+        "fee_collector_address; with neither set, Relay swaps carry no platform fee.",
+    )
 
     # CCTP V2 native-USDC deposit relayer (completes burns on HyperEVM). The
     # relayer wallet pays HYPE gas for the destination mint + a small gas-drop so
