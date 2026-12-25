@@ -12,6 +12,7 @@ import { useBottomTab, type BottomTab } from '../../contexts/BottomTabContext'
 import { useTrading } from '../../contexts/TradingContext'
 import { MarketInfoBar } from './MarketInfoBar'
 import { useIsMobile } from '../../hooks/useIsMobile'
+import { VENUE_TABS } from './venueTabs'
 
 // Chart + book + tape + swap stay eager: they are the default spot desk and
 // should render as soon as the entry chunk executes. Everything below the fold
@@ -83,6 +84,16 @@ function DeferredPanel({ children }: { children: ReactNode }) {
   return <Suspense fallback={null}>{children}</Suspense>
 }
 
+function VenuePanel({ tab }: { tab: BottomTab }) {
+  const venue = VENUE_TABS.find((v) => v.id === tab)
+  if (!venue) return null
+  return (
+    <ErrorBoundary key={venue.id} label={venue.label}>
+      <venue.Panel />
+    </ErrorBoundary>
+  )
+}
+
 const BOTTOM_TABS: { id: BottomTab; label: string }[] = [
   { id: 'portfolio', label: 'Portfolio' },
   { id: 'signals', label: 'Signals' },
@@ -100,6 +111,7 @@ const BOTTOM_TABS: { id: BottomTab; label: string }[] = [
   { id: 'rewards', label: 'Cashback' },
   { id: 'approvals', label: 'Agent Approvals' },
   { id: 'audit', label: 'Agent Audit' },
+  ...VENUE_TABS.map(({ id, label }) => ({ id, label })),
 ]
 
 type MobileTab = 'chart' | 'swap' | 'earn' | 'portfolio' | 'more'
@@ -285,6 +297,7 @@ function MobileLayout() {
                     <MarketDataPanel />
                   </ErrorBoundary>
                 )}
+                <VenuePanel tab={bottomTab} />
                 </ErrorBoundary>
               </DeferredPanel>
             </div>
@@ -399,7 +412,7 @@ function DesktopLayout() {
               <button
                 key={tab.id}
                 onClick={() => setBottomTab(tab.id)}
-                className={`terminal-tab whitespace-nowrap ${bottomTab === tab.id ? 'terminal-tab-active' : ''}`}
+                className={`terminal-tab shrink-0 whitespace-nowrap ${bottomTab === tab.id ? 'terminal-tab-active' : ''}`}
               >
                 {tab.label}
               </button>
@@ -464,6 +477,7 @@ function DesktopLayout() {
                   <MarketDataPanel />
                 </ErrorBoundary>
               )}
+              <VenuePanel tab={bottomTab} />
               </ErrorBoundary>
             </DeferredPanel>
           </div>
