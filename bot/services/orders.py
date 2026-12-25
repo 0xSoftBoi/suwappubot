@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 from typing import Optional, List
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from bot.models.advanced import (
     OrderType,
     DCAOrder,
     DCAExecution,
+    DCAPlanDetail,
     DCAStatus,
     SwapTemplate,
 )
@@ -21,6 +23,7 @@ from bot.models.swap import SwapStatus, SwapTransaction
 from bot.models.favorites import UserSettings
 from bot.services.price_service import price_service
 from bot.services.swap_engine import SwapEngine
+from bot.utils.exceptions import SwapBroadcastUnknown, SwapError
 from database.db import get_session, run_in_db
 
 logger = logging.getLogger(__name__)
@@ -225,6 +228,29 @@ def _truncate_reason(reason: str) -> str:
     if len(reason) <= _ERROR_MESSAGE_MAX:
         return reason
     return reason[: _ERROR_MESSAGE_MAX - 1] + "…"
+
+
+# Shown on the plan in the terminal. The Telegram messages say more.
+_DCA_NOTE_VERIFY = (
+    "The last buy may already be on-chain, so it was not tried again. Check the wallet's "
+    "activity and contact support."
+)
+_DCA_NOTE_RETRY = "The last try didn't finish."
+_DCA_NOTE_MAX = 300
+
+
+def _dca_failure_note(error: Exception) -> str:
+    """Why a buy failed, in text that is safe to store and show to its owner.
+
+    Only SwapError messages are written for users. Links are dropped because a
+    provider error can quote a request URL.
+    """
+    if isinstance(error, SwapBroadcastUnknown):
+        return _DCA_NOTE_VERIFY
+    if not isinstance(error, SwapError):
+        return _DCA_NOTE_RETRY
+    text = re.sub(r"(?:https?|wss?)://\S+", "", str(error)).replace("🚫", "")
+    return " ".join(text.split())[:_DCA_NOTE_MAX] or _DCA_NOTE_RETRY
 
 
 def _find_swap_for_key(session, idempotency_key: str):
@@ -580,6 +606,7 @@ class OrderService:
                     DCAOrder.user_id == user_id,
                     DCAOrder.status == DCAStatus.ACTIVE.value,
                 )
+                .with_for_update()
                 .first()
             )
 
@@ -588,8 +615,11 @@ class OrderService:
                 return True
             return False
 
-    def resume_dca(self, order_id: int, user_id: int) -> bool:
+    def resume_dca(self, order_id: int, user_id: int, keep_schedule: bool = False) -> bool:
         """Resume a paused DCA order.
+
+        By default the next buy is due at once. With ``keep_schedule`` a due
+        time that is still ahead is kept.
 
         Refuses while the plan's last attempt is still unverified. A tranche
         whose swap sits at UNKNOWN may already have moved funds, and its
@@ -613,6 +643,9 @@ class OrderService:
                     DCAOrder.user_id == user_id,
                     DCAOrder.status == DCAStatus.PAUSED.value,
                 )
+                # Held until commit, so a cancel cannot land between this read
+                # and the write below and be undone by it.
+                .with_for_update()
                 .first()
             )
 
@@ -674,7 +707,9 @@ class OrderService:
                 return False
 
             order.status = DCAStatus.ACTIVE.value
-            order.next_execution_at = datetime.utcnow()
+            now = datetime.utcnow()
+            if not (keep_schedule and order.next_execution_at and order.next_execution_at > now):
+                order.next_execution_at = now
             return True
 
     def cancel_dca(self, order_id: int, user_id: int) -> bool:
@@ -687,6 +722,7 @@ class OrderService:
                     DCAOrder.user_id == user_id,
                     DCAOrder.status.in_([DCAStatus.ACTIVE.value, DCAStatus.PAUSED.value]),
                 )
+                .with_for_update()
                 .first()
             )
 
@@ -1448,7 +1484,7 @@ class OrderService:
             )
 
     @staticmethod
-    def _pause_dca(order_id: int) -> bool:
+    def _pause_dca(order_id: int, note: Optional[str] = None) -> bool:
         """Pause an ACTIVE DCA plan. True if it changed.
 
         Conditioned on ACTIVE so two replicas reaching the same verdict do not
@@ -1467,7 +1503,34 @@ class OrderService:
             if db_order is None:
                 return False
             db_order.status = DCAStatus.PAUSED.value
-            return True
+        if note:
+            OrderService._set_dca_note(order_id, note)
+        return True
+
+    @staticmethod
+    def _set_dca_note(order_id: int, note: Optional[str]) -> None:
+        """Record why the plan's last buy failed, or clear it with None.
+
+        Display only: a failure here is logged and must never change what the
+        executor does next.
+        """
+        try:
+            with get_session() as session:
+                detail = (
+                    session.query(DCAPlanDetail)
+                    .filter(DCAPlanDetail.dca_order_id == order_id)
+                    .first()
+                )
+                if detail is None:
+                    if note is None:
+                        return
+                    owner = session.query(DCAOrder.user_id).filter(DCAOrder.id == order_id).scalar()
+                    detail = DCAPlanDetail(dca_order_id=order_id, user_id=owner)
+                    session.add(detail)
+                detail.last_error = note[:_DCA_NOTE_MAX] if note else None
+                detail.last_error_at = datetime.utcnow() if note else None
+        except Exception as e:
+            logger.warning("DCA order %s: could not store its last error: %s", order_id, e)
 
     @staticmethod
     def _derive_execution_price(order, from_amount, to_amount) -> float:
@@ -1594,6 +1657,7 @@ class OrderService:
             expected + 1,
             swap_id,
         )
+        await run_in_db(lambda: self._set_dca_note(order.id, None))
         if self._bot:
             # Re-read so the notification shows the advanced counter and the
             # new next_execution_at rather than the pre-booking values.
@@ -1720,7 +1784,7 @@ class OrderService:
                         f"resolved, so contact support rather than retrying. "
                         f"(swap #{swap_id})"
                     )
-                    paused = await run_in_db(lambda: self._pause_dca(order.id))
+                    paused = await run_in_db(lambda: self._pause_dca(order.id, _DCA_NOTE_VERIFY))
                     logger.error(
                         "DCA order %d paused before quoting: swap %s is %s (tx_hash %s). "
                         "Not retried; needs on-chain verification.",
@@ -1750,7 +1814,7 @@ class OrderService:
                     # the same row back by the guard, and sit on the 15-minute
                     # backoff forever. Stop instead: the safe default for an
                     # unrecognised state is to stop, never to try again.
-                    paused = await run_in_db(lambda: self._pause_dca(order.id))
+                    paused = await run_in_db(lambda: self._pause_dca(order.id, _DCA_NOTE_VERIFY))
                     logger.error(
                         "DCA order %d paused: swap %s has unrecognised terminal status %s. "
                         "Not retried — this code cannot tell whether it is safe to send "
@@ -1817,8 +1881,16 @@ class OrderService:
             idempotency_key = _dca_order_key(order)
 
             with get_session() as session:
+                # The plan was read before the quote, and a scan runs its due
+                # plans one after another. Honour a pause or cancel made since.
+                status = session.query(DCAOrder.status).filter(DCAOrder.id == order.id).scalar()
+                if status != DCAStatus.ACTIVE.value:
+                    logger.info("DCA order %d is now %s; not buying.", order.id, status)
+                    return
+
                 stale = _unresolved_legacy_dca_attempt(session, order)
-                if stale is not None and stale.idempotency_key != idempotency_key:
+                unresolved = stale is not None and stale.idempotency_key != idempotency_key
+                if unresolved:
                     logger.error(
                         "DCA order %d paused: an earlier attempt (swap %s, key %s, status %s) "
                         "is unresolved under a different key format. Refusing to broadcast on "
@@ -1831,7 +1903,10 @@ class OrderService:
                     db_order = session.query(DCAOrder).filter(DCAOrder.id == order.id).first()
                     if db_order:
                         db_order.status = DCAStatus.PAUSED.value
-                    return
+
+            if unresolved:
+                await run_in_db(lambda: self._set_dca_note(order.id, _DCA_NOTE_VERIFY))
+                return
 
             swap_tx = await self._swap_engine.execute_swap(
                 quote=quote,
@@ -1865,6 +1940,8 @@ class OrderService:
                         )
                         session.add(execution)
 
+                await run_in_db(lambda: self._set_dca_note(order.id, None))
+
                 # Notify user
                 if self._bot:
                     await self._notify_dca_executed(order, swap_tx)
@@ -1878,7 +1955,7 @@ class OrderService:
                 # refuses while this swap is still UNKNOWN, so the plan cannot
                 # be restarted into an instant re-pause loop; it continues only
                 # once the tranche has been verified and the swap row resolved.
-                paused = await run_in_db(lambda: self._pause_dca(order.id))
+                paused = await run_in_db(lambda: self._pause_dca(order.id, _DCA_NOTE_VERIFY))
                 logger.error(
                     "DCA order %d paused: swap %s is UNKNOWN (may have broadcast, outcome "
                     "unverified). Execution %d not counted and not retried, to avoid a "
@@ -1942,7 +2019,7 @@ class OrderService:
                 # Pause and tell the user instead. Step 0 would catch this on
                 # the next pass, but there is no reason to burn a cycle and a
                 # quote to reach the same verdict.
-                paused = await run_in_db(lambda: self._pause_dca(order.id))
+                paused = await run_in_db(lambda: self._pause_dca(order.id, _DCA_NOTE_VERIFY))
                 logger.error(
                     "DCA order %d paused: swap %s is %s WITH tx_hash %s — broadcast but "
                     "not completed. Execution %d not counted and not retried.",
@@ -1985,6 +2062,7 @@ class OrderService:
                     _FAILED_RETRY_BACKOFF,
                     order.executions_completed,
                 )
+                await run_in_db(lambda: self._set_dca_note(order.id, _DCA_NOTE_RETRY))
 
         except Exception as e:
             logger.error(f"DCA execution failed for order {order.id}: {e}")
@@ -2004,6 +2082,8 @@ class OrderService:
                     order.id,
                     backoff_exc,
                 )
+            note = _dca_failure_note(e)
+            await run_in_db(lambda: self._set_dca_note(order.id, note))
 
     async def _notify_order_executed(self, order: LimitOrder, swap_tx=None):
         """Notify user of executed limit order via Telegram and, if linked, WhatsApp."""

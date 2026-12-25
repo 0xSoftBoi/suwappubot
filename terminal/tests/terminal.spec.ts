@@ -183,17 +183,13 @@ test.describe('Terminal Layout', () => {
     await expect(page.getByRole('button', { name: '24h' })).toBeVisible()
   })
 
-  test('DCA tab shows frequency options', async ({ page }) => {
+  test('DCA tab asks a signed-out visitor to sign in', async ({ page }) => {
     await page.goto('/')
 
     // Switch to DCA tab
     await page.getByRole('button', { name: 'DCA' }).click()
 
-    // DCA-specific fields
-    await expect(page.getByText('Total Amount (USD)')).toBeVisible()
-    await expect(page.getByText('Frequency')).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Daily' })).toBeVisible()
-    await expect(page.getByText('Number of Orders')).toBeVisible()
+    await expect(page.getByTestId('dca-panel').getByText('Sign in to use recurring buys')).toBeVisible()
   })
 
   test('connect wallet button is present', async ({ page }) => {

@@ -166,7 +166,10 @@ describe('Python Terminal compatibility gateway', () => {
 			['GET', '/webapp/swaps'],
 			['GET', '/webapp/swaps/history'],
 			['GET', '/webapp/swaps/summary'],
+			['GET', '/webapp/dca/config'],
 			['GET', '/webapp/dca/orders'],
+			['POST', '/webapp/dca/orders'],
+			['POST', '/webapp/dca/orders/7/resume'],
 			['POST', '/webapp/dca/orders/7/pause'],
 			['POST', '/webapp/dca/orders/7/cancel'],
 			['GET', '/webapp/discovery/new'],
@@ -183,8 +186,8 @@ describe('Python Terminal compatibility gateway', () => {
 			['POST', '/webapp/limit-orders'],
 			['POST', '/webapp/me/limit-orders'],
 			['DELETE', '/webapp/me/limit-orders/not-a-number'],
-			['POST', '/webapp/dca/orders'],
 			['POST', '/webapp/dca/orders/not-a-number/pause'],
+			['POST', '/webapp/dca/orders/not-a-number/resume'],
 			['POST', '/webapp/admin/sweep'],
 		] as const) {
 			expect(isTerminalWebappProxyAllowed(method, path)).toBe(false)
@@ -222,6 +225,13 @@ describe('Python Terminal compatibility gateway', () => {
 			method: 'POST', headers: WEAK_HEADERS,
 		})
 		expect(weak.status).toBe(403)
+
+		// Starting or restarting automatic spending needs trading proof.
+		for (const path of ['/webapp/dca/orders', '/webapp/dca/orders/7/resume']) {
+			const denied = await app.request(path, { method: 'POST', headers: WEAK_HEADERS })
+			expect(denied.status).toBe(403)
+			expect(await denied.json()).toMatchObject({ code: 'TRADING_PROOF_REQUIRED' })
+		}
 
 		const cancelLimit = await app.request('/webapp/me/limit-orders/42', {
 			method: 'DELETE', headers: STRONG_HEADERS,

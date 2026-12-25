@@ -89,7 +89,8 @@ terminal/
       alerts/
         AlertsPanel.tsx         # Price/volume/whale alerts
       dca/
-        DCAManager.tsx          # DCA order management
+        DCAManager.tsx          # DCA order management (DeFi Center)
+        DCAPlans.tsx            # Create form + plan list, shared with DCAPanel
       lending/
         LendingPanel.tsx        # DeFi lending markets
       perps/
