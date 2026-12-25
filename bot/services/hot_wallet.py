@@ -11,6 +11,7 @@ from web3 import Web3
 from eth_account import Account
 import aiohttp
 import base58
+from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 
 from bot.config.settings import settings
@@ -153,6 +154,9 @@ class WithdrawalRefused(RuntimeError):
 # A PENDING withdrawal younger than this blocks the user from opening another
 # one. Same window as WhatsApp's UNRESOLVED_WITHDRAW_BLOCK_MINUTES.
 UNRESOLVED_WITHDRAWAL_BLOCK = timedelta(minutes=30)
+
+# How long an unconfirmed withdrawal keeps the hot wallet's next nonce reserved.
+UNCONFIRMED_NONCE_WINDOW = timedelta(minutes=10)
 
 
 class PostBroadcastAmbiguous(RuntimeError):
@@ -1191,6 +1195,35 @@ class HotWalletService:
         with get_session() as session:
             return self._unresolved_withdrawal(session, user_id)
 
+    @staticmethod
+    def _pending_hot_wallet_sends(session, chain: str, hot_address: str) -> dict:
+        rows = (
+            session.query(
+                CustodialTransaction.id, CustodialTransaction.tx_hash, CustodialTransaction.notes
+            )
+            .filter(
+                CustodialTransaction.tx_type == TransactionType.WITHDRAWAL.value,
+                CustodialTransaction.status == TransactionStatus.PENDING.value,
+                CustodialTransaction.chain == chain,
+                CustodialTransaction.created_at >= datetime.utcnow() - UNCONFIRMED_NONCE_WINDOW,
+                or_(
+                    CustodialTransaction.from_address == hot_address,
+                    CustodialTransaction.from_address.is_(None),
+                ),
+            )
+            .all()
+        )
+        return {
+            r.id: r.tx_hash for r in rows if SELF_CUSTODY_NO_LEDGER_REFUND not in (r.notes or "")
+        }
+
+    def pending_hot_wallet_sends(self, chain: str, hot_address: str) -> dict[int, Optional[str]]:
+        """Recent PENDING withdrawals (any user) paid by this hot wallet on this
+        chain, as {transaction id: tx hash or None}. Each one that isn't mined yet
+        holds a nonce, and not every RPC node reports another node's mempool."""
+        with get_session() as session:
+            return self._pending_hot_wallet_sends(session, chain, hot_address)
+
     def open_limited_withdrawal(
         self,
         *,
@@ -1203,6 +1236,7 @@ class HotWalletService:
         from_address: str,
         amount_usd: float,
         daily_limit_usd: float,
+        mined_tx_ids: Optional[set[int]] = None,
     ) -> Optional[int]:
         """Claim the idempotency key, count the spend and debit the balance in
         ONE database transaction, so either all of it happened or none did.
@@ -1214,6 +1248,11 @@ class HotWalletService:
         already claimed. Raises WithdrawalRefused (nothing written) when an
         earlier withdrawal is unresolved, the 24h limit would be exceeded, or
         the balance is too low. Undo with ``undo_limited_withdrawal``.
+
+        ``mined_tx_ids``: the PENDING sends the caller has seen a receipt for. Any
+        other recent one from this hot wallet still holds its nonce, so this send
+        is refused as "busy". The hot wallet row is locked for that check, which
+        makes it hold across processes too.
         """
         from bot.models.security import SpendEvent
         from bot.models.user import User
@@ -1265,6 +1304,17 @@ class HotWalletService:
                         f"This would go over your 24-hour limit of ${daily_limit_usd:,.2f} "
                         f"(${remaining:,.2f} left). You can change it in the Telegram bot "
                         "under /set → Limits.",
+                    )
+
+                # Lock order is always user, hot wallet, balance.
+                session.query(HotWallet.id).filter(
+                    HotWallet.address == from_address
+                ).with_for_update(key_share=True).first()
+                in_flight = self._pending_hot_wallet_sends(session, chain, from_address)
+                if set(in_flight) - (mined_tx_ids or set()):
+                    raise WithdrawalRefused(
+                        "busy",
+                        "This network is busy right now. Nothing was sent. Try again in a minute.",
                     )
 
                 balance = (
@@ -1346,6 +1396,18 @@ class HotWalletService:
             )
             if not tx:
                 return False
+            # Conditional delete before the credit, so only one refund can win even
+            # where the row lock above is a no-op (SQLite).
+            deleted = (
+                session.query(CustodialTransaction)
+                .filter(
+                    CustodialTransaction.id == tx_id,
+                    CustodialTransaction.status == TransactionStatus.PENDING.value,
+                )
+                .delete(synchronize_session=False)
+            )
+            if deleted != 1:
+                return False
             self.update_custodial_balance(
                 user_id=tx.user_id,
                 chain=tx.chain,
@@ -1355,11 +1417,10 @@ class HotWalletService:
                 session=session,
             )
             spending_limit_service.release_withdrawal(tx_id, session=session)
-            session.delete(tx)
             return True
 
     def recent_withdrawals(self, user_id: int, limit: int = 5, hours: int = 24) -> list[dict]:
-        """The user's latest ledger-funded withdrawals, newest first."""
+        """The user's latest ledger-funded withdrawals: pending first, then newest."""
         from bot.utils.tx_hash import canonical_tx_hash
 
         cutoff = datetime.utcnow() - timedelta(hours=hours)
@@ -1371,7 +1432,11 @@ class HotWalletService:
                     CustodialTransaction.tx_type == TransactionType.WITHDRAWAL.value,
                     CustodialTransaction.created_at >= cutoff,
                 )
-                .order_by(CustodialTransaction.id.desc())
+                # Unsettled ones first, so newer sends never push one out of view.
+                .order_by(
+                    (CustodialTransaction.status == TransactionStatus.PENDING.value).desc(),
+                    CustodialTransaction.id.desc(),
+                )
                 .limit(limit)
                 .all()
             )
@@ -2013,6 +2078,7 @@ class HotWalletService:
         decimals: int,
         memo: str = "",
         claimed_tx_id: Optional[int] = None,
+        estimate_as_sender: bool = False,
     ) -> str:
         """Send ERC20/SPL token from hot wallet. Returns tx hash/signature.
 
@@ -2024,6 +2090,10 @@ class HotWalletService:
 
         ``claimed_tx_id`` — see send_native_token: stamps the deterministic
         pre-broadcast hash onto the caller's claimed idempotency placeholder.
+
+        ``estimate_as_sender`` names the hot wallet as the sender in the ERC-20
+        gas estimate. Without it nodes simulate a transfer from the zero address,
+        which standard tokens reject. Opt-in, so other callers are unchanged.
         """
         _assert_withdrawals_enabled()
         _assert_recipient_compliant(to_address, chain_name, token_address)
@@ -2087,6 +2157,11 @@ class HotWalletService:
                     "nonce": nonce,
                     "gasPrice": gas_price,
                     "chainId": chain.chain_id,
+                    **(
+                        {"from": Web3.to_checksum_address(wallet.address)}
+                        if estimate_as_sender
+                        else {}
+                    ),
                 }
             )
 

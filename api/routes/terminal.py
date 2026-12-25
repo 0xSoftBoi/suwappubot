@@ -2176,6 +2176,9 @@ _AMOUNT_RE = re.compile(r"^(?:\d{1,30}(?:\.\d{0,36})?|\.\d{1,36})$")
 # One send at a time per network in this process, from the "is the hot wallet
 # free" check through broadcast, because they all sign with the same nonce.
 _send_locks: dict[str, asyncio.Lock] = {}
+# A send that hasn't started within this many seconds is dropped. Shorter than
+# the 60s proxy timeout, so the browser still hears the answer.
+_SEND_START_DEADLINE = 45.0
 
 
 class _SendAsset(NamedTuple):
@@ -2437,21 +2440,37 @@ def _duplicate_send_error(existing, asset: _SendAsset, token: str, amount: Decim
     )
 
 
-def _hot_wallet_problem(asset: _SendAsset, hot_address: str, to: str, amount: Decimal):
+def _hot_wallet_problem(
+    asset: _SendAsset, hot_address: str, to: str, amount: Decimal, mined: set[int]
+):
     """Blocking RPC check, before anything is debited. Returns an error or None.
 
     A send that is still in the mempool means the next one would be signed with
-    the same nonce and one of the two would vanish, so wait for it instead.
+    the same nonce and one of the two would vanish, so wait for it instead. The
+    node's own count can miss it, so our recent PENDING sends must have a receipt
+    too; the ids that do are added to ``mined``.
     """
     from web3 import Web3
+    from web3.exceptions import TransactionNotFound
     from bot.services.hot_wallet import hot_wallet_service
 
     web3 = hot_wallet_service._get_web3(asset.chain)
     sender = Web3.to_checksum_address(hot_address)
+    busy = _send_error(
+        503, "busy", "This network is busy right now. Nothing was sent. Try again in a minute."
+    )
     if web3.eth.get_transaction_count(sender, "pending") > web3.eth.get_transaction_count(sender):
-        return _send_error(
-            503, "busy", "This network is busy right now. Nothing was sent. Try again in a minute."
-        )
+        return busy
+    for tx_id, tx_hash in hot_wallet_service.pending_hot_wallet_sends(
+        asset.chain, hot_address
+    ).items():
+        if not tx_hash:
+            return busy
+        try:
+            web3.eth.get_transaction_receipt(tx_hash)
+        except TransactionNotFound:
+            return busy
+        mined.add(tx_id)
     if asset.token_address is None:
         # Native sends use a fixed 21,000 gas, which a contract can't be paid with.
         if len(web3.eth.get_code(Web3.to_checksum_address(to))) > 0:
@@ -2488,6 +2507,7 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
     if not _send_enabled():
         raise _send_error(503, "send_disabled", "Sending from the terminal isn't available yet.")
     uid = _require_send_proof(request)
+    started = time.monotonic()
     token = (body.token or "").strip().upper()
     to_address = (body.toAddress or "").strip()
 
@@ -2592,15 +2612,21 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
             field="amount",
         )
 
+    mined: set[int] = set()
     async with _send_locks.setdefault(asset.chain, asyncio.Lock()):
         try:
             problem = await asyncio.to_thread(
-                _hot_wallet_problem, asset, hot_wallet.address, to_address, amount
+                _hot_wallet_problem, asset, hot_wallet.address, to_address, amount, mined
             )
         except Exception:
             logger.exception("terminal send: network check failed on %s", asset.chain)
             problem = _send_error(
                 503, "unavailable", "We can't reach this network right now. Nothing was sent."
+            )
+        if problem is None and time.monotonic() - started > _SEND_START_DEADLINE:
+            # The client may already have been told that nothing was sent.
+            problem = _send_error(
+                503, "busy", "This took too long to start. Nothing was sent. Try again."
             )
         if problem is not None:
             raise problem
@@ -2616,10 +2642,11 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
                 from_address=hot_wallet.address,
                 amount_usd=amount_usd,
                 daily_limit_usd=limits.daily_usd,
+                mined_tx_ids=mined,
             )
         except WithdrawalRefused as exc:
             raise _send_error(
-                409 if exc.code == "unresolved" else 400,
+                {"unresolved": 409, "busy": 503}.get(exc.code, 400),
                 exc.code,
                 str(exc),
                 field="amount" if exc.code in ("daily_limit", "insufficient_balance") else None,
@@ -2644,6 +2671,7 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
                     decimals=asset.decimals,
                     memo=body.memo or "",
                     claimed_tx_id=tx_id,
+                    estimate_as_sender=True,
                 )
             else:
                 tx_hash = await hot_wallet_service.send_native_token(
