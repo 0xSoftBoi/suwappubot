@@ -1,11 +1,13 @@
-import { useMemo, useState } from 'react'
+import { useState } from 'react'
 import { usePortfolio } from '../../hooks/usePortfolio'
-import { useSwaps } from '../../hooks/useSwaps'
-import type { TerminalSwap } from '../../types/api'
+import { useSwapSummary } from '../../hooks/useSwapHistory'
+import type { SwapHistorySummary } from '../../types/api'
 import { TerminalSkeleton } from '../foundation'
 import { PnlShareCard } from './PnlShareCard'
 
 const DAY_MS = 24 * 60 * 60 * 1000
+// Moves the 24h window in steps, so re-rendering doesn't mean refetching.
+const WINDOW_STEP_MS = 5 * 60 * 1000
 
 interface RealizedPnl {
   usd: number
@@ -13,29 +15,12 @@ interface RealizedPnl {
   tradeCount: number
 }
 
-// Realized PnL per swap = proceeds (toAmountUsd) minus cost (fromAmountUsd).
-// This mirrors the api-ts /webapp/me/portfolio/pnl formula minus gas/bridge
-// fees, which aren't exposed on the TerminalSwap the client already fetches.
-function swapPnlUsd(swap: TerminalSwap): number {
-  return (swap.toAmountUsd ?? 0) - (swap.fromAmountUsd ?? 0)
-}
-
-function isPriced(swap: TerminalSwap): boolean {
-  return swap.status === 'completed' && swap.fromAmountUsd != null && swap.toAmountUsd != null
-}
-
-function swapTimeMs(swap: TerminalSwap): number {
-  return new Date(swap.completedAt ?? swap.createdAt).getTime()
-}
-
-function summarize(swaps: TerminalSwap[]): RealizedPnl {
-  const usd = swaps.reduce((sum, s) => sum + swapPnlUsd(s), 0)
-  const costBasis = swaps.reduce((sum, s) => sum + (s.fromAmountUsd ?? 0), 0)
-  return {
-    usd,
-    percent: costBasis > 0 ? (usd / costBasis) * 100 : null,
-    tradeCount: swaps.length,
-  }
+// The server works these out from the user's average cost across every swap;
+// null means no sale in the window has a known cost.
+function toRealizedPnl(summary: SwapHistorySummary | undefined): RealizedPnl | null {
+  if (!summary || summary.realizedPnlUsd === null) return null
+  const { realizedPnlUsd: usd, realizedCostUsd: cost } = summary
+  return { usd, percent: cost ? (usd / cost) * 100 : null, tradeCount: summary.pnlCount }
 }
 
 function formatUsdSigned(value: number): string {
@@ -52,12 +37,10 @@ function PnlStat({ pnl, isLoading }: { pnl: RealizedPnl | null; isLoading: boole
   if (isLoading) {
     return <TerminalSkeleton width={64} height={18} className="mx-auto" label="Loading PnL" />
   }
-  if (!pnl || pnl.tradeCount === 0) {
-    // Honest scope note: only engine-executed swaps carry USD pricing today,
-    // so external-wallet (MetaMask/Phantom) swaps never appear here.
+  if (!pnl) {
     return (
       <span className="text-xs text-terminal-text-muted">
-        No priced trades yet — PnL covers swaps executed through the Suwappu engine
+        — No sales with a known cost
       </span>
     )
   }
@@ -81,21 +64,19 @@ function PnlStat({ pnl, isLoading }: { pnl: RealizedPnl | null; isLoading: boole
 
 export function PnLSummary() {
   const { data: portfolio, isLoading: portfolioLoading } = usePortfolio()
-  const { data: swaps, isLoading: swapsLoading, isError: swapsError, refetch } = useSwaps()
+  const dayStart = Math.floor((Date.now() - DAY_MS) / WINDOW_STEP_MS) * WINDOW_STEP_MS
+  const daySummary = useSwapSummary({ from: new Date(dayStart).toISOString() })
+  const allSummary = useSwapSummary({})
   const [shareOpen, setShareOpen] = useState(false)
 
-  const priced = useMemo(() => (swaps ?? []).filter(isPriced), [swaps])
-  const allTime = useMemo(() => summarize(priced), [priced])
-  const last24h = useMemo(
-    () => summarize(priced.filter(s => Date.now() - swapTimeMs(s) <= DAY_MS)),
-    [priced],
-  )
+  const last24h = toRealizedPnl(daySummary.data)
+  const allTime = toRealizedPnl(allSummary.data)
 
   const totalValue = portfolio
     ? `$${portfolio.totalUsdValue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
     : null
 
-  const canShare = !!portfolio && allTime.tradeCount > 0
+  const canShare = !!portfolio && allTime !== null
 
   return (
     <div className="space-y-2">
@@ -135,34 +116,32 @@ export function PnLSummary() {
           <div className="terminal-theme-caption mb-1 text-[10px] uppercase text-terminal-text-muted">
             24h PnL
           </div>
-          {swapsError ? (
+          {daySummary.isError && !daySummary.data ? (
             <button
               type="button"
-              onClick={() => refetch()}
+              onClick={() => void daySummary.refetch()}
               className="text-xs text-bear underline decoration-dotted"
             >
               Couldn't load — retry
             </button>
           ) : (
-            <PnlStat pnl={last24h} isLoading={swapsLoading} />
+            <PnlStat pnl={last24h} isLoading={daySummary.isLoading} />
           )}
         </div>
         <div className="terminal-panel p-3 text-center">
-          {/* useSwaps caps at the 25 most-recent swaps — calling this window
-              "all-time" would publish a wrong number for any active trader. */}
           <div className="terminal-theme-caption mb-1 text-[10px] uppercase text-terminal-text-muted">
-            Recent PnL{allTime.tradeCount > 0 ? ` · last ${allTime.tradeCount} trades` : ''}
+            Realized PnL{allTime ? ` · ${allTime.tradeCount} ${allTime.tradeCount === 1 ? 'sale' : 'sales'}` : ''}
           </div>
-          {swapsError ? (
+          {allSummary.isError && !allSummary.data ? (
             <button
               type="button"
-              onClick={() => refetch()}
+              onClick={() => void allSummary.refetch()}
               className="text-xs text-bear underline decoration-dotted"
             >
               Couldn't load — retry
             </button>
           ) : (
-            <PnlStat pnl={allTime} isLoading={swapsLoading} />
+            <PnlStat pnl={allTime} isLoading={allSummary.isLoading} />
           )}
         </div>
       </div>
@@ -171,10 +150,10 @@ export function PnLSummary() {
         isOpen={shareOpen}
         onClose={() => setShareOpen(false)}
         totalValueUsd={portfolio?.totalUsdValue ?? 0}
-        pnl24hUsd={last24h.tradeCount > 0 ? last24h.usd : null}
-        pnl24hPercent={last24h.percent}
-        pnlAllTimeUsd={allTime.tradeCount > 0 ? allTime.usd : null}
-        pnlAllTimePercent={allTime.percent}
+        pnl24hUsd={last24h?.usd ?? null}
+        pnl24hPercent={last24h?.percent ?? null}
+        pnlAllTimeUsd={allTime?.usd ?? null}
+        pnlAllTimePercent={allTime?.percent ?? null}
       />
     </div>
   )

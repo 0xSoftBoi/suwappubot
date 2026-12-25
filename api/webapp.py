@@ -4521,6 +4521,60 @@ async def record_terminal_swap(
     )
 
 
+def _swap_history_filters(
+    chain: Optional[str] = Query(None, max_length=50),
+    status: Optional[Literal["completed", "pending", "failed", "cancelled", "unverified"]] = None,
+    created_from: Optional[datetime] = Query(None, alias="from"),
+    created_before: Optional[datetime] = Query(None, alias="before"),
+    token: Optional[str] = Query(None, max_length=64),
+):
+    from bot.services.swap_history import SwapFilters
+
+    if created_from and created_before:
+        if bool(created_from.tzinfo) != bool(created_before.tzinfo):
+            raise HTTPException(status_code=400, detail="Use the same time zone for both dates")
+        if created_from >= created_before:
+            raise HTTPException(status_code=400, detail="The start date is after the end date")
+    return SwapFilters(
+        chain=(chain or "").strip() or None,
+        status=status,
+        created_from=created_from,
+        created_before=created_before,
+        token=(token or "").strip() or None,
+    )
+
+
+# Static /swaps/* paths stay above any /swaps/{id} route, which would match them.
+# Plain `def`: these read a user's whole ledger, so FastAPI runs them in its
+# threadpool instead of on the event loop.
+@router.get("/swaps/history")
+def get_terminal_swap_history(
+    filters=Depends(_swap_history_filters),
+    sort: Literal["newest", "oldest", "largest", "best_pnl"] = "newest",
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=100_000),
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    """One page of the session user's swaps, filtered and sorted, with realized PnL."""
+    from bot.services.swap_history import get_history_page
+
+    user_id = _require_terminal_user(auth_payload)
+    return get_history_page(db, user_id, filters, sort, limit, offset)
+
+
+@router.get("/swaps/summary")
+def get_terminal_swap_summary(
+    filters=Depends(_swap_history_filters),
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    """Totals over every swap matching the same filters as /swaps/history."""
+    from bot.services.swap_history import get_summary
+
+    return get_summary(db, _require_terminal_user(auth_payload), filters)
+
+
 @router.get("/swaps", response_model=List[WebAppSwap])
 async def get_terminal_swaps(
     limit: int = 20,
@@ -4544,8 +4598,8 @@ async def get_terminal_swaps(
         db.query(SwapTransaction)
         .filter(SwapTransaction.user_id == int(auth_payload["user_id"]))
         .order_by(SwapTransaction.created_at.desc())
-        .offset(offset)
-        .limit(limit)
+        .offset(max(offset, 0))
+        .limit(min(max(limit, 1), 100))
         .all()
     )
 
