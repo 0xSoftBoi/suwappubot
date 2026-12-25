@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from api.webapp import router  # noqa: E402
 from bot.models.portfolio_snapshot import PortfolioValueSnapshot  # noqa: E402
 from bot.models.user import User, Wallet  # noqa: E402
+from bot.services.portfolio_value import price_service  # noqa: E402
 from database.db import get_session, init_db  # noqa: E402
 
 _SECRET = "test-secret"
@@ -156,11 +157,11 @@ def test_terminal_portfolio_endpoint_returns_real_balances(tmp_path, monkeypatch
         "bot.services.wallet.WalletService.get_balances_by_address", fake_get_balances
     )
 
-    async def fake_get_prices(self, tokens):
+    async def fake_get_prices(tokens):
         # Pin every symbol at $1 so totals equal balances in this test.
         return {t.upper(): 1.0 for t in tokens}
 
-    monkeypatch.setattr("bot.services.price_service.PriceService.get_prices", fake_get_prices)
+    monkeypatch.setattr(price_service, "get_prices", fake_get_prices)
 
     client = app_client()
     response = client.get("/webapp/portfolio", headers=auth_headers())
@@ -182,10 +183,10 @@ def test_snapshotter_writes_a_row(tmp_path, monkeypatch):
     monkeypatch.setattr(wallet_mod, "_verified_balances", {})
     wallet_mod._note_verified_balances("0xportfoliowallet", "evm", "ethereum", {"ETH": 2.0})
 
-    async def fake_get_prices(self, tokens):
+    async def fake_get_prices(tokens):
         return {t.upper(): 1.0 for t in tokens}
 
-    monkeypatch.setattr("bot.services.price_service.PriceService.get_prices", fake_get_prices)
+    monkeypatch.setattr(price_service, "get_prices", fake_get_prices)
 
     asyncio.run(PortfolioSnapshotter()._snapshot_all())
 
