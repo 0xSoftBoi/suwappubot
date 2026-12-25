@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react'
+import { flushSync } from 'react-dom'
 import toast from 'react-hot-toast'
 import { useAuth } from '../../contexts/AuthContext'
 import { useIsMobile } from '../../hooks/useIsMobile'
@@ -17,6 +18,8 @@ import {
   useSocialStore,
   useSocialStream,
 } from '../../hooks/useSocialFeed'
+import { useSocialConfig } from '../../hooks/useSocialFeedEnabled'
+import { useNoteTap } from '../../hooks/useSocialPaper'
 import { captureTerminalEvent } from '../../lib/posthog'
 import { errorMessage, type FeedKind, type SignalRequest, type SocialCard } from '../../lib/socialApi'
 import {
@@ -36,6 +39,8 @@ import { TerminalSkeleton } from '../foundation'
 import { CardSheet, type CardAction } from './CardSheet'
 import { chainLabel, describeCard, timeAgo } from './format'
 import { MutedList } from './MutedList'
+import { PaperAccountRow, PaperSheet } from './PaperSheet'
+import type { PaperTarget } from './PaperTrade'
 import { SharingSettings } from './SharingSettings'
 import { SocialCardRow, type CardHandlers } from './SocialCardRow'
 import { SocialSheet } from './SocialSheet'
@@ -80,12 +85,17 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
   const [sheetCard, setSheetCard] = useState<SocialCard | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [signInOpen, setSignInOpen] = useState(false)
+  const [paperView, setPaperView] = useState<PaperTarget | 'account' | null>(null)
   const [undo, setUndo] = useState<{ key: string; text: string } | null>(null)
   const [now, setNow] = useState(() => Date.now())
   const list = useRef<HTMLDivElement>(null)
 
   const { data: sharing } = useSharing()
   const openMarket = useOpenMarket(onOpenTicket)
+  const config = useSocialConfig()
+  const paperOn = config.paper === true
+  // Without either part nobody reads these notes, and the feed calls what it always did.
+  const noteTap = useNoteTap(paperOn || config.metrics === true)
   const { isWalletConnecting } = useAuth()
 
   const signedOut = state.connection === 'signed-out'
@@ -125,7 +135,7 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
     store.setView({ atTop: element.scrollTop < 8 })
   }, [store, kind, feed.loadId, traderId])
 
-  const sheetOpen = !!sheetCard || settingsOpen || signInOpen
+  const sheetOpen = !!sheetCard || settingsOpen || signInOpen || !!paperView
   const [pointed, setPointed] = useState(false)
   useEffect(() => store.setView({ busy: sheetOpen || pointed }), [store, sheetOpen, pointed])
 
@@ -253,7 +263,21 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
   openTicket.current = openMarket.open
   const handlers = useMemo<CardHandlers>(
     () => ({
-      onTrade: (card) => void openTicket.current(card),
+      onTrade: (card) => {
+        noteTap(card, 'live')
+        void openTicket.current(card)
+      },
+      onPaper: (card) => {
+        const market = marketOf(card)
+        if (!market) return
+        noteTap(card, 'paper')
+        setPaperView({
+          eventId: card.rootId,
+          chain: market.chain,
+          token: market.token,
+          side: card.trade?.side === 'sell' ? 'sell' : 'buy',
+        })
+      },
       onTrader: (id) => {
         captureTerminalEvent('social_trader_opened')
         // The list goes away without the pointer ever leaving it.
@@ -263,7 +287,7 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
       onFollow: (card) => void follow(card),
       onMore: setSheetCard,
     }),
-    [follow],
+    [follow, noteTap],
   )
 
   if (traderId) {
@@ -276,6 +300,7 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
       compact={compact}
       now={now}
       opening={openMarket.openingId === card.rootId}
+      paper={paperOn}
       handlers={handlers}
     />
   )
@@ -291,6 +316,16 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
         <FeedTabs kind={kind} compact={compact} onSelect={selectTab} />
         <div className="ml-auto flex items-center">
           <Connection state={state} />
+          {paperOn && !compact && (
+            <button
+              type="button"
+              onClick={() => setPaperView('account')}
+              aria-haspopup="dialog"
+              className="whitespace-nowrap rounded px-2 py-1.5 text-[11px] font-medium text-terminal-text-secondary hover:text-terminal-text"
+            >
+              Paper account
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
@@ -407,8 +442,20 @@ function Feed({ store, onOpenTicket }: { store: SocialFeedStore; onOpenTicket: (
           </div>
         </SocialSheet>
       )}
+      {paperView && (
+        <PaperSheet start={paperView} compact={compact} onClose={() => setPaperView(null)} />
+      )}
       {settingsOpen && (
         <SocialSheet title="Feed settings" compact={compact} onClose={() => setSettingsOpen(false)}>
+          {paperOn && (
+            <PaperAccountRow
+              onOpen={() => {
+                // Closed first, so that focus later goes back to the settings button.
+                flushSync(() => setSettingsOpen(false))
+                setPaperView('account')
+              }}
+            />
+          )}
           <SharingSettings />
           <MutedList store={store} />
         </SocialSheet>

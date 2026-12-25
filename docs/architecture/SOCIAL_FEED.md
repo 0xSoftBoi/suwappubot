@@ -255,6 +255,16 @@ the main nav, on the desk it is a bottom tab. `webapp/` and `mobile/` have none.
 - When a trade or a trader is withdrawn, momentum cards on screen are checked
   again, because no event says that they no longer hold.
 - A trade button takes a chain and a token from `action.market` and nothing else.
+- Once a token was checked, `actionAfterRisk` (`lib/socialPaper.ts`) decides what a
+  card's buttons do. The answer is shared by every card for the token, so only what
+  the warnings change is taken from it.
+- Paper trading (`PaperSheet.tsx`, `lib/socialPaper.ts`) shows only when the config
+  says `paper: true`. A preview gets one idempotency key, and every attempt to fill
+  it sends that key. When an answer is lost, the sheet offers nothing but the same
+  tap again. Its requests fail at once when offline: a held-back fill would be placed
+  by itself later.
+- A pressed button is noted with `POST /actions` only while `paper` or `metrics` is on.
+  The live ticket never waits for it.
 - `?social=<event id>` opens one card. The id is taken out of the address and kept
   for 15 minutes so that it survives signing in.
 

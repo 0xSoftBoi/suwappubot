@@ -1,10 +1,11 @@
 import { useQuery } from '@tanstack/react-query'
-import { socialApi } from '../lib/socialApi'
+import { socialApi, type SocialConfig } from '../lib/socialApi'
 
-let configRequest: Promise<{ feed?: boolean }> | null = null
+const OFF: SocialConfig = {}
+let configRequest: Promise<SocialConfig> | null = null
 
 /** Asked once per page load. Signing in refetches every query, and this answer does not change. */
-export function useSocialFeedEnabled(): boolean {
+export function useSocialConfig(): SocialConfig {
   const { data } = useQuery({
     queryKey: ['social', 'config'],
     queryFn: () => {
@@ -18,5 +19,9 @@ export function useSocialFeedEnabled(): boolean {
     gcTime: Infinity,
     retry: false,
   })
-  return data?.feed === true
+  return data ?? OFF
+}
+
+export function useSocialFeedEnabled(): boolean {
+  return useSocialConfig().feed === true
 }

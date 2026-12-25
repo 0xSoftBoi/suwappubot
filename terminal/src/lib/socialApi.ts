@@ -49,14 +49,22 @@ export interface SocialEvent {
   momentum: { token: string; chain: string; traderCount: number; windowMinutes: number } | null
 }
 
-/** What the feeds return: an event plus everything needed to act on it. */
-export interface SocialCard extends SocialEvent {
-  action: {
+export interface SocialAction {
+  eligible: boolean
+  reasonCode: string | null
+  reason: string | null
+  market: { chain: string; token: string } | null
+  paper?: {
     eligible: boolean
     reasonCode: string | null
     reason: string | null
-    market: { chain: string; token: string } | null
+    requiresAcknowledgement: boolean
   }
+}
+
+/** What the feeds return: an event plus everything needed to act on it. */
+export interface SocialCard extends SocialEvent {
+  action: SocialAction
   risk: { status: string; href: string }
 }
 
@@ -73,6 +81,8 @@ export interface CardRisk {
   flags: { label: string; level: 'danger' | 'warn' | 'ok' }[]
   sources: string[]
   checkedAt: string | null
+  /** The action of the card that was asked about, now that the warnings are known. */
+  action?: SocialAction
 }
 
 export interface SharingState {
@@ -102,10 +112,17 @@ export interface MutedSignal {
   createdAt: string
 }
 
+/** Which parts are switched on. Hide a part that is not. */
+export interface SocialConfig {
+  feed?: boolean
+  paper?: boolean
+  metrics?: boolean
+}
+
 const BASE = '/webapp/social'
 
 export const socialApi = {
-  config: () => request<{ feed?: boolean }>(`${BASE}/config`),
+  config: () => request<SocialConfig>(`${BASE}/config`),
 
   feed(kind: FeedKind, cursor?: string | null, limit = 20) {
     const params = new URLSearchParams({ limit: String(limit) })
