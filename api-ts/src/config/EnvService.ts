@@ -192,6 +192,10 @@ export const EnvSchema = Schema.Struct({
 	MPP_ENABLED: Schema.optionalWith(Schema.String, { default: () => 'false' }),
 	MPP_SWAP_PRICE_USD: Schema.optionalWith(Schema.String, { default: () => '0.001' }),
 
+	// Limits the MCP server to read-only tools when true (routes/mcp.ts reads it
+	// from process.env on every request).
+	MCP_READ_ONLY: Schema.optionalWith(Schema.String, { default: () => 'false' }),
+
 	// Agent pay-per-call metering (x402 prepaid credits).
 	// Default OFF so deploying this never blocks existing free agents.
 	AGENT_METERING_ENABLED: Schema.optionalWith(Schema.String, { default: () => 'false' }),
