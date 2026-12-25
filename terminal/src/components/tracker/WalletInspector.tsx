@@ -108,7 +108,7 @@ export function WalletInspector() {
             {/* Net worth */}
             <div className="rounded-lg border border-terminal-border bg-terminal-bg p-3">
               <div className="text-[10px] uppercase tracking-wide text-terminal-text-muted">
-                Net worth (priced assets)
+                {p.tokensFailed ? `${nativeSymbol} only` : 'Net worth (priced assets)'}
               </div>
               <div className="font-mono tnum text-xl text-terminal-text">{fmtUsd(p.totalUsd)}</div>
               <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-terminal-text-secondary">
@@ -117,10 +117,10 @@ export function WalletInspector() {
                   <span className="text-terminal-text-muted">({fmtUsd(p.nativeUsd)})</span>
                 </span>
                 <span>
-                  Tokens <span className="font-mono tnum text-terminal-text">{p.tokens.length}</span>
+                  Tokens <span className="font-mono tnum text-terminal-text">{p.tokensFailed ? '—' : p.tokens.length}</span>
                 </span>
                 <span>
-                  Assets <span className="font-mono tnum text-terminal-text">{p.assetCount}</span>
+                  Assets <span className="font-mono tnum text-terminal-text">{p.tokensFailed ? '—' : p.assetCount}</span>
                 </span>
               </div>
             </div>
@@ -130,7 +130,19 @@ export function WalletInspector() {
               <div className="mb-1 text-[10px] uppercase tracking-wide text-terminal-text-muted">
                 Top holdings
               </div>
-              {p.tokens.length === 0 ? (
+              {p.tokensFailed ? (
+                <div className="text-xs text-bear" role="alert">
+                  Token balances did not load, so the figure above leaves them out.{' '}
+                  <button
+                    type="button"
+                    onClick={() => void portfolio.refetch()}
+                    disabled={portfolio.isFetching}
+                    className="underline disabled:opacity-50"
+                  >
+                    {portfolio.isFetching ? 'Loading…' : 'Try again'}
+                  </button>
+                </div>
+              ) : p.tokens.length === 0 ? (
                 <div className="text-xs text-terminal-text-muted">No fungible tokens.</div>
               ) : (
                 <table className="w-full text-xs">

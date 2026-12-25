@@ -2263,20 +2263,35 @@ async def _fetch_dexscreener_pools(chain_key: str, limit: int, mode: str) -> Lis
     return [_dex_pair_to_pool(pair) for pair in pairs[:limit]]
 
 
+# The discovery routes are public and the terminal polls them, so every visitor asking
+# for the same feed within this window shares one upstream call.
+_DISCOVERY_TTL_SECONDS = 30.0
+_DISCOVERY_MAX_LIMIT = 50
+_discovery_cache: Dict[tuple, tuple] = {}  # (chain, mode) -> (monotonic expiry, pools)
+
+
 async def _fetch_dex_pools(chain: str, limit: int, mode: str) -> List[Dict[str, Any]]:
     chain_key = chain.lower()
+    cached = _discovery_cache.get((chain_key, mode))
+    if cached and time.monotonic() < cached[0]:
+        return cached[1][:limit]
+    # The whole page is cached, so callers with different limits share it.
+    pools: List[Dict[str, Any]] = []
     network = _GECKO_DISCOVERY_NETWORK.get(chain_key)
     if network:
         try:
-            pools = await _fetch_gecko_pools(network, limit, mode)
-            if pools:
-                return pools
+            pools = await _fetch_gecko_pools(network, _DISCOVERY_MAX_LIMIT, mode)
         except Exception as exc:
             logger.debug(f"GeckoTerminal {mode} pools unavailable for {chain_key}: {exc}")
-    try:
-        return await _fetch_dexscreener_pools(chain_key, limit, mode)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Discovery provider failed: {exc}")
+    if not pools:
+        try:
+            pools = await _fetch_dexscreener_pools(chain_key, _DISCOVERY_MAX_LIMIT, mode)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Discovery provider failed: {exc}")
+    if len(_discovery_cache) >= 200:  # `chain` is caller-supplied text
+        _discovery_cache.clear()
+    _discovery_cache[(chain_key, mode)] = (time.monotonic() + _DISCOVERY_TTL_SECONDS, pools)
+    return pools[:limit]
 
 
 @router.get("/tokens/popular", response_model=List[WebAppToken])
@@ -2340,14 +2355,14 @@ async def search_tokens(q: str, chain: str = "ethereum"):
 
 @router.get("/discovery/new")
 async def get_terminal_new_pools(
-    chain: str = "ethereum", limit: int = Query(default=20, ge=1, le=50)
+    chain: str = "ethereum", limit: int = Query(default=20, ge=1, le=_DISCOVERY_MAX_LIMIT)
 ):
     return await _fetch_dex_pools(chain, limit, "new")
 
 
 @router.get("/discovery/trending")
 async def get_terminal_trending_pools(
-    chain: str = "ethereum", limit: int = Query(default=20, ge=1, le=50)
+    chain: str = "ethereum", limit: int = Query(default=20, ge=1, le=_DISCOVERY_MAX_LIMIT)
 ):
     return await _fetch_dex_pools(chain, limit, "trending")
 

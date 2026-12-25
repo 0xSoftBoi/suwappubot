@@ -47,12 +47,13 @@ function scale(raw: string | number | null | undefined, decimals: number): numbe
 export async function getEvmWalletPortfolio(chain: string, address: string): Promise<WalletPortfolio | null> {
   const host = HOSTS[chain]
   if (!host) return null
-  const [info, balances] = await Promise.all([
+  const [info, tokenBalances] = await Promise.all([
     getJson<{ coin_balance?: string | null; exchange_rate?: string | null }>(`${host}/api/v2/addresses/${address}`),
     getJson<Array<{ token: Record<string, unknown>; value: string }>>(
       `${host}/api/v2/addresses/${address}/token-balances`,
-    ).catch(() => [] as Array<{ token: Record<string, unknown>; value: string }>),
+    ).catch(() => null),
   ])
+  const balances = Array.isArray(tokenBalances) ? tokenBalances : []
 
   const native = scale(info.coin_balance, 18)
   const nativePrice = info.exchange_rate != null ? Number(info.exchange_rate) : NaN
@@ -85,6 +86,7 @@ export async function getEvmWalletPortfolio(chain: string, address: string): Pro
     nativeUsd,
     tokens,
     tokensUsd,
+    tokensFailed: !Array.isArray(tokenBalances),
     totalUsd: nativeUsd != null ? nativeUsd + tokensUsd : null,
     assetCount: tokens.length + (native > 0 ? 1 : 0),
   }
