@@ -188,6 +188,37 @@ policy = res.json()
 
 You can only delete policies your agent created; admin/guardrail policies are protected.
 
+### Spend policies (USD)
+
+A spend policy limits what the API will build for your agent, in dollars and including ERC-20 amounts. It works alongside the wallet policies above: every limit is checked and the strictest wins.
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/v1/agent/policies` | POST | Install a spend policy (at most 20 per agent) |
+| `/v1/agent/policies` | GET | List your agent's spend policies |
+| `/v1/agent/policies/:id` | DELETE | Remove one |
+
+```bash
+curl -X POST https://api.suwappu.bot/v1/agent/policies \
+  -H "Authorization: Bearer suwappu_sk_YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Daily limits", "max_tx_usd": 250, "daily_cap_usd": 1000, "max_slippage_bps": 100, "allowed_chains": ["base", "arbitrum"]}'
+```
+
+You can also set `session_cap_usd` (trailing hour), `max_tx_per_hour`, `max_gas_usd`, token, contract and destination lists, `approval_mode`, and `expires_at`. Pass `replaces` with earlier policy ids to swap them out in one step.
+
+**Covered:** swaps through `/v1/agent/swap`, `/v1/agent/swap/execute` and the MCP `execute_swap` tool, and Suwappu Bank transfers and currency exchange by the agent.
+
+**Not covered:** prediction-market orders, Bank earn and credit, and transactions you sign with your own wallet without calling these endpoints.
+
+**Know before you rely on it:**
+
+- Anyone holding the agent key, the agent included, can remove a policy. It guards against runaway logic, not a compromised key.
+- Quotes default to 3% slippage. With a lower `max_slippage_bps`, set `slippage` on each quote or the swap is blocked.
+- Solana swaps have no USD price yet, so any USD limit blocks them.
+- A cross-chain swap needs both chains on `allowed_chains`.
+- Caps count what the API approved, even if a transaction later fails or is never sent.
+
 ### Errors
 
 | Status | Cause |

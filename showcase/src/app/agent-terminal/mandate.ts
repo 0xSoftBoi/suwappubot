@@ -11,10 +11,9 @@
  *   - it governs what this page will put in front of you and how loudly;
  *   - it forces an out-of-envelope trade through a visible, separate
  *     negotiation (`request_override`) instead of a quiet Approve click.
- * The only binding server-side limit is Suwappu's wallet spending_limit
- * (`POST /v1/agent/wallet/policy`): a cap on native-token value per transaction,
- * checked at managed execution. The compiled whitelist is recorded, not enforced. The mandate
- * here is the browser-side sibling of that idea, not a replacement for it.
+ * Limits that bind the agent live on the API. compileToSpendPolicy turns this
+ * mandate into one spend policy (`POST /v1/agent/policies`) that the human can
+ * install from the mandate panel; see that function for what it leaves out.
  */
 
 export interface Mandate {
@@ -199,8 +198,21 @@ export function evaluateMandate(
   };
 }
 
+/** What the desk knows about the server-side copy of this mandate. */
+export interface EnforcementSummary {
+  /** none: not installed. enforced: the installed limits match the desk. stale: the desk has changed since. */
+  status: 'none' | 'enforced' | 'stale';
+  policyId: string | null;
+  enforcedVersion: number | null;
+  since: string | null;
+}
+
 /** What the agent reads. Deliberately verbose — it is a contract, not a blob. */
-export function describeMandate(mandate: Mandate, spentTodayUsd: number) {
+export function describeMandate(
+  mandate: Mandate,
+  spentTodayUsd: number,
+  enforcement: EnforcementSummary = { status: 'none', policyId: null, enforcedVersion: null, since: null },
+) {
   return {
     version: mandate.version,
     perTradeUsdCap: mandate.perTradeUsdCap,
@@ -216,9 +228,15 @@ export function describeMandate(mandate: Mandate, spentTodayUsd: number) {
       'A proposal outside the envelope is not blocked outright, but it is shown to the human in red with the exact ' +
       'rule it breaks, and Approve stays locked until they either edit the mandate or grant a one-time override. ' +
       'To ask for that override, call request_override; it only exists while a blocked proposal is on the desk.',
-    notEnforcement:
-      'The desk does not execute trades, so this cannot physically cap spending. The only binding limit is Suwappu’s ' +
-      'per-transaction native-token cap, enforced at managed execution; allowlists are recorded, not enforced. Treat this as the human’s stated intent, and respect it.',
+    enforcement: {
+      ...enforcement,
+      meaning:
+        enforcement.status === 'enforced'
+          ? 'These limits were installed on the agent as a spend policy. The Suwappu API checks the caps, slippage ceiling and chain list before it builds a swap for the agent. Price impact and the buy-token list are desk rules only. Anyone holding the agent key can remove the policy.'
+          : enforcement.status === 'stale'
+            ? 'A spend policy is installed, but the mandate on the desk has changed since, so the API still checks the old limits. Ask the human to re-apply it from the mandate panel.'
+            : 'Not installed on the API. The desk does not execute trades, so by itself this cannot physically cap spending: treat it as the human’s stated intent, and respect it. The human can install it from the mandate panel; compile_mandate_to_policy shows exactly what would be installed.',
+    },
   };
 }
 
@@ -303,84 +321,68 @@ export function applyAmendment(current: Mandate, amendment: MandateAmendment): M
 
 // ── Compilation to enforceable policy ───────────────────────────────
 
-/** Chains whose native (gas) token is ETH, so a wei cap priced in ETH means what it says. */
-const ETH_NATIVE_CHAINS = new Set(['ethereum', 'base', 'arbitrum', 'optimism']);
-
-export interface WalletPolicyPayload {
-  type: 'spending_limit' | 'whitelist';
-  /** The mandate.version this payload was compiled from — see Mandate.version. */
-  mandateVersion: number;
-  params: {
-    maxAmountWei?: string;
-    allowedAddresses?: string[];
-  };
+/** Request body for `POST /v1/agent/policies` (snake_case, as the API takes it). */
+export interface SpendPolicyBody {
+  name: string;
+  max_tx_usd: number;
+  daily_cap_usd: number;
+  max_slippage_bps: number;
+  allowed_chains?: string[];
+  replaces?: string[];
 }
 
 /**
- * Compiles the browser-side mandate into the request bodies Suwappu's
- * `POST /v1/agent/wallet/policy` accepts — the endpoint that creates real
- * Turnkey policies gating managed execution.
+ * Compiles the browser-side mandate into the one request body
+ * `POST /v1/agent/policies` accepts. The API checks that policy before it
+ * builds a swap for the agent: per-trade cap, rolling 24h cap, slippage ceiling
+ * and chain allow-list.
  *
- * This is the bridge between the envelope the human negotiated here and
- * enforcement that actually binds. It produces the payloads; installing them
- * needs an agent key, which this page deliberately never holds.
+ * Two rules stay desk-only and are listed as such: the price-impact ceiling
+ * (the API has no such control) and the buy-token allow-list (the API's token
+ * allow-list binds BOTH sides of a trade and takes contract addresses, so
+ * installing the buy list alone would block every sale of a token not on it).
  */
-export function compileToWalletPolicies(
+export function compileToSpendPolicy(
   mandate: Mandate,
-  ethUsd: number,
-  tokenAddresses: string[] = [],
-): { policies: WalletPolicyPayload[]; notes: string[] } {
-  const notes: string[] = [];
-  const policies: WalletPolicyPayload[] = [];
+  replaces: string[] = [],
+): { body: SpendPolicyBody; notes: string[]; deskOnly: string[] } {
+  const body: SpendPolicyBody = {
+    name: `Agent Desk mandate v${mandate.version}`,
+    max_tx_usd: mandate.perTradeUsdCap,
+    daily_cap_usd: mandate.dailyUsdCap,
+    max_slippage_bps: Math.round(mandate.maxSlippagePercent * 100),
+  };
+  if (mandate.allowedChains.length > 0) {
+    body.allowed_chains = mandate.allowedChains.map((c) => c.toLowerCase());
+  }
+  if (replaces.length > 0) body.replaces = replaces;
 
-  if (!Number.isFinite(ethUsd) || ethUsd <= 0) {
+  const notes = [
+    `Compiled from mandate version ${mandate.version}. Changing the mandate does not change an installed policy: re-apply it.`,
+    'Covers swaps through the API and the MCP execute_swap tool, and Suwappu Bank transfers and currency exchange. Does not cover prediction-market orders, Bank earn and credit, or a wallet the agent signs with itself.',
+    'The daily cap is a rolling 24-hour total of what the API approved for this agent, not only trades proposed on this desk, and it counts a trade even if it later fails.',
+    'Both the source and the destination chain of a cross-chain swap must be on the chain list.',
+    'Solana swaps have no USD price at the API yet, so while this policy is installed the API blocks them.',
+    'Anyone holding the agent key, the agent included, can remove the policy. It guards against runaway logic, not a compromised key.',
+  ];
+  if (mandate.maxSlippagePercent < 3) {
     notes.push(
-      'No ETH price was available, so the USD caps could not be converted to wei. Re-run once get_prices succeeds.',
-    );
-  } else if (mandate.allowedChains.some((c) => !ETH_NATIVE_CHAINS.has(c.toLowerCase()))) {
-    // The wallet policy is one number in wei of whatever the chain's native
-    // token is. Priced in ETH it would mean a very different dollar amount on
-    // BNB Chain, Polygon or Avalanche, so no cap is compiled for such a mandate.
-    const other = mandate.allowedChains.filter((c) => !ETH_NATIVE_CHAINS.has(c.toLowerCase()));
-    notes.push(
-      `No per-transaction wallet cap was compiled: the mandate allows ${other.join(', ')}, whose native token is not ETH. The wallet policy is a single wei value applied on every chain, so an ETH-priced cap would be wrong there. Restrict the mandate to ETH-native chains (${[...ETH_NATIVE_CHAINS].join(', ')}) to compile one; until then the per-trade cap (${mandate.perTradeUsdCap} USD) is enforced by the desk only. The native-value cap does not limit ERC-20 amounts, and the same agent key can delete it.`,
-    );
-  } else {
-    // Turnkey conditions are denominated in wei against the native asset, so a
-    // USD cap only exists as a policy once it is priced.
-    const toWei = (usd: number) =>
-      BigInt(Math.floor((usd / ethUsd) * 1e18)).toString();
-
-    policies.push({
-      type: 'spending_limit',
-      mandateVersion: mandate.version,
-      params: { maxAmountWei: toWei(mandate.perTradeUsdCap) },
-    });
-    notes.push(
-      `Per-transaction cap ${mandate.perTradeUsdCap} USD converted at ${ethUsd} USD/ETH. Re-compile when the price moves materially: the policy is fixed in wei, the cap you meant is in dollars. The wallet policy has no time window, so the daily cap (${mandate.dailyUsdCap} USD) is enforced here in the browser mandate only.`,
+      `The API quotes at 3% slippage unless told otherwise, so the agent must ask for ${mandate.maxSlippagePercent}% or less on each quote or the swap is blocked.`,
     );
   }
-
-  if (tokenAddresses.length > 0) {
-    notes.push('The token allowlist is recorded by the API but not enforced (it reports enforced: false); the desk is the only place it applies.');
-    policies.push({
-      type: 'whitelist',
-      mandateVersion: mandate.version,
-      params: { allowedAddresses: tokenAddresses.map((a) => a.toLowerCase()) },
-    });
-  } else if (mandate.allowedBuyTokens.length > 0) {
-    notes.push(
-      'The token allow-list could not be compiled: a whitelist policy needs contract addresses, and only symbols were on the mandate. Resolve them with find_token first.',
+  const deskOnly = [
+    `Price impact ≤ ${mandate.maxPriceImpactPercent}%: the API has no price-impact control, so this stays a desk rule.`,
+  ];
+  if (mandate.allowedBuyTokens.length > 0) {
+    deskOnly.push(
+      `Buy-token allow-list (${mandate.allowedBuyTokens.join(', ')}): the API's token allow-list binds both sides of a trade and takes contract addresses, so it is not installed from here.`,
     );
   }
+  return { body, notes, deskOnly };
+}
 
-  notes.push(
-    'Installing these policies needs an agent key this page never holds. An agent without a subscription can still act under them: the API meters calls against prepaid credits (HTTP 402 when empty), so the compiled envelope and the billing path are both agent-native.',
-  );
-
-  notes.push(
-    `Compiled from mandate version ${mandate.version}. Approving a later amendment increments the version and does not rewrite this bundle; recompile after any amendment so the installed policy and the negotiated envelope stay the same version.`,
-  );
-
-  return { policies, notes };
+/** The limits a mandate compiles to, as a comparable string: same string, same server-side rules. */
+export function enforcedLimits(mandate: Mandate): string {
+  const { name: _name, ...limits } = compileToSpendPolicy(mandate).body;
+  return JSON.stringify({ ...limits, allowed_chains: [...(limits.allowed_chains ?? [])].sort() });
 }

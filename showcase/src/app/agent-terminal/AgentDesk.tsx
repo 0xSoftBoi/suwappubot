@@ -3,9 +3,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TELEGRAM_URL, TERMINAL_URL } from '@/lib/links';
 import {
+  deleteSpendPolicy,
   findTokens,
   getPrices,
+  installSpendPolicy,
   listChains,
+  listSpendPolicies,
   previewSwap,
   type ChainInfo,
   type RouteOrder,
@@ -13,10 +16,12 @@ import {
 } from './deskApi';
 import {
   applyAmendment,
-  compileToWalletPolicies,
+  compileToSpendPolicy,
   DEFAULT_MANDATE,
   describeMandate,
+  type EnforcementSummary,
   diffAmendment,
+  enforcedLimits,
   evaluateMandate,
   RULE_META,
   type AmendmentDiff,
@@ -155,6 +160,22 @@ const PROPOSAL_TTL_MS = 10 * 60 * 1000;
 const MAX_WAIT_SECONDS = 120;
 const MANDATE_KEY = 'suwappu.desk.mandate.v1';
 const SESSION_KEY = 'suwappu.desk.session.v1';
+/** The spend policy this desk installed on the agent, if any. */
+const ENFORCEMENT_KEY = 'suwappu.desk.enforcement.v1';
+/**
+ * The agent's API bearer token, if the human connected one to enforce the
+ * mandate. Session storage only: it dies with the tab, never reaches
+ * localStorage, the receipt, the activity log, or any tool result.
+ */
+const AGENT_KEY_KEY = 'suwappu.desk.agentKey.v1';
+
+interface Enforcement {
+  policyId: string;
+  mandateVersion: number;
+  /** enforcedLimits() of the mandate as installed; differs once the desk changes. */
+  limits: string;
+  appliedAt: number;
+}
 const STABLES = new Set(['USDC', 'USDT', 'DAI', 'USDS', 'FRAX', 'USDE']);
 
 const DEFAULT_TICKET: Ticket = {
@@ -342,6 +363,14 @@ export default function AgentDesk() {
   const [copied, setCopied] = useState<string | null>(null);
   const [mandateOpen, setMandateOpen] = useState(false);
   const [lastTool, setLastTool] = useState<string | null>(null);
+  const [enforcement, setEnforcement] = useState<Enforcement | null>(null);
+  const [agentKey, setAgentKey] = useState('');
+  const [enforceBusy, setEnforceBusy] = useState(false);
+  const [enforceError, setEnforceError] = useState<string | null>(null);
+  const enforcementRef = useRef<Enforcement | null>(null);
+  useEffect(() => {
+    enforcementRef.current = enforcement;
+  }, [enforcement]);
 
   const ticketRef = useRef(ticket);
   const mandateRef = useRef(mandate);
@@ -475,6 +504,139 @@ export default function AgentDesk() {
       /* private mode, blocked storage — the default mandate is fine */
     }
   }, []);
+
+  // The record of the installed policy persists with the mandate; the agent key
+  // only for the tab's lifetime.
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(ENFORCEMENT_KEY);
+      if (raw) {
+        const e = JSON.parse(raw) as Partial<Enforcement>;
+        if (
+          typeof e.policyId === 'string' &&
+          typeof e.limits === 'string' &&
+          typeof e.mandateVersion === 'number' &&
+          typeof e.appliedAt === 'number'
+        ) {
+          setEnforcement(e as Enforcement);
+        }
+      }
+      setAgentKey(window.sessionStorage.getItem(AGENT_KEY_KEY) ?? '');
+    } catch {
+      /* private mode, blocked storage */
+    }
+  }, []);
+
+  const commitEnforcement = useCallback((next: Enforcement | null) => {
+    enforcementRef.current = next;
+    setEnforcement(next);
+    try {
+      if (next) window.localStorage.setItem(ENFORCEMENT_KEY, JSON.stringify(next));
+      else window.localStorage.removeItem(ENFORCEMENT_KEY);
+    } catch {
+      /* not fatal */
+    }
+  }, []);
+
+  const rememberKey = useCallback((key: string) => {
+    setAgentKey(key);
+    try {
+      if (key) window.sessionStorage.setItem(AGENT_KEY_KEY, key);
+      else window.sessionStorage.removeItem(AGENT_KEY_KEY);
+    } catch {
+      /* not fatal */
+    }
+  }, []);
+
+  /** What read_mandate and the receipt say about the installed policy. */
+  const enforcementSummary = useCallback((): EnforcementSummary => {
+    const e = enforcementRef.current;
+    if (!e) return { status: 'none', policyId: null, enforcedVersion: null, since: null };
+    return {
+      status: e.limits === enforcedLimits(mandateRef.current) ? 'enforced' : 'stale',
+      policyId: e.policyId,
+      enforcedVersion: e.mandateVersion,
+      since: new Date(e.appliedAt).toISOString(),
+    };
+  }, []);
+
+  /** Runs one call that needs the agent key, with the shared busy/error handling. */
+  const withAgentKey = useCallback(
+    async (what: string, run: (key: string) => Promise<void>) => {
+      const key = agentKey.trim();
+      if (!key) {
+        setEnforceError("Paste the agent's API key first.");
+        return;
+      }
+      setEnforceBusy(true);
+      setEnforceError(null);
+      try {
+        await run(key);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setEnforceError(msg);
+        log('human', `${what} failed`, msg, true);
+      } finally {
+        setEnforceBusy(false);
+      }
+    },
+    [agentKey, log],
+  );
+
+  /**
+   * Install the current mandate as a spend policy on the agent, retiring the
+   * one this desk installed before in the same request. MONEY-PATH: it changes
+   * what the API lets the agent do; it never signs or moves funds.
+   */
+  const applyMandate = useCallback(
+    () =>
+      withAgentKey('Installing the spend policy', async (key) => {
+        const mandateNow = mandateRef.current;
+        const previous = enforcementRef.current;
+        const { body } = compileToSpendPolicy(mandateNow, previous ? [previous.policyId] : []);
+        const { policy, replaced } = await installSpendPolicy(key, body);
+        commitEnforcement({
+          policyId: policy.id,
+          mandateVersion: mandateNow.version,
+          limits: enforcedLimits(mandateNow),
+          appliedAt: Date.now(),
+        });
+        const leftover =
+          previous && !replaced.includes(previous.policyId)
+            ? ` The earlier policy ${previous.policyId} was not on this agent and was left alone.`
+            : '';
+        log(
+          'human',
+          'Spend policy installed',
+          `mandate v${mandateNow.version} as policy ${policy.id}: max ${fmtUsd(mandateNow.perTradeUsdCap)}/trade, ${fmtUsd(mandateNow.dailyUsdCap)}/24h, slippage ≤ ${mandateNow.maxSlippagePercent}%${mandateNow.allowedChains.length ? `, chains ${mandateNow.allowedChains.join('/')}` : ''}.${leftover}`,
+        );
+      }),
+    [commitEnforcement, log, withAgentKey],
+  );
+
+  /** Ask the API whether the installed policy is still there; optionally remove it. */
+  const reviewEnforcement = useCallback(
+    (remove: boolean) =>
+      withAgentKey(remove ? 'Removing the spend policy' : 'Checking the spend policy', async (key) => {
+        const current = enforcementRef.current;
+        if (!current) return;
+        const { policies } = await listSpendPolicies(key);
+        if (!policies.some((p) => p.id === current.policyId)) {
+          commitEnforcement(null);
+          setEnforceError(
+            "This agent does not have that policy: it was removed, or the key belongs to another agent. Nothing is enforced from this desk.",
+          );
+          log('human', 'Spend policy not found', `${current.policyId} is not on the agent this key belongs to`, true);
+          return;
+        }
+        if (remove) {
+          await deleteSpendPolicy(key, current.policyId);
+          commitEnforcement(null);
+        }
+        log('human', remove ? 'Spend policy removed' : 'Spend policy confirmed on the agent', current.policyId);
+      }),
+    [commitEnforcement, log, withAgentKey],
+  );
 
   /** USD approved today. Drives the daily-cap headroom the agent reads. */
   const spentToday = useCallback((list: Proposal[] = proposalsRef.current): number => {
@@ -711,7 +873,7 @@ export default function AgentDesk() {
       surface: 'Suwappu Agent Desk (WebMCP)',
       custody:
         'This desk never signs. Every entry below is a proposal and a human decision, not an onchain action.',
-      mandate: describeMandate(mandateRef.current, spentToday(list)),
+      mandate: describeMandate(mandateRef.current, spentToday(list), enforcementSummary()),
       proposals: list.map((p) => ({
         id: p.id,
         kind: p.kind,
@@ -742,7 +904,7 @@ export default function AgentDesk() {
         .map((a) => ({ at: new Date(a.at).toISOString(), entry: a.label, detail: a.detail }))
         .reverse(),
     };
-  }, [spentToday]);
+  }, [enforcementSummary, spentToday]);
 
   /**
    * P1.1: the `format:"json"` shape for `export_receipt` — a schemaVersion-
@@ -759,7 +921,7 @@ export default function AgentDesk() {
       surface: 'Suwappu Agent Desk (WebMCP)',
       custody:
         'This desk never signs. Every entry below is a proposal and a human decision, not an onchain action.',
-      mandate: describeMandate(mandateRef.current, spentToday(list)),
+      mandate: describeMandate(mandateRef.current, spentToday(list), enforcementSummary()),
       proposals: list.map((p) => ({
         id: p.id,
         kind: p.kind,
@@ -841,7 +1003,7 @@ export default function AgentDesk() {
         .map((a) => ({ at: new Date(a.at).toISOString(), entry: a.label, detail: a.detail }))
         .reverse(),
     };
-  }, [spentToday]);
+  }, [enforcementSummary, spentToday]);
 
   const downloadReceipt = useCallback(() => {
     const blob = new Blob([JSON.stringify(buildReceipt(), null, 2)], {
@@ -1059,7 +1221,7 @@ export default function AgentDesk() {
         const p = previewRef.current;
         return {
           ticket: t,
-          mandate: describeMandate(mandateRef.current, spentToday()),
+          mandate: describeMandate(mandateRef.current, spentToday(), enforcementSummary()),
           latestQuote: p
             ? {
                 out: `${fmtAmount(p.toAmount)} ${p.toToken.symbol}`,
@@ -1087,7 +1249,7 @@ export default function AgentDesk() {
       },
 
       readMandate() {
-        return describeMandate(mandateRef.current, spentToday());
+        return describeMandate(mandateRef.current, spentToday(), enforcementSummary());
       },
 
       navigateDesk({ section }) {
@@ -1179,46 +1341,25 @@ export default function AgentDesk() {
 
       async compileMandateToPolicy({ download }) {
         const mandateNow = mandateRef.current;
-        let ethUsd = 0;
-        try {
-          const prices = await getPrices(['ETH']);
-          ethUsd = prices.eth ?? 0;
-        } catch {
-          ethUsd = 0;
-        }
-
-        // A whitelist policy needs contract addresses, so resolve the symbols
-        // the human allowed into real addresses on their allowed chains.
-        const addresses: string[] = [];
-        const unresolved: string[] = [];
-        for (const symbol of mandateNow.allowedBuyTokens.slice(0, 8)) {
-          const chain = mandateNow.allowedChains[0] ?? 'base';
-          try {
-            const rows = await findTokens(symbol, chain);
-            const hit = rows.find((t) => t.symbol.toUpperCase() === symbol.toUpperCase());
-            if (hit?.address && /^0x[a-fA-F0-9]{40}$/.test(hit.address)) addresses.push(hit.address);
-            else unresolved.push(symbol);
-          } catch {
-            unresolved.push(symbol);
-          }
-        }
-
-        const { policies, notes } = compileToWalletPolicies(mandateNow, ethUsd, addresses);
-        if (unresolved.length > 0) {
-          notes.push(`Could not resolve an address for: ${unresolved.join(', ')}.`);
-        }
-
+        const current = enforcementRef.current;
+        const { body, notes, deskOnly } = compileToSpendPolicy(
+          mandateNow,
+          current ? [current.policyId] : [],
+        );
         const bundle = {
           generatedAt: new Date().toISOString(),
           source: 'Suwappu Agent Desk (WebMCP): negotiated mandate',
-          endpoint: 'POST /v1/agent/wallet/policy',
-          authentication:
-            'Requires a Suwappu agent API key. This page never holds one, by design.',
-          mandate: describeMandate(mandateNow, spentToday()),
-          policies,
+          endpoint: 'POST /v1/agent/policies',
+          body,
           notes,
+          deskOnly,
+          enforcement: enforcementSummary(),
+          howToApply:
+            'The human installs it from the mandate panel with the agent\'s API key, which stays in their tab. ' +
+            'It applies from the next request on.',
+          mandate: describeMandate(mandateNow, spentToday(), enforcementSummary()),
         };
-        if (download) downloadJson(bundle, 'suwappu-wallet-policy');
+        if (download) downloadJson(bundle, 'suwappu-spend-policy');
         return bundle;
       },
 
@@ -1674,6 +1815,7 @@ export default function AgentDesk() {
     priceOne,
     runComparison,
     runPreview,
+    enforcementSummary,
     spentToday,
   ]);
 
@@ -1795,6 +1937,7 @@ export default function AgentDesk() {
   const pending = proposals.filter((p) => p.status === 'pending');
   const spent = spentToday(proposals);
   const remaining = Math.max(0, mandate.dailyUsdCap - spent);
+  const enforcedNow = enforcement?.limits === enforcedLimits(mandate);
   const usedPct = Math.min(100, mandate.dailyUsdCap > 0 ? (spent / mandate.dailyUsdCap) * 100 : 0);
 
   return (
@@ -1893,6 +2036,85 @@ export default function AgentDesk() {
             </p>
           </div>
 
+          {/* ── Enforce: install the mandate on the agent ─────────────── */}
+          <div className={styles.enforce} data-testid="enforce">
+            <p className={styles.enforceStatus}>
+              {!enforcement ? (
+                <>
+                  <strong>Desk only</strong> · nothing stops the agent outside this page. Install the
+                  mandate as a spend policy and the Suwappu API checks it before it builds a swap.
+                </>
+              ) : enforcedNow ? (
+                <>
+                  <strong className={styles.ok}>Installed on the agent</strong> · spend policy{' '}
+                  <code>{enforcement.policyId.slice(0, 8)}</code>, since{' '}
+                  {new Date(enforcement.appliedAt).toLocaleString()}.
+                </>
+              ) : (
+                <>
+                  <strong className={styles.stale}>Out of date</strong> · the mandate changed after it
+                  was installed, so the API still checks the old limits. Re-apply to update it.
+                </>
+              )}
+            </p>
+            <div className={styles.enforceRow}>
+              <label className={styles.field}>
+                <span>Agent API key</span>
+                <input
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="suwappu_sk_…"
+                  value={agentKey}
+                  onChange={(e) => rememberKey(e.target.value)}
+                  aria-describedby="enforce-key-note"
+                />
+              </label>
+              <div className={styles.actions}>
+                <button type="button" className={styles.primary} onClick={applyMandate} disabled={enforceBusy}>
+                  {enforceBusy ? 'Working…' : enforcement ? 'Re-apply' : 'Enforce on the agent'}
+                </button>
+                {enforcement && (
+                  <>
+                    <button
+                      type="button"
+                      className={styles.ghost}
+                      onClick={() => reviewEnforcement(false)}
+                      disabled={enforceBusy}
+                    >
+                      Check
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.ghost}
+                      onClick={() => reviewEnforcement(true)}
+                      disabled={enforceBusy}
+                    >
+                      Remove
+                    </button>
+                  </>
+                )}
+                {agentKey && (
+                  <button type="button" className={styles.ghost} onClick={() => rememberKey('')}>
+                    Forget key
+                  </button>
+                )}
+              </div>
+            </div>
+            <p id="enforce-key-note" className={styles.enforceNote}>
+              The API checks the caps, slippage and chains. It does not check price impact or the
+              buy-token list, and it does not cover prediction orders or a wallet the agent signs with
+              itself. While a policy is installed, Solana swaps are blocked because the API cannot price
+              them in dollars yet. Anyone with this key, the agent included, can remove the policy. The
+              key stays in this tab and is sent only to the Suwappu API.
+            </p>
+            {enforceError && (
+              <p role="alert" className={styles.error}>
+                {enforceError}
+              </p>
+            )}
+          </div>
+
           {mandateOpen ? (
             <div className={styles.ticketGrid}>
               <label className={styles.field}>
@@ -1988,11 +2210,9 @@ export default function AgentDesk() {
           )}
 
           <p className={styles.finePrint}>
-            This desk never executes, so the mandate cannot physically cap spending. It governs
-            what the page will put in front of you and what the agent is told before it asks.
-            The only binding limit is Suwappu’s per-transaction native-token cap, enforced at
-            managed execution; compiled allowlists are recorded, not enforced. Stored in this
-            browser only.
+            This desk never executes. It governs what the page puts in front of you and what the
+            agent is told before it asks; only an installed spend policy is checked by the API. The
+            mandate itself is stored in this browser only.
           </p>
         </section>
 
