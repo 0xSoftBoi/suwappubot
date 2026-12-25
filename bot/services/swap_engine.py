@@ -8859,6 +8859,9 @@ class SwapEngine:
         if not swap_tx.tx_hash:
             return swap_tx
 
+        if swap_tx.route_provider == "across" and swap_tx.from_chain != swap_tx.to_chain:
+            return await self._refresh_across_status(swap_tx)
+
         if swap_tx.route_provider == "jupiter":
             # Check Solana transaction status
             status = await self._check_solana_tx_status(swap_tx.tx_hash)
@@ -8889,6 +8892,48 @@ class SwapEngine:
 
         swap_tx.status = status
         return swap_tx
+
+    async def _refresh_across_status(self, swap_tx: SwapTransaction) -> SwapTransaction:
+        """Manual refresh for an Across bridge, using the poller's own check and writer.
+
+        Li.Fi does not know Across deposits, so its status API must not decide
+        this row. Only a final outcome is written; "still bridging" and "could
+        not check" leave the row as the poller last recorded it.
+        """
+        from bot.services.tx_poller import tx_poller
+
+        final = (SwapStatus.COMPLETED.value, SwapStatus.FAILED.value)
+        if swap_tx.status in final:
+            return swap_tx
+
+        tx_dict = {
+            field: getattr(swap_tx, field)
+            for field in (
+                "id",
+                "tx_hash",
+                "from_chain",
+                "to_chain",
+                "route_provider",
+                "status",
+                "user_id",
+                "from_token",
+                "to_token",
+                "from_amount",
+                "error_message",
+            )
+        }
+        status, dest_tx_hash = await tx_poller._check_across_status_dict(tx_dict)
+        if status not in final:
+            return swap_tx
+        await tx_poller._apply_status_update(tx_dict, status, dest_tx_hash)
+
+        def _reload():
+            with get_session() as session:
+                return (
+                    session.query(SwapTransaction).filter(SwapTransaction.id == swap_tx.id).first()
+                )
+
+        return await run_in_db(_reload) or swap_tx
 
     async def _check_solana_tx_status(self, tx_hash: str) -> str:
         """Check Solana transaction status."""
