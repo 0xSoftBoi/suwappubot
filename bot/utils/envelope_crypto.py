@@ -287,6 +287,60 @@ def migrate_to_v2(
             del private_key
 
 
+def _persist_v2_migration(wallet_row, session, private_key: str) -> bool:
+    """
+    Re-encrypt a legacy row with v2 and store it, if nobody else has changed it.
+
+    Every key column is written by one UPDATE that only matches while the row still
+    holds the scheme and ciphertext we decrypted, so the stored ciphertext, nonce and
+    wrapped DEK always come from the same writer. KMS is only called before that
+    UPDATE, never while its row lock is held.
+
+    Commits `session`, or rolls it back and re-raises if the write fails.
+
+    Returns:
+        True if this call migrated the row, False if the row was left as it is
+    """
+    model = type(wallet_row)
+    wallet_id = wallet_row.id
+    old_scheme = wallet_row.encryption_scheme  # may be NULL, which means legacy
+    old_ciphertext = wallet_row.encrypted_private_key
+
+    new_fields = migrate_to_v2(
+        encrypted_private_key=old_ciphertext,
+        encryption_scheme=old_scheme,
+    )
+    if not new_fields:
+        return False
+
+    # The legacy ciphertext is about to be overwritten: prove the new record is readable.
+    if decrypt_wallet_key(**new_fields) != private_key:
+        logger.error(
+            f"Auto-migration of {model.__name__} {wallet_id} failed its round-trip check; "
+            "keeping the legacy record"
+        )
+        return False
+
+    try:
+        migrated = (
+            session.query(model)
+            .filter(
+                model.id == wallet_id,
+                model.encryption_scheme == old_scheme,
+                model.encrypted_private_key == old_ciphertext,
+            )
+            .update(new_fields, synchronize_session=False)
+        )
+        # Win or lose, leave the in-memory row matching what is stored now.
+        session.refresh(wallet_row)
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+
+    return bool(migrated)
+
+
 def get_private_key_with_auto_migrate(
     wallet_row,
     session=None,
@@ -295,9 +349,13 @@ def get_private_key_with_auto_migrate(
     """
     Get a decrypted private key, optionally auto-migrating legacy wallets.
 
+    A failed or lost migration never affects the result: the key has already been
+    decrypted, and the stored row stays readable.
+
     Args:
         wallet_row: SQLAlchemy wallet or hot_wallet row
-        session: Optional DB session for migration commit
+        session: DB session that `wallet_row` was loaded in. Needed to migrate, and must
+            hold no other pending work, because a migration commits it (or rolls it back)
         auto_migrate: Whether to migrate legacy wallets to v2
 
     Returns:
@@ -318,20 +376,21 @@ def get_private_key_with_auto_migrate(
     )
 
     # Auto-migrate if enabled and still on legacy
-    if auto_migrate and settings.auto_migrate_legacy_wallets and scheme != SCHEME_KMS_AESGCM_V2:
+    if (
+        auto_migrate
+        and session is not None
+        and settings.auto_migrate_legacy_wallets
+        and scheme != SCHEME_KMS_AESGCM_V2
+    ):
+        label = f"{type(wallet_row).__name__} {wallet_row.id}"
         try:
-            new_fields = migrate_to_v2(
-                encrypted_private_key=wallet_row.encrypted_private_key,
-                encryption_scheme=scheme,
-            )
-
-            if new_fields and session:
-                for field, value in new_fields.items():
-                    if hasattr(wallet_row, field):
-                        setattr(wallet_row, field, value)
-                session.flush()
-                logger.info(f"Auto-migrated wallet {wallet_row.id} to v2 encryption")
+            if _persist_v2_migration(wallet_row, session, private_key):
+                logger.info(f"Auto-migrated {label} to v2 encryption")
+            else:
+                logger.info(f"Auto-migration of {label} not applied by this call")
         except Exception as e:
-            logger.warning(f"Auto-migration failed for wallet {wallet_row.id}: {e}")
+            # Type only: a SQLAlchemy error's text includes the statement's parameters,
+            # which here are the wallet's encrypted key and wrapped DEK.
+            logger.warning(f"Auto-migration failed for {label}: {type(e).__name__}")
 
     return private_key
