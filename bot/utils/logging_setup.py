@@ -32,10 +32,29 @@ _configured = False
 # boundary before the digits, so \b let the most common forms through.
 _TELEGRAM_TOKEN_RE = re.compile(r"(?<![0-9])[0-9]{6,12}:[A-Za-z0-9_-]{30,}")
 
+# Shared secrets that arrive as a query parameter. uvicorn's access log prints the
+# full request target, so senders that cannot set headers (Railway's deploy webhook,
+# the WhatsApp verification handshake) had theirs copied into the logs. The name is
+# matched in full, so ordinary parameters such as from_token= or token_id= stay
+# readable; a bare token= is always treated as a secret. code= is an OAuth login code
+# and init_data= a signed Telegram Mini App session.
+_SECRET_QUERY_PARAM_RE = re.compile(
+    r"([?&](?:token|access_token|refresh_token|secret_token|(?:hub\.)?verify_token"
+    r"|key|dkey|api[_-]?key|secret|client_secret|password|signature|sig|auth"
+    r"|code|init_?data)=)[^&\s\"'<>#]+",
+    re.IGNORECASE,
+)
+
+
+def redact_log_text(text: str) -> str:
+    """Strip credentials from an already formatted log line."""
+    text = _TELEGRAM_TOKEN_RE.sub("<redacted-telegram-token>", text)
+    return _SECRET_QUERY_PARAM_RE.sub(r"\1<redacted>", text)
+
 
 class _RedactingFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
-        return _TELEGRAM_TOKEN_RE.sub("<redacted-telegram-token>", super().format(record))
+        return redact_log_text(super().format(record))
 
 
 class _BelowErrorFilter(logging.Filter):

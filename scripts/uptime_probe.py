@@ -207,18 +207,30 @@ def send_heartbeat(all_ok: bool) -> None:
     token = os.environ.get("MONITOR_HEARTBEAT_TOKEN", "").strip()
     source = os.environ.get("PROBE_SOURCE", "unknown").strip()
     params = {"source": source, "ok": "1" if all_ok else "0"}
-    if token:
-        params["token"] = token
     sep = "&" if "?" in url else "?"
-    full = f"{url}{sep}{urllib.parse.urlencode(params)}"
-    req = urllib.request.Request(full, data=b"", method="POST")
-    try:
+
+    def _post(fields: dict, headers: dict) -> int:
+        full = f"{url}{sep}{urllib.parse.urlencode(fields)}"
+        req = urllib.request.Request(full, data=b"", method="POST", headers=headers)
         with urllib.request.urlopen(req, timeout=15) as r:
-            print(f"heartbeat sent ({source}) -> HTTP {r.status}")
+            return r.status
+
+    try:
+        try:
+            # Header, not query string: request URLs end up in access logs.
+            status = _post(params, {"X-Monitor-Token": token} if token else {})
+        except urllib.error.HTTPError as e:
+            if e.code != 403 or not token:
+                raise
+            # This script runs from main as soon as it merges, python-api only once
+            # it is deployed. A python-api that predates the header reads ?token=
+            # only, and unheard heartbeats would trip the dead-man's switch.
+            status = _post({**params, "token": token}, {})
+        print(f"heartbeat sent ({source}) -> HTTP {status}")
     except Exception as e:
         # Print only the exception TYPE. Several urllib failures (bad scheme,
-        # control chars in the token) stringify the full URL, which carries the
-        # token in its query string — and Railway cron logs are not masked the
+        # control chars in the token) stringify the full URL or header, which can
+        # carry the token — and Railway cron logs are not masked the
         # way GitHub Actions masks registered secrets.
         print(f"heartbeat failed (non-fatal): {type(e).__name__}")
 
