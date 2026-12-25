@@ -4452,7 +4452,7 @@ const SPEND_POLICY_ENFORCEMENT =
 	'Checked by the Suwappu API before a transaction is built, on POST /v1/agent/swap, POST /v1/agent/swap/execute, the MCP execute_swap tool, and Suwappu Bank transfers and currency exchange by this agent. ' +
 	'Hard limit for the managed wallet, whose swaps only this API can sign; advisory for a wallet you sign with yourself. ' +
 	'Not covered: prediction-market orders, Suwappu Bank earn and credit, and the unsigned transaction data that quote endpoints return. ' +
-	'Caps count transactions approved for building, whether or not they settle. Solana swaps have no USD price yet, so any USD limit blocks them. ' +
+	'Caps count transactions approved for building, whether or not they settle. Solana swaps are priced from the token sold; one that cannot be priced (a token outside the known list, or the price feed is down) is blocked by any USD limit. ' +
 	'An agent token can always add a policy. While the agent has no linked owner it can also remove or replace them, so they guard against runaway logic, not a compromised key. Once an owner is linked, only the owner can remove one.'
 
 /** Chain keys a policy may name; numeric EVM ids are accepted and stored as keys. */

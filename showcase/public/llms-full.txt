@@ -6275,7 +6275,7 @@ You can also set `session_cap_usd` (trailing hour), `max_tx_per_hour`, `max_gas_
 - While an agent has no linked owner, anyone holding its key, the agent included, can remove a policy. It guards against runaway logic, not a compromised key.
 - Once a human owner is linked (`POST /v1/agent/link/code`, then `/claim` in the Telegram bot), the agent key can only add policies. Removing or replacing one returns `403`; the owner removes it with the owner endpoints above, which accept a signed-in Suwappu session and never an agent key.
 - Quotes default to 3% slippage. With a lower `max_slippage_bps`, set `slippage` on each quote or the swap is blocked.
-- Solana swaps have no USD price yet, so any USD limit blocks them.
+- Solana swaps are priced from the token sold; one that cannot be priced (a token outside the known list, or the price feed is down) is blocked by any USD limit.
 - A cross-chain swap needs both chains on `allowed_chains`.
 - Caps count what the API approved, even if a transaction later fails or is never sent.
 

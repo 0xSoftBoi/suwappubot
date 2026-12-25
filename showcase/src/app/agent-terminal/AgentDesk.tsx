@@ -2111,8 +2111,8 @@ export default function AgentDesk() {
             <p id="enforce-key-note" className={styles.enforceNote}>
               The API checks the caps, slippage and chains. It does not check price impact or the
               buy-token list, and it does not cover prediction orders or a wallet the agent signs with
-              itself. While a policy is installed, Solana swaps are blocked because the API cannot price
-              them in dollars yet. Anyone with this key, the agent included, can remove the policy, unless
+              itself. While a policy is installed, a Solana swap the API cannot price in dollars is
+              blocked. Anyone with this key, the agent included, can remove the policy, unless
               the agent has a linked owner: then only the owner can remove or replace it. The key stays in
               this tab and is sent only to the Suwappu API.
             </p>

@@ -362,7 +362,7 @@ export function compileToSpendPolicy(
     'Covers swaps through the API and the MCP execute_swap tool, and Suwappu Bank transfers and currency exchange. Does not cover prediction-market orders, Bank earn and credit, or a wallet the agent signs with itself.',
     'The daily cap is a rolling 24-hour total of what the API approved for this agent, not only trades proposed on this desk, and it counts a trade even if it later fails.',
     'Both the source and the destination chain of a cross-chain swap must be on the chain list.',
-    'Solana swaps have no USD price at the API yet, so while this policy is installed the API blocks them.',
+    'The API prices Solana swaps from the token sold. While this policy is installed, one it cannot price is blocked.',
     'While the agent has no linked owner, anyone holding its key, the agent included, can remove the policy: it guards against runaway logic, not a compromised key. Once an owner is linked, only the owner can remove or replace it.',
   ];
   if (mandate.maxSlippagePercent < 3) {

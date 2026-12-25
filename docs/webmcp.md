@@ -85,8 +85,8 @@ What it does not do:
   policies. The desk uses that key, so Re-apply and Remove are refused and the
   desk says why; the owner removes the earlier policy while signed in
   (`DELETE /v1/agent/owner/policies/:id`), and Re-apply works again.
-- It cannot value Solana swaps in dollars yet, so while a dollar limit is
-  installed they are blocked.
+- It prices Solana swaps from the token sold. While a dollar limit is
+  installed, one it cannot price is blocked.
 - It counts what the API approved, not what settled.
 
 ## Design rules
