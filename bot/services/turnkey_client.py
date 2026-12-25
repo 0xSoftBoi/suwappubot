@@ -15,6 +15,12 @@ from dataclasses import dataclass
 import aiohttp
 
 from bot.utils.http_client import get_session as get_http_session
+from bot.utils.turnkey_hpke import (
+    PRODUCTION_SIGNER_SIGN_PUBLIC_KEY,
+    TurnkeyBundleError,
+    decrypt_export_bundle,
+    generate_target_keypair,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -630,46 +636,121 @@ class TurnkeyClient:
 
     # === Import/Export ===
 
+    # Turnkey signer-enclave key that signs export bundles. Overridable for tests
+    # (a self-signed bundle) — never override this in production.
+    export_signer_public_key_hex: str = PRODUCTION_SIGNER_SIGN_PUBLIC_KEY
+
     async def export_wallet(
         self,
         wallet_id: str,
         organization_id: Optional[str] = None,
+        chain_type: str = "evm",
+        expected_address: Optional[str] = None,
     ) -> str:
         """
-        Export a wallet's private key from Turnkey using ACTIVITY_TYPE_EXPORT_WALLET.
+        Export a wallet's mnemonic from Turnkey via ACTIVITY_TYPE_EXPORT_WALLET and
+        derive the private key.
 
-        Turnkey returns the mnemonic/key via an encrypted bundle. For server-side
-        export we use Turnkey's plaintext export (no HPKE) which is available when
-        using API key auth from the parent org.
+        Turnkey has no plaintext export. The activity REQUIRES a P-256
+        ``targetPublicKey``; the response is an HPKE bundle encrypted to it and
+        signed by Turnkey's signer enclave. Sending only ``walletId`` is
+        rejected with ``400 invalid request``. The ephemeral target key lives
+        only in this call.
 
         Args:
             wallet_id: Turnkey wallet ID to export
-            organization_id: Target organization
+            organization_id: Organization that owns the wallet (sub-org for user wallets)
+            chain_type: "evm" or "solana" — selects the derivation path and the
+                key encoding the fallback signer expects.
+            expected_address: The wallet's on-record address. When given, the
+                derived key MUST reproduce it or the export is rejected, so a
+                wrong path can never be stored as a "backup".
 
         Returns:
-            Private key hex string
+            EVM: hex private key (no 0x). Solana: base58 64-byte keypair.
         """
+        org_id = organization_id or self._org_id
+        target = generate_target_keypair()
         params = {
             "walletId": wallet_id,
+            "targetPublicKey": target.public_uncompressed_hex,
         }
 
         result = await self._submit_activity(
             "ACTIVITY_TYPE_EXPORT_WALLET",
             params,
-            organization_id=organization_id,
+            organization_id=org_id,
         )
 
-        export_result = result.get("exportWalletResult", {})
-        mnemonic = export_result.get("mnemonic", "")
+        export_result = result.get("exportWalletResult", {}) or {}
+        bundle = export_result.get("exportBundle", "")
+        if not bundle:
+            raise TurnkeyActivityError("export_wallet", "Turnkey export returned no exportBundle")
 
+        try:
+            plaintext = decrypt_export_bundle(
+                bundle,
+                target.private_hex,
+                org_id,
+                expected_signer_public_hex=self.export_signer_public_key_hex,
+            )
+        except TurnkeyBundleError as exc:
+            raise TurnkeyActivityError("export_wallet", f"Export bundle rejected: {exc}") from exc
+
+        mnemonic = plaintext.decode("utf-8", errors="strict").strip()
         if not mnemonic:
             raise TurnkeyActivityError(
-                "export_wallet", "Turnkey export returned empty mnemonic/key"
+                "export_wallet", "Turnkey export bundle decrypted to nothing"
             )
 
-        # Derive private key from mnemonic for the appropriate path
-        # Turnkey returns the mnemonic — we derive the key for the wallet's path
-        return self._derive_key_from_mnemonic(mnemonic)
+        # Derive the account key for the wallet's chain and prove it matches.
+        return self.derive_backup_key(mnemonic, chain_type, expected_address)
+
+    @staticmethod
+    def derive_backup_key(
+        mnemonic: str, chain_type: str = "evm", expected_address: Optional[str] = None
+    ) -> str:
+        """Turn an exported wallet mnemonic into the fallback-signer key.
+
+        EVM:    BIP-44 m/44'/60'/0'/0/0 (eth_account) → hex secp256k1 key.
+        Solana: SLIP-0010 ed25519 m/44'/501'/0'/0' — the path Turnkey uses when
+                it creates the account (see create_wallet) → base58 64-byte
+                keypair, which is what turnkey_fallback's Keypair.from_bytes
+                loads.
+        """
+        kind = (chain_type or "evm").lower()
+        if kind not in ("evm", "solana"):
+            raise ValueError(f"Unsupported chain type for key backup: {chain_type}")
+        if kind == "solana":
+            import base58
+            from eth_account.hdaccount.mnemonic import Mnemonic
+            from solders.keypair import Keypair
+
+            from bot.utils.slip10 import derive_ed25519_seed
+
+            seed = Mnemonic.to_seed(mnemonic.strip())
+            keypair = Keypair.from_seed(derive_ed25519_seed(seed, "m/44'/501'/0'/0'"))
+            derived = str(keypair.pubkey())
+            if expected_address and derived != expected_address:
+                raise TurnkeyActivityError(
+                    "export_wallet",
+                    f"Derived Solana address {derived[:8]}… does not match wallet"
+                    f" {expected_address[:8]}…; refusing to store a mismatched backup",
+                )
+            return base58.b58encode(bytes(keypair)).decode("ascii")
+
+        key_hex = TurnkeyClient._derive_key_from_mnemonic(mnemonic)
+        if expected_address:
+            from eth_account import Account
+
+            derived = Account.from_key("0x" + key_hex).address
+            if derived.lower() != expected_address.lower():
+                raise TurnkeyActivityError(
+                    "export_wallet",
+                    f"Derived EVM address {derived[:10]}… does not match wallet"
+                    f" {expected_address[:10]}…; refusing to store a mismatched backup",
+                )
+        return key_hex
 
     @staticmethod
     def _derive_key_from_mnemonic(mnemonic: str) -> str:
@@ -696,7 +777,11 @@ class TurnkeyClient:
             clean = mnemonic.strip()
             if len(clean) == 64 and all(c in "0123456789abcdefABCDEF" for c in clean):
                 return clean.lower()
-            raise ValueError(f"Cannot derive private key from export result: {e}")
+            # eth_account quotes the full phrase in its validation errors, and callers log
+            # this exception: report the type only and drop the chained cause.
+            raise ValueError(
+                f"Cannot derive private key from export result ({type(e).__name__})"
+            ) from None
 
     async def import_private_key(
         self,

@@ -8,14 +8,31 @@ encrypt with KMS envelope encryption → store in DB.
 import logging
 from datetime import datetime, timezone
 
+from sqlalchemy import or_
+
+from bot.models.user import Wallet
 from bot.utils.envelope_crypto import encrypt_private_key_v2, encode_for_db
 
 logger = logging.getLogger(__name__)
+
+# Placeholder stored in wallets.encrypted_private_key until a backup exists.
+NO_BACKUP_SENTINEL = "turnkey_managed"
+
+
+def missing_backup_clause():
+    """SQL condition: this wallet row holds no key material yet."""
+    return or_(
+        Wallet.encrypted_private_key.is_(None),
+        Wallet.encrypted_private_key.in_(("", NO_BACKUP_SENTINEL)),
+    )
 
 
 async def export_and_backup_wallet(wallet_row, turnkey_client, session) -> bool:
     """
     Export a private key from Turnkey and store an encrypted backup in the DB.
+
+    Never replaces an existing backup: a row that already holds key material is
+    left untouched, checked before the export and again in the UPDATE itself.
 
     Args:
         wallet_row: Wallet ORM object (must be a Turnkey wallet)
@@ -23,11 +40,15 @@ async def export_and_backup_wallet(wallet_row, turnkey_client, session) -> bool:
         session: Active SQLAlchemy session
 
     Returns:
-        True if backup was stored successfully
+        True if the wallet has a backup (stored now or already present)
     """
     if not wallet_row.turnkey_wallet_id:
         logger.warning(f"Wallet {wallet_row.id} has no Turnkey wallet ID, skipping export")
         return False
+
+    if wallet_row.encrypted_private_key not in (None, "", NO_BACKUP_SENTINEL):
+        logger.info(f"Wallet {wallet_row.id} already has a backup key, skipping export")
+        return True
 
     raw_key = None
     try:
@@ -35,6 +56,8 @@ async def export_and_backup_wallet(wallet_row, turnkey_client, session) -> bool:
         raw_key = await turnkey_client.export_wallet(
             wallet_id=wallet_row.turnkey_wallet_id,
             organization_id=wallet_row.turnkey_sub_org_id,
+            chain_type=wallet_row.chain_type or "evm",
+            expected_address=wallet_row.address,
         )
 
         if not raw_key:
@@ -45,16 +68,21 @@ async def export_and_backup_wallet(wallet_row, turnkey_client, session) -> bool:
         encrypted = encrypt_private_key_v2(raw_key)
         db_fields = encode_for_db(encrypted)
 
-        # Store backup fields on the wallet row
-        wallet_row.encrypted_private_key = db_fields["encrypted_private_key"]
-        wallet_row.encryption_scheme = db_fields["encryption_scheme"]
-        wallet_row.kms_wrapped_dek = db_fields["kms_wrapped_dek"]
-        wallet_row.aesgcm_nonce = db_fields["aesgcm_nonce"]
-        wallet_row.kms_key_id = db_fields["kms_key_id"]
-        wallet_row.key_version = db_fields["key_version"]
-        wallet_row.backup_key_exported_at = datetime.now(timezone.utc)
+        # Store backup fields, only while the row still has none (a concurrent export may
+        # have finished while this one awaited Turnkey).
+        stored = (
+            session.query(Wallet)
+            .filter(Wallet.id == wallet_row.id, missing_backup_clause())
+            .update(
+                {**db_fields, "backup_key_exported_at": datetime.now(timezone.utc)},
+                synchronize_session=False,
+            )
+        )
+        session.refresh(wallet_row)
+        if not stored:
+            logger.info(f"Wallet {wallet_row.id} got a backup key concurrently, keeping it")
+            return True
 
-        session.flush()
         logger.info(
             f"Stored encrypted backup key for wallet {wallet_row.id} ({wallet_row.address[:10]}...)"
         )
