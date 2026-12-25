@@ -95,19 +95,23 @@ import type {
 
 const BASE_URL = import.meta.env.VITE_API_URL || ''
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+/** How this browser's session is sent. Cookie sessions rely on `credentials: 'include'`. */
+export function sessionHeaders(): Record<string, string> {
+  const token = getAuthToken()
+  if (token) return { Authorization: `Bearer ${token}` }
+  // Dev mode header
+  if (typeof window !== 'undefined' && window.location.hostname === 'localhost') {
+    return { 'X-Dev-User-Id': '12345' }
+  }
+  return {}
+}
+
+export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getAuthToken()
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...((options.headers as Record<string, string>) || {}),
-  }
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`
-  }
-
-  // Dev mode header
-  if (!token && typeof window !== 'undefined' && window.location.hostname === 'localhost') {
-    headers['X-Dev-User-Id'] = '12345'
+    ...sessionHeaders(),
   }
 
   // A hung backend (nginx holds the proxy open for up to 60s) left requests

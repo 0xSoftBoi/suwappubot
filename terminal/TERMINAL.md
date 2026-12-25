@@ -73,6 +73,8 @@ terminal/
       copy/
         CopyTradingDashboard.tsx # Leaderboard | Following | Feed tabs
         TraderLeaderboard.tsx   # Top traders by PnL/win rate
+      social/
+        SocialHome.tsx          # Social feed: For You | Following | Live (off unless the API enables it)
       tracker/
         WalletTrackerPanel.tsx  # Track wallets, activity feed, profile cards
         AddWalletForm.tsx       # EVM + SOL address validation
