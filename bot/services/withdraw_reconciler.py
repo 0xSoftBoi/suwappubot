@@ -257,6 +257,14 @@ class WithdrawReconciler:
             amount=Decimal(row["amount"]),
             operation="add",
         )
+        # The money came back, so it no longer counts against the spend limit.
+        # Best effort: a leftover record only makes the limit stricter for 24h.
+        try:
+            from bot.services.spending_limits import spending_limit_service
+
+            spending_limit_service.release_withdrawal(row["id"])
+        except Exception:
+            logger.warning("Could not release spend record for tx_id=%s", row["id"], exc_info=True)
         logger.warning(
             "Withdraw reconciler refunded tx_id=%s user=%s %s %s (never confirmed on-chain)",
             row["id"],

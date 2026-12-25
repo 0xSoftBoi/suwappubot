@@ -489,11 +489,15 @@ export const api = {
     return request<WalletSummary>('/terminal/wallet/summary')
   },
 
-  // Withdraw a custodial balance to an external address (authed, money path).
-  withdrawFunds(params: { chain: string; token: string; amount: number; toAddress: string; memo?: string }) {
+  // Send a custodial balance to an external address (authed, money path).
+  // `amount` is the exact decimal string; the server rejects JSON numbers.
+  withdrawFunds(params: { chain: string; token: string; amount: string; toAddress: string; idempotency_key: string }) {
     return request<WalletWithdrawResult>('/terminal/wallet/withdraw', {
       method: 'POST',
       body: JSON.stringify(params),
+      // Longer than the default 20s (and the 60s proxy limit): giving up early
+      // here would only turn a clear answer into an unknown one.
+      signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(70_000) : undefined,
     })
   },
 
