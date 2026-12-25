@@ -30,6 +30,7 @@ from bot.config.chains import CHAINS, ChainType
 from bot.config.tokens import TOKENS, NATIVE_TOKEN_ADDRESS, get_token_by_symbol, get_token_decimals
 from bot.config.settings import settings
 from bot.utils.tx_hash import canonical_tx_hash, tx_hash_variants
+from bot.utils.visitor_limit import limit_visitor, visitor_ip
 from bot.models.user import User, Wallet
 from bot.models.swap import SwapTransaction
 from bot.models.support import SupportTicket, TicketKind, TicketStatus
@@ -1752,36 +1753,13 @@ async def submit_mobile_waitlist(payload: MobileWaitlistRequest):
 # ---------------------------------------------------------------------------
 
 
-async def _waitlist_rate_limit(
-    endpoint_func, request: Request, max_requests: int, window_seconds: int
-):
-    """Per-IP rate limit for a waitlist route. Same UserRateLimiter pattern as
-    terminal_token_intel (api/routes/terminal.py) — lazy-inits one limiter
-    per endpoint function and keys it by client IP."""
-    from bot.utils.rate_limiter import RateLimitExceeded, UserRateLimiter
-
-    limiter = getattr(endpoint_func, "_limiter", None)
-    if limiter is None:
-        limiter = UserRateLimiter(max_requests=max_requests, window_seconds=window_seconds)
-        endpoint_func._limiter = limiter
-    client_ip = request.client.host if request.client else "unknown"
-    try:
-        await limiter.check(client_ip)
-    except RateLimitExceeded as e:
-        raise HTTPException(
-            status_code=429,
-            detail="Rate limit exceeded, try again shortly",
-            headers={"Retry-After": str(max(1, int(getattr(e, "retry_after", 60))))},
-        )
-
-
 @router.get("/waitlist/availability", response_model=WaitlistAvailabilityResponse)
 async def waitlist_availability(request: Request, handle: str = Query(...)):
     """Live handle-availability check for the reservation waitlist's keystroke
     debounce. Public, no auth. Rate-limited per IP (called on every keystroke,
     must respond fast) — see contract at /webapp/waitlist/availability."""
-    # 60/min per IP: generous enough for keystroke debounce, still bounds abuse.
-    await _waitlist_rate_limit(waitlist_availability, request, 60, 60)
+    # 60/min per visitor: generous enough for keystroke debounce, still bounds abuse.
+    await limit_visitor("waitlist_availability", request, 60)
 
     from bot.models.waitlist import WaitlistSignup
     from bot.services.waitlist_service import normalize_handle, validate_handle_format
@@ -1812,7 +1790,7 @@ async def waitlist_reserve(payload: WaitlistReserveRequest, request: Request):
     honeypot (same pattern as /mobile-waitlist): a non-empty value returns a
     fake success and persists nothing.
     """
-    await _waitlist_rate_limit(waitlist_reserve, request, 10, 60)
+    await limit_visitor("waitlist_reserve", request, 10)
 
     if (payload.website or "").strip():
         return WaitlistReserveResponse(ok=True)
@@ -1842,8 +1820,7 @@ async def waitlist_reserve(payload: WaitlistReserveRequest, request: Request):
     attribution_json = (
         json.dumps(payload.attribution) if isinstance(payload.attribution, dict) else None
     )
-    client_ip = request.client.host if request.client else None
-    ip_hash_val = hash_ip(client_ip)
+    ip_hash_val = hash_ip(visitor_ip(request))
 
     try:
         with get_session() as session:
@@ -1928,7 +1905,7 @@ async def waitlist_status(request: Request, code: str = Query(...)):
 
     Public, no auth. Never exposes email/telegram/attribution/ip_hash.
     """
-    await _waitlist_rate_limit(waitlist_status, request, 30, 60)
+    await limit_visitor("waitlist_status", request, 30)
 
     from bot.models.waitlist import WaitlistSignup
     from bot.services.waitlist_service import (
@@ -1967,7 +1944,7 @@ async def waitlist_status(request: Request, code: str = Query(...)):
 async def waitlist_leaderboard(request: Request, limit: int = Query(10)):
     """Public referral leaderboard. Only ever exposes rank/handle/referral_count
     — never email, telegram, or attribution."""
-    await _waitlist_rate_limit(waitlist_leaderboard, request, 30, 60)
+    await limit_visitor("waitlist_leaderboard", request, 30)
 
     from bot.services.waitlist_service import get_leaderboard, get_total_signups
 

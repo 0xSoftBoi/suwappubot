@@ -115,6 +115,9 @@ class APIRateLimiter:
         return await limiter.wait_and_acquire()
 
 
+_MAX_TRACKED_KEYS = 10_000
+
+
 class UserRateLimiter:
     """Per-user rate limiter for bot commands."""
 
@@ -149,6 +152,14 @@ class UserRateLimiter:
         async with self._lock:
             now = datetime.now(timezone.utc)
             cutoff = now - timedelta(seconds=self.window_seconds)
+
+            # Forget callers with nothing left in the window, so a limiter keyed by
+            # IP address does not grow for as long as the process lives.
+            if len(self._user_requests) > _MAX_TRACKED_KEYS:
+                for key in [
+                    k for k, seen in self._user_requests.items() if not seen or seen[-1] <= cutoff
+                ]:
+                    del self._user_requests[key]
 
             # Clean old requests
             self._user_requests[user_id] = [
