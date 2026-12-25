@@ -142,6 +142,14 @@ const SOCIAL_EXACT_ROUTES = new Set([
 	`GET ${SOCIAL_STREAM_PATH}`,
 	'GET /webapp/social/signals',
 	'POST /webapp/social/signals',
+	// Paper trading and attribution (api/routes/social_paper.py). Simulated
+	// balances and notes only, so these need a session but no trading proof.
+	'POST /webapp/social/paper/preview',
+	'POST /webapp/social/paper/fills',
+	'GET /webapp/social/paper/fills',
+	'GET /webapp/social/paper/account',
+	'POST /webapp/social/paper/reset',
+	'POST /webapp/social/actions',
 ])
 const SOCIAL_FEED_ROUTE = /^\/webapp\/social\/feed\/(for-you|following|latest)$/
 const SOCIAL_EVENT_ROUTE = /^\/webapp\/social\/events\/[0-9a-f-]{36}(\/risk)?$/

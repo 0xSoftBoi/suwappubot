@@ -1205,6 +1205,11 @@ class Settings(BaseSettings):
     SOCIAL_FEED_ENABLED: bool = Field(
         default=False, description="Master switch for the social trading feed and event stream"
     )
+    # Paper trading from feed cards. Simulated balances only: nothing behind this
+    # flag can sign, submit or build a transaction. Needs SOCIAL_FEED_ENABLED too.
+    SOCIAL_PAPER_TRADING_ENABLED: bool = Field(
+        default=False, description="Enable paper trading from the social feed"
+    )
 
     # Multi-provider LLM (direct provider keys, no aggregator) + credit
     # metering. OFF by default: with the flag off, NL parsing keeps today's

@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session, aliased
 from bot.models.copy_trading import CopyFollow, TraderProfile
 from bot.models.positions import UserPosition
 from bot.models.social_feed import SocialFollow, SocialTradeEvent
-from bot.services.social_feed.actions import card_action, risk_reference
+from bot.services.social_feed.actions import actions_paused, card_action, risk_reference
 from bot.services.social_feed.ranking import Signals, score, spread
 from bot.services.social_feed.serialize import related_profiles, serialize_event
 from bot.services.social_feed.stream import head_cursor
@@ -114,6 +114,7 @@ def _roots(session: Session, scope: ViewerScope):
 def _hydrate(session: Session, viewer_id: int, rows: list, followed: set[int]) -> list[dict]:
     """Everything a card needs in one payload, with the latest correction applied."""
     now = datetime.utcnow()
+    paused = actions_paused(session)
     events = [event for event, _p, _s in rows]
     related = related_profiles(session, events)
     received: dict[str, float] = {}
@@ -135,7 +136,7 @@ def _hydrate(session: Session, viewer_id: int, rows: list, followed: set[int]) -
         if card["actor"]:
             card["actor"]["isFollowed"] = event.actor_user_id in followed
             card["actor"]["isYou"] = event.actor_user_id == viewer_id
-        card["action"] = card_action(event, now)
+        card["action"] = card_action(event, now, paused=paused)
         card["risk"] = risk_reference(event)
         cards.append(card)
     return cards

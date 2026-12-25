@@ -21,6 +21,7 @@ from bot.config.settings import settings
 from bot.config.tokens import get_token_address
 from bot.models.social_feed import SocialSignal
 from bot.services.social_feed import feed, preferences, stream
+from bot.services.social_feed.actions import apply_risk
 from bot.services.social_feed.serialize import iso
 from bot.services.social_feed.visibility import (
     MUTE_TOKEN,
@@ -74,7 +75,8 @@ def parse_cursor(raw: Optional[str]) -> Optional[int]:
 @router.get("/config")
 async def social_config() -> dict:
     """Which social features this deployment has switched on. Safe to call signed out."""
-    return {"feed": bool(settings.SOCIAL_FEED_ENABLED)}
+    feed_on = bool(settings.SOCIAL_FEED_ENABLED)
+    return {"feed": feed_on, "paper": feed_on and bool(settings.SOCIAL_PAPER_TRADING_ENABLED)}
 
 
 class SharingUpdate(BaseModel):
@@ -193,18 +195,11 @@ RISK_STATUS = {"safe": "no_warnings", "caution": "caution", "danger": "high"}
 RISK_CACHE_SECONDS = 300
 
 
-@router.get("/events/{event_id}/risk")
-async def get_event_risk(event_id: str, user_id: int = Depends(current_user_id)) -> dict:
-    """Token warnings for a card, fetched when the card is on screen."""
+async def token_risk(chain: str, token: str) -> dict:
+    """Token warnings as every social screen shows them. Shared and cached per token."""
     from api.routes.terminal import get_terminal_token_safety
 
-    card = await run_in_db(feed.read_card, user_id, event_id)
-    if card is None:
-        raise HTTPException(status_code=404, detail="This trade is no longer shared")
-    market = card["trade"] or card["momentum"]
-    chain, token = market["chain"] or "", market["token"] or ""
     unknown = {"status": "unknown", "flags": [], "sources": [], "checkedAt": None}
-
     address = get_token_address(token, chain)
     if not address:
         return unknown
@@ -223,6 +218,20 @@ async def get_event_risk(event_id: str, user_id: int = Depends(current_user_id))
     }
     await redis_cache.set(key, result, ttl_seconds=RISK_CACHE_SECONDS)
     return result
+
+
+@router.get("/events/{event_id}/risk")
+async def get_event_risk(event_id: str, user_id: int = Depends(current_user_id)) -> dict:
+    """Token warnings for a card, fetched when the card is on screen.
+
+    ``action`` is the card's action again, now that the warnings are known.
+    """
+    card = await run_in_db(feed.read_card, user_id, event_id)
+    if card is None:
+        raise HTTPException(status_code=404, detail="This trade is no longer shared")
+    market = card["trade"] or card["momentum"]
+    risk = await token_risk(market["chain"] or "", market["token"] or "")
+    return {**risk, "action": apply_risk(card["action"], risk["status"])}
 
 
 async def _set_follow(trader_id: int, user_id: int, follow: bool) -> dict:
