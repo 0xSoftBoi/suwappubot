@@ -76,6 +76,7 @@ from bot.utils.quote_validator import quote_validator
 from bot.utils.exceptions import SwapError, SwapBroadcastUnknown
 from bot.services.event_bus import event_bus
 from database.db import get_session, run_in_db
+from bot.services.solana_expiry import record_last_valid_height
 from bot.services.swap_nonce import (
     PREP_LEG,
     SWAP_LEG,
@@ -5639,7 +5640,9 @@ class SwapEngine:
         tx_bytes = base64.b64decode(swap_tx.swap_transaction)
         signed_tx = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
 
-        return await self._send_signed_solana_tx(signed_tx)
+        return await self._send_signed_solana_tx(
+            signed_tx, last_valid_block_height=swap_tx.last_valid_block_height
+        )
 
     # JSON-RPC codes with which a Solana node refuses sendTransaction before
     # forwarding it: malformed request (-3260x), failed preflight simulation,
@@ -5648,7 +5651,9 @@ class SwapEngine:
         {-32600, -32601, -32602, -32002, -32003, -32005, -32013, -32015, -32016}
     )
 
-    async def _send_signed_solana_tx(self, signed_tx: bytes) -> str:
+    async def _send_signed_solana_tx(
+        self, signed_tx: bytes, last_valid_block_height: Optional[int] = None
+    ) -> str:
         """Broadcast a signed Solana transaction and return its signature. [MONEY-PATH]
 
         The signature is read from the signed bytes first, so it is known even if
@@ -5656,9 +5661,16 @@ class SwapEngine:
         refused the transaction. Any other outcome may have reached the network and
         raises ``SwapBroadcastUnknown``: reported as a plain failure it would be
         refunded and could be sent a second time.
+
+        ``last_valid_block_height`` is the expiry of this transaction's own
+        blockhash. Any caller that knows it should pass it: it is what lets
+        tx_poller settle a transaction that never landed as FAILED. Without it such
+        a row stays UNKNOWN. Leave it out for a durable-nonce transaction, which
+        does not expire.
         """
         # Unreadable bytes raise here, before anything is sent.
         signature = str(VersionedTransaction.from_bytes(signed_tx).signatures[0])
+        await record_last_valid_height(signature, last_valid_block_height)
         payload = {
             "jsonrpc": "2.0",
             "id": 1,
