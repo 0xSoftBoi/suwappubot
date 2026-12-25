@@ -24,4 +24,4 @@ class MorphoPosition(Base):
     opened_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
     closed_at = Column(DateTime, nullable=True)
     last_hf = Column(Numeric(20, 6), nullable=True)  # None until first poll / debt-free
-    notified_tier = Column(String(16), nullable=True)  # None | "warn" | "urgent"
+    notified_tier = Column(String(16), nullable=True)  # None | "warn:sent" | "urgent:sent"
