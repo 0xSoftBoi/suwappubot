@@ -23,6 +23,7 @@ import logging
 from typing import Optional, List
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from solders.transaction import VersionedTransaction
 from web3 import Web3
 from sqlalchemy.exc import IntegrityError
 import aiohttp
@@ -75,6 +76,7 @@ from bot.utils.quote_validator import quote_validator
 from bot.utils.exceptions import SwapError, SwapBroadcastUnknown
 from bot.services.event_bus import event_bus
 from database.db import get_session, run_in_db
+from bot.services.solana_expiry import record_last_valid_height
 from bot.services.swap_nonce import (
     PREP_LEG,
     SWAP_LEG,
@@ -5201,22 +5203,10 @@ class SwapEngine:
             tx_bytes = base64.b64decode(tx_data)
             signed_tx = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
 
-            # Submit to Solana
-            session = await get_http_session()
-            payload = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "sendTransaction",
-                "params": [
-                    base64.b64encode(signed_tx).decode(),
-                    {"encoding": "base64", "skipPreflight": False},
-                ],
-            }
-            async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
-                result = await resp.json()
-                if "error" in result:
-                    raise SwapError(f"Transaction failed: {result['error']}")
-                return result["result"]
+            # Li.Fi does not return the blockhash's expiry. If it becomes known, pass it
+            # as last_valid_block_height, and tx_poller settles a same-chain swap that
+            # never landed. A cross-chain row goes by Li.Fi's own status instead.
+            return await self._send_signed_solana_tx(signed_tx)
         elif chain.chain_type == ChainType.TRON:
             # TRON transaction via Li.Fi
             tx_hash = await self.wallet_service.sign_and_broadcast_tron_transaction(
@@ -5638,8 +5628,37 @@ class SwapEngine:
         tx_bytes = base64.b64decode(swap_tx.swap_transaction)
         signed_tx = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
 
-        # Submit to Solana
-        session = await get_http_session()
+        return await self._send_signed_solana_tx(
+            signed_tx, last_valid_block_height=swap_tx.last_valid_block_height
+        )
+
+    # JSON-RPC codes with which a Solana node refuses sendTransaction before
+    # forwarding it: malformed request (-3260x), failed preflight simulation,
+    # bad signature, unhealthy node, unsupported transaction version, lagging slot.
+    _SOLANA_REFUSED_CODES = frozenset(
+        {-32600, -32601, -32602, -32002, -32003, -32005, -32013, -32015, -32016}
+    )
+
+    async def _send_signed_solana_tx(
+        self, signed_tx: bytes, last_valid_block_height: Optional[int] = None
+    ) -> str:
+        """Broadcast a signed Solana transaction and return its signature. [MONEY-PATH]
+
+        The signature is read from the signed bytes first, so it is known even if
+        the node's reply is lost. Raises a plain ``SwapError`` only when the node
+        refused the transaction. Any other outcome may have reached the network and
+        raises ``SwapBroadcastUnknown``: reported as a plain failure it would be
+        refunded and could be sent a second time.
+
+        ``last_valid_block_height`` is the expiry of this transaction's own
+        blockhash. Any caller that knows it should pass it: it is what lets
+        tx_poller settle a transaction that never landed as FAILED. Without it such
+        a row stays UNKNOWN. Leave it out for a durable-nonce transaction, which
+        does not expire.
+        """
+        # Unreadable bytes raise here, before anything is sent.
+        signature = str(VersionedTransaction.from_bytes(signed_tx).signatures[0])
+        await record_last_valid_height(signature, last_valid_block_height)
         payload = {
             "jsonrpc": "2.0",
             "id": 1,
@@ -5649,11 +5668,35 @@ class SwapEngine:
                 {"encoding": "base64", "skipPreflight": False},
             ],
         }
-        async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
-            result = await resp.json()
-            if "error" in result:
-                raise SwapError(f"Transaction failed: {result['error']}")
-            return result["result"]
+        session = await get_http_session()
+        try:
+            async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
+                status = resp.status
+                # The gateway turned the request away (auth, rate limit).
+                refused = status in (401, 403, 429)
+                result = {} if refused else await resp.json()
+        except Exception as e:
+            # Type only: aiohttp messages can carry the RPC URL and its key.
+            reason = f"No readable reply ({type(e).__name__})"
+            logger.error("Solana broadcast outcome unknown: %s: %s", signature, reason)
+            raise SwapBroadcastUnknown(signature, reason) from e
+
+        if refused:
+            raise SwapError(f"Transaction failed: Solana RPC refused the request (HTTP {status})")
+        error = result.get("error") if isinstance(result, dict) else None
+        if status < 500 and isinstance(result, dict) and not error and result.get("result"):
+            return signature
+        if (
+            status < 500
+            and isinstance(error, dict)
+            and error.get("code") in self._SOLANA_REFUSED_CODES
+            # "Already processed" is a preflight failure too, but it means that
+            # these very bytes are on-chain.
+            and "already been processed" not in str(error).lower()
+        ):
+            raise SwapError(f"Transaction failed: {error}")
+        logger.error("Solana broadcast outcome unknown: %s (HTTP %s)", signature, status)
+        raise SwapBroadcastUnknown(signature, f"HTTP {status}, error: {str(error)[:200]}")
 
     async def _execute_cow_swap(self, quote: SwapQuote, wallet_data: dict) -> str:
         """Execute a swap via CoW Protocol (MEV-protected batch auction).
@@ -7555,22 +7598,8 @@ class SwapEngine:
             # Solana: OKX returns base64-encoded transaction
             tx_bytes = base64.b64decode(tx_data.get("data", ""))
             signed_tx = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
-
-            session = await get_http_session()
-            payload = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "sendTransaction",
-                "params": [
-                    base64.b64encode(signed_tx).decode(),
-                    {"encoding": "base64", "skipPreflight": False},
-                ],
-            }
-            async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
-                result = await resp.json()
-                if "error" in result:
-                    raise SwapError(f"OKX DEX Solana tx failed: {result['error']}")
-                return result["result"]
+            # OKX does not return the blockhash's expiry; see _execute_lifi_swap.
+            return await self._send_signed_solana_tx(signed_tx)
 
         elif chain.chain_type == ChainType.TRON:
             # TRON: sign and broadcast via TronGrid
