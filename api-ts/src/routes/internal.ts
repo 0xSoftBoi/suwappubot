@@ -6,6 +6,7 @@ import { runEffectEither } from '../runtime'
 import { SwapService, UserService, EventBus } from '../services'
 import { StripeService } from '../services/StripeService'
 import type { QuoteParams } from '../services/SwapService'
+import { internalEnterpriseRoutes } from './enterprise'
 
 /**
  * Internal API routes for service-to-service communication.
@@ -13,6 +14,9 @@ import type { QuoteParams } from '../services/SwapService'
  * Called by the Python bot to consolidate logic in api-ts.
  */
 export const internalRoutes = new Hono()
+
+// Enterprise org lookups and read-only key creation for the bot's /org command
+internalRoutes.route('/enterprise', internalEnterpriseRoutes)
 
 // ─── Swap Routes ────────────────────────────────────────────
 
