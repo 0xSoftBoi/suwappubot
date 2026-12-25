@@ -1,4 +1,4 @@
-import { randomBytes } from 'crypto'
+import { createHash, randomBytes } from 'crypto'
 import { Effect, Either } from 'effect'
 import { Hono } from 'hono'
 import type { Agent } from '../db'
@@ -7,6 +7,7 @@ import { buildClobAuthMessage, buildOrderTypedData, hashEip712Order, resolveBuil
 import { logger } from '../lib/logger'
 import { agentError } from '../lib/agentError'
 import { lookupAgentNativeCap } from '../lib/agentWalletCapLookup'
+import { claimIntent, completeIntent, releaseIntent } from '../lib/executionIntentClaim'
 import { agentBearerAuth, regionGate } from '../middleware'
 import { runEffectEither } from '../runtime'
 import { PolymarketService } from '../services/PolymarketService'
@@ -236,6 +237,14 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 	const orderParams = parsed.data
 	const agentId = String(agent.id)
 
+	// Same header and format as POST /v1/agent/swap/execute.
+	const idempotencyKey = c.req.header('Idempotency-Key')?.trim()
+	if (idempotencyKey && !/^[A-Za-z0-9_.:-]{1,64}$/.test(idempotencyKey)) {
+		return agentError(c, 400, 'VALIDATION_ERROR', 'Invalid Idempotency-Key', {
+			hint: 'Use 1-64 characters from A-Za-z0-9_.:-',
+		})
+	}
+
 	// MONEY-PATH. Fail-closed wallet cap gate. Prediction orders move USDC via
 	// signed EIP-712 payloads, so a native-value cap cannot be evaluated for
 	// them: block placement entirely while any cap policy exists. Same lookup as
@@ -286,6 +295,51 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 			)
 		}
 	}
+
+	// MONEY-PATH. With a key, claim it before anything is signed. The claim is only
+	// given up when the order certainly was not placed; an unknown outcome keeps
+	// it, so the same key can never place a second order.
+	let claimId: string | null = null
+	const fingerprint = createHash('sha256')
+		.update(JSON.stringify([orderParams.tokenId, orderParams.side, orderParams.price, orderParams.size]))
+		.digest('hex')
+	if (idempotencyKey) {
+		const claim = await runEffectEither(
+			claimIntent({
+				principalKey: `agent:${agentId}:predict_order`,
+				idempotencyKey,
+				intentType: 'predict_order',
+				fingerprint,
+			}),
+		)
+		if (Either.isLeft(claim)) {
+			logger.error({ event: 'predict_order_claim_failed', agentId, error: String(claim.left) }, '[Predict] idempotency claim failed')
+			c.header('Retry-After', '5')
+			return agentError(c, 503, 'INTERNAL', 'Could not record the Idempotency-Key, so nothing was signed or sent. Retry shortly with the same key.')
+		}
+		if (claim.right.id === null) {
+			const { prior } = claim.right
+			if (prior.fingerprint !== fingerprint) {
+				return agentError(c, 409, 'VALIDATION_ERROR', 'This Idempotency-Key was already used for a different order.', {
+					hint: 'Use a new key for a new order.',
+				})
+			}
+			if (prior.response !== undefined) return c.json({ order: prior.response })
+			return agentError(c, 409, 'VALIDATION_ERROR', 'This order was already submitted and has no confirmed result yet.', {
+				hint: 'Check GET /v1/agent/predict/orders and /positions before placing it again with a new key.',
+			})
+		}
+		claimId = claim.right.id
+	}
+	// If this write fails the claim simply stays, which can only block a repeat.
+	const settle = async (write: ReturnType<typeof completeIntent> | ReturnType<typeof releaseIntent>) => {
+		const settled = await runEffectEither(write)
+		if (Either.isLeft(settled)) {
+			logger.error({ event: 'predict_order_claim_not_updated', agentId, claimId, error: String(settled.left) }, '[Predict] idempotency claim not updated')
+		}
+	}
+	// True from the moment the order is sent until the CLOB gives a clear answer.
+	let outcomeUnknown = false
 
 	const result = await runEffectEither(
 		Effect.gen(function* () {
@@ -398,8 +452,12 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 				builder: builderCode,
 			}
 
-			const typedData = buildOrderTypedData(orderData, negRisk)
-			const orderHash = hashEip712Order(typedData)
+			// Encoding throws on amounts it cannot express (e.g. a size of 1e30). Fail
+			// normally, so the claim is released: nothing has been signed.
+			const orderHash = yield* Effect.try({
+				try: () => hashEip712Order(buildOrderTypedData(orderData, negRisk)),
+				catch: () => new ValidationError({ message: 'Order cannot be encoded. Check price and size.' }),
+			})
 
 			// Sign via Turnkey (pre-hashed, use NO_OP)
 			const hashHex = orderHash.startsWith('0x') ? orderHash.slice(2) : orderHash
@@ -415,15 +473,21 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 			// the digest above so the serialized REST body matches the signature.
 			// orderType defaults to GTC (resting limit order); FOK/FAK/GTD can be
 			// surfaced later via the request schema.
+			outcomeUnknown = true
 			const clobOrder = yield* pm.placeOrder(credentials, walletAddress, {
 				order: orderData,
 				signature: sig.signature,
 				orderType: 'GTC',
 			}).pipe(
-				Effect.mapError((e) => new ExternalServiceError({
-					message: `CLOB order placement failed: ${e.message}`,
-					service: 'polymarket-clob',
-				})),
+				Effect.mapError((e) => {
+					const { status } = e as { status?: number }
+					// 408 is a timeout, not a refusal.
+					outcomeUnknown = !(status !== undefined && status >= 400 && status < 500 && status !== 408)
+					return new ExternalServiceError({
+						message: `CLOB order placement failed: ${e.message}`,
+						service: 'polymarket-clob',
+					})
+				}),
 			)
 
 			return clobOrder
@@ -432,9 +496,25 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 
 	if (Either.isLeft(result)) {
 		const { status, body } = mapErrorToResponse(result.left)
+		if (claimId && !outcomeUnknown) await settle(releaseIntent(claimId))
+		if (claimId && outcomeUnknown) {
+			return c.json(
+				{
+					...body,
+					retryable: false,
+					error_guidance: 'The order may have been placed. Check GET /v1/agent/predict/orders and /positions before placing it again with a new key.',
+				},
+				status,
+			)
+		}
 		return c.json(body, status)
 	}
 
+	if (claimId) {
+		// The CLOB can answer 200 with success=false: nothing was placed.
+		const refused = (result.right as { success?: boolean }).success === false
+		await settle(refused ? releaseIntent(claimId) : completeIntent(claimId, fingerprint, result.right))
+	}
 	return c.json({ order: result.right })
 })
 

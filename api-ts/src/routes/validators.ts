@@ -235,7 +235,7 @@ export const WebhookEventsQuerySchema = z.object({
 })
 
 export const PlaceOrderSchema = z.object({
-	tokenId: z.string().min(1, 'tokenId is required'),
+	tokenId: z.string().min(1, 'tokenId is required').regex(/^\d+$/, 'tokenId must be a decimal token id'),
 	price: z
 		.string()
 		.min(1, 'price is required')

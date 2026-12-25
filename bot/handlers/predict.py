@@ -1469,6 +1469,7 @@ async def history_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 "filled": "\U0001f7e2",
                 "cancelled": "\u26aa",
                 "failed": "\U0001f534",
+                "unconfirmed": "\u26a0\ufe0f",
             }.get(order.status, "\u2753")
 
             amount_str = format_usdc(order.amount_usdc) if order.amount_usdc else "N/A"

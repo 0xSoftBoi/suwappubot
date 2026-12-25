@@ -66,6 +66,66 @@ def _snapshot_from_parent(parent: ExecutionParentOrder) -> ExecutionSnapshot:
 class ExecutionStore:
     """Single transactional write path for canonical operational execution truth."""
 
+    # --- client-keyed requests -------------------------------------------------
+    # The intent row is the claim: UNIQUE(principal_key, idempotency_key) lets one
+    # request win, across processes, before anything is signed. api-ts uses the
+    # same rows and metadata shape (api-ts/src/lib/executionIntentClaim.ts).
+
+    def claim_intent(
+        self,
+        session: Session,
+        *,
+        principal_key: str,
+        idempotency_key: str,
+        intent_type: str,
+        fingerprint: str,
+        user_id: Optional[int] = None,
+    ) -> tuple[Optional[str], dict]:
+        """Claim a client key before sending. Commit before acting on the result.
+
+        Returns ``(intent_id, {})`` for the winner. Otherwise ``(None, prior)``,
+        where ``prior`` holds the earlier request's ``fingerprint`` and, once its
+        outcome is known, its ``response``. No ``response`` means it is still
+        running or its outcome is unknown, so it must never be sent again.
+        """
+        intent = ExecutionIntent(
+            id=_uuid(),
+            user_id=user_id,
+            principal_key=principal_key,
+            idempotency_key=idempotency_key,
+            intent_type=intent_type,
+            metadata_json={"fingerprint": fingerprint},
+        )
+        try:
+            with session.begin_nested():
+                session.add(intent)
+                session.flush()
+            return intent.id, {}
+        except IntegrityError:
+            prior = (
+                session.query(ExecutionIntent)
+                .filter(
+                    ExecutionIntent.principal_key == principal_key,
+                    ExecutionIntent.idempotency_key == idempotency_key,
+                )
+                .first()
+            )
+            # None: the other request was refused and released its claim between
+            # our insert and this read. Report it as in progress.
+            return None, dict(prior.metadata_json or {}) if prior else {"fingerprint": fingerprint}
+
+    def complete_intent(
+        self, session: Session, *, intent_id: str, response: Mapping[str, Any]
+    ) -> None:
+        """Store the result that later requests with the same key get back."""
+        intent = session.get(ExecutionIntent, intent_id)
+        if intent:
+            intent.metadata_json = {**(intent.metadata_json or {}), "response": dict(response)}
+
+    def release_intent(self, session: Session, *, intent_id: str) -> None:
+        """Free the key. Only for a request that certainly placed nothing."""
+        session.query(ExecutionIntent).filter(ExecutionIntent.id == intent_id).delete()
+
     def ensure_legacy_parent(
         self,
         session: Session,

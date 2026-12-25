@@ -12,6 +12,10 @@ from database.db import get_session
 logger = logging.getLogger(__name__)
 
 
+class OrderNotPlacedError(Exception):
+    """HyperLiquid certainly holds no order from this attempt, so it can be retried."""
+
+
 class PerpsService:
     """Service for managing perpetual trading positions."""
 
@@ -164,10 +168,11 @@ class PerpsService:
             sl_price=sl_price,
             builder_address=builder_address,
             builder_fee_tenths_bps=builder_fee if builder_address else None,
+            raise_if_unknown=True,
         )
 
         if not result:
-            raise Exception("Failed to place order on HyperLiquid")
+            raise OrderNotPlacedError("Failed to place order on HyperLiquid")
 
         # Get mark price for entry
         mark_price = await self._client.get_mark_price(market)
@@ -375,10 +380,11 @@ class PerpsService:
             is_cross=margin_mode == "cross",
             builder_address=builder_address,
             builder_fee_tenths_bps=builder_fee if builder_address else None,
+            raise_if_unknown=True,
         )
 
         if not result:
-            raise Exception("Failed to place limit order on HyperLiquid")
+            raise OrderNotPlacedError("Failed to place limit order on HyperLiquid")
 
         # A GTC limit usually rests ("open"); it may fill instantly if it crosses
         # the book (then the position shows up in the live poll).

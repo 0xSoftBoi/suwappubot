@@ -5,7 +5,9 @@ import { useAuth } from '../../contexts/AuthContext'
 import { usePerpsFunding, formatCountdown, formatFundingPct } from '../../hooks/usePerpsFunding'
 import { usePerpsMarginMode } from '../../hooks/usePerpsMarginMode'
 import { usePerpsAccount, useExecutePerps } from '../../hooks/useTerminalPerps'
+import { useIdempotencyKey } from '../../hooks/bank/useIdempotencyKey'
 import { ConnectHyperliquid } from './ConnectHyperliquid'
+import { BlockedOrderNotice } from '../trade/BlockedOrderNotice'
 import { usePersistentState } from '../../lib/persist'
 import type { MarginMode } from '../../types/perps'
 import { clampLeverage, isLeverageValid, normalizeMaxLeverage } from '../../lib/perpsRisk'
@@ -36,6 +38,13 @@ export function PerpsPanel({ markets, selectedMarket, onSelectMarket }: Props) {
 
   const { data: account } = usePerpsAccount()
   const execute = useExecutePerps()
+  // Pressing again after a lost response re-sends the same key, so the server
+  // returns the first order instead of opening a second one.
+  const intent = JSON.stringify(['perps', selectedMarket, side, orderType, size, limitPrice, tpPrice, slPrice, leverage, marginMode])
+  const orderKey = useIdempotencyKey(intent)
+  // A repeat the server refused because the first attempt is unconfirmed. Tied to
+  // the intent, so editing the ticket hides it.
+  const [blocked, setBlocked] = useState<{ intent: string; detail: string } | null>(null)
 
   const market = markets?.find((m: HLMarket) => m.name === selectedMarket)
   const maxLeverage = normalizeMaxLeverage(market?.maxLeverage)
@@ -119,8 +128,10 @@ export function PerpsPanel({ markets, selectedMarket, onSelectMarket }: Props) {
     if (!market || !(sizeNum > 0)) return
     if (!leverageValid) return
     if (isLimit && !(limitNum > 0)) return
+    setBlocked(null)
     try {
       const res = await execute.mutateAsync({
+        idempotencyKey: orderKey.current(),
         market: selectedMarket,
         side,
         size: sizeNum,
@@ -131,7 +142,10 @@ export function PerpsPanel({ markets, selectedMarket, onSelectMarket }: Props) {
         tpPrice: !isLimit && tpNum > 0 ? tpNum : undefined,
         slPrice: !isLimit && slNum > 0 ? slNum : undefined,
       })
-      if (res.kind === 'order' && res.order) {
+      orderKey.reset()
+      if (res.replayed) {
+        toast('This order was already placed. No new order was sent.')
+      } else if (res.kind === 'order' && res.order) {
         toast.success(
           `Limit ${side} ${res.order.size} ${market.asset} resting @ $${res.order.price.toFixed(2)}`,
         )
@@ -145,8 +159,15 @@ export function PerpsPanel({ markets, selectedMarket, onSelectMarket }: Props) {
       setTpPrice('')
       setSlPrice('')
     } catch (e) {
-      toast.error((e as { detail?: string })?.detail || 'Order failed. Try again.')
+      const { detail, status } = (e ?? {}) as { detail?: string; status?: number }
+      if (status === 409 && detail) setBlocked({ intent, detail })
+      else toast.error(detail || 'Order failed. Try again.')
     }
+  }
+
+  function placeNew() {
+    orderKey.reset()
+    void submit()
   }
 
   return (
@@ -444,6 +465,10 @@ export function PerpsPanel({ markets, selectedMarket, onSelectMarket }: Props) {
             />
           </div>
         </div>
+      )}
+
+      {blocked?.intent === intent && (
+        <BlockedOrderNotice detail={blocked.detail} disabled={!canSubmit} onPlaceNew={placeNew} />
       )}
 
       {/* Execute — gated behind sign-in + HyperLiquid connect */}
