@@ -110,7 +110,7 @@ async def test_get_org_members_returns_raw_list_if_response_is_list():
 
 @pytest.mark.asyncio
 async def test_get_org_members_calls_correct_endpoint():
-    """get_org_members calls the /enterprise/orgs/{org_id}/members path."""
+    """get_org_members calls the /internal/enterprise/orgs/{org_id}/members path."""
     client = _make_client()
     mock_request = AsyncMock(return_value={"members": []})
 
@@ -119,8 +119,8 @@ async def test_get_org_members_calls_correct_endpoint():
 
     mock_request.assert_called_once_with(
         "GET",
-        "/enterprise/orgs/org-abc/members",
-        params={"telegram_id": 42},
+        "/internal/enterprise/orgs/org-abc/members",
+        acting_telegram_id=42,
     )
 
 
@@ -158,7 +158,7 @@ async def test_get_org_api_keys_returns_raw_list_if_response_is_list():
 
 @pytest.mark.asyncio
 async def test_get_org_api_keys_calls_correct_endpoint():
-    """get_org_api_keys calls /enterprise/orgs/{org_id}/api-keys."""
+    """get_org_api_keys calls /internal/enterprise/orgs/{org_id}/api-keys."""
     client = _make_client()
     mock_request = AsyncMock(return_value={"keys": []})
 
@@ -167,8 +167,8 @@ async def test_get_org_api_keys_calls_correct_endpoint():
 
     mock_request.assert_called_once_with(
         "GET",
-        "/enterprise/orgs/org-xyz/api-keys",
-        params={"telegram_id": 7},
+        "/internal/enterprise/orgs/org-xyz/api-keys",
+        acting_telegram_id=7,
     )
 
 
@@ -202,7 +202,7 @@ async def test_create_org_api_key_returns_key_dict():
 
 @pytest.mark.asyncio
 async def test_create_org_api_key_calls_correct_endpoint():
-    """create_org_api_key POSTs to /enterprise/orgs/{org_id}/api-keys with correct body."""
+    """create_org_api_key POSTs to /internal/enterprise/orgs/{org_id}/api-keys with the acting user."""
     client = _make_client()
     mock_request = AsyncMock(return_value={"key": {}, "rawKey": "sk_live_xxx"})
 
@@ -213,12 +213,12 @@ async def test_create_org_api_key_calls_correct_endpoint():
 
     mock_request.assert_called_once_with(
         "POST",
-        "/enterprise/orgs/org-abc/api-keys",
+        "/internal/enterprise/orgs/org-abc/api-keys",
         json_data={
-            "telegram_id": 42,
             "name": "My Key",
             "scopes": ["swap:read", "swap:write"],
         },
+        acting_telegram_id=42,
     )
 
 
