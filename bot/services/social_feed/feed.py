@@ -331,6 +331,17 @@ def read_card(viewer_id: int, event_id: str) -> Optional[dict]:
         return _hydrate(session, viewer_id, [row], followed_user_ids(session, viewer_id))[0]
 
 
+def visible_cards(session: Session, viewer_id: int, event_ids: list[str]) -> dict[str, dict]:
+    """Cards for the ids this viewer may see right now, keyed by id."""
+    if not event_ids:
+        return {}
+    scope = load_viewer_scope(session, viewer_id)
+    rows = _roots(session, scope).filter(SocialTradeEvent.event_id.in_(event_ids)).all()
+    rows = drop_thin_momentum(session, [row for row in rows if scope.allows(row[0])])
+    followed = followed_user_ids(session, viewer_id)
+    return {card["id"]: card for card in _hydrate(session, viewer_id, rows, followed)}
+
+
 MAX_FOLLOWS = 500
 
 

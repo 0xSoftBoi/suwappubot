@@ -1205,6 +1205,11 @@ class Settings(BaseSettings):
     SOCIAL_FEED_ENABLED: bool = Field(
         default=False, description="Master switch for the social trading feed and event stream"
     )
+    # Alerts about trades people follow. Needs SOCIAL_FEED_ENABLED too. Everyone
+    # starts with in-app alerts only and has to pick Telegram or push themselves.
+    SOCIAL_NOTIFICATIONS_ENABLED: bool = Field(
+        default=False, description="Follow preferences, inbox and delivery of social-trade alerts"
+    )
 
     # Multi-provider LLM (direct provider keys, no aggregator) + credit
     # metering. OFF by default: with the flag off, NL parsing keeps today's

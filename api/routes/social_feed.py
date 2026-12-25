@@ -74,7 +74,11 @@ def parse_cursor(raw: Optional[str]) -> Optional[int]:
 @router.get("/config")
 async def social_config() -> dict:
     """Which social features this deployment has switched on. Safe to call signed out."""
-    return {"feed": bool(settings.SOCIAL_FEED_ENABLED)}
+    enabled = bool(settings.SOCIAL_FEED_ENABLED)
+    return {
+        "feed": enabled,
+        "notifications": enabled and bool(settings.SOCIAL_NOTIFICATIONS_ENABLED),
+    }
 
 
 class SharingUpdate(BaseModel):

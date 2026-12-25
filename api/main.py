@@ -485,6 +485,11 @@ async def lifespan(app: FastAPI):
             from bot.services.social_feed.publisher import social_event_publisher
 
             await social_event_publisher.start()
+        # Alerts about followed trades. Also needs SOCIAL_NOTIFICATIONS_ENABLED.
+        with _track_degraded("social_notifier", "⚠️ Social notifier failed"):
+            from bot.services.social_feed.notifier import social_notifier
+
+            await social_notifier.start(bot=bot_app.bot if bot_initialized else None)
         # Resolves PENDING custodial withdrawal placeholders left behind by
         # crashes or ambiguous post-broadcast send failures (see
         # bot/services/withdraw_reconciler.py + PostBroadcastAmbiguous in
@@ -656,6 +661,12 @@ async def lifespan(app: FastAPI):
             await social_event_publisher.stop()
         except Exception as e:  # noqa: BLE001 - shutdown must not raise
             logger.warning(f"Social event publisher stop failed: {e}")
+        try:
+            from bot.services.social_feed.notifier import social_notifier
+
+            await social_notifier.stop()
+        except Exception as e:  # noqa: BLE001 - shutdown must not raise
+            logger.warning(f"Social notifier stop failed: {e}")
         await perps_monitor.stop()
         await hl_ecosystem_monitor.stop()
         await predict_monitor.stop()
@@ -903,6 +914,13 @@ app.include_router(social_router)
 from api.routes.social_feed import router as social_feed_router  # noqa: E402
 
 app.include_router(social_feed_router)
+
+# Follow preferences and the alert inbox (404s unless SOCIAL_NOTIFICATIONS_ENABLED).
+from api.routes.social_notifications import (  # noqa: E402
+    router as social_notifications_router,
+)
+
+app.include_router(social_notifications_router)
 
 try:
     from api.routes.internal import router as internal_router

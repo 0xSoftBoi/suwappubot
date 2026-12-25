@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Optional
+from typing import Iterable, Optional
 
 from sqlalchemy import and_, exists, func, or_
 from sqlalchemy.orm import Query, Session, aliased
@@ -142,16 +142,26 @@ class ViewerScope:
         return token_key(event.chain, event.token) not in self.hidden_tokens
 
 
-def load_viewer_scope(session: Session, viewer_id: int) -> ViewerScope:
-    scope = ViewerScope(viewer_id=viewer_id)
-    rows = session.query(SocialSignal.kind, SocialSignal.target).filter(
-        SocialSignal.viewer_id == viewer_id
+def load_viewer_scopes(session: Session, viewer_ids: Iterable[int]) -> dict[int, ViewerScope]:
+    """Scopes for many viewers at once.
+
+    Every rule about what a viewer does not see belongs here and nowhere else, so
+    that a feed read and a notification cannot disagree.
+    """
+    scopes = {viewer_id: ViewerScope(viewer_id=viewer_id) for viewer_id in viewer_ids}
+    rows = session.query(SocialSignal.viewer_id, SocialSignal.kind, SocialSignal.target).filter(
+        SocialSignal.viewer_id.in_(scopes)
     )
-    for kind, target in rows:
+    for viewer_id, kind, target in rows:
+        scope = scopes[viewer_id]
         if kind == MUTE_TRADER:
             scope.hidden_actor_ids.add(int(target))
         elif kind == MUTE_TOKEN:
             scope.hidden_tokens.add(target)
         elif kind == NOT_INTERESTED:
             scope.hidden_roots.add(target)
-    return scope
+    return scopes
+
+
+def load_viewer_scope(session: Session, viewer_id: int) -> ViewerScope:
+    return load_viewer_scopes(session, [viewer_id])[viewer_id]

@@ -272,6 +272,7 @@ from bot.handlers.copy import (
     profile_edit_conversation,
     copy_menu_callback_handler,
 )
+from bot.handlers.social_notifications import social_notification_action_handler
 
 # Token Sniping handlers
 from bot.handlers.snipe import snipe_conversation_handler
@@ -768,6 +769,9 @@ def add_handlers(application: Application) -> None:
     application.add_handler(mystats_callback_handler)
     application.add_handler(copy_now_callback_handler)
     application.add_handler(skip_copy_callback_handler)
+
+    # Mute and turn-off buttons under social-trade alerts
+    application.add_handler(social_notification_action_handler)  # ^sn:(mute|off):
 
     # Tempo MPP (Machine Payments Protocol) — /mpp
     # Gated OFF by default: the MPP hosts (api.mpp.dev / directory.mpp.dev) do
