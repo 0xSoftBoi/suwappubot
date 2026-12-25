@@ -1,11 +1,22 @@
-import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
+import { useState, useEffect, useMemo, useCallback, useRef, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import QRCode from 'qrcode'
 import toast from 'react-hot-toast'
 import { useAuth } from '../../contexts/AuthContext'
-import { useWalletSummary, useWithdraw } from '../../hooks/useWallet'
-import { TerminalSkeleton } from '../foundation'
-import type { WalletBalance } from '../../types/api'
+import { useSendFunds, useWalletSummary } from '../../hooks/useWallet'
+import {
+  addressProblem,
+  checkAmount,
+  detailText,
+  endSend,
+  sendProgress,
+  unknownSend,
+  type SendFailure,
+  type SendOutcome,
+  type SendProgress,
+} from '../../lib/sendFunds'
+import { TerminalButton, TerminalSkeleton } from '../foundation'
+import type { RecentSend, WalletBalance, WalletSummary } from '../../types/api'
 
 type Tab = 'deposit' | 'withdraw'
 
@@ -51,12 +62,14 @@ const EXPLORER_TX: Record<string, string> = {
   solana: 'https://solscan.io/tx/',
 }
 
-// Destination-address validation, mirrored from the backend so we catch a
-// wrong-network paste before it ever leaves the client.
-function validAddress(chain: string, addr: string): boolean {
-  const a = (addr || '').trim()
-  if (chain === 'solana') return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(a)
-  return /^0x[a-fA-F0-9]{40}$/.test(a)
+const NETWORK_LABELS: Record<string, string> = {
+  bsc: 'BNB Chain',
+  opbnb: 'opBNB',
+  zksync: 'zkSync',
+}
+
+function networkLabel(chain: string): string {
+  return NETWORK_LABELS[chain] ?? chain.charAt(0).toUpperCase() + chain.slice(1)
 }
 
 function short(a: string) {
@@ -271,8 +284,8 @@ type TimelineState = 'done' | 'active' | 'pending'
 
 // Shared "Submitted → Confirming → Credited" row. Used for both the deposit
 // guide (no per-tx data exists, so it's an honest "what happens next"
-// explainer) and the withdraw result (grounded in the real mutation
-// response — see call sites for exactly which step is backed by real data).
+// explainer) and the send result (grounded in the send response and the
+// server's record of it).
 function TimelineStep({
   index,
   label,
@@ -540,10 +553,6 @@ function DepositView({
   )
 }
 
-// Withdraw panel: pick a funded balance → amount (+max) → validated destination
-// → review → execute. Two-step confirm guards against fat-finger sends; the
-// final step also requires a press-and-hold (or its a11y fallback) before
-// the submit handler ever fires.
 // Instruction copy must match the control the user actually gets: under
 // prefers-reduced-motion HoldToConfirmButton renders a two-step tap confirm,
 // where holding does nothing.
@@ -558,77 +567,107 @@ function HoldHint() {
   )
 }
 
-function WithdrawView({
-  balances,
-  enabled,
+function InfoBox({ children, tone = 'neutral' }: { children: ReactNode; tone?: 'neutral' | 'warn' | 'bad' }) {
+  const colors = {
+    neutral: 'border-terminal-border bg-terminal-bg text-terminal-text-secondary',
+    warn: 'border-terminal-warn/40 bg-terminal-warn/10 text-terminal-warn',
+    bad: 'border-bear/40 bg-bear-dim text-bear',
+  }
+  return <div className={`rounded-lg border px-3 py-2 text-[12px] ${colors[tone]}`}>{children}</div>
+}
+
+const usd = (value: number) =>
+  value.toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 })
+
+const balanceKey = (b: WalletBalance) => `${b.chain}:${b.token}`
+
+// After the send left the browser. Every state here comes from the send response
+// or the server's own record of the send, never from a timer.
+function SendResult({
+  send,
+  record,
+  recordsLoadedAt,
+  onDone,
 }: {
-  balances: WalletBalance[]
-  enabled: boolean
+  send: SendOutcome
+  record: RecentSend | undefined
+  recordsLoadedAt: number
+  onDone: (keepDetails: boolean) => void
 }) {
-  const withdraw = useWithdraw()
-  const [selected, setSelected] = useState<WalletBalance | null>(balances[0] ?? null)
-  const [amount, setAmount] = useState('')
-  const [toAddress, setToAddress] = useState('')
-  const [review, setReview] = useState(false)
-  const [done, setDone] = useState<{ txHash: string; chain: string } | null>(null)
+  const progress = sendProgress(send, record, recordsLoadedAt)
+  const { params } = send
+  const txHash = record?.txHash ?? send.txHash
+  const explorerBase = EXPLORER_TX[params.chain]
+  const settled = progress === 'complete' || progress === 'refunded' || progress === 'not_found'
 
+  // The server holds this send but the network still hasn't settled it. The key
+  // is kept, so repeating the very same send can't become a second one.
+  const overdue = progress === 'checking' && !!record && recordsLoadedAt > send.at + OVERDUE_AFTER_MS
+
+  // The server has answered for good, so this send is no longer an open question.
   useEffect(() => {
-    if (!selected && balances[0]) setSelected(balances[0])
-  }, [balances, selected])
+    if (settled) endSend(send.key, { forgetKey: progress !== 'not_found' })
+  }, [settled, progress, send.key])
 
-  const amountNum = parseFloat(amount)
-  const addrValid = selected ? validAddress(selected.chain, toAddress) : false
-  const amountValid = selected && amountNum > 0 && amountNum <= selected.amount
-  const canReview = !!selected && amountValid && addrValid && !withdraw.isPending
+  const copy: Record<SendProgress, { title: string; body: string }> = {
+    confirming: {
+      title: 'Send submitted',
+      body: 'It’s on its way. The network usually confirms within a few minutes.',
+    },
+    checking: {
+      title: 'Submitted, we’re checking',
+      body: 'We don’t have confirmation from the network yet. Don’t send it again: it will either complete or be refunded to your balance.',
+    },
+    complete: { title: 'Send complete', body: 'The network confirmed this send.' },
+    refunded: {
+      title: 'Send didn’t go through',
+      body: 'The money is back in your Suwappu balance.',
+    },
+    not_found: {
+      title: 'Nothing was sent',
+      body: 'This send never reached us, so your balance is unchanged. You can start it again.',
+    },
+  }
 
-  const submit = useCallback(async () => {
-    if (!selected) return
-    try {
-      const res = await withdraw.mutateAsync({
-        chain: selected.chain,
-        token: selected.token,
-        amount: amountNum,
-        toAddress: toAddress.trim(),
-      })
-      if (res.ok) {
-        setDone({ txHash: res.txHash, chain: selected.chain })
-        toast.success('Withdrawal submitted')
-      } else {
-        toast.error('Withdrawal could not be submitted')
-      }
-    } catch (e) {
-      toast.error((e as { detail?: string })?.detail || 'Withdrawal failed. Your balance is unchanged.')
-      setReview(false)
-    }
-  }, [selected, amountNum, toAddress, withdraw])
+  return (
+    <div className="space-y-3 py-1">
+      <div role="status" aria-live="polite" className="space-y-1 text-center">
+        <div className="text-sm font-semibold text-terminal-text">{copy[progress].title}</div>
+        <p className="text-[12px] text-terminal-text-secondary">
+          {overdue
+            ? 'This is taking much longer than usual. We’re still checking. Don’t send it again. Contact support with the details below.'
+            : copy[progress].body}
+        </p>
+      </div>
 
-  if (done) {
-    // Real data from here down: `done.txHash` + the `ok: true` response are
-    // the actual mutation result. "Submitted" is the only step the API
-    // confirms (status: "submitted" — see WalletWithdrawResult); there is no
-    // subsequent confirmation/credit webhook or poll wired up, so
-    // "Confirming"/"Credited" are rendered as the honest expected-next-steps,
-    // not as verified facts — "Credited" never flips to done here.
-    const explorerBase = EXPLORER_TX[done.chain]
-    return (
-      <div className="space-y-3 py-2">
-        <div className="text-center">
-          <div className="text-3xl" aria-hidden>
-            ✅
-          </div>
-          <div className="mt-1 text-sm font-semibold text-terminal-text">Withdrawal submitted</div>
+      {!settled || progress === 'complete' ? (
+        <div className="space-y-2 rounded-lg border border-terminal-border bg-terminal-bg p-3">
+          <TimelineStep
+            index={1}
+            label="Submitted"
+            note={progress === 'checking' ? 'Waiting to hear back' : 'Sent to the network'}
+            state={progress === 'checking' ? 'active' : 'done'}
+          />
+          <TimelineStep
+            index={2}
+            label="Confirmed"
+            note={progress === 'complete' ? 'Included on the network' : undefined}
+            state={progress === 'complete' ? 'done' : progress === 'confirming' ? 'active' : 'pending'}
+          />
         </div>
+      ) : null}
 
-        <div role="status" aria-live="polite" className="space-y-2 rounded-lg border border-terminal-border bg-terminal-bg p-3">
-          <TimelineStep index={1} label="Submitted" note="Sent to the network" state="done" />
-          <TimelineStep index={2} label="Confirming" note="Usually 1–5 minutes" state="active" />
-          <TimelineStep index={3} label="Credited" note="Appears at the destination automatically" state="pending" />
-        </div>
+      <div className="space-y-1.5 rounded-lg border border-terminal-border bg-terminal-bg p-3 text-[12px]">
+        <Row label="Amount" value={`${params.amount} ${params.token}`} mono />
+        <Row label="Network" value={networkLabel(params.chain)} />
+        <Row label="To" value={params.toAddress} mono />
+      </div>
 
-        <div className="flex items-center justify-center gap-2">
+      {txHash && progress !== 'not_found' && (
+        <div className="flex flex-wrap items-center justify-center gap-2">
           {explorerBase ? (
             <a
-              href={explorerBase + done.txHash}
+              href={explorerBase + txHash}
               target="_blank"
               rel="noreferrer"
               className="terminal-theme-control rounded-[7px] px-3 py-1.5 text-xs font-semibold text-sakura-600"
@@ -636,51 +675,168 @@ function WithdrawView({
               View transaction ↗
             </a>
           ) : (
-            <span className="font-mono text-[11px] text-terminal-text-muted">{short(done.txHash)}</span>
+            <span className="font-mono text-[11px] text-terminal-text-muted">{short(txHash)}</span>
           )}
-          <CopyButton value={done.txHash} label="Copy tx" />
+          <CopyButton value={txHash} label="Copy tx" />
         </div>
-      </div>
+      )}
+
+      {/* No way back to the form while the outcome is unknown: that would be an
+          invitation to send twice. Closing the window is always possible. */}
+      {(progress !== 'checking' || overdue) && (
+        <TerminalButton
+          variant="secondary"
+          className="w-full"
+          onClick={() => {
+            if (overdue) endSend(send.key, { forgetKey: false })
+            onDone(progress === 'refunded' || progress === 'not_found')
+          }}
+        >
+          {progress === 'refunded' || progress === 'not_found' ? 'Back to the form' : 'Done'}
+        </TerminalButton>
+      )}
+    </div>
+  )
+}
+
+// Same window after which the server accepts another send.
+const OVERDUE_AFTER_MS = 30 * 60 * 1000
+
+const SEND_OFF_COPY: Record<'off' | 'paused' | 'unavailable', string> = {
+  off: 'Sending to outside addresses isn’t switched on in the terminal yet. Your balance is safe here.',
+  paused: 'Sending is paused right now. Your balance is safe. Check back shortly.',
+  unavailable: 'We can’t load your send settings right now, so sending is off. Try again in a moment.',
+}
+
+// Send panel: pick a balance → exact amount → checked address → review with the
+// full address → press-and-hold. The server repeats every check.
+function SendView({ summary, loadedAt }: { summary: WalletSummary; loadedAt: number }) {
+  const { userId, needsTradingProof } = useAuth()
+  const sendFunds = useSendFunds()
+  const { balances, send } = summary
+  const [selectedKey, setSelectedKey] = useState<string | null>(null)
+  const [amount, setAmount] = useState('')
+  const [toAddress, setToAddress] = useState('')
+  const [review, setReview] = useState(false)
+  const [failure, setFailure] = useState<SendFailure | null>(null)
+  // Restored from an earlier visit when that send's outcome was never learned.
+  const [result, setResult] = useState<SendOutcome | null>(() => unknownSend(userId))
+
+  const sendable = useMemo(() => balances.filter((b) => b.sendable), [balances])
+  // Looked up fresh on every refresh, so a changed balance is re-checked.
+  const selected = sendable.find((b) => balanceKey(b) === selectedKey) ?? (selectedKey ? null : sendable[0]) ?? null
+
+  const checked = selected && amount.trim() ? checkAmount(amount, selected) : null
+  const exact = checked?.amount ?? null
+  const addressError =
+    selected && toAddress.trim()
+      ? addressProblem(toAddress, selected, summary.evmDepositAddress, balances)
+      : null
+  const usdValue = exact && selected?.priceUsd ? Number(exact) * selected.priceUsd : null
+
+  const limitError = (() => {
+    if (usdValue === null || !send) return null
+    if (send.perSendLimitUsd !== undefined && usdValue > send.perSendLimitUsd) {
+      return `Over your limit of ${usd(send.perSendLimitUsd)} per transaction. Change it in the Telegram bot under /set → Limits.`
+    }
+    if (send.dailyRemainingUsd !== undefined && usdValue > send.dailyRemainingUsd) {
+      return `Over your 24-hour limit: ${usd(send.dailyRemainingUsd)} left. Change it in the Telegram bot under /set → Limits.`
+    }
+    if (send.twoFactorFromUsd != null && usdValue >= send.twoFactorFromUsd) {
+      return `Sends of ${usd(send.twoFactorFromUsd)} or more need your 2FA code. Use the Suwappu Telegram bot for this one.`
+    }
+    return null
+  })()
+  const amountError = checked?.error ?? limitError
+  const ready =
+    !!selected && !!exact && !amountError && !!toAddress.trim() && !addressError && !needsTradingProof && !send?.unresolved
+
+  const edit = (change: () => void) => {
+    setFailure(null)
+    change()
+  }
+
+  const submit = async () => {
+    if (!ready || !selected || !exact || sendFunds.isPending) return
+    setFailure(null)
+    try {
+      setResult(
+        await sendFunds.mutateAsync({
+          chain: selected.chain,
+          token: selected.token,
+          amount: exact,
+          toAddress: toAddress.trim(),
+        })
+      )
+    } catch (e) {
+      setFailure({ ...(e as SendFailure), message: detailText(e, 'This send didn’t go through. Your balance is unchanged.') })
+      setReview(false)
+    }
+  }
+
+  if (result) {
+    return (
+      <SendResult
+        send={result}
+        record={send?.recent.find((r) => r.idempotencyKey === result.key)}
+        recordsLoadedAt={send && send.reason !== 'unavailable' ? loadedAt : 0}
+        onDone={(keepDetails) => {
+          setResult(null)
+          setReview(false)
+          if (!keepDetails) setAmount('')
+        }}
+      />
     )
   }
 
-  if (!enabled) {
-    return (
-      <div className="rounded-lg border border-terminal-border bg-terminal-bg px-3 py-8 text-center text-sm text-terminal-text-muted">
-        Withdrawals are temporarily paused. Your funds are safe — please check back shortly.
-      </div>
-    )
+  if (!send?.enabled) {
+    return <InfoBox>{SEND_OFF_COPY[send?.reason ?? 'off']}</InfoBox>
   }
 
   if (balances.length === 0) {
-    return (
-      <div className="rounded-lg border border-terminal-border bg-terminal-bg px-3 py-8 text-center text-sm text-terminal-text-muted">
-        No balance to withdraw yet. Deposit funds first.
-      </div>
-    )
+    return <InfoBox>You have no balance to send yet. Deposit funds first.</InfoBox>
   }
 
-  if (review && selected) {
+  if (sendable.length === 0) {
+    return <InfoBox>None of your balances can be sent from the terminal yet.</InfoBox>
+  }
+
+  if (review && selected && exact) {
     return (
       <div className="space-y-3">
         <div className="rounded-xl border border-terminal-border bg-terminal-bg p-4">
-          <div className="text-center text-2xl font-semibold text-terminal-text">
-            <span className="font-mono tnum">{amountNum}</span>{' '}
+          <div className="break-all text-center text-2xl font-semibold text-terminal-text">
+            <span className="font-mono tnum">{exact}</span>{' '}
             <span className="text-sm font-normal text-terminal-text-muted">{selected.token}</span>
           </div>
+          <div className="mt-1 text-center text-[12px] text-terminal-text-muted">
+            {usdValue === null ? 'USD value —' : `≈ ${usd(usdValue)}`}
+          </div>
           <div className="mt-3 space-y-1.5 text-[12px]">
-            <Row label="Network" value={selected.chain} />
-            <Row label="To" value={short(toAddress.trim())} mono />
-            <Row label="Fee" value="Network fee sponsored" />
+            <Row label="Network" value={networkLabel(selected.chain)} />
+            <Row label="Network fee" value="Paid by Suwappu" />
+          </div>
+          <div className="mt-3 text-[12px]">
+            <div className="text-terminal-text-muted">To address</div>
+            <div className="mt-1 break-all rounded-lg bg-terminal-bg-tertiary/60 px-3 py-2 font-mono text-terminal-text">
+              {toAddress.trim()}
+            </div>
           </div>
         </div>
-        <p className="text-center text-[11px] text-terminal-text-muted">
-          Double-check the address — on-chain transfers can’t be reversed.
-        </p>
+        <InfoBox tone="warn">
+          This can’t be reversed. Check every character of the address, and that it accepts{' '}
+          {selected.token} on {networkLabel(selected.chain)}.
+        </InfoBox>
+        {!ready && (
+          <InfoBox tone="bad">
+            {amountError ?? addressError ?? 'Something changed since you started. Go back and check this send.'}
+          </InfoBox>
+        )}
         <div className="flex gap-2">
           <button
+            type="button"
             onClick={() => setReview(false)}
-            disabled={withdraw.isPending}
+            disabled={sendFunds.isPending}
             className="terminal-theme-control flex-1 rounded-lg py-2.5 text-sm font-semibold text-terminal-text-secondary disabled:opacity-50"
           >
             Back
@@ -688,10 +844,10 @@ function WithdrawView({
           <div className="flex-1">
             <HoldToConfirmButton
               onConfirm={submit}
-              disabled={withdraw.isPending}
-              pending={withdraw.isPending}
-              label="Confirm withdrawal"
-              pendingLabel="Submitting…"
+              disabled={!ready || sendFunds.isPending}
+              pending={sendFunds.isPending}
+              label="Confirm send"
+              pendingLabel="Sending…"
             />
           </div>
         </div>
@@ -700,37 +856,74 @@ function WithdrawView({
     )
   }
 
+  const failedField = (field: SendFailure['field']) => (failure?.field === field ? failure?.message : undefined)
+  const shownAmountError = amountError ?? failedField('amount')
+  const shownAddressError = addressError ?? failedField('toAddress')
+  const generalFailure =
+    failure && failure.field !== 'amount' && failure.field !== 'toAddress' ? failure.message : null
+
   return (
-    <div className="space-y-3">
+    <form
+      className="space-y-3"
+      noValidate
+      onSubmit={(e) => {
+        e.preventDefault()
+        if (ready) {
+          setFailure(null)
+          setReview(true)
+        }
+      }}
+    >
+      {generalFailure && (
+        <div role="alert">
+          <InfoBox tone="bad">{generalFailure}</InfoBox>
+        </div>
+      )}
+      {needsTradingProof && (
+        <InfoBox tone="warn">Reconnect with a wallet, passkey, or Telegram before sending.</InfoBox>
+      )}
+      {send.unresolved && (
+        <InfoBox tone="warn">
+          Your last send is still confirming. You can start another once it finishes, usually within a few
+          minutes.
+        </InfoBox>
+      )}
+
       {/* Balance picker */}
-      <div>
-        <label className="mb-1 block text-[11px] uppercase tracking-wide text-terminal-text-muted">
+      <div role="group" aria-labelledby="send-from-label">
+        <div id="send-from-label" className="mb-1 text-[11px] uppercase tracking-wide text-terminal-text-muted">
           From balance
-        </label>
+        </div>
         <div className="max-h-32 space-y-1 overflow-y-auto">
           {balances.map((b) => {
-            const on = selected?.chain === b.chain && selected?.token === b.token
+            const on = selected !== null && balanceKey(selected) === balanceKey(b)
             return (
               <button
-                key={`${b.chain}-${b.token}`}
-                onClick={() => {
-                  setSelected(b)
-                  setAmount('')
-                }}
-                className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left transition-colors ${
+                key={balanceKey(b)}
+                type="button"
+                aria-pressed={on}
+                disabled={!b.sendable}
+                onClick={() =>
+                  edit(() => {
+                    setSelectedKey(balanceKey(b))
+                    setAmount('')
+                  })
+                }
+                className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
                   on
                     ? 'border-sakura-500 bg-sakura-500/10'
-                    : 'border-terminal-border hover:bg-terminal-bg-tertiary/40'
+                    : 'border-terminal-border enabled:hover:bg-terminal-bg-tertiary/40'
                 }`}
               >
-                <span className="text-sm font-semibold text-terminal-text">{b.token}</span>
-                <span className="flex items-center gap-2">
-                  <span className="rounded bg-terminal-bg-tertiary/70 px-1.5 py-0.5 text-[10px] uppercase text-terminal-text-muted">
-                    {b.chain}
+                <span className="min-w-0">
+                  <span className="text-sm font-semibold text-terminal-text">{b.token}</span>
+                  <span className="ml-2 text-[11px] text-terminal-text-muted">
+                    {networkLabel(b.chain)}
+                    {b.sendable ? '' : ' · can’t be sent from here yet'}
                   </span>
-                  <span className="font-mono text-xs tnum text-terminal-text-secondary">
-                    {b.amount}
-                  </span>
+                </span>
+                <span className="min-w-0 break-all text-right font-mono text-xs tnum text-terminal-text-secondary">
+                  {b.amountText ?? b.amount}
                 </span>
               </button>
             )
@@ -740,47 +933,67 @@ function WithdrawView({
 
       {/* Amount */}
       <div>
-        <label className="mb-1 flex items-center justify-between text-[11px] uppercase tracking-wide text-terminal-text-muted">
-          <span>Amount</span>
+        <div className="mb-1 flex items-center justify-between gap-2 text-[11px] uppercase tracking-wide text-terminal-text-muted">
+          <label htmlFor="send-amount">Amount</label>
           {selected && (
             <button
-              onClick={() => setAmount(String(selected.amount))}
-              className="text-sakura-600 hover:underline"
+              type="button"
+              onClick={() => edit(() => setAmount(selected.amountText ?? ''))}
+              className="min-w-0 break-all text-right text-sakura-600 hover:underline"
             >
-              Max <span className="font-mono tnum">{selected.amount}</span> {selected.token}
+              Max <span className="font-mono tnum">{selected.amountText}</span> {selected.token}
             </button>
           )}
-        </label>
+        </div>
         <input
+          id="send-amount"
           inputMode="decimal"
+          autoComplete="off"
           value={amount}
-          onChange={(e) => setAmount(e.target.value.replace(/[^\d.]/g, ''))}
+          onChange={(e) => edit(() => setAmount(e.target.value.replace(/[^\d.,]/g, '')))}
           placeholder="0.00"
+          aria-invalid={!!shownAmountError}
+          aria-describedby="send-amount-note"
           className="terminal-input w-full font-mono"
         />
-        {amount && !amountValid && (
-          <p className="mt-1 text-[11px] text-bear">
-            {amountNum > (selected?.amount ?? 0) ? 'More than your balance.' : 'Enter a valid amount.'}
-          </p>
-        )}
+        <p
+          id="send-amount-note"
+          aria-live="polite"
+          className={`mt-1 text-[11px] ${shownAmountError ? 'text-bear' : 'text-terminal-text-muted'}`}
+        >
+          {shownAmountError ??
+            (exact ? (usdValue === null ? 'USD value —' : `≈ ${usd(usdValue)}`) : '')}
+        </p>
       </div>
 
       {/* Destination address */}
       <div>
-        <label className="mb-1 block text-[11px] uppercase tracking-wide text-terminal-text-muted">
-          To address {selected ? `(${selected.chain})` : ''}
+        <label
+          htmlFor="send-address"
+          className="mb-1 block text-[11px] uppercase tracking-wide text-terminal-text-muted"
+        >
+          To address {selected ? `(${networkLabel(selected.chain)})` : ''}
         </label>
         <div className="flex gap-1.5">
           <input
+            id="send-address"
             value={toAddress}
-            onChange={(e) => setToAddress(e.target.value)}
-            placeholder={selected?.chain === 'solana' ? 'Solana address' : '0x…'}
-            className="terminal-input w-full font-mono text-xs"
+            onChange={(e) => edit(() => setToAddress(e.target.value))}
+            placeholder="0x…"
+            spellCheck={false}
+            autoCapitalize="none"
+            autoCorrect="off"
+            autoComplete="off"
+            aria-invalid={!!shownAddressError}
+            aria-describedby="send-address-note"
+            className="terminal-input w-full min-w-0 font-mono text-xs"
           />
           <button
+            type="button"
             onClick={async () => {
               try {
-                setToAddress((await navigator.clipboard.readText()).trim())
+                const text = (await navigator.clipboard.readText()).trim()
+                edit(() => setToAddress(text))
               } catch {
                 toast.error('Clipboard unavailable')
               }
@@ -790,29 +1003,36 @@ function WithdrawView({
             Paste
           </button>
         </div>
-        {toAddress && (
-          <p className={`mt-1 text-[11px] ${addrValid ? 'text-bull' : 'text-bear'}`}>
-            {addrValid ? '✓ Valid address' : '✗ Not a valid address for this network'}
-          </p>
-        )}
+        <p
+          id="send-address-note"
+          aria-live="polite"
+          className={`mt-1 text-[11px] ${shownAddressError ? 'text-bear' : 'text-terminal-text-muted'}`}
+        >
+          {shownAddressError ?? (toAddress.trim() ? 'Address format looks right.' : '')}
+        </p>
       </div>
 
       <button
-        onClick={() => setReview(true)}
-        disabled={!canReview}
+        type="submit"
+        disabled={!ready}
         className="w-full rounded-lg bg-sakura-500 py-2.5 text-sm font-semibold text-terminal-on-accent transition-colors hover:bg-sakura-600 disabled:cursor-not-allowed disabled:opacity-50"
       >
-        Review withdrawal
+        Review send
       </button>
-    </div>
+      {send.dailyRemainingUsd !== undefined && (
+        <p className="text-center text-[11px] text-terminal-text-muted">
+          {usd(send.dailyRemainingUsd)} left of your 24-hour limit
+        </p>
+      )}
+    </form>
   )
 }
 
 function Row({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
   return (
-    <div className="flex justify-between">
-      <span className="text-terminal-text-muted">{label}</span>
-      <span className={`text-terminal-text ${mono ? 'font-mono tnum' : ''}`}>{value}</span>
+    <div className="flex justify-between gap-3">
+      <span className="shrink-0 text-terminal-text-muted">{label}</span>
+      <span className={`min-w-0 break-all text-right text-terminal-text ${mono ? 'font-mono tnum' : ''}`}>{value}</span>
     </div>
   )
 }
@@ -828,7 +1048,7 @@ export function WalletModal({
 }) {
   const [tab, setTab] = useState<Tab>(initialTab)
   const { isExternalWallet, connectedAddress, walletAddress, externalChain } = useAuth()
-  const { data: summary } = useWalletSummary(open)
+  const { data: summary, dataUpdatedAt, isError, refetch } = useWalletSummary(open)
 
   useEffect(() => {
     if (open) setTab(initialTab)
@@ -870,18 +1090,24 @@ export function WalletModal({
       className="terminal-theme-scrim fixed inset-0 z-[100] flex items-start justify-center px-4 pt-[10vh] backdrop-blur-sm"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
-      <div className="terminal-theme-overlay w-full max-w-md overflow-hidden rounded-2xl">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Deposit or send"
+        className="terminal-theme-overlay w-full max-w-md overflow-hidden rounded-2xl"
+      >
         <div className="hairline-b flex items-center justify-between px-4 py-3">
           <div className="flex gap-1">
             {(['deposit', 'withdraw'] as Tab[]).map((t) => (
               <button
                 key={t}
+                aria-pressed={tab === t}
                 onClick={() => setTab(t)}
                 className={`rounded-lg px-3 py-1.5 text-sm font-semibold capitalize transition-colors ${
                   tab === t ? 'bg-sakura-500/12 text-sakura-600' : 'text-terminal-text-secondary hover:text-terminal-text'
                 }`}
               >
-                {t}
+                {t === 'withdraw' ? 'Send' : t}
               </button>
             ))}
           </div>
@@ -890,7 +1116,7 @@ export function WalletModal({
           </button>
         </div>
 
-        <div className="p-4">
+        <div className="max-h-[75vh] overflow-y-auto p-4">
           {isExternalWallet ? (
             // Non-custodial: the user controls their own keys.
             <div className="space-y-3">
@@ -930,8 +1156,17 @@ export function WalletModal({
               families={custodialFamilies}
               creditableTokens={summary?.creditableTokens}
             />
+          ) : summary ? (
+            <SendView summary={summary} loadedAt={dataUpdatedAt} />
+          ) : isError ? (
+            <div className="space-y-3 py-4 text-center text-sm text-terminal-text-secondary" role="alert">
+              <p>We couldn’t load your balances.</p>
+              <TerminalButton variant="secondary" onClick={() => refetch()}>
+                Try again
+              </TerminalButton>
+            </div>
           ) : (
-            <WithdrawView balances={balances} enabled={summary?.withdrawEnabled !== false} />
+            <TerminalSkeleton height={220} radius="card" label="Loading your balances" />
           )}
         </div>
       </div>

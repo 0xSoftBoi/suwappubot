@@ -222,11 +222,33 @@ class WithdrawReconciler:
         we skip the credit entirely, and log. This closes the TOCTOU between
         the Phase-1 read (which saw PENDING) and this mutation.
         """
-        transitioned = hot_wallet_service.cas_transaction_status(
-            row["id"],
-            expected_status=TransactionStatus.PENDING,
-            new_status=TransactionStatus.FAILED,
-        )
+        self_custody = SELF_CUSTODY_NO_LEDGER_REFUND in (row.get("notes") or "")
+        # The status change, the credit and the released spend record commit
+        # together: a crash or DB error in between leaves the row PENDING for the
+        # next pass instead of FAILED with the money never given back.
+        with get_db_session() as session:
+            transitioned = (
+                session.query(CustodialTransaction)
+                .filter(
+                    CustodialTransaction.id == row["id"],
+                    CustodialTransaction.status == TransactionStatus.PENDING.value,
+                )
+                .update({"status": TransactionStatus.FAILED.value}, synchronize_session=False)
+                == 1
+            )
+            if transitioned and not self_custody:
+                from bot.services.spending_limits import spending_limit_service
+
+                hot_wallet_service.update_custodial_balance(
+                    user_id=row["user_id"],
+                    chain=row["chain"],
+                    token_symbol=row["token_symbol"],
+                    amount=Decimal(row["amount"]),
+                    operation="add",
+                    session=session,
+                )
+                # The money came back, so it no longer counts as spent.
+                spending_limit_service.release_withdrawal(row["id"], session=session)
         if not transitioned:
             logger.info(
                 "Withdraw reconciler skipped refund for tx_id=%s — row was no longer PENDING "
@@ -239,7 +261,7 @@ class WithdrawReconciler:
         # a custodial balance (no reserve_custodial_balance call), so there is
         # nothing to give back on the ledger — crediting one here would mint
         # balance out of a failed send. Mark FAILED (done above) and stop.
-        if SELF_CUSTODY_NO_LEDGER_REFUND in (row.get("notes") or ""):
+        if self_custody:
             logger.warning(
                 "Withdraw reconciler marked tx_id=%s user=%s %s %s FAILED without a ledger "
                 "refund (self-custody withdrawal — no custodial debit to reverse)",
@@ -250,13 +272,6 @@ class WithdrawReconciler:
             )
             return
 
-        hot_wallet_service.update_custodial_balance(
-            user_id=row["user_id"],
-            chain=row["chain"],
-            token_symbol=row["token_symbol"],
-            amount=Decimal(row["amount"]),
-            operation="add",
-        )
         logger.warning(
             "Withdraw reconciler refunded tx_id=%s user=%s %s %s (never confirmed on-chain)",
             row["id"],

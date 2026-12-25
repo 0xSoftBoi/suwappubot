@@ -1139,6 +1139,13 @@ class Settings(BaseSettings):
         default="https://terminal.suwappu.bot",
         description="Base URL for the Suwappu terminal web app (client-side signing surface)",
     )
+    terminal_send_enabled: bool = Field(
+        default=False,
+        description=(
+            "Let terminal users send custodial balances to outside addresses. Off by default; "
+            "TERMINAL_WITHDRAW_ENABLED=false still pauses every withdraw surface regardless."
+        ),
+    )
 
     # Agent Interoperability
     agent_api_key: Optional[str] = Field(

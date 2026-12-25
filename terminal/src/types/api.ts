@@ -421,7 +421,40 @@ export interface WhaleSnapshot {
 export interface WalletBalance {
   chain: string
   token: string
+  /** For display and sorting only. */
   amount: number
+  /** Exact sendable amount as a plain decimal string. Use this for money math. */
+  amountText?: string
+  /** Null when this balance can't be sent from the terminal. */
+  decimals?: number | null
+  tokenAddress?: string | null
+  sendable?: boolean
+  priceUsd?: number | null
+}
+
+/** One of the user's own custodial sends from the last 24 hours. */
+export interface RecentSend {
+  chain: string
+  token: string
+  amount: string
+  toAddress: string | null
+  txHash: string | null
+  status: 'pending' | 'confirming' | 'completed' | 'failed' | 'cancelled'
+  idempotencyKey: string | null
+  createdAt: string | null
+}
+
+export interface WalletSendStatus {
+  enabled: boolean
+  reason: 'off' | 'paused' | 'unavailable' | null
+  recent: RecentSend[]
+  perSendLimitUsd?: number
+  dailyLimitUsd?: number
+  dailyRemainingUsd?: number
+  /** Sends from this USD value need 2FA, which only the Telegram bot can ask for. */
+  twoFactorFromUsd?: number | null
+  /** An earlier withdrawal is still pending, so a new one is refused. */
+  unresolved?: boolean
 }
 
 // Custodial wallet overview: this user's OWN deposit address + their balances.
@@ -435,6 +468,8 @@ export interface WalletSummary {
   balances: WalletBalance[]
   // Server-side kill-switch — when false the UI pauses the withdraw form.
   withdrawEnabled?: boolean
+  // Whether THIS form may send, plus limits and recent sends. Missing means off.
+  send?: WalletSendStatus
   // What the watcher actually books. Only these tokens are credited; native
   // transfers emit no log and are not detected at all.
   creditableTokens?: string[]
@@ -446,8 +481,10 @@ export interface WalletSummary {
 
 export interface WalletWithdrawResult {
   ok: boolean
-  txHash: string
-  status: string
+  txHash: string | null
+  // `checking` (HTTP 202): the outcome is unknown, not failed.
+  status: 'submitted' | 'checking'
+  message?: string
 }
 
 // Always-on macro context for the terminal header. Any field may be null when

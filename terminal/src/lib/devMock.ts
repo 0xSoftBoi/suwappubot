@@ -154,11 +154,12 @@ function route(path: string, search: URLSearchParams): Response | null {
       evmDepositAddress: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
       solanaDepositAddress: '7Np41oeYqPefeNQEHSv1UDhYrehxin3NStpDBwxVqzz5',
       balances: [
-        { chain: 'base', token: 'USDC', amount: 1240.5 },
-        { chain: 'ethereum', token: 'ETH', amount: 0.82 },
-        { chain: 'solana', token: 'SOL', amount: 14.3 },
+        { chain: 'base', token: 'USDC', amount: 1240.5, amountText: '1240.5', decimals: 6, tokenAddress: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', sendable: true, priceUsd: 1 },
+        { chain: 'ethereum', token: 'ETH', amount: 0.82, amountText: '0.82', decimals: 18, tokenAddress: null, sendable: true, priceUsd: null },
+        { chain: 'solana', token: 'SOL', amount: 14.3, amountText: '14.3', decimals: null, tokenAddress: null, sendable: false, priceUsd: null },
       ],
       withdrawEnabled: true,
+      send: { enabled: true, reason: null, recent: [], perSendLimitUsd: 5000, dailyLimitUsd: 50000, dailyRemainingUsd: 50000, twoFactorFromUsd: null, unresolved: false },
     })
   if (path.endsWith('/terminal/wallet/withdraw'))
     return json({ ok: true, txHash: '0xabc123def4567890abc123def4567890abc123def4567890abc123def4567890', status: 'submitted' })

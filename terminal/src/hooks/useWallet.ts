@@ -1,7 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useRef } from 'react'
 import { api } from '../lib/api'
 import { useAuth } from '../contexts/AuthContext'
+import {
+  beginSend,
+  classifySendError,
+  endSend,
+  type SendFailure,
+  type SendOutcome,
+  type SendParams,
+} from '../lib/sendFunds'
 
 // Custodial wallet overview (deposit addresses + balances). Polls so an
 // incoming deposit appears without a manual refresh.
@@ -17,24 +24,6 @@ export function useWalletSummary(enabled = true) {
   })
 }
 
-type WithdrawParams = Parameters<typeof api.withdrawFunds>[0]
-type WithdrawResult = Awaited<ReturnType<typeof api.withdrawFunds>>
-
-type WithdrawError = {
-  status?: number
-  detail?: unknown
-}
-
-function withdrawalFingerprint(params: WithdrawParams): string {
-  return [
-    params.chain.trim().toLowerCase(),
-    params.token.trim().toUpperCase(),
-    String(params.amount),
-    params.toAddress.trim(),
-    params.memo?.trim() ?? '',
-  ].join('|')
-}
-
 function newIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID()
@@ -46,64 +35,50 @@ function newIdempotencyKey(): string {
     const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
   }
-  throw { detail: 'Secure withdrawal retry protection is unavailable in this browser.', status: 0 }
+  throw { message: 'Secure send protection is unavailable in this browser. Nothing was sent.' }
 }
 
-export function useWithdraw() {
+/**
+ * Send a custodial balance to an outside address.
+ *
+ * Resolves with `submitted` or `checking` (outcome unknown). Rejects with a
+ * SendFailure only when the send definitely did not happen.
+ */
+export function useSendFunds() {
   const qc = useQueryClient()
-  const { needsTradingProof } = useAuth()
+  const { needsTradingProof, userId } = useAuth()
 
-  // Keep one key for one exact withdrawal intent until the server confirms it.
-  // If the network drops after submission, retrying the same intent reuses the
-  // same key so the backend can return the original result rather than repeat it.
-  const intentRef = useRef<{ fingerprint: string; key: string } | null>(null)
-
-  return useMutation({
-    mutationFn: async (params: WithdrawParams): Promise<WithdrawResult> => {
+  return useMutation<SendOutcome, SendFailure, SendParams>({
+    // A repeat is always the user's own decision: no automatic retry, and no
+    // queueing while offline to fire later.
+    retry: false,
+    networkMode: 'always',
+    mutationFn: async (params) => {
       // OAuth-only sessions prove account identity, not control of a trading
-      // credential. Keep the withdrawal boundary consistent with Swap/Perps/
-      // Predict: require the user to step up with wallet, passkey, or Telegram.
+      // credential. Same boundary as Swap/Perps/Predict; the server enforces it.
       if (needsTradingProof) {
-        throw {
-          status: 403,
-          detail: 'Reconnect with a wallet, passkey, or Telegram before withdrawing.',
-        }
+        throw { code: 'proof_required', message: 'Reconnect with a wallet, passkey, or Telegram before sending.' }
       }
 
-      const fingerprint = withdrawalFingerprint(params)
-      if (!intentRef.current || intentRef.current.fingerprint !== fingerprint) {
-        intentRef.current = { fingerprint, key: newIdempotencyKey() }
-      }
-
-      const payload = {
-        ...params,
-        idempotency_key: intentRef.current.key,
+      const { key, at } = beginSend(userId, params, newIdempotencyKey)
+      const outcome = (kind: SendOutcome['kind'], txHash: string | null): SendOutcome => {
+        // Once accepted, the same details later are a new send with a new key.
+        // While unknown, the key stays so a repeat can't become a second send.
+        if (kind === 'submitted') endSend(key, { forgetKey: true })
+        return { kind, key, params, txHash, at }
       }
 
       try {
-        return await api.withdrawFunds(payload)
+        const res = await api.withdrawFunds({ ...params, idempotency_key: key })
+        return outcome(res?.ok === true ? 'submitted' : 'checking', res?.txHash ?? null)
       } catch (error) {
-        const e = error as WithdrawError
-
-        if (e.status === 409 && e.detail && typeof e.detail === 'object') {
-          const duplicate = e.detail as { message?: string; txHash?: string | null; status?: string | null }
-          if (duplicate.txHash) {
-            return {
-              ok: true,
-              txHash: duplicate.txHash,
-              status: duplicate.status ?? 'submitted',
-            } as WithdrawResult
-          }
-          throw {
-            status: 409,
-            detail: duplicate.message ?? 'This withdrawal is already being submitted. Check your balance before retrying.',
-          }
-        }
-        throw error
+        const verdict = classifySendError(error)
+        if (verdict.kind !== 'failed') return outcome(verdict.kind, verdict.txHash)
+        endSend(key, { forgetKey: verdict.forgetKey })
+        throw verdict.failure
       }
     },
-    onSuccess: () => {
-      intentRef.current = null
+    onSettled: () => {
       qc.invalidateQueries({ queryKey: ['wallet-summary'] })
       qc.invalidateQueries({ queryKey: ['portfolio'] })
     },

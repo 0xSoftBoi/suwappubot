@@ -29,7 +29,7 @@ export function PortfolioPanel() {
 
   const openWallet = (tab: 'deposit' | 'withdraw') => {
     if (!isAuthenticated) {
-      toast('Sign in to deposit or withdraw')
+      toast('Sign in to deposit or send')
       return
     }
     setWallet(tab)
@@ -54,7 +54,7 @@ export function PortfolioPanel() {
             Deposit
           </button>
           <button className="terminal-button-secondary text-xs" onClick={() => openWallet('withdraw')}>
-            Withdraw
+            Send
           </button>
         </div>
       </div>
