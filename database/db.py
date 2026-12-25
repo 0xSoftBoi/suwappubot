@@ -1,4 +1,5 @@
 from sqlalchemy import create_engine, event, text, inspect
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker, DeclarativeBase, Session
 from contextlib import contextmanager
 from typing import Generator, TypeVar, Callable
@@ -292,20 +293,21 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
         # AEGIS per-user trust adaptation (Phase 2.3 of docs/plans/aegis-fork-extend.md)
         from bot.models.aegis_trust import AegisUserTrust
 
-        # Reconcile a cross-ORM table collision before create_all (which only creates
-        # MISSING tables, never fixes an existing one): api-ts (Drizzle) historically created
-        # `limit_orders` with an incompatible schema (no wallet_id). api-ts now owns
-        # `limit_orders_ts`, so drop an empty, wrong-shaped `limit_orders` and let create_all
-        # rebuild the SQLAlchemy schema.
-        _reconcile_cross_orm_tables(engine)
+        # python-api, python-worker and the capture worker all run this on boot, so take
+        # turns: concurrent create_all / _ensure_schema runs race each other's DDL.
+        with _schema_init_lock(engine):
+            # Reconcile a cross-ORM table collision before create_all (which only creates
+            # MISSING tables, never fixes an existing one): Drizzle's first migration creates
+            # `limit_orders` / `dca_orders` with an incompatible schema (no wallet_id).
+            _reconcile_cross_orm_tables(engine)
 
-        # Create all tables
-        Base.metadata.create_all(bind=engine)
-        logger.info("✓ Database tables created/verified")
+            # Create all tables
+            Base.metadata.create_all(bind=engine)
+            logger.info("✓ Database tables created/verified")
 
-        # Lightweight schema migrations (no Alembic)
-        _ensure_schema(engine)
-        logger.info("✓ Database schema migrations complete")
+            # Lightweight schema migrations (no Alembic)
+            _ensure_schema(engine)
+            logger.info("✓ Database schema migrations complete")
 
     except Exception as e:
         logger.error(f"Failed to create database tables: {e}")
@@ -315,49 +317,110 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
     return True
 
 
+# How long a booting process waits for another one's schema init before going ahead
+# without the lock. Must stay well under Railway's healthcheckTimeout (300 s).
+SCHEMA_INIT_LOCK_WAIT_SECONDS = 60
+
+
+@contextmanager
+def _schema_init_lock(db_engine) -> Generator[None, None, None]:
+    """Serialise schema init across the Python processes sharing one Postgres.
+
+    Best effort by design: the wait is bounded and every failure is logged and ignored, so
+    the lock can never stop a boot. Nothing may rely on it for data safety. api-ts and
+    older revisions do not take it, which is why the one destructive step
+    (_reconcile_cross_orm_tables) takes its own table lock.
+
+    The lock is transaction-scoped on a dedicated connection: Postgres releases it when
+    that connection closes, including when the process dies.
+    """
+    if db_engine.dialect.name != "postgresql":
+        yield
+        return
+
+    conn = None
+    try:
+        conn = db_engine.connect()
+        deadline = time.monotonic() + SCHEMA_INIT_LOCK_WAIT_SECONDS
+        # Poll instead of blocking, so the wait does not depend on server-side timeouts.
+        while not conn.execute(
+            text("SELECT pg_try_advisory_xact_lock(hashtext('suwappu:schema_init'))")
+        ).scalar():
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Schema init lock still held after %ss; continuing without it",
+                    SCHEMA_INIT_LOCK_WAIT_SECONDS,
+                )
+                break
+            time.sleep(1)
+    except Exception as e:
+        logger.warning("Schema init lock unavailable, continuing without it: %s", e)
+
+    try:
+        yield
+    finally:
+        if conn is not None:
+            try:
+                conn.close()  # ends the transaction, which releases the lock
+            except Exception as e:
+                logger.warning("Schema init lock release failed: %s", e)
+
+
 def _reconcile_cross_orm_tables(db_engine) -> None:
     """One-time corrective for cross-ORM table collisions on the shared database.
 
-    api-ts (Drizzle) creates several feature tables (limit_orders, dca_orders, ...) with
-    schemas incompatible with the python SQLAlchemy models. `create_all` only creates
-    MISSING tables — it never fixes an existing one — so when api-ts created a table first,
+    The first Drizzle migration creates limit_orders and dca_orders with schemas
+    incompatible with the python SQLAlchemy models. `create_all` only creates MISSING
+    tables — it never fixes an existing one — so when api-ts created a table first,
     python's expected columns are absent and the bot's background services error
     (e.g. `column limit_orders.wallet_id does not exist`).
 
-    For each affected python-owned table: if it exists, is EMPTY, and is missing columns the
-    SQLAlchemy model defines, drop it so create_all rebuilds the correct schema. Drops ONLY
-    when empty, to never lose data.
+    This is the only DROP TABLE that runs at startup, so it is deliberately narrow:
+
+    - Only a table with the Drizzle shape (wallet_address, no wallet_id) qualifies. A python
+      table that merely lacks a newly added model column is a live table that
+      _ensure_schema will ALTER, never one to drop.
+    - The shape check, the emptiness check and the DROP share one transaction that holds
+      ACCESS EXCLUSIVE on the table. A writer on any service has either committed (its row
+      is counted, so no drop) or is still waiting (its INSERT errors, never vanishes).
+    - lock_timeout bounds the wait. If the table is busy it is left alone and the next boot
+      tries again.
+
+    dca_executions is not listed: both ORMs declare the same columns for it. SQLite is
+    skipped because Drizzle never touches it.
     """
-    try:
-        from bot.models.advanced import LimitOrder, DCAOrder, DCAExecution
-    except Exception:
+    if db_engine.dialect.name != "postgresql":
         return
+
+    def _is_drizzle_shape(bind, table: str) -> bool:
+        cols = {c["name"] for c in inspect(bind).get_columns(table)}
+        return "wallet_address" in cols and "wallet_id" not in cols
+
     try:
-        inspector = inspect(db_engine)
-        existing = set(inspector.get_table_names())
-        for model in (LimitOrder, DCAOrder, DCAExecution):
-            table = model.__tablename__
-            if table not in existing:
+        existing = set(inspect(db_engine).get_table_names())
+        for table in ("limit_orders", "dca_orders"):
+            # Lock-free check first: a healthy table is never locked at boot.
+            if table not in existing or not _is_drizzle_shape(db_engine, table):
                 continue
-            db_cols = {c["name"] for c in inspector.get_columns(table)}
-            model_cols = {c.name for c in model.__table__.columns}
-            missing = model_cols - db_cols
-            if not missing:
-                continue  # already matches the SQLAlchemy schema
             with db_engine.begin() as conn:
-                count = conn.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar() or 0
-                if count > 0:
+                # Also bounds the locks DROP needs on referenced tables (users).
+                conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+                conn.execute(text(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
+                # Another process may have rebuilt the table since the check above.
+                if not _is_drizzle_shape(conn, table):
+                    continue
+                count = conn.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar()
+                if count != 0:
                     logger.warning(
-                        "%s is missing python columns %s but has %s row(s); NOT dropping — "
-                        "resolve manually.",
+                        "%s has the Drizzle schema (no wallet_id) but holds %s row(s); "
+                        "NOT dropping — resolve manually.",
                         table,
-                        sorted(missing),
                         count,
                     )
                     continue
                 conn.execute(text(f"DROP TABLE {table} CASCADE"))
             logger.info(
-                "Reconciled cross-ORM table %s: dropped empty wrong-shaped table; "
+                "Reconciled cross-ORM table %s: dropped empty Drizzle-shaped table; "
                 "create_all will rebuild the SQLAlchemy schema",
                 table,
             )
@@ -1617,6 +1680,9 @@ def _add_performance_indexes(db_engine, inspector, is_sqlite: bool) -> None:
             tables = set(inspector.get_table_names())
             if table in tables:
                 with db_engine.begin() as conn:
+                    if db_engine.dialect.name == "postgresql":
+                        # Even when the index exists this waits for writers on the table.
+                        conn.execute(text("SET LOCAL lock_timeout = '3s'"))
                     conn.execute(
                         text(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {table}({columns})")
                     )
@@ -2675,6 +2741,12 @@ def _add_user_settings_trading_prefs(db_engine, inspector, is_sqlite: bool) -> N
                 conn.execute(text(ddl))
 
 
+def _is_lock_timeout(error: OperationalError) -> bool:
+    """True when Postgres gave up waiting for a lock (SQLSTATE 55P03)."""
+    # psycopg2 calls it pgcode, psycopg 3 sqlstate.
+    return "55P03" in (getattr(error.orig, "pgcode", None), getattr(error.orig, "sqlstate", None))
+
+
 def _add_advanced_order_columns(db_engine, inspector, is_sqlite: bool) -> None:
     """Add advanced order columns to limit_orders table idempotently."""
     cols = {c["name"] for c in inspector.get_columns("limit_orders")}
@@ -2697,8 +2769,21 @@ def _add_advanced_order_columns(db_engine, inspector, is_sqlite: bool) -> None:
                 ddl = f"ALTER TABLE limit_orders ADD COLUMN {col_name} {col_type} DEFAULT {default}"
             else:
                 ddl = f"ALTER TABLE limit_orders ADD COLUMN IF NOT EXISTS {col_name} {col_type} DEFAULT {default}"
-            with db_engine.begin() as conn:
-                conn.execute(text(ddl))
+            try:
+                with db_engine.begin() as conn:
+                    if db_engine.dialect.name == "postgresql":
+                        # A table _reconcile_cross_orm_tables found busy is still busy here.
+                        # Waiting for statement_timeout would fail the whole schema init.
+                        conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+                    conn.execute(text(ddl))
+            except OperationalError as e:
+                if not _is_lock_timeout(e):
+                    raise
+                logger.warning(
+                    "limit_orders is locked by another transaction; its missing columns were "
+                    "not added. Features that read them fail until a restart adds them."
+                )
+                return
 
 
 def _add_prediction_redeem_columns(db_engine, inspector, is_sqlite: bool) -> None:
