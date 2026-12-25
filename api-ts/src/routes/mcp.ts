@@ -1026,23 +1026,31 @@ async function policyGateResponseToMcpEnvelope(
 
 // Exported for src/__tests__/mcpExecuteSwapConsume.test.ts.
 export async function handleExecuteSwap(args: Record<string, unknown>, agent: Agent, c: Context) {
+	// idempotency_key is accepted for parity with POST /v1/agent/swap/execute, but this
+	// tool only returns an unsigned transaction for client-side signing (no backend
+	// execute call to dedupe here) — it is echoed back so callers can carry it through
+	// to whichever submission path they use.
+	const { quote_id, wallet_address, idempotency_key } = args as {
+		quote_id: string
+		wallet_address: string
+		idempotency_key?: string
+	}
+	const cached = getCachedQuote(quote_id)
+	// Reject a missing quote OR one belonging to another agent (cross-agent quote
+	// hijacking) — same generic message so existence can't be probed. Webapp quotes
+	// carry no agentId and aren't creatable via the MCP agent surface.
+	if (!cached || (cached.agentId !== undefined && cached.agentId !== agent.id))
+		return { isError: true, content: [{ type: 'text', text: 'Quote expired or not found. Get a new quote first.' }] }
+
 	// MONEY-PATH: one quote yields one signable transaction from this tool. Take it
 	// before the first await: a delete after the build let two concurrent calls both
 	// return the trade. Anything short of a prepared transaction (policy block,
 	// Jupiter error, wrong wallet, a throw) puts it back so the call can be retried.
-	const claim = claimCachedQuote(args.quote_id as string)
-	const cached = claim?.value
-	// Reject a missing quote OR one belonging to another agent (cross-agent quote
-	// hijacking) — same generic message so existence can't be probed. Webapp quotes
-	// carry no agentId and aren't creatable via the MCP agent surface.
-	if (!claim || !cached || (cached.agentId !== undefined && cached.agentId !== agent.id)) {
-		claim?.restore()
-		return { isError: true, content: [{ type: 'text', text: 'Quote expired or not found. Get a new quote first.' }] }
-	}
-
+	const claim = claimCachedQuote(quote_id)
+	if (!claim) return { isError: true, content: [{ type: 'text', text: 'Quote expired or not found. Get a new quote first.' }] }
 	let prepared = false
 	try {
-		const result = await prepareSwapTransaction(args, cached, agent, c)
+		const result = await prepareSwapTransaction(claim.value, wallet_address, idempotency_key, agent, c)
 		prepared = !('isError' in result && result.isError)
 		return result
 	} finally {
@@ -1050,15 +1058,13 @@ export async function handleExecuteSwap(args: Record<string, unknown>, agent: Ag
 	}
 }
 
-async function prepareSwapTransaction(args: Record<string, unknown>, cached: CachedQuote, agent: Agent, c: Context) {
-	// idempotency_key is accepted for parity with POST /v1/agent/swap/execute, but this
-	// tool only returns an unsigned transaction for client-side signing (no backend
-	// execute call to dedupe here) — it is echoed back so callers can carry it through
-	// to whichever submission path they use.
-	const { wallet_address, idempotency_key } = args as {
-		wallet_address: string
-		idempotency_key?: string
-	}
+async function prepareSwapTransaction(
+	cached: CachedQuote,
+	wallet_address: string,
+	idempotency_key: string | undefined,
+	agent: Agent,
+	c: Context,
+) {
 	const quote = cached.quote
 
 	// --- Institutional policy gate ---
