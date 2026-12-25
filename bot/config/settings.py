@@ -1732,6 +1732,14 @@ class Settings(BaseSettings):
         description="Require re-confirmation before Telegram/web approve decisions are honored",
     )
 
+    # Money path: lets Terminal users claim referral rewards into their custodial
+    # USDC balance (POST /webapp/referrals/claim). Off = the route refuses and the
+    # Terminal keeps pointing at the bot's /ref. The bot flow is never affected.
+    web_referral_claim_enabled: bool = Field(
+        default=False,
+        description="Enable referral reward claims from the web Terminal",
+    )
+
     def starknet_rpc_endpoints(self) -> list[tuple[str, str]]:
         """Starknet JSON-RPC endpoints as (label, url) in failover order:
         explicit → Alchemy → keyless.

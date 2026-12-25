@@ -1184,6 +1184,34 @@ export interface ReferralStats {
   code_times_used: number
   tier: 'standard' | 'power' | 'elite'
   reward_rate_pct: number
+  // Web claims. Optional: an older API that omits them reads as "claiming is off".
+  claim_enabled?: boolean
+  min_claim_usd?: number
+  claim_review_threshold_usd?: number
+  claim_token?: string
+  claim_chain?: string
+  held_for_review_usd?: number
+  last_claim?: {
+    status: string // processing | completed | failed | pending_review | approving | rejected
+    amount_usd: string
+    created_at: string | null
+  } | null
+}
+
+// POST /webapp/referrals/claim. `unknown` also covers a response that never arrived.
+export interface ReferralClaimResult {
+  status:
+    | 'credited'
+    | 'held_for_review'
+    | 'nothing_to_claim'
+    | 'below_minimum'
+    | 'error'
+    | 'disabled'
+    | 'unknown'
+  amount_usd?: string
+  token?: string
+  chain?: string
+  message?: string
 }
 
 export interface ReferralEntry {

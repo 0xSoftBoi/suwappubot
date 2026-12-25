@@ -74,6 +74,7 @@ const TERMINAL_BRIDGE_ROUTES = new Set([
 const TERMINAL_WEBAPP_EXACT_ROUTES = new Set([
 	'GET /webapp/referrals',
 	'GET /webapp/referrals/stats',
+	'POST /webapp/referrals/claim',
 	'GET /webapp/referrals/code',
 	'GET /webapp/referrals/leaderboard',
 	'GET /webapp/copy-trading/top-traders',
@@ -132,6 +133,7 @@ const TRUSTED_SPEND_EXACT_ROUTES = new Set([
 	'POST /terminal/perps/close',
 	'POST /terminal/perps/tpsl',
 	'POST /terminal/perps/cancel',
+	'POST /webapp/referrals/claim',
 	'POST /webapp/swap/submit-jito',
 	'POST /webapp/swap/execute',
 ])
