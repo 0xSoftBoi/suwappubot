@@ -242,6 +242,7 @@ class SuwappuClient:
         chain: str | None = None,
         *,
         wallet_address: str | None = None,
+        to_wallet_address: str | None = None,
         from_chain: str | None = None,
         to_chain: str | None = None,
         slippage: float | None = None,
@@ -251,7 +252,9 @@ class SuwappuClient:
         chain keeps the existing same-chain API. For cross-chain quotes, pass
         from_chain and to_chain. Pass wallet_address when the quote will be
         simulated or prepared for self-custody signing so the route is priced
-        against the actual sender.
+        against the actual sender. Pass to_wallet_address, the recipient on the
+        destination chain, when the two chains use different address formats
+        (for example EVM to Tron); without it such a quote is price only.
         """
         payload: dict[str, Any] = {
             "from_token": from_token,
@@ -266,6 +269,8 @@ class SuwappuClient:
             payload["to_chain"] = to_chain
         if wallet_address is not None:
             payload["wallet_address"] = wallet_address
+        if to_wallet_address is not None:
+            payload["to_wallet_address"] = to_wallet_address
         if slippage is not None:
             payload["slippage"] = slippage
 

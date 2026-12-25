@@ -3,7 +3,7 @@
   "version": "0.9",
   "id": "bot.suwappu",
   "name": "Suwappu",
-  "description": "Cross-chain DEX and DeFi infrastructure for AI agents — swaps, perps, prediction markets, and lending. 18 chains (EVM + Solana, Sui, TON) on the Agent API; docs at https://suwappu.bot/docs.",
+  "description": "Cross-chain DEX and DeFi infrastructure for AI agents — swaps, perps, prediction markets, and lending. 19 chains (EVM + Solana, Tron, Sui, TON) on the Agent API; docs at https://suwappu.bot/docs.",
   "homepage": "https://suwappu.bot",
   "documentationUrl": "https://suwappu.bot/docs",
   "provider": {

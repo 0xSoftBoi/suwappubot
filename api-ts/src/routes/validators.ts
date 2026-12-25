@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { isTronAddress, looksLikeTronAddress } from '../lib/tron'
 import { isPublicUrl } from './ssrfGuard'
 
 // The SSRF transport guard now lives in ./ssrfGuard. Re-export the pieces other
@@ -38,10 +39,18 @@ const evmAddressSchema = z
 const solanaAddressSchema = z
 	.string()
 	.regex(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/, 'Invalid Solana address format')
+	// A mistyped Tron address also fits this shape; it must fail its own checksum, not pass here.
+	.refine((addr) => !looksLikeTronAddress(addr), 'Tron address with an invalid checksum')
 
-/** Either an EVM or a Solana wallet address — simulate/quote requests are agnostic to chain_type at the schema level. */
-const walletAddressSchema = z.union([evmAddressSchema, solanaAddressSchema], {
-	error: 'Invalid wallet address: expected a 0x EVM address or a base58 Solana address',
+/** Tron address: Base58Check, T + 33 chars, checksum verified, native-TRX zero account rejected. */
+const tronAddressSchema = z
+	.string()
+	.regex(/^T[1-9A-HJ-NP-Za-km-z]{33}$/, 'Invalid Tron address format')
+	.refine(isTronAddress, 'Tron address has an invalid checksum')
+
+/** An EVM, Solana or Tron wallet address. Which family a leg needs is checked in the route (lib/chainFamily.ts). */
+const walletAddressSchema = z.union([evmAddressSchema, solanaAddressSchema, tronAddressSchema], {
+	error: 'Invalid wallet address: expected a 0x EVM address, a base58 Solana address, or a Tron address (T..., valid checksum)',
 })
 
 /** Positive token amount with an upper cap to prevent accidental whole-portfolio swaps. */
@@ -111,9 +120,9 @@ export const QuoteRequestSchema = z.object({
 	to_chain: z.string().optional(),
 	wallet_address: walletAddressSchema.optional(),
 	// Destination address for cross-chain quotes. Required in practice for
-	// EVM<->Solana (one address cannot serve both address families); when
+	// EVM<->Solana and any Tron leg (one address cannot serve two address families); when
 	// omitted, the agent's managed wallet for the destination chain is used,
-	// falling back to a chain-appropriate quote-only placeholder.
+	// falling back to a chain-appropriate quote-only placeholder (price only, no transaction).
 	to_wallet_address: walletAddressSchema.optional(),
 	slippage: z.number().min(0).max(0.5).optional(),
 })
@@ -329,7 +338,7 @@ export function formatZodErrors(error: z.ZodError): Record<string, string> {
 // each description says so, so an agent is never misled into believing it
 // received more rows than the cap allows.
 
-/** Wallet address in either EVM or Solana form. Exported for MCP schema derivation. */
+/** Wallet address in EVM, Solana or Tron form. Exported for MCP schema derivation. */
 export const anyWalletAddressSchema = walletAddressSchema
 
 export const McpGetPortfolioSchema = z.object({

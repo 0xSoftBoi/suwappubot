@@ -24,7 +24,7 @@
   ],
   "_meta": {
     "bot.suwappu/tools": [
-      { "name": "get_quote", "readOnly": true, "auth": "bearer", "credits": 1, "description": "Get a swap quote for exchanging tokens across EVM (Li.Fi), Solana (Jupiter), and Tempo (internal router)." },
+      { "name": "get_quote", "readOnly": true, "auth": "bearer", "credits": 1, "description": "Get a swap quote for exchanging tokens across EVM (Li.Fi), Solana (Jupiter), Tron (cross-chain only, Li.Fi), and Tempo (internal router)." },
       { "name": "execute_swap", "readOnly": false, "auth": "bearer", "credits": 5, "description": "Prepare an unsigned self-custody transaction from a quote_id; never signs or broadcasts." },
       { "name": "simulate_swap", "readOnly": true, "auth": "bearer", "credits": 1, "description": "Dry-run a swap (balance/allowance/gas/eth_call checks) with zero funds moved." },
       { "name": "get_swap_status", "readOnly": true, "auth": "bearer", "credits": 1, "description": "Get status for a managed swap created through the REST managed-execution path." },

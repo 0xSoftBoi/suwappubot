@@ -127,7 +127,7 @@ Every `tools/call` is metered in prepaid credits (1 credit ≈ $0.001 USD). Agen
 
 | Tool | Description | Key Params | Credits |
 |------|-------------|------------|---------|
-| `get_quote` | Get a swap quote for exchanging tokens (EVM via Li.Fi, Solana via Jupiter, Tempo via internal router) | `from_token`, `to_token`, `amount`, `chain`, `from_chain`, `to_chain`, `wallet_address`, `slippage` | 1 |
+| `get_quote` | Get a swap quote for exchanging tokens (EVM via Li.Fi, Solana via Jupiter, Tron cross-chain only via Li.Fi, Tempo via internal router) | `from_token`, `to_token`, `amount`, `chain`, `from_chain`, `to_chain`, `wallet_address`, `to_wallet_address`, `slippage` | 1 |
 | `get_portfolio` | Token balances and portfolio value for a wallet across all supported chains | `wallet_address`, `chain` | 1 |
 | `get_prices` | Current USD prices with 24h change for up to 20 symbols | `symbols` | 1 |
 | `list_chains` | List all supported blockchain networks. No parameters. | — | 0 (free) |

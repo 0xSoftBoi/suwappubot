@@ -12,6 +12,8 @@
  * lists drifting apart.
  */
 
+import { TRON_NATIVE_TOKEN_ADDRESS } from '../lib/tron'
+
 // Common token addresses by chain (EVM chain id -> symbol -> address)
 export const COMMON_TOKENS: Record<number, Record<string, string>> = {
 	// Ethereum
@@ -189,6 +191,14 @@ export const ROBINHOOD_TOKEN_DECIMALS: Record<string, number> = {
 	USDe: 18,
 	WETH: 18,
 	ETH: 18,
+}
+
+// Tron token addresses (Base58Check, case-sensitive). Addresses and decimals mirror
+// bot/config/tokens.py; TRX uses LI.FI's native-token address (see lib/tron.ts).
+export const TRON_TOKENS: Record<string, { address: string; decimals: number; name: string }> = {
+	TRX: { address: TRON_NATIVE_TOKEN_ADDRESS, decimals: 6, name: 'TRON' },
+	USDT: { address: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', decimals: 6, name: 'Tether USD' },
+	USDC: { address: 'TEkxiTehnzSmSe2XqrBj4w32RUN966rdz8', decimals: 6, name: 'USD Coin' },
 }
 
 // Solana token addresses

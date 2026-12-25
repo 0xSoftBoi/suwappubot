@@ -192,6 +192,8 @@ export {
 	SOLANA_CHAIN_INFO,
 	SOLANA_LIFI_CHAIN_ID,
 	TEMPO_TOKEN_DECIMALS,
+	TRON_CHAIN_INFO,
+	TRON_TOKENS,
 	commonTokenDecimals,
 	type TokenInfo,
 	TokenService,

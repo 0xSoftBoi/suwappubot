@@ -10,7 +10,7 @@ Requires authentication.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `chain` | string | No | Chain key (e.g. `base`, `solana`). Omit to return tokens for all chains |
+| `chain` | string | No | Chain key (e.g. `base`, `solana`, `tron`). Omit to return tokens for all chains |
 | `search` | string | No | Case-insensitive symbol substring filter (e.g. `USD`) |
 
 ### List tokens on one chain
@@ -90,6 +90,11 @@ tokens = res.json()
       "chain": "Solana",
       "chain_id": "solana",
       "tokens": [{ "symbol": "USDC", "address": "EPjF...Dt1v", "decimals": 6 }]
+    },
+    {
+      "chain": "Tron",
+      "chain_id": "tron",
+      "tokens": [{ "symbol": "USDT", "address": "TR7N...Lj6t", "decimals": 6 }]
     }
   ]
 }
@@ -97,7 +102,7 @@ tokens = res.json()
 
 ### Notes
 
-- `chain_id` is numeric for EVM chains and the string `"solana"` for Solana.
+- `chain_id` is numeric for EVM chains and the string `"solana"` or `"tron"` for those chains.
 - The symbols listed are the common, pre-resolved tokens. You can also pass any token address directly to [`POST /v1/agent/quote`](quote.md).
 
 ### Errors

@@ -50,16 +50,17 @@ const GET_QUOTE_INPUT = mcpInputSchema(QuoteRequestSchema, {
 	to_token: 'Destination token symbol',
 	amount: 'Amount of from_token in human units, not base units/wei (e.g. "0.5" ETH)',
 	chain: 'Chain key for same-chain swaps, from list_chains (e.g. ethereum, base, arbitrum, solana). Defaults to ethereum.',
-	from_chain: 'Source chain key for cross-chain swaps (e.g. base). Overrides chain.',
-	to_chain: 'Destination chain key for cross-chain swaps (e.g. arbitrum). Optional.',
+	from_chain: 'Source chain key for cross-chain swaps (e.g. base, tron). Overrides chain.',
+	to_chain: 'Destination chain key for cross-chain swaps (e.g. arbitrum, tron). Optional.',
 	wallet_address: 'Wallet address to get executable transaction data (optional)',
+	to_wallet_address: 'Recipient on the destination chain. Needed for a transaction when the two chains use different address formats (EVM, Solana, Tron); without it the quote is price only.',
 	slippage: 'Slippage tolerance as a decimal fraction, not percent or bps (0.03 = 3%, 0.005 = 0.5%). Max 0.5. Default 0.03.',
 }, {
 	properties: {
 		// tokenAmountSchema .refine() dropped by z.toJSONSchema.
 		amount: { description: 'Amount to swap in human units (e.g. "0.5"). Positive decimal string, max 1,000,000 units.' },
 		// evmAddressSchema .refine() (zero-address ban) dropped.
-		wallet_address: { description: 'Wallet address to get executable transaction data (optional). Must be a valid non-zero address.' },
+		wallet_address: { description: 'Wallet address to get executable transaction data (optional). Must be a valid non-zero address on the source chain (0x..., Solana base58, or Tron T...).' },
 	},
 })
 
@@ -69,8 +70,8 @@ const SIMULATE_SWAP_INPUT = mcpInputSchema(SimulateSwapSchema, {
 	to_token: 'Destination token symbol',
 	amount: 'Amount of from_token in human units, not base units/wei (e.g. "0.5" ETH)',
 	chain: 'Chain key for same-chain swaps, from list_chains (e.g. ethereum, base, arbitrum, solana). Defaults to ethereum.',
-	from_chain: 'Source chain key for cross-chain swaps (e.g. base). Overrides chain.',
-	to_chain: 'Destination chain key for cross-chain swaps (e.g. arbitrum). Optional.',
+	from_chain: 'Source chain key for cross-chain swaps (e.g. base, tron). Overrides chain.',
+	to_chain: 'Destination chain key for cross-chain swaps (e.g. arbitrum, tron). Optional.',
 	wallet_address: 'Wallet address to run balance/allowance/gas/eth_call checks against. Strongly recommended — without it those checks are skipped.',
 	slippage: 'Slippage tolerance as a decimal fraction, not percent or bps (0.03 = 3%, 0.005 = 0.5%). Max 0.5. Default 0.03.',
 }, {
@@ -310,7 +311,7 @@ const BANK_ANNOTATIONS: Record<string, { title: string; readOnlyHint: boolean; d
 const TOOLS = [
 	{
 		name: 'get_quote',
-		description: "Get a priced swap quote and a quote_id, moving no funds. Use first in the flow get_quote -> simulate_swap -> execute_swap; for token prices only, use get_prices instead. Same-chain or cross-chain (EVM via Li.Fi, Solana via Jupiter). Pass wallet_address to get a quote that execute_swap can turn into a transaction. The quote_id is valid for about 60 seconds and is only redeemable by the authenticated agent that requested it; anonymous callers (no API key) get a quote without an executable quote_id. Same-chain results include sign_url: show it to the user so they can review and confirm the trade in the Suwappu terminal (it only pre-fills the form; nothing executes until the user confirms). Amounts are human units, slippage is a decimal fraction (0.03 = 3%, max 0.5).",
+		description: "Get a priced swap quote and a quote_id, moving no funds. Use first in the flow get_quote -> simulate_swap -> execute_swap; for token prices only, use get_prices instead. Same-chain or cross-chain (EVM via Li.Fi, Solana via Jupiter, Tron cross-chain only via Li.Fi). Pass wallet_address to get a quote that execute_swap can turn into a transaction. The quote_id is valid for about 60 seconds and is only redeemable by the authenticated agent that requested it; anonymous callers (no API key) get a quote without an executable quote_id. Same-chain results include sign_url: show it to the user so they can review and confirm the trade in the Suwappu terminal (it only pre-fills the form; nothing executes until the user confirms). Amounts are human units, slippage is a decimal fraction (0.03 = 3%, max 0.5).",
 		inputSchema: GET_QUOTE_INPUT,
 	},
 	{
@@ -330,7 +331,7 @@ const TOOLS = [
 	},
 	{
 		name: 'list_tokens',
-		description: "List tokens on a chain, optionally filtered by symbol. Read-only, free, no API key. Solana returns symbol, address and decimals; a known EVM chain returns chain info plus a pointer to GET /v1/agent/tokens for the full list; no chain returns the available chain names. Use list_chains for chain keys, get_tempo_tokens for Tempo.",
+		description: "List tokens on a chain, optionally filtered by symbol. Read-only, free, no API key. Solana and Tron return symbol, address and decimals; a known EVM chain returns chain info plus a pointer to GET /v1/agent/tokens for the full list; no chain returns the available chain names. Use list_chains for chain keys, get_tempo_tokens for Tempo.",
 		inputSchema: {
 			type: 'object',
 			properties: {
@@ -346,7 +347,7 @@ const TOOLS = [
 			type: 'object',
 			properties: {
 				quote_id: { type: 'string', description: 'Quote ID from get_quote, valid about 60 seconds and owned by this agent. The quote must have been made with the same wallet_address.' },
-				wallet_address: { type: 'string', description: 'Address that will sign and send the transaction (0x... EVM or base58 Solana); must match the wallet_address used in get_quote' },
+				wallet_address: { type: 'string', description: 'Address that will sign and send the transaction (0x... EVM, base58 Solana or T... Tron); must match the wallet_address used in get_quote' },
 				idempotency_key: { type: 'string', description: 'Optional intent key echoed back with the unsigned transaction so the caller can carry it into its submission workflow. MCP preparation itself does not submit or dedupe an on-chain transaction.' },
 			},
 			required: ['quote_id', 'wallet_address'],
@@ -542,7 +543,7 @@ const TOOL_ANNOTATIONS: Record<string, ToolAnnotations> = {
 //
 // Tools NOT covered yet are deliberate, not forgotten:
 //   list_tokens   returns three different shapes depending on arguments
-//                 (Solana -> tokens[], known EVM chain -> a `note` pointing at
+//                 (Solana, Tron -> tokens[], known EVM chain -> a `note` pointing at
 //                 REST with no tokens at all, no chain -> available_chains).
 //                 It needs the handler fixed before a schema means anything.
 //   browse_mpp_directory  its upstream host is currently unreachable.
@@ -550,7 +551,7 @@ const TOOL_ANNOTATIONS: Record<string, ToolAnnotations> = {
 
 const ChainEntrySchema = z
 	.object({
-		// Numeric for EVM chains, the string 'solana' for Solana.
+		// Numeric for EVM chains, a string key ('solana', 'tron') otherwise.
 		id: z.union([z.number(), z.string()]),
 		key: z.string(),
 		name: z.string(),

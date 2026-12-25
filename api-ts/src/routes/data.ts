@@ -20,11 +20,13 @@ import { Hono, type Context } from 'hono'
 import { upgradeWebSocket } from 'hono/bun'
 import type { WSContext } from 'hono/ws'
 import { CHAINS } from '../services'
+import { isTronChain } from '../lib/tron'
 import {
 	COMMON_TOKENS,
 	commonTokenDecimals,
 	ROBINHOOD_TOKEN_DECIMALS,
 	SOLANA_TOKENS,
+	TRON_TOKENS,
 	TEMPO_TOKEN_DECIMALS,
 } from '../config/tokenRegistry'
 import { agentError } from '../lib/agentError'
@@ -154,6 +156,7 @@ dataRoutes.get('/reference/chains', (c) => {
 	const chains = [
 		...evmChains,
 		{ slug: 'solana', chain_id: 'solana' as const, name: 'Solana', native_token: 'SOL', type: 'solana' as const },
+		{ slug: 'tron', chain_id: 'tron' as const, name: 'Tron', native_token: 'TRX', type: 'tron' as const },
 		{ slug: 'sui', chain_id: 'sui' as const, name: 'Sui', native_token: 'SUI', type: 'move' as const },
 		{ slug: 'ton', chain_id: 'ton' as const, name: 'TON', native_token: 'TON', type: 'ton' as const },
 	]
@@ -170,7 +173,7 @@ function decimalsFor(chainId: number, symbol: string): number {
 	return symbol === 'USDC' || symbol === 'USDT' || symbol.includes('USDC') ? 6 : 18
 }
 
-// GET /v1/data/reference/tokens?chain= — consolidated COMMON_TOKENS/SOLANA_TOKENS registry
+// GET /v1/data/reference/tokens?chain= — consolidated COMMON_TOKENS/SOLANA_TOKENS/TRON_TOKENS registry
 dataRoutes.get('/reference/tokens', (c) => {
 	const chainParam = c.req.query('chain')?.toLowerCase().trim()
 
@@ -184,11 +187,16 @@ dataRoutes.get('/reference/tokens', (c) => {
 		return c.json({ success: true, chain: 'solana', tokens })
 	}
 
+	if (isTronChain(chainParam)) {
+		const tokens = Object.entries(TRON_TOKENS).map(([symbol, info]) => ({ symbol, ...info }))
+		return c.json({ success: true, chain: 'tron', tokens })
+	}
+
 	if (chainParam) {
 		const chainInfo = CHAINS[chainParam]
 		if (!chainInfo) {
 			return agentError(c, 400, 'CHAIN_UNSUPPORTED', `Unknown chain: ${chainParam}`, {
-				supported: [...new Set(Object.values(CHAINS).map((ch) => ch.key))].concat('solana'),
+				supported: [...new Set(Object.values(CHAINS).map((ch) => ch.key))].concat('solana', 'tron'),
 			})
 		}
 		const chainTokens = COMMON_TOKENS[chainInfo.id] ?? {}
@@ -213,9 +221,18 @@ dataRoutes.get('/reference/tokens', (c) => {
 		}
 	})
 	chains.push({
-		// @ts-expect-error chain_id is numeric elsewhere; solana is the one string exception
+		// @ts-expect-error chain_id is numeric elsewhere; solana and tron are the string exceptions
 		chain_id: 'solana',
 		tokens: Object.entries(SOLANA_TOKENS).map(([symbol, info]) => ({
+			symbol,
+			address: info.address,
+			decimals: info.decimals,
+		})),
+	})
+	chains.push({
+		// @ts-expect-error chain_id is numeric for EVM chains; tron is a string like solana
+		chain_id: 'tron',
+		tokens: Object.entries(TRON_TOKENS).map(([symbol, info]) => ({
 			symbol,
 			address: info.address,
 			decimals: info.decimals,
@@ -228,13 +245,13 @@ dataRoutes.get('/reference/tokens', (c) => {
 interface ResolveEntry {
 	symbol: string
 	chain: string
-	chain_id?: number | 'solana'
+	chain_id?: number | 'solana' | 'tron'
 	address: string
 	decimals: number
 	coingecko_id: string | null
 }
 
-/** Resolve one symbol on one specific chain slug ('solana'/'sol' included). Null when unknown. */
+/** Resolve one symbol on one specific chain slug ('solana'/'sol' and 'tron'/'trx' included). Null when unknown. */
 function resolveSymbolOnChain(symbol: string, chainParam: string): ResolveEntry | null {
 	const coingeckoId = COINGECKO_IDS[symbol.toLowerCase()] ?? null
 
@@ -242,6 +259,12 @@ function resolveSymbolOnChain(symbol: string, chainParam: string): ResolveEntry 
 		const info = SOLANA_TOKENS[symbol]
 		if (!info) return null
 		return { symbol, chain: 'solana', chain_id: 'solana', address: info.address, decimals: info.decimals, coingecko_id: coingeckoId }
+	}
+
+	if (isTronChain(chainParam)) {
+		const info = TRON_TOKENS[symbol]
+		if (!info) return null
+		return { symbol, chain: 'tron', chain_id: 'tron', address: info.address, decimals: info.decimals, coingecko_id: coingeckoId }
 	}
 
 	const chainInfo = CHAINS[chainParam]
@@ -270,6 +293,8 @@ function resolveSymbolAllChains(symbol: string): ResolveEntry[] {
 	}
 	const solEntry = resolveSymbolOnChain(symbol, 'solana')
 	if (solEntry) entries.push(solEntry)
+	const tronEntry = resolveSymbolOnChain(symbol, 'tron')
+	if (tronEntry) entries.push(tronEntry)
 	return entries
 }
 
@@ -289,6 +314,12 @@ function resolveAddressOnChain(address: string, chainParam: string): ResolveEntr
 			decimals: info.decimals,
 			coingecko_id: COINGECKO_IDS[symbol.toLowerCase()] ?? null,
 		}
+	}
+
+	if (isTronChain(chainParam)) {
+		// Base58 is case-sensitive: match exactly.
+		const symbol = Object.keys(TRON_TOKENS).find((s) => TRON_TOKENS[s]!.address === address)
+		return symbol ? resolveSymbolOnChain(symbol, 'tron') : null
 	}
 
 	const chainInfo = CHAINS[chainParam]
@@ -322,7 +353,7 @@ dataRoutes.get('/reference/resolve', (c) => {
 				hint: 'GET /v1/data/reference/resolve?address=0x...&chain=base',
 			})
 		}
-		if (!CHAINS[chainParam] && chainParam !== 'solana' && chainParam !== 'sol') {
+		if (!CHAINS[chainParam] && chainParam !== 'solana' && chainParam !== 'sol' && !isTronChain(chainParam)) {
 			return agentError(c, 400, 'CHAIN_UNSUPPORTED', `Unknown chain: ${chainParam}`)
 		}
 		const resolved = resolveAddressOnChain(addressParam, chainParam)
@@ -346,7 +377,7 @@ dataRoutes.get('/reference/resolve', (c) => {
 		})
 	}
 
-	if (chainParam && !CHAINS[chainParam] && chainParam !== 'solana' && chainParam !== 'sol') {
+	if (chainParam && !CHAINS[chainParam] && chainParam !== 'solana' && chainParam !== 'sol' && !isTronChain(chainParam)) {
 		return agentError(c, 400, 'CHAIN_UNSUPPORTED', `Unknown chain: ${chainParam}`)
 	}
 
