@@ -88,6 +88,17 @@ export function AlertSwap() {
     (tokenAddress || exactPair ? undefined : tokenQuery.data?.[0])
   const resolvedTo: SwapToken | undefined = matchToken(toQuery.data, toAddress, toSymbol)
 
+  // The form loads whatever sits at the link's ADDRESS; the link's symbol is
+  // only a label anyone can write. So name the tokens by what was resolved, and
+  // say so when the link called them something else.
+  const ready = Boolean(resolved && (!exactPair || resolvedTo))
+  const mislabeled = (
+    [
+      [tokenSymbol, resolved],
+      [exactPair ? toSymbol : null, resolvedTo],
+    ] as const
+  ).filter(([label, token]) => label && token && token.symbol.toLowerCase() !== label.toLowerCase())
+
   // Apply the prefill exactly once per landing (guarded by a ref) so the user
   // is still free to edit the pair/side/amount afterwards without us stomping
   // their edits on every re-render.
@@ -129,12 +140,17 @@ export function AlertSwap() {
       <div className="rounded border border-terminal-border bg-terminal-bg-secondary px-3 py-2">
         <p className="text-sm font-semibold text-terminal-text">Alert swap</p>
         <p className="text-xs text-terminal-text-secondary">
-          {exactPair
-            ? `Review and confirm ${amount ? `${amount} ` : ''}${tokenSymbol} → ${toSymbol} on ${chain}. Nothing is submitted until you tap Buy/Sell below.`
-            : tokenSymbol
-              ? `Review and confirm your ${tokenSymbol}${chain ? ` (${chain})` : ''} trade. Nothing is submitted until you tap Buy/Sell below.`
+          {ready && exactPair
+            ? `Review and confirm ${amount ? `${amount} ` : ''}${resolved?.symbol} → ${resolvedTo?.symbol} on ${chain}. Nothing is submitted until you tap Buy/Sell below.`
+            : ready
+              ? `Review and confirm your ${resolved?.symbol}${chain ? ` (${chain})` : ''} trade. Nothing is submitted until you tap Buy/Sell below.`
               : 'Review and confirm your trade. Nothing is submitted until you tap Buy/Sell below.'}
         </p>
+        {ready && mislabeled.map(([label, token]) => (
+          <p key={token?.address} role="alert" className="mt-1 text-xs text-bear">
+            This link says {label}, but the token it loads is {token?.symbol} ({token?.address}). Check it is the one you want.
+          </p>
+        ))}
         {tokenSymbol && chain && resolving && (
           <TerminalSkeletonText lines={1} height={10} className="mt-1.5 max-w-[220px]" label="Resolving token" />
         )}
