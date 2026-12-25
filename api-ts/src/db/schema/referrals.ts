@@ -1,4 +1,5 @@
 import {
+	boolean,
 	integer,
 	pgTable,
 	real,
@@ -19,9 +20,11 @@ export const referrals = pgTable('referrals', {
 	referrerId: integer('referrer_id')
 		.notNull()
 		.references(() => users.id),
-	referredId: integer('referred_id')
-		.notNull()
-		.references(() => users.id),
+	// Legacy name for the referred user. python-api reads and writes referee_id, so new
+	// rows leave this null (database/db.py _add_referral_referee_id_column).
+	referredId: integer('referred_id').references(() => users.id),
+	refereeId: integer('referee_id').unique('ux_referrals_referee_id'),
+	isActive: boolean('is_active').default(true),
 	referralCode: varchar('referral_code', { length: 50 }).notNull().unique(),
 	status: varchar('status', { length: 20 }).notNull().default('pending'), // 'pending', 'active', 'rewarded'
 	rewardAmount: real('reward_amount'),

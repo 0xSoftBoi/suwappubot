@@ -614,6 +614,9 @@ def _ensure_schema(db_engine) -> None:
     # --- referral_rewards: multi-tier column ---
     _add_referral_tier_column(db_engine, inspector, is_sqlite)
 
+    # --- referrals: legacy referred_id table -> columns the ORM model reads ---
+    _add_referral_referee_id_column(db_engine, inspector, is_sqlite)
+
     # --- referral v2 columns ---
     _add_referral_v2_columns(db_engine, inspector, is_sqlite)
 
@@ -2253,6 +2256,93 @@ def _add_referral_tier_column(db_engine, inspector, is_sqlite: bool) -> None:
             ddl = "ALTER TABLE referral_rewards ADD COLUMN IF NOT EXISTS referral_tier INTEGER DEFAULT 1"
         with db_engine.begin() as conn:
             conn.execute(text(ddl))
+
+
+def _add_referral_referee_id_column(db_engine, inspector, is_sqlite: bool) -> None:
+    """Give a legacy ``referrals`` table the columns bot/models/referral.py reads (idempotent).
+
+    A table created by the api-ts schema names the referred user ``referred_id`` and has no
+    ``is_active``; the ORM model reads ``referee_id`` and ``is_active``, so every ORM query on
+    it failed. Adds both, copies referred_id into referee_id, and (Postgres) relaxes the
+    legacy NOT NULL so inserts that only set referee_id succeed. referred_id is kept.
+
+    Last, in its own transaction, referee_id gets the unique index the ORM model declares
+    (one referrer per user). If duplicates already exist they are logged and left alone, and
+    the index is a plain one. A lock wait is cut off after 3 s, and the next boot retries.
+    """
+    try:
+        if "referrals" not in set(inspector.get_table_names()):
+            return
+        cols = {c["name"]: c for c in inspector.get_columns("referrals")}
+        exists = "" if is_sqlite else "IF NOT EXISTS "
+        true = "1" if is_sqlite else "TRUE"
+
+        with db_engine.begin() as conn:
+            if not is_sqlite:
+                conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+            if "referee_id" not in cols:
+                conn.execute(text(f"ALTER TABLE referrals ADD COLUMN {exists}referee_id INTEGER"))
+            if "is_active" not in cols:
+                conn.execute(
+                    text(
+                        f"ALTER TABLE referrals ADD COLUMN {exists}is_active BOOLEAN DEFAULT {true}"
+                    )
+                )
+            if "referred_id" in cols:
+                conn.execute(
+                    text(
+                        "UPDATE referrals SET referee_id = referred_id"
+                        " WHERE referee_id IS NULL AND referred_id IS NOT NULL"
+                    )
+                )
+                if not is_sqlite and not cols["referred_id"].get("nullable", True):
+                    conn.execute(
+                        text("ALTER TABLE referrals ALTER COLUMN referred_id DROP NOT NULL")
+                    )
+        if "referee_id" not in cols:
+            logger.info("Added referrals.referee_id (copied from referred_id)")
+    except Exception as e:
+        logger.warning(f"Failed to reconcile referrals.referee_id: {e}")
+        return
+
+    try:
+        # A new inspector: the one passed in has cached the table as it was.
+        fresh = inspect(db_engine)
+        unique = [c["column_names"] for c in fresh.get_unique_constraints("referrals")]
+        unique += [i["column_names"] for i in fresh.get_indexes("referrals") if i["unique"]]
+        if ["referee_id"] in unique:
+            return
+        with db_engine.begin() as conn:
+            if not is_sqlite:
+                conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+            duplicated = conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM (SELECT referee_id FROM referrals"
+                    " WHERE referee_id IS NOT NULL"
+                    " GROUP BY referee_id HAVING COUNT(*) > 1) AS d"
+                )
+            ).scalar()
+            if duplicated:
+                logger.warning(
+                    "referrals.referee_id is not unique: %s user(s) have more than one referral "
+                    "row. Remove the extra rows, and the next start adds the unique index.",
+                    duplicated,
+                )
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_referrals_referee_id"
+                        " ON referrals(referee_id)"
+                    )
+                )
+            else:
+                conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS ux_referrals_referee_id"
+                        " ON referrals(referee_id)"
+                    )
+                )
+    except Exception as e:
+        logger.warning(f"Failed to index referrals.referee_id: {e}")
 
 
 def _add_referral_v2_columns(db_engine, inspector, is_sqlite: bool) -> None:
@@ -5201,9 +5291,7 @@ def _create_x402_payment_ids_table(db_engine, inspector, is_sqlite: bool) -> Non
     ts = "DATETIME DEFAULT CURRENT_TIMESTAMP" if is_sqlite else "TIMESTAMP DEFAULT NOW()"
     json_type = "TEXT" if is_sqlite else "JSONB"
     with db_engine.begin() as conn:
-        conn.execute(
-            text(
-                f"""
+        conn.execute(text(f"""
                 CREATE TABLE IF NOT EXISTS x402_payment_ids (
                     payment_id VARCHAR(160) PRIMARY KEY,
                     fingerprint VARCHAR(64) NOT NULL,
@@ -5212,9 +5300,7 @@ def _create_x402_payment_ids_table(db_engine, inspector, is_sqlite: bool) -> Non
                     uses INTEGER NOT NULL DEFAULT 1,
                     created_at {ts}
                 )
-                """
-            )
-        )
+                """))
 
 
 def _create_x402_channels_table(db_engine, inspector, is_sqlite: bool) -> None:
