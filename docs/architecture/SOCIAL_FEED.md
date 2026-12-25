@@ -88,3 +88,31 @@ The terminal reaches these routes through the explicit allowlist in
 
 New readers must go through `visibility.visible_events` and
 `ViewerScope.allows`, and pass rows through `drop_thin_momentum`. Querying the table directly skips consent.
+
+## Terminal
+
+The feed is a tab in `terminal/` (`components/social/`), shown only when
+`GET /webapp/social/config` says `feed: true`. On phones it has its own place in
+the main nav, on the desk it is a bottom tab. `webapp/` and `mobile/` have none.
+
+- `lib/socialStream.ts` keeps one connection while the feed is on screen. It
+  pauses with the page, treats 25 seconds of silence as a dead connection, waits
+  as long as `Retry-After` says and stops on 401 and 404. A `resync` with reason
+  `busy` only waits, because nothing was missed.
+- `lib/socialFeedStore.ts` holds the lists, outside the query cache: an event that
+  lands while the next page loads must not be lost. It outlives the panel, so
+  coming back from a trade ticket lands on the same card.
+- New cards are inserted only at the top of Live and Following, and only while no
+  pointer or sheet is over the list. Otherwise, and always on For You, they wait
+  behind a button. Fetching them costs one request per round, however many arrived.
+- When a trade or a trader is withdrawn, momentum cards on screen are checked
+  again, because no event says that they no longer hold.
+- A trade button takes a chain and a token from `action.market` and nothing else.
+- `?social=<event id>` opens one card. The id is taken out of the address and kept
+  for 15 minutes so that it survives signing in.
+
+To add an action to a card's menu, add an entry in `actionsFor` in
+`SocialHome.tsx`. There is no "save", because the API has nowhere to keep it.
+
+Hiding trade sizes sends no event, so an open feed shows the ones it has until it
+reloads.

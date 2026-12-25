@@ -24,13 +24,19 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'copy-feed', label: 'My Copies' },
 ]
 
-export function CopyTradingDashboard() {
+interface CopyTradingDashboardProps {
+  /** Show this trader alone, for a screen that has its own way back. */
+  traderId?: string
+  onBack?: () => void
+}
+
+export function CopyTradingDashboard({ traderId, onBack }: CopyTradingDashboardProps = {}) {
   const [activeTab, setActiveTab] = useState<Tab>('top-traders')
-  const [selectedTraderId, setSelectedTraderId] = useState<string | null>(null)
+  const [selectedTraderId, setSelectedTraderId] = useState<string | null>(traderId ?? null)
   const [followModalTraderId, setFollowModalTraderId] = useState<string | null>(null)
   const [showAuthPrompt, setShowAuthPrompt] = useState(false)
 
-  const { data: selectedTrader } = useTraderProfile(selectedTraderId)
+  const { data: selectedTrader, isError: traderMissing } = useTraderProfile(selectedTraderId)
   const { mutate: followTrader } = useFollowTrader()
   const { mutate: unfollowTrader } = useUnfollowTrader()
   const { isAuthenticated, needsTradingProof, isExternalWallet } = useAuth()
@@ -70,7 +76,7 @@ export function CopyTradingDashboard() {
       onSuccess: () => toast.success('Trader unfollowed'),
       onError: (error) => toast.error(copyErrorMessage(error)),
     })
-    if (selectedTraderId === traderId) setSelectedTraderId(null)
+    if (selectedTraderId === traderId && !onBack) setSelectedTraderId(null)
   }
 
   const handleTrade = async (activity: TraderActivity) => {
@@ -143,6 +149,7 @@ export function CopyTradingDashboard() {
   return (
     <div className="h-full flex flex-col">
       {/* Tab bar */}
+      {!onBack && (
       <div className="flex items-center border-b border-terminal-border px-2 shrink-0">
         {TABS.map(tab => (
           <button
@@ -158,27 +165,35 @@ export function CopyTradingDashboard() {
           </button>
         ))}
       </div>
+      )}
 
       {/* Tab content */}
       <div className="flex-1 overflow-auto">
         {activeTab === 'top-traders' && (
-          selectedTrader ? (
+          selectedTrader || onBack ? (
             <div className="p-3">
               <button
-                onClick={() => setSelectedTraderId(null)}
-                className="text-xs text-terminal-text-muted hover:text-terminal-text mb-3 flex items-center gap-1"
+                onClick={onBack ?? (() => setSelectedTraderId(null))}
+                className={`text-xs text-terminal-text-muted hover:text-terminal-text flex items-center gap-1 ${
+                  onBack ? 'min-h-11 pr-3' : 'mb-3'
+                }`}
               >
                 <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                   <path strokeLinecap="round" strokeLinejoin="round" d="M15 19l-7-7 7-7" />
                 </svg>
-                Back to leaderboard
+                {onBack ? 'Back to feed' : 'Back to leaderboard'}
               </button>
-              <TraderCard
+              {!selectedTrader && (
+                <p role="status" className="py-8 text-center text-sm text-terminal-text-muted">
+                  {traderMissing ? "This trader's profile isn't available" : 'Loading trader...'}
+                </p>
+              )}
+              {selectedTrader && <TraderCard
                 trader={selectedTrader}
                 onFollow={() => handleFollow(selectedTrader.id)}
                 onUnfollow={() => handleUnfollow(selectedTrader.id)}
                 onTrade={handleTrade}
-              />
+              />}
             </div>
           ) : (
             <TraderLeaderboard

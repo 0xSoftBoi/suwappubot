@@ -12,6 +12,8 @@ import { useBottomTab, type BottomTab } from '../../contexts/BottomTabContext'
 import { useTrading } from '../../contexts/TradingContext'
 import { MarketInfoBar } from './MarketInfoBar'
 import { useIsMobile } from '../../hooks/useIsMobile'
+import { useSocialFeedEnabled } from '../../hooks/useSocialFeedEnabled'
+import { captureSocialLink, hasSocialLink } from '../../lib/socialShare'
 
 // Chart + book + tape + swap stay eager: they are the default spot desk and
 // should render as soon as the entry chunk executes. Everything below the fold
@@ -79,6 +81,10 @@ const CurvePoolsPanel = lazy(() =>
   import('../curve/CurvePoolsPanel').then((m) => ({ default: m.CurvePoolsPanel })),
 )
 
+const SocialHome = lazy(() =>
+  import('../social/SocialHome').then((m) => ({ default: m.SocialHome })),
+)
+
 function DeferredPanel({ children }: { children: ReactNode }) {
   return <Suspense fallback={null}>{children}</Suspense>
 }
@@ -102,7 +108,11 @@ const BOTTOM_TABS: { id: BottomTab; label: string }[] = [
   { id: 'audit', label: 'Agent Audit' },
 ]
 
-type MobileTab = 'chart' | 'swap' | 'earn' | 'portfolio' | 'more'
+// Present only while the social feed is switched on for this deployment.
+const FEED_TAB: { id: BottomTab; label: string } = { id: 'feed', label: 'Feed' }
+const BOTTOM_TABS_WITH_FEED = [BOTTOM_TABS[0], FEED_TAB, ...BOTTOM_TABS.slice(1)]
+
+type MobileTab = 'chart' | 'swap' | 'feed' | 'earn' | 'portfolio' | 'more'
 
 // Lets components outside this file (e.g. the onboarding FirstRunChecklist)
 // request a switch of the mobile bottom-nav tab, which is otherwise local
@@ -161,18 +171,38 @@ const MOBILE_NAV_TABS: { id: MobileTab; label: string; icon: JSX.Element }[] = [
   },
 ]
 
+// A feed is something people open the app for, so on phones it gets a place in
+// the main nav instead of the More strip.
+const MOBILE_NAV_TABS_WITH_FEED = [
+  ...MOBILE_NAV_TABS.slice(0, 2),
+  {
+    id: 'feed' as const,
+    label: 'Feed',
+    icon: (
+      <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+        <path strokeLinecap="round" strokeLinejoin="round" d="M12.75 19.5v-.75a7.5 7.5 0 00-7.5-7.5H4.5m0-6.75h.75c7.87 0 14.25 6.38 14.25 14.25v.75M6 18.75a.75.75 0 11-1.5 0 .75.75 0 011.5 0z" />
+      </svg>
+    ),
+  },
+  ...MOBILE_NAV_TABS.slice(2),
+]
+
 // Curve and Portfolio are first-class mobile nav tabs, so the "More" strip
 // doesn't repeat them on phones.
 const MOBILE_MORE_TABS = BOTTOM_TABS.filter((t) => t.id !== 'curve' && t.id !== 'portfolio')
 
-function MobileLayout() {
-  const [mobileTab, setMobileTab] = useState<MobileTab>('chart')
+function MobileLayout({ feedEnabled }: { feedEnabled: boolean }) {
+  const [mobileTab, setMobileTab] = useState<MobileTab>(() =>
+    feedEnabled && hasSocialLink() ? 'feed' : 'chart',
+  )
   const { activeTab: persistedBottomTab, setActiveTab: setBottomTab } = useBottomTab()
   // Curve and Portfolio live in the main mobile nav, not the More strip; if the
   // persisted tab is one of those (e.g. the 'portfolio' default), fall back to
   // Signals so More never renders a strip with no active tab.
   const bottomTab =
-    persistedBottomTab === 'curve' || persistedBottomTab === 'portfolio'
+    persistedBottomTab === 'curve' ||
+    persistedBottomTab === 'portfolio' ||
+    persistedBottomTab === 'feed'
       ? 'signals'
       : persistedBottomTab
 
@@ -201,6 +231,16 @@ function MobileLayout() {
         {mobileTab === 'swap' && (
           <div className="terminal-mobile-scroll h-full min-h-0 overflow-y-auto terminal-panel">
             <SwapPanel />
+          </div>
+        )}
+
+        {mobileTab === 'feed' && feedEnabled && (
+          <div className="h-full min-h-0 terminal-panel overflow-hidden">
+            <DeferredPanel>
+              <ErrorBoundary label="Feed">
+                <SocialHome onOpenTicket={() => setMobileTab('swap')} />
+              </ErrorBoundary>
+            </DeferredPanel>
           </div>
         )}
 
@@ -288,7 +328,7 @@ function MobileLayout() {
 
       {/* Fixed bottom navigation bar */}
       <nav className="terminal-mobile-nav flex min-h-14 shrink-0 items-center justify-around border-t border-terminal-border bg-terminal-panel px-1">
-        {MOBILE_NAV_TABS.map(tab => (
+        {(feedEnabled ? MOBILE_NAV_TABS_WITH_FEED : MOBILE_NAV_TABS).map(tab => (
           <button
             key={tab.id}
             type="button"
@@ -309,9 +349,10 @@ function MobileLayout() {
   )
 }
 
-function DesktopLayout() {
+function DesktopLayout({ feedEnabled }: { feedEnabled: boolean }) {
   const { sizes, onSizesChange } = useLayoutSizes()
-  const { activeTab: bottomTab, setActiveTab: setBottomTab } = useBottomTab()
+  const { activeTab: persistedBottomTab, setActiveTab: setBottomTab } = useBottomTab()
+  const bottomTab = persistedBottomTab === 'feed' && !feedEnabled ? 'portfolio' : persistedBottomTab
   const { chartFullscreen, toggleChartFullscreen } = useTrading()
 
   // Fullscreen chart: render just the chart panel over everything
@@ -385,12 +426,19 @@ function DesktopLayout() {
       <Allotment.Pane preferredSize={sizes.bottom} minSize={120}>
         <div className="h-full flex flex-col terminal-panel">
           {/* Bottom tab bar */}
-          <div className="flex items-center border-b border-terminal-border px-2 shrink-0" data-testid="bottom-tabs">
-            {BOTTOM_TABS.map(tab => (
+          <div
+            className={`flex items-center border-b border-terminal-border px-2 shrink-0 ${
+              feedEnabled ? 'overflow-x-auto' : ''
+            }`}
+            data-testid="bottom-tabs"
+          >
+            {(feedEnabled ? BOTTOM_TABS_WITH_FEED : BOTTOM_TABS).map(tab => (
               <button
                 key={tab.id}
                 onClick={() => setBottomTab(tab.id)}
-                className={`terminal-tab ${bottomTab === tab.id ? 'terminal-tab-active' : ''}`}
+                className={`terminal-tab ${feedEnabled ? 'shrink-0 whitespace-nowrap' : ''} ${
+                  bottomTab === tab.id ? 'terminal-tab-active' : ''
+                }`}
               >
                 {tab.label}
               </button>
@@ -403,6 +451,11 @@ function DesktopLayout() {
               {bottomTab === 'portfolio' && (
                 <ErrorBoundary label="Portfolio">
                   <PortfolioPanel />
+                </ErrorBoundary>
+              )}
+              {bottomTab === 'feed' && (
+                <ErrorBoundary label="Feed">
+                  <SocialHome onOpenTicket={() => {}} />
                 </ErrorBoundary>
               )}
                 {bottomTab === 'signals' && <SignalsFeed />}
@@ -462,7 +515,17 @@ function DesktopLayout() {
 
 export function TradingLayout() {
   const isMobile = useIsMobile()
-  const { tradingMode } = useTrading()
+  const { tradingMode, setTradingMode } = useTrading()
+  const { setActiveTab } = useBottomTab()
+  const feedEnabled = useSocialFeedEnabled()
+
+  // Someone followed a link to a shared trade, or is back from signing in to see it.
+  useEffect(() => {
+    if (!feedEnabled || !(captureSocialLink() || hasSocialLink())) return
+    setTradingMode('spot')
+    setActiveTab('feed')
+    requestMobileTab('feed')
+  }, [feedEnabled, setTradingMode, setActiveTab])
 
   // Perps + Predict are first-class top-level workspaces, swapped in via the
   // Header ModeSwitch. Each handles its own mobile/desktop layout internally.
@@ -500,5 +563,9 @@ export function TradingLayout() {
     )
   }
 
-  return isMobile ? <MobileLayout /> : <DesktopLayout />
+  return isMobile ? (
+    <MobileLayout feedEnabled={feedEnabled} />
+  ) : (
+    <DesktopLayout feedEnabled={feedEnabled} />
+  )
 }
