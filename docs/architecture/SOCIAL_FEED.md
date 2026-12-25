@@ -88,3 +88,16 @@ The terminal reaches these routes through the explicit allowlist in
 
 New readers must go through `visibility.visible_events` and
 `ViewerScope.allows`, and pass rows through `drop_thin_momentum`. Querying the table directly skips consent.
+
+## Metrics
+
+`POST /webapp/social/metrics` records what a viewer did with a card, under a key
+that changes every 30 days and with no user id, wallet, hash or amount. `GET
+/admin/social/metrics` reports feed health, the funnel, safety and alerts. Needs
+`SOCIAL_METRICS_ENABLED` and `SOCIAL_METRICS_SECRET`. Definitions, privacy limits
+and the rollback procedure for ranking experiments are in
+[SOCIAL_METRICS.md](SOCIAL_METRICS.md).
+
+A new rule for what the publisher leaves out belongs in
+`publisher.unpublished_trades`. The staleness alert uses the same query, so a rule
+added elsewhere makes it report those swaps as stuck.

@@ -128,6 +128,48 @@ def _consented_trade() -> tuple:
     )
 
 
+def unpublished_trades(session: Session, now: datetime):
+    """Settled swaps their owner agreed to share that are not in the stream yet.
+
+    Rows of (swap, preference), longest settled first. Skip the ones that
+    ``signed_before_consent`` rejects.
+    """
+    published = aliased(SocialTradeEvent)
+    src, dst = _asset_sql(SwapTransaction.from_token), _asset_sql(SwapTransaction.to_token)
+    settled_at = func.coalesce(
+        SwapTransaction.completed_at, SwapTransaction.updated_at, SwapTransaction.created_at
+    )
+    return (
+        session.query(SwapTransaction, SocialPreference)
+        .join(SocialPreference, SocialPreference.user_id == SwapTransaction.user_id)
+        .join(TraderProfile, TraderProfile.user_id == SwapTransaction.user_id)
+        .filter(
+            *_consented_trade(),
+            # Bounded so this stays an index range scan as the table grows.
+            SwapTransaction.created_at >= now - 2 * PUBLISH_WINDOW,
+            SwapTransaction.status == SwapStatus.COMPLETED.value,
+            settled_at >= now - PUBLISH_WINDOW,
+            # Bridging one asset or moving between stablecoins is not a trade
+            # anyone can follow, and it reveals treasury movements.
+            src != dst,
+            ~and_(src.in_(STABLES), dst.in_(STABLES)),
+            ~exists().where(
+                and_(
+                    published.source_swap_id == SwapTransaction.id,
+                    published.event_type.in_(TRADE_TYPES),
+                )
+            ),
+        )
+        .order_by(settled_at.asc(), SwapTransaction.id.asc())
+    )
+
+
+def signed_before_consent(swap: SwapTransaction, pref: SocialPreference) -> bool:
+    return (swap.idempotency_key or "").startswith(
+        "ext:"
+    ) and swap.created_at < pref.share_trades_since + EXTERNAL_RECORD_LAG
+
+
 class SocialEventPublisher:
     def __init__(self, interval_seconds: int = INTERVAL_SECONDS):
         self._interval = interval_seconds
@@ -238,42 +280,11 @@ class SocialEventPublisher:
 
     def _publish_trades(self, session: Session) -> int:
         now = datetime.utcnow()
-        published = aliased(SocialTradeEvent)
-        src, dst = _asset_sql(SwapTransaction.from_token), _asset_sql(SwapTransaction.to_token)
-        settled_at = func.coalesce(
-            SwapTransaction.completed_at, SwapTransaction.updated_at, SwapTransaction.created_at
-        )
-        rows = (
-            session.query(SwapTransaction, SocialPreference)
-            .join(SocialPreference, SocialPreference.user_id == SwapTransaction.user_id)
-            .join(TraderProfile, TraderProfile.user_id == SwapTransaction.user_id)
-            .filter(
-                *_consented_trade(),
-                # Bounded so this stays an index range scan as the table grows.
-                SwapTransaction.created_at >= now - 2 * PUBLISH_WINDOW,
-                SwapTransaction.status == SwapStatus.COMPLETED.value,
-                settled_at >= now - PUBLISH_WINDOW,
-                # Bridging one asset or moving between stablecoins is not a trade
-                # anyone can follow, and it reveals treasury movements.
-                src != dst,
-                ~and_(src.in_(STABLES), dst.in_(STABLES)),
-                ~exists().where(
-                    and_(
-                        published.source_swap_id == SwapTransaction.id,
-                        published.event_type.in_(TRADE_TYPES),
-                    )
-                ),
-            )
-            .order_by(settled_at.asc(), SwapTransaction.id.asc())
-            .limit(BATCH_SIZE)
-            .all()
-        )
+        rows = unpublished_trades(session, now).limit(BATCH_SIZE).all()
 
         count = 0
         for swap, pref in rows:
-            if (swap.idempotency_key or "").startswith(
-                "ext:"
-            ) and swap.created_at < pref.share_trades_since + EXTERNAL_RECORD_LAG:
+            if signed_before_consent(swap, pref):
                 continue
             is_copy, credit = self._copied_from(session, swap)
             side = classify_side(swap.from_token, swap.to_token)

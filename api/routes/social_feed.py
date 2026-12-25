@@ -21,6 +21,7 @@ from bot.config.settings import settings
 from bot.config.tokens import get_token_address
 from bot.models.social_feed import SocialSignal
 from bot.services.social_feed import feed, preferences, stream
+from bot.services.social_feed.metric_events import metrics_ready
 from bot.services.social_feed.serialize import iso
 from bot.services.social_feed.visibility import (
     MUTE_TOKEN,
@@ -74,7 +75,7 @@ def parse_cursor(raw: Optional[str]) -> Optional[int]:
 @router.get("/config")
 async def social_config() -> dict:
     """Which social features this deployment has switched on. Safe to call signed out."""
-    return {"feed": bool(settings.SOCIAL_FEED_ENABLED)}
+    return {"feed": bool(settings.SOCIAL_FEED_ENABLED), "metrics": metrics_ready()}
 
 
 class SharingUpdate(BaseModel):

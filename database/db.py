@@ -234,6 +234,7 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
             SocialSignal,
             SocialTradeEvent,
         )
+        from bot.models.social_metrics import SocialMetricEvent, SocialMetricState
 
         # Agent registration models
         from bot.models.agent import RegisteredAgent

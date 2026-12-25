@@ -18,6 +18,7 @@ from bot.models.copy_trading import CopyFollow, TraderProfile
 from bot.models.positions import UserPosition
 from bot.models.social_feed import SocialFollow, SocialTradeEvent
 from bot.services.social_feed.actions import card_action, risk_reference
+from bot.services.social_feed.experiments import weights_for
 from bot.services.social_feed.ranking import Signals, score, spread
 from bot.services.social_feed.serialize import related_profiles, serialize_event
 from bot.services.social_feed.stream import head_cursor
@@ -184,6 +185,7 @@ def _rank(viewer_id: int, ceiling: int, as_of: datetime) -> tuple[list, dict[str
         scope = load_viewer_scope(session, viewer_id)
         followed = followed_user_ids(session, viewer_id)
         held = _held_tokens(session, viewer_id)
+        weights = weights_for(session, viewer_id, as_of)
         rows = (
             _roots(session, scope)
             .filter(
@@ -212,7 +214,8 @@ def _rank(viewer_id: int, ceiling: int, as_of: datetime) -> tuple[list, dict[str
                     holds_token=((event.chain or "").lower(), (event.token or "").upper()) in held,
                     amount_usd=event.amount_usd if shows_amount else None,
                     trader_count=int(event.trader_count or 0),
-                )
+                ),
+                weights,
             )
             ranked.append((value, int(event.id), event.actor_user_id))
             reasons[str(event.id)] = why

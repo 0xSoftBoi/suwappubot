@@ -142,6 +142,7 @@ const SOCIAL_EXACT_ROUTES = new Set([
 	`GET ${SOCIAL_STREAM_PATH}`,
 	'GET /webapp/social/signals',
 	'POST /webapp/social/signals',
+	'POST /webapp/social/metrics',
 ])
 const SOCIAL_FEED_ROUTE = /^\/webapp\/social\/feed\/(for-you|following|latest)$/
 const SOCIAL_EVENT_ROUTE = /^\/webapp\/social\/events\/[0-9a-f-]{36}(\/risk)?$/

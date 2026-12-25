@@ -46,7 +46,7 @@ def trader_quality(trades: int, win_rate: float) -> float:
     return max(0.0, min(1.0, (shrunk - 0.3) / 0.4)) * (0.4 + 0.6 * experience)
 
 
-def score(signals: Signals) -> tuple[float, dict[str, float]]:
+def score(signals: Signals, weights: dict[str, float] = WEIGHTS) -> tuple[float, dict[str, float]]:
     """The total and what each part contributed to it."""
     if signals.trader_count:
         quality = min(1.0, signals.trader_count / 10)
@@ -65,7 +65,7 @@ def score(signals: Signals) -> tuple[float, dict[str, float]]:
         "token_relevance": 1.0 if signals.holds_token else 0.0,
         "significance": significance,
     }
-    reasons = {name: round(WEIGHTS[name] * value, 4) for name, value in parts.items()}
+    reasons = {name: round(weights[name] * value, 4) for name, value in parts.items()}
     if signals.safety_penalty:
         reasons["safety"] = -round(min(1.0, max(0.0, signals.safety_penalty)), 4)
     return round(sum(reasons.values()), 6), reasons

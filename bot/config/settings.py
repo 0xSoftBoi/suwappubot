@@ -1205,6 +1205,18 @@ class Settings(BaseSettings):
     SOCIAL_FEED_ENABLED: bool = Field(
         default=False, description="Master switch for the social trading feed and event stream"
     )
+    # Usage counts for the feed. Also needs SOCIAL_FEED_ENABLED and a secret; see
+    # docs/architecture/SOCIAL_METRICS.md.
+    SOCIAL_METRICS_ENABLED: bool = Field(
+        default=False, description="Record pseudonymous usage events for the social feed"
+    )
+    SOCIAL_METRICS_SECRET: str = Field(
+        default="",
+        description="At least 32 characters. Turns user ids into the keys stored with usage events",
+    )
+    SOCIAL_METRICS_IMPRESSION_ONE_IN: int = Field(
+        default=1, ge=1, le=1000, description="Store one in this many card impressions"
+    )
 
     # Multi-provider LLM (direct provider keys, no aggregator) + credit
     # metering. OFF by default: with the flag off, NL parsing keeps today's
