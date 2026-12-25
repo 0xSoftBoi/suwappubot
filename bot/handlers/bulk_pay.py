@@ -454,7 +454,7 @@ async def _execute_solana_sequential(
         async with solana_client() as client:
             for r in recipients:
                 try:
-                    instructions = await spl_transfer_instructions(
+                    instructions, _ = await spl_transfer_instructions(
                         client,
                         sender=keypair.pubkey(),
                         mint=mint_pubkey,

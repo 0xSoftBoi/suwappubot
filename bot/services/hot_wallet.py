@@ -17,6 +17,7 @@ from bot.services.rpc_manager import rpc_manager
 from bot.config.chains import apply_min_gas_price, get_chain_by_name
 from bot.config.tokens import get_token_address, NATIVE_TOKEN_ADDRESS
 from bot.utils.encryption import encrypt_private_key
+from bot.utils.exceptions import WithdrawalRejected
 from bot.utils.envelope_crypto import (
     encrypt_private_key_v2,
     encode_for_db,
@@ -1599,8 +1600,69 @@ class HotWalletService:
                 tx_hash=precomputed_hash,
             ) from e
 
+    async def _check_worth_a_token_account(
+        self, claimed_tx_id: Optional[int], amount: Decimal
+    ) -> None:
+        """Refuse a small withdrawal for which we would pay the recipient's token
+        account. One that has no row can't be counted per user, so it is refused too."""
+        from bot.services.price_service import price_service
+
+        with get_session() as session:
+            row = (
+                session.query(CustodialTransaction.token_symbol)
+                .filter(CustodialTransaction.id == claimed_tx_id)
+                .first()
+            )
+        price = await price_service.get_price(row.token_symbol) if row else None
+        if not price:
+            raise WithdrawalRejected(
+                "This wallet has never held this token, and we can't send a first amount "
+                "right now. Try again later."
+            )
+        minimum = Decimal(str(settings.solana_new_account_min_usd))
+        if amount * Decimal(str(price)) < minimum:
+            raise WithdrawalRejected(
+                f"This wallet has never held {row.token_symbol}. "
+                f"The first withdrawal to it must be worth at least ${minimum:.2f}."
+            )
+
+    def _check_token_account_cap(self, claimed_tx_id: int) -> None:
+        """Refuse once the user has had as many token accounts paid as a day allows.
+
+        Runs after this withdrawal's own row is marked, so of two at the same time at
+        least one sees the other and the cap holds."""
+        from bot.utils.solana_send import FUNDED_ACCOUNT_NOTE
+
+        since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1)
+        with get_session() as session:
+            user_id = (
+                session.query(CustodialTransaction.user_id)
+                .filter(CustodialTransaction.id == claimed_tx_id)
+                .scalar_subquery()
+            )
+            others = (
+                session.query(CustodialTransaction.id)
+                .filter(
+                    CustodialTransaction.user_id == user_id,
+                    CustodialTransaction.id != claimed_tx_id,
+                    CustodialTransaction.created_at >= since,
+                    CustodialTransaction.notes.contains(FUNDED_ACCOUNT_NOTE, autoescape=True),
+                )
+                .count()
+            )
+        if others >= settings.solana_new_accounts_per_user_per_day:
+            raise WithdrawalRejected(
+                "You've reached today's limit of token withdrawals to wallets that never "
+                "held the token. Use a wallet that already holds it, or try again tomorrow."
+            )
+
     async def _sign_and_send_solana(
-        self, client, keypair, instructions: list, claimed_tx_id: Optional[int] = None
+        self,
+        client,
+        keypair,
+        instructions: list,
+        claimed_tx_id: Optional[int] = None,
+        opens_account: bool = False,
     ) -> str:
         """Sign and submit a Solana transaction. Returns its signature.
 
@@ -1611,7 +1673,11 @@ class HotWalletService:
         network and raises PostBroadcastAmbiguous, which they must not."""
         from solders.message import Message
         from solders.transaction import Transaction
-        from bot.utils.solana_send import expiry_note, solana_refusal_reason
+        from bot.utils.solana_send import (
+            FUNDED_ACCOUNT_NOTE,
+            expiry_note,
+            solana_refusal_reason,
+        )
 
         latest = (await client.get_latest_blockhash()).value
         blockhash = latest.blockhash
@@ -1620,9 +1686,10 @@ class HotWalletService:
 
         signature = str(tx.signatures[0])
         if claimed_tx_id is not None:
-            self.stamp_pending_tx_hash(
-                claimed_tx_id, signature, note=expiry_note(latest.last_valid_block_height)
-            )
+            note = expiry_note(latest.last_valid_block_height)
+            if opens_account:
+                note = f"{note}\n{FUNDED_ACCOUNT_NOTE}"
+            self.stamp_pending_tx_hash(claimed_tx_id, signature, note=note)
             # Same recipient, amount and blockhash give the same transaction, which
             # the network runs once: a second withdrawal must not be paid by it.
             with get_session() as session:
@@ -1635,9 +1702,11 @@ class HotWalletService:
                     .first()
                 )
             if duplicate:
-                raise RuntimeError(
+                raise WithdrawalRejected(
                     "An identical withdrawal was just sent. Try this one again in a minute."
                 )
+            if opens_account:
+                self._check_token_account_cap(claimed_tx_id)
         # ``from None``: the chained HTTP error carries the RPC URL and its key.
         try:
             await client.send_transaction(tx)
@@ -1716,7 +1785,7 @@ class HotWalletService:
 
         # Create async client
         async with solana_client() as client:
-            instructions = await spl_transfer_instructions(
+            instructions, opens_account = await spl_transfer_instructions(
                 client,
                 sender=keypair.pubkey(),
                 mint=Pubkey.from_string(token_address),
@@ -1724,9 +1793,11 @@ class HotWalletService:
                 amount_raw=amount_raw,
                 decimals=decimals,
             )
+            if opens_account:
+                await self._check_worth_a_token_account(claimed_tx_id, amount)
 
             signature = await self._sign_and_send_solana(
-                client, keypair, instructions, claimed_tx_id
+                client, keypair, instructions, claimed_tx_id, opens_account=opens_account
             )
 
             logger.info(

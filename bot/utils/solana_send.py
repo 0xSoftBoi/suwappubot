@@ -33,6 +33,8 @@ from spl.token.models import TransferCheckedParams
 
 logger = logging.getLogger(__name__)
 
+# In the notes of a withdrawal that paid for the recipient's token account.
+FUNDED_ACCOUNT_NOTE = "solana_token_account_funded"
 _EXPIRY_NOTE = "solana_last_valid_block_height:"
 _BLOCKHASH_LIFETIME = 150  # blocks
 # One more lifetime, for a height reported a little low or a node that lags.
@@ -181,8 +183,9 @@ async def spl_transfer_instructions(
     recipient: Pubkey,
     amount_raw: int,
     decimals: int,
-) -> list[Instruction]:
-    """Instructions that move ``amount_raw`` of ``mint`` from ``sender`` to ``recipient``.
+) -> tuple[list[Instruction], bool]:
+    """Instructions that move ``amount_raw`` of ``mint`` from ``sender`` to ``recipient``,
+    and whether they open a token account at the sender's expense.
 
     A recipient that never held the token gets its token account created first; the
     sender pays the rent (about 0.002 SOL). Raises ValueError, before anything is
@@ -203,7 +206,8 @@ async def spl_transfer_instructions(
     dest = get_associated_token_address(recipient, mint, program_id)
 
     instructions = []
-    if (await client.get_account_info(dest)).value is None:
+    opens_account = (await client.get_account_info(dest)).value is None
+    if opens_account:
         # Never create a token account for an address that no key can sign for.
         is_wallet = (
             recipient_account.owner == SYSTEM_PROGRAM_ID
@@ -229,4 +233,4 @@ async def spl_transfer_instructions(
             )
         )
     )
-    return instructions
+    return instructions, opens_account
