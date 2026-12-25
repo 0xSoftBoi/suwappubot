@@ -15,6 +15,7 @@ import {
 import { internalAuth } from './middleware/internalAuth'
 import { adminAuth, parseAdminEmails, parseAdminOrigins } from './middleware/adminSessionAuth'
 import { ipRateLimit } from './middleware/ipRateLimit'
+import { walletSignInRateLimit } from './middleware/walletSignInRateLimit'
 import { CHAINS } from './services/TokenService'
 import { adminGrowthRoutes } from './routes/adminGrowth'
 import { webEventRoutes } from './routes/webEvents'
@@ -302,6 +303,8 @@ export function createApp(config: AppConfig) {
 	// Login endpoints mint sessions (and the widget one provisions wallets): rate limit per client IP at the gateway.
 	app.use('/auth/telegram', ipRateLimit(30))
 	app.use('/auth/telegram/widget', ipRateLimit(10))
+	app.use('/auth/turnkey/challenge', walletSignInRateLimit())
+	app.use('/auth/turnkey/verify', walletSignInRateLimit())
 	app.route('/', createPythonProxyRoutes({ baseUrl: config.internalApiUrl }))
 
 	// Staking routes - SUWP token staking dashboard
