@@ -16,6 +16,7 @@ Signing model (matches the rest of the Tempo stack):
 
 import logging
 import time
+from datetime import timezone
 from typing import Optional
 
 from eth_account import Account
@@ -30,6 +31,7 @@ from bot.utils.envelope_crypto import (
     encode_for_db,
     get_private_key_with_auto_migrate,
 )
+from bot.utils.tx_hash import rpc_tx_hash
 from database.db import get_session
 
 logger = logging.getLogger(__name__)
@@ -150,7 +152,13 @@ class TempoKeychainService:
         return rec
 
     async def revoke(self, user_id: int) -> Optional[str]:
-        """Revoke the user's active access key on-chain. Returns the revoke tx hash."""
+        """Revoke the user's active access key on-chain. Returns the revoke tx hash.
+
+        The key is marked revoked only once the chain says so: a signed revoke can
+        expire without landing, and the key would then still be spendable. Raises,
+        leaving the key active here too, when that cannot be confirmed. Returns None
+        when there was no usable key to revoke.
+        """
         from pytempo.contracts import AccountKeychain
 
         rec = self.get_active_key(user_id)
@@ -161,7 +169,15 @@ class TempoKeychainService:
             raise ValueError(f"Root wallet {rec.root_address} not found for revoke")
 
         revoke_call = AccountKeychain.revoke_key(key_id=Web3.to_checksum_address(rec.key_address))
-        tx_hash = await self._submit_as_root(wallet, rec.root_address, (revoke_call,))
+        tx_hash, failure = None, None
+        try:
+            tx_hash = await self._submit_as_root(wallet, rec.root_address, (revoke_call,))
+            if not await self._landed(tx_hash):
+                tx_hash = None  # reverted: the key was already revoked, or never existed
+        except Exception as e:
+            failure = e
+        if (failure or not tx_hash) and await self._key_usable(rec):
+            raise RuntimeError("Tempo access key revoke is not confirmed on-chain") from failure
         with get_session() as session:
             row = session.query(TempoAccessKey).filter(TempoAccessKey.id == rec.id).first()
             if row:
@@ -169,6 +185,48 @@ class TempoKeychainService:
                 row.revoke_tx_hash = tx_hash
         logger.info(f"Tempo access key revoked for user {user_id}: tx={tx_hash}")
         return tx_hash
+
+    async def _landed(self, tx_hash: str) -> bool:
+        """Wait for a root tx to be mined or to expire. True if it succeeded.
+
+        Raises if it was not mined in time.
+        """
+        import asyncio
+
+        from bot.services.rpc_manager import rpc_manager
+
+        web3 = rpc_manager.get_web3("tempo")
+        receipt = await asyncio.to_thread(
+            lambda: web3.eth.wait_for_transaction_receipt(
+                rpc_tx_hash(tx_hash), timeout=_ROOT_TX_TTL_SECONDS + 10
+            )
+        )
+        return receipt["status"] == 1
+
+    async def _key_usable(self, rec: TempoAccessKey) -> bool:
+        """Whether the keychain accepts this key now, or still could. Raises if unreadable."""
+        import asyncio
+
+        from pytempo.contracts import AccountKeychain
+
+        from bot.services.rpc_manager import rpc_manager
+
+        web3 = rpc_manager.get_web3("tempo")
+        info = await asyncio.to_thread(
+            lambda: AccountKeychain.get_key(
+                web3,
+                account_address=Web3.to_checksum_address(rec.root_address),
+                key_id=Web3.to_checksum_address(rec.key_address),
+            )
+        )
+        if info["is_revoked"]:
+            return False
+        if info["expiry"]:
+            return True
+        # The chain has no such key. Its grant can still land until it expires; the
+        # row is written after the grant is signed, so this is past the grant's expiry.
+        granted_at = rec.created_at.replace(tzinfo=timezone.utc).timestamp()
+        return time.time() < granted_at + 2 * _ROOT_TX_TTL_SECONDS
 
     # ---- access-key signing (used by the automated swap path) ------------
 

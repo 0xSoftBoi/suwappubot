@@ -138,7 +138,11 @@ async def _revoke(update: Update, user_id: int) -> None:
             exc_info=True,
         )
         guidance = classify_swap_failure(e, {"chain": "tempo"})
-        await msg.edit_text(guidance.to_message(), parse_mode="Markdown")
+        await msg.edit_text(
+            f"{guidance.to_message()}\n\nYour session key may still be active. "
+            "Send `/tempo revoke` again in a few minutes.",
+            parse_mode="Markdown",
+        )
 
 
 def get_tempo_handlers():
