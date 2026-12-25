@@ -289,6 +289,9 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
         # Token Intel / Dev Tracking — watched deployers + detected new deploys
         from bot.models.intel import DeployerWatch, DeployerWatchHit
 
+        # Terminal portfolio chart (total wallet value over time)
+        from bot.models.portfolio_snapshot import PortfolioValueSnapshot
+
         # AEGIS per-user trust adaptation (Phase 2.3 of docs/plans/aegis-fork-extend.md)
         from bot.models.aegis_trust import AegisUserTrust
 
@@ -490,6 +493,28 @@ def _ensure_schema(db_engine) -> None:
                     updated_at TIMESTAMP
                 )
                 """))
+
+    # Total wallet value over time, for the terminal portfolio chart. Not
+    # portfolio_snapshots, which is the daily, string-keyed table pnl.py uses.
+    if "portfolio_value_snapshots" not in tables:
+        pk = "INTEGER PRIMARY KEY AUTOINCREMENT" if is_sqlite else "SERIAL PRIMARY KEY"
+        float_type = "FLOAT" if is_sqlite else "DOUBLE PRECISION"
+        with db_engine.begin() as conn:
+            conn.execute(text(f"""
+                CREATE TABLE IF NOT EXISTS portfolio_value_snapshots (
+                    id {pk},
+                    user_id INTEGER NOT NULL REFERENCES users(id),
+                    total_usd {float_type} NOT NULL,
+                    chains TEXT NOT NULL,
+                    captured_at TIMESTAMP NOT NULL
+                )
+                """))
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_portfolio_value_snapshots_user_captured "
+                    "ON portfolio_value_snapshots(user_id, captured_at)"
+                )
+            )
 
     # --- wallets: envelope encryption columns ---
     if "wallets" in tables:

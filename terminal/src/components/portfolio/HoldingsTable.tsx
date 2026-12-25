@@ -1,7 +1,7 @@
 import { usePortfolio } from '../../hooks/usePortfolio'
 
 export function HoldingsTable() {
-  const { data: portfolio, isLoading } = usePortfolio()
+  const { data: portfolio, isLoading, isError } = usePortfolio()
 
   if (isLoading) {
     return (
@@ -14,7 +14,7 @@ export function HoldingsTable() {
   if (!portfolio || portfolio.tokens.length === 0) {
     return (
       <div className="flex items-center justify-center h-full text-terminal-text-muted text-sm">
-        No holdings found
+        {isError && !portfolio ? "Couldn't load balances. Trying again shortly." : 'No holdings found'}
       </div>
     )
   }

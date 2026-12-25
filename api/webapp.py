@@ -5,6 +5,7 @@ This module handles Telegram Mini App initData validation
 per https://core.telegram.org/bots/webapps#validating-data
 """
 
+import asyncio
 import hmac
 import hashlib
 import json
@@ -14,9 +15,9 @@ import re
 import time
 import uuid
 from urllib.parse import parse_qs, unquote
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Optional, Dict, List, Any, Literal
+from typing import Optional, Dict, List, Any, Literal, Set, Tuple
 
 from fastapi import APIRouter, HTTPException, Header, Depends, Request, Cookie, Query
 from fastapi.responses import JSONResponse
@@ -27,12 +28,15 @@ import httpx
 
 from api.authz import require_proof_of_possession
 from bot.config.chains import CHAINS, ChainType
-from bot.config.tokens import TOKENS, NATIVE_TOKEN_ADDRESS, get_token_by_symbol, get_token_decimals
+from bot.config.tokens import TOKENS, get_token_by_symbol, get_token_decimals
 from bot.config.settings import settings
 from bot.utils.tx_hash import canonical_tx_hash, tx_hash_variants
+from bot.models.portfolio_snapshot import PortfolioValueSnapshot
 from bot.models.user import User, Wallet
 from bot.models.swap import SwapTransaction
 from bot.models.support import SupportTicket, TicketKind, TicketStatus
+from bot.services.portfolio_value import Holding, get_usd_prices, holdings_from_balances
+from bot.utils.cache import AsyncCache
 from database.db import get_session
 
 logger = logging.getLogger(__name__)
@@ -351,6 +355,16 @@ class WebAppPortfolio(BaseModel):
     totalUsdValue: float
     tokens: List[WebAppPortfolioToken]
     lastUpdated: str
+
+
+class WebAppPortfolioHistoryPoint(BaseModel):
+    time: int  # unix seconds
+    value: float
+
+
+class WebAppPortfolioHistoryResponse(BaseModel):
+    period: str
+    points: List[WebAppPortfolioHistoryPoint]
 
 
 class WebAppSwap(BaseModel):
@@ -3462,86 +3476,69 @@ async def get_my_portfolio(
         .all()  # noqa: E712
     )  # noqa: E712
 
-    tokens = []
-    total_usd = 0.0
-
-    # Native-coin sentinel expected by the webapp's isNativeToken() allowlist.
-    # Empty string is treated as "native" client-side and is used consistently
-    # for every chain's native asset (ETH/BNB/POL/SOL/...).
-    NATIVE_ADDRESS_SENTINEL = ""
-    # Explicit placeholder for ERC-20-like tokens whose contract address we do
-    # NOT have in bot/config/tokens.py for a given chain. This is intentionally
-    # NOT a valid address (and NOT the native sentinel) so the webapp's
-    # isAddress()-based send gate stays disabled for it.
-    UNKNOWN_ADDRESS_PLACEHOLDER = "0x..."
-    # Addresses/markers in bot/config/tokens.py that actually mean "this is the
-    # chain's native asset", not a real ERC-20 contract. Some TOKENS entries
-    # (e.g. BTC on citrea, which is really native cBTC) resolve to one of
-    # these for a given chain. The webapp's isNativeToken() allowlist accepts
-    # the zero address as native too, so shipping it verbatim would both
-    # mislabel the row AND double-count the same underlying native balance
-    # (once from the chain's native_token key, once from this TOKENS entry).
-    NATIVE_ADDRESS_MARKERS = {
-        NATIVE_TOKEN_ADDRESS.lower(),  # 0x000...000
-        "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-        "native",
-    }
-
+    tokens: List[WebAppPortfolioToken] = []
     for wallet in wallets:
         try:
             balances = await wallet_service.get_all_balances(wallet)
-            for chain_name, chain_tokens in balances.items():
-                chain_config = CHAINS.get(chain_name)
-                for symbol, balance in chain_tokens.items():
-                    if balance > 0:
-                        # Simple USD estimation (would use price service in production)
-                        usd_value = balance  # Placeholder
-
-                        is_native = bool(chain_config and symbol == chain_config.native_token)
-                        if is_native:
-                            address = NATIVE_ADDRESS_SENTINEL
-                            decimals = chain_config.native_decimals if chain_config else None
-                        else:
-                            token_config = TOKENS.get(symbol.upper())
-                            token_address = (
-                                token_config.addresses.get(chain_name) if token_config else None
-                            )
-                            if token_address and token_address.lower() in NATIVE_ADDRESS_MARKERS:
-                                # This TOKENS entry is actually the chain's native
-                                # asset under a different symbol (e.g. BTC ==
-                                # native cBTC on citrea). The chain's real
-                                # native_token balance is already emitted above
-                                # (or will be, from its own dict key) — emitting
-                                # this row too would double-count the same
-                                # underlying balance, so skip it entirely.
-                                continue
-                            elif token_address:
-                                address = token_address
-                                decimals = get_token_decimals(symbol, chain_name)
-                            else:
-                                # No known contract address for this token on this
-                                # chain — keep the send gate disabled client-side.
-                                address = UNKNOWN_ADDRESS_PLACEHOLDER
-                                decimals = None
-
-                        tokens.append(
-                            WebAppPortfolioToken(
-                                symbol=symbol,
-                                name=symbol,
-                                address=address,
-                                chain=chain_name,
-                                balance=str(balance),
-                                usdValue=usd_value,
-                                decimals=decimals,
-                            )
-                        )
-                        total_usd += usd_value
+            # Simple USD estimation (would use price service in production)
+            tokens.extend(_portfolio_token(h, h.balance) for h in holdings_from_balances(balances))
         except Exception:
             continue
 
     return WebAppPortfolio(
-        totalUsdValue=total_usd, tokens=tokens, lastUpdated=datetime.utcnow().isoformat()
+        totalUsdValue=sum(t.usdValue for t in tokens),
+        tokens=tokens,
+        lastUpdated=datetime.utcnow().isoformat(),
     )
+
+
+def _portfolio_token(holding: Holding, usd_value: float) -> WebAppPortfolioToken:
+    return WebAppPortfolioToken(
+        symbol=holding.symbol,
+        name=holding.symbol,
+        address=holding.address,
+        chain=holding.chain,
+        balance=str(holding.balance),
+        usdValue=usd_value,
+        decimals=holding.decimals,
+    )
+
+
+# The terminal polls once a minute and a balance scan reads every chain, so the
+# answer is reused for that long even when part of the scan failed (in that case
+# the wallet service's own cache keeps nothing and would rescan on every poll).
+_terminal_portfolio_cache = AsyncCache(default_ttl=60)
+_terminal_portfolio_scans: Dict[int, "asyncio.Task[WebAppPortfolio]"] = {}
+# Under the terminal's 20s request timeout.
+_TERMINAL_PORTFOLIO_TIMEOUT_SECONDS = 15
+
+
+async def _scan_terminal_portfolio(user_id: int, wallets: Set[Tuple[str, str]]) -> WebAppPortfolio:
+    """Read and price every (address, chain_type) wallet, and cache the answer."""
+    from bot.services.wallet import WalletService
+
+    wallet_service = WalletService()
+    scans = await asyncio.gather(
+        *(wallet_service.get_balances_by_address(a, t) for a, t in wallets),
+        return_exceptions=True,
+    )
+    holdings: List[Holding] = []
+    for scan in scans:
+        if isinstance(scan, BaseException):
+            logger.warning("Portfolio wallet scan failed for user %s: %s", user_id, type(scan))
+        else:
+            holdings.extend(holdings_from_balances(scan))
+    prices, _ = await get_usd_prices(h.symbol for h in holdings)
+
+    # A token with no known price is listed with its balance and counts as $0.
+    tokens = [_portfolio_token(h, h.balance * prices.get(h.symbol.upper(), 0.0)) for h in holdings]
+    portfolio = WebAppPortfolio(
+        totalUsdValue=sum(t.usdValue for t in tokens),
+        tokens=tokens,
+        lastUpdated=datetime.utcnow().isoformat(),
+    )
+    await _terminal_portfolio_cache.set(str(user_id), portfolio)
+    return portfolio
 
 
 @router.get("/portfolio", response_model=WebAppPortfolio)
@@ -3558,23 +3555,83 @@ async def get_terminal_portfolio(
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    wallets = (
-        db.query(Wallet)
-        .filter(Wallet.user_id == user.id, Wallet.is_active == True)  # noqa: E712
-        .all()  # noqa: E712
-    )  # noqa: E712
+    user_id = user.id
+    cached = await _terminal_portfolio_cache.get(str(user_id))
+    if cached is not None:
+        return cached
 
-    tokens: List[WebAppPortfolioToken] = []
-    total_usd = 0.0
+    scan = _terminal_portfolio_scans.get(user_id)
+    if scan is None:
+        wallets = {
+            (address, chain_type)
+            for address, chain_type in db.query(Wallet.address, Wallet.chain_type).filter(
+                Wallet.user_id == user_id, Wallet.is_active == True  # noqa: E712
+            )
+            if address
+        }
+        scan = asyncio.create_task(_scan_terminal_portfolio(user_id, wallets))
+        _terminal_portfolio_scans[user_id] = scan
+        scan.add_done_callback(lambda _: _terminal_portfolio_scans.pop(user_id, None))
+    # Hand the connection back to the pool before the slow balance reads.
+    db.commit()
 
-    # New Turnkey wallets usually have no balances. Return an empty portfolio
-    # quickly instead of forcing the UI through slow multi-chain balance scans.
-    for wallet in wallets:
-        if not wallet.address:
-            continue
+    try:
+        # Shielded: a slow scan still finishes and answers the next poll.
+        return await asyncio.wait_for(asyncio.shield(scan), _TERMINAL_PORTFOLIO_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=503, detail="Balances are still loading") from exc
 
-    return WebAppPortfolio(
-        totalUsdValue=total_usd, tokens=tokens, lastUpdated=datetime.utcnow().isoformat()
+
+_PORTFOLIO_HISTORY_PERIODS: Dict[str, Optional[timedelta]] = {
+    "24h": timedelta(hours=24),
+    "7d": timedelta(days=7),
+    "30d": timedelta(days=30),
+    "all": None,
+}
+_PORTFOLIO_HISTORY_MAX_POINTS = 300
+
+
+def _downsample_evenly(rows: List, max_points: int) -> List:
+    """At most max_points rows, evenly spaced, always keeping the first and last."""
+    if len(rows) <= max_points:
+        return rows
+    step = (len(rows) - 1) / (max_points - 1)
+    return [rows[round(i * step)] for i in range(max_points)]
+
+
+@router.get("/portfolio/history", response_model=WebAppPortfolioHistoryResponse)
+async def get_terminal_portfolio_history(
+    period: str = Query("7d"),
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    """The signed-in user's total wallet value over time, for the terminal chart."""
+    user_id = _require_terminal_user(auth_payload)
+
+    if period not in _PORTFOLIO_HISTORY_PERIODS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown period. Expected one of: {', '.join(_PORTFOLIO_HISTORY_PERIODS)}.",
+        )
+
+    # captured_at is stored as naive UTC.
+    query = db.query(PortfolioValueSnapshot.captured_at, PortfolioValueSnapshot.total_usd).filter(
+        PortfolioValueSnapshot.user_id == user_id
+    )
+    window = _PORTFOLIO_HISTORY_PERIODS[period]
+    if window is not None:
+        cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - window
+        query = query.filter(PortfolioValueSnapshot.captured_at >= cutoff)
+    rows = query.order_by(PortfolioValueSnapshot.captured_at).all()
+
+    return WebAppPortfolioHistoryResponse(
+        period=period,
+        points=[
+            WebAppPortfolioHistoryPoint(
+                time=int(captured_at.replace(tzinfo=timezone.utc).timestamp()), value=total_usd
+            )
+            for captured_at, total_usd in _downsample_evenly(rows, _PORTFOLIO_HISTORY_MAX_POINTS)
+        ],
     )
 
 

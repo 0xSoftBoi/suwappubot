@@ -127,7 +127,7 @@ export function PnLSummary() {
             {portfolioLoading ? (
               <TerminalSkeleton width={72} height={18} className="mx-auto" label="Loading portfolio value" />
             ) : (
-              totalValue ?? '$0.00'
+              totalValue ?? '—'
             )}
           </div>
         </div>

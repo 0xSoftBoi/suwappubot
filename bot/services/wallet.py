@@ -1731,6 +1731,7 @@ class WalletService:
                 url = self._web3_cache_url(chain_name)
                 if url:
                     rpc_manager.report_success(chain_name, url, (time.monotonic() - t0) * 1000)
+                _note_verified_balances(address, chain_type, chain_name, result[1])
                 return result
             except asyncio.TimeoutError:
                 # The chain's endpoint is slow: fanning out one call per token to
@@ -1812,6 +1813,7 @@ class WalletService:
                         )
                         if chain_balances:
                             balances["solana"] = chain_balances
+                        _note_verified_balances(address, chain_type, "solana", chain_balances)
                     except (ConnectionError, asyncio.TimeoutError) as e:
                         logger.warning(f"Solana balance fetch failed for {address[:8]}...: {e}")
                         # Mark that Solana fetch failed — prevents caching empty as truth
@@ -1863,6 +1865,9 @@ class WalletService:
 
                     if chain_balances:
                         balances["starknet"] = chain_balances
+                    # _safe_call returns None for a call that failed.
+                    if all(isinstance(r, (int, float)) for r in results):
+                        _note_verified_balances(address, chain_type, "starknet", chain_balances)
 
         except asyncio.TimeoutError:
             logger.warning(f"Global timeout fetching balances for {address}")
@@ -2215,6 +2220,28 @@ def _balance_rpc_semaphore() -> asyncio.Semaphore:
     if _balance_rpc_sem is None:
         _balance_rpc_sem = asyncio.Semaphore(_BALANCE_RPC_CONCURRENCY)
     return _balance_rpc_sem
+
+
+# Last balances per (address, chain_type) and chain, kept only from reads that
+# are known to have reached the chain: {chain: (time.monotonic(), balances)}.
+# The lenient per-token fallback reports a failed RPC call as 0.0, so its zeros
+# cannot be told apart from an empty wallet and it never writes here. In-process
+# only: the balance refresher fills it, portfolio_snapshotter reads it.
+_verified_balances: dict[tuple[str, str], dict[str, tuple[float, dict[str, float]]]] = {}
+
+
+def _note_verified_balances(
+    address: str, chain_type: str, chain_name: str, balances: dict[str, float]
+) -> None:
+    chains = _verified_balances.setdefault((address, chain_type), {})
+    chains[chain_name] = (time.monotonic(), dict(balances))
+
+
+def get_verified_balances(
+    address: str, chain_type: str
+) -> dict[str, tuple[float, dict[str, float]]]:
+    """Last confirmed {chain: (read_at_monotonic, balances)} for a wallet. Never does RPC."""
+    return dict(_verified_balances.get((address, chain_type), {}))
 
 
 class BalanceUnavailableError(Exception):

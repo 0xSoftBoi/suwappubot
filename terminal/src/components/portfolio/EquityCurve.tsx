@@ -1,6 +1,7 @@
 import { useRef, useEffect, useState } from 'react'
 import { createChart, type IChartApi, type ISeriesApi, ColorType } from 'lightweight-charts'
 import { usePortfolioHistory, type HistoryPeriod } from '../../hooks/usePortfolioHistory'
+import { TerminalSkeleton } from '../foundation'
 import { designTokens } from '@suwappu/design-tokens'
 
 const PERIODS: { id: HistoryPeriod; label: string }[] = [
@@ -18,7 +19,7 @@ export function EquityCurve() {
   const seriesRef = useRef<ISeriesApi<'Line'> | null>(null)
   const [period, setPeriod] = useState<HistoryPeriod>('30d')
 
-  const { data } = usePortfolioHistory(period)
+  const { data, isLoading, isError, refetch } = usePortfolioHistory(period)
 
   // Initialize chart
   useEffect(() => {
@@ -80,13 +81,14 @@ export function EquityCurve() {
 
   // Update data
   useEffect(() => {
-    if (!seriesRef.current || !data.length) return
+    if (!seriesRef.current) return
     seriesRef.current.setData(data)
+    if (!data.length) return
     chartRef.current?.timeScale().fitContent()
   }, [data])
 
   return (
-    <div className="flex flex-col">
+    <div className="flex h-full flex-col">
       <div className="flex items-center gap-1 px-3 py-1">
         {PERIODS.map(p => (
           <button
@@ -98,13 +100,29 @@ export function EquityCurve() {
           </button>
         ))}
       </div>
-      {data.length === 0 ? (
-        <div className="flex-1 flex items-center justify-center text-sm text-terminal-text-muted">
-          Portfolio history is not connected yet.
-        </div>
-      ) : (
-        <div ref={containerRef} className="flex-1" />
-      )}
+      <div className="relative flex-1">
+        <div ref={containerRef} className="absolute inset-0" />
+        {isLoading ? (
+          <div className="absolute inset-0 z-10 flex items-center justify-center">
+            <TerminalSkeleton width={200} height={18} label="Loading portfolio history" />
+          </div>
+        ) : isError && data.length === 0 ? (
+          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-1 text-sm text-terminal-text-muted">
+            <span>Couldn't load history</span>
+            <button
+              type="button"
+              onClick={() => refetch()}
+              className="text-xs text-bear underline decoration-dotted"
+            >
+              Retry
+            </button>
+          </div>
+        ) : data.length === 0 ? (
+          <div className="absolute inset-0 z-10 flex items-center justify-center px-6 text-center text-sm text-terminal-text-muted">
+            No history for this period yet. A point is added about once an hour while your wallets hold a balance.
+          </div>
+        ) : null}
+      </div>
     </div>
   )
 }
