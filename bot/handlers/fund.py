@@ -20,6 +20,7 @@ from bot.config.settings import settings
 from bot.services.across_api import ACROSS_TOKENS
 from bot.services.cctp_hypercore import CCTP_V2_DOMAINS
 from bot.services.cctp_relayer import cctp_relayer
+from bot.services.hot_wallet import PostBroadcastAmbiguous
 from bot.services.hyperliquid_funding import (
     MIN_USDC_DEPOSIT,
     FundingError,
@@ -360,6 +361,16 @@ async def _show_usdc_quote(
     await _edit(update, text, keyboard)
 
 
+def _unconfirmed_text(tx_hash: str) -> str:
+    return (
+        "⚠️ *Deposit sent, result unknown*\n\n"
+        f"Tx: `{tx_hash}`\n\n"
+        "We couldn't confirm this transaction. It may still go through, and if it does "
+        "your deposit completes on its own. Check it on a block explorer before you "
+        "deposit again, or you could deposit twice."
+    )
+
+
 async def _execute_usdc(update: Update, context: ContextTypes.DEFAULT_TYPE, user_id: int):
     """Broadcast the stored deposit quote."""
     quote = context.user_data.get("fund_quote")
@@ -377,6 +388,12 @@ async def _execute_usdc(update: Update, context: ContextTypes.DEFAULT_TYPE, user
 
     try:
         tx_hash = await hyperliquid_funding.execute_usdc_deposit(wallet_data, quote)
+    except PostBroadcastAmbiguous as e:
+        logger.error("USDC deposit outcome unknown (user %s): tx %s", user_id, e.tx_hash)
+        # Drop the quote so it can't be confirmed a second time.
+        context.user_data.pop("fund_quote", None)
+        context.user_data.pop("fund_wallet", None)
+        return await _edit(update, _unconfirmed_text(e.tx_hash), _menu_keyboard())
     except Exception as e:  # noqa: BLE001 — show any execution error, don't crash the bot
         logger.warning("USDC deposit execution failed (user %s): %s", user_id, e)
         return await _edit(
@@ -556,6 +573,17 @@ async def _execute_cctp(update: Update, context: ContextTypes.DEFAULT_TYPE, user
             burn_tx_hash=burn_hash,
             amount_raw=int(quote.input_amount),
         )
+    except PostBroadcastAmbiguous as e:
+        logger.error("CCTP burn outcome unknown (user %s): tx %s", user_id, e.tx_hash)
+        # Record it anyway: if the burn landed, the relayer must still mint it.
+        cctp_relayer.record_burn(
+            user_id=user_id,
+            recipient_address=quote.recipient,
+            from_chain=quote.from_chain,
+            burn_tx_hash=e.tx_hash,
+            amount_raw=int(quote.input_amount),
+        )
+        return await _edit(update, _unconfirmed_text(e.tx_hash), _menu_keyboard())
     except Exception as e:  # noqa: BLE001
         logger.warning("CCTP burn execution failed (user %s): %s", user_id, e)
         return await _edit(
