@@ -455,6 +455,16 @@ class HyperLiquidClient:
                     else:
                         for offset, kind in enumerate(protective, start=1):
                             leg = statuses[offset]
+                            # "waitingForFill" / "waitingForTrigger" come as plain
+                            # strings: accepted, but with no id to cancel it by.
+                            if not isinstance(leg, dict):
+                                logger.warning(
+                                    "HyperLiquid gave no order id for the %s leg on %s: %s",
+                                    kind,
+                                    market,
+                                    leg,
+                                )
+                                continue
                             oid = (leg.get("resting") or leg.get("filled") or {}).get("oid")
                             if oid:
                                 attached[kind] = str(oid)
@@ -490,6 +500,10 @@ class HyperLiquidClient:
                     f"Order placement failed: {response.status_code} {response.text[:200]}"
                 )
 
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            # No connection was made, so the order never left.
+            unknown = False
+            logger.error(f"Could not reach HyperLiquid to place the order: {e}")
         except Exception as e:
             logger.error(f"Failed to place order on HyperLiquid: {e}")
 
@@ -501,7 +515,8 @@ class HyperLiquidClient:
     def _order_refused(response: httpx.Response) -> bool:
         """True only when HyperLiquid clearly said the entry order was not accepted."""
         if response.status_code != 200:
-            return 400 <= response.status_code < 500
+            # 408 is a timeout, not a refusal.
+            return 400 <= response.status_code < 500 and response.status_code != 408
         try:
             data = response.json()
             if data.get("status") == "err":

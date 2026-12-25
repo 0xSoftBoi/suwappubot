@@ -476,9 +476,15 @@ class PolymarketClient:
             async with session.post(
                 f"{CLOB_BASE_URL}/order", data=payload, headers=headers
             ) as resp:
-                resp_body = await resp.json(content_type=None)
+                try:
+                    resp_body = await resp.json(content_type=None)
+                except Exception:
+                    # e.g. an HTML error page: the status below decides.
+                    resp_body = None
+            if not isinstance(resp_body, dict):
+                resp_body = {}
 
-            if resp.status == 200 and resp_body and resp_body.get("success"):
+            if resp.status == 200 and resp_body.get("success"):
                 return OrderResult(
                     success=True,
                     order_id=str(resp_body.get("orderID") or resp_body.get("id") or ""),
@@ -486,13 +492,16 @@ class PolymarketClient:
                 )
 
             error_msg = (
-                (resp_body or {}).get("errorMsg")
-                or (resp_body or {}).get("error")
+                resp_body.get("errorMsg")
+                or resp_body.get("error")
                 or f"CLOB returned {resp.status}"
             )
             logger.warning("Polymarket order rejected (%s): %s", resp.status, error_msg)
-            # A 4xx or an explicit success=false is a refusal. Anything else is not.
-            refused = 400 <= resp.status < 500 or (resp_body or {}).get("success") is False
+            # A 4xx or an explicit success=false is a refusal. Anything else is not,
+            # and neither is 408, which is a timeout.
+            refused = (400 <= resp.status < 500 and resp.status != 408) or (
+                resp_body.get("success") is False
+            )
             return OrderResult(success=False, error=str(error_msg), outcome_unknown=not refused)
 
         except Exception as e:
@@ -502,7 +511,8 @@ class PolymarketClient:
             return OrderResult(
                 success=False,
                 error=f"Order placement failed ({type(e).__name__})",
-                outcome_unknown=sent,
+                # No connection was made: the order never left.
+                outcome_unknown=sent and not isinstance(e, aiohttp.ClientConnectorError),
             )
 
     async def get_tick_size(self, token_id: str) -> str:

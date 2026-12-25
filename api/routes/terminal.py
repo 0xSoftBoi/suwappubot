@@ -1515,10 +1515,13 @@ class PredictOrderBody(BaseModel):
 # ── Client-keyed order placement ──────────────────────────────────────
 
 _ORDER_KEY_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
-_ORDER_UNCONFIRMED = (
-    "This order was sent but we could not confirm the result. "
-    "Check your orders and positions before placing it again."
-)
+# Where the user can see whether an unconfirmed order went through. Perps orders and
+# positions are read live from HyperLiquid; prediction positions are only our own rows.
+_ORDER_CHECK = {
+    "perps_order": "Check your orders and positions before trying again.",
+    "predict_order": "The app can't show an unconfirmed order yet, so check your wallet "
+    "on polymarket.com before trying again.",
+}
 
 
 class _OrderNotPlaced(HTTPException):
@@ -1531,9 +1534,9 @@ async def _place_order_once(
     """Run ``place`` at most once per client ``idempotencyKey``. MONEY-PATH.
 
     The key is claimed in the database before anything is sent, like withdrawals.
-    A repeat gets the first result; 409 while there is none, or if the order
-    differs. The claim is only given up when the order certainly was not placed:
-    an unknown outcome keeps it, so the key can never send a second order.
+    A repeat gets the first result, marked ``replayed``; 409 while there is none,
+    or if the order differs. The claim is only given up when the order certainly was
+    not placed: an unknown outcome keeps it, so the key can never send a second order.
     Without a key the order is placed as is.
     """
     key = body.idempotencyKey
@@ -1547,6 +1550,8 @@ async def _place_order_once(
     from database.db import get_session, run_in_db
     from bot.services.execution_store import execution_store
 
+    check = _ORDER_CHECK[intent_type]
+    unconfirmed = f"This order was sent but we could not confirm the result. {check}"
     terms = json.dumps(body.model_dump(exclude={"idempotencyKey"}), sort_keys=True)
     fingerprint = hashlib.sha256(terms.encode()).hexdigest()
 
@@ -1584,14 +1589,13 @@ async def _place_order_once(
             raise HTTPException(
                 status_code=409,
                 detail="An order with different details was already submitted with this key. "
-                "Check your orders and positions before placing another.",
+                f"{check}",
             )
         if "response" in prior:
-            return prior["response"]
+            return {**prior["response"], "replayed": True}
         raise HTTPException(
             status_code=409,
-            detail="This order was already submitted and has no confirmed result yet. "
-            "Check your orders and positions before placing it again.",
+            detail=f"This order was already submitted and has no confirmed result yet. {check}",
         )
 
     try:
@@ -1600,10 +1604,10 @@ async def _place_order_once(
         if exc.status_code < 500 or isinstance(exc, _OrderNotPlaced):
             await _settle(_release)
             raise
-        raise HTTPException(status_code=502, detail=_ORDER_UNCONFIRMED) from exc
+        raise HTTPException(status_code=502, detail=unconfirmed) from exc
     except Exception as exc:
         logger.exception("%s failed with an unknown outcome (claim %s)", intent_type, intent_id)
-        raise HTTPException(status_code=502, detail=_ORDER_UNCONFIRMED) from exc
+        raise HTTPException(status_code=502, detail=unconfirmed) from exc
 
     if result.get("ok"):
         await _settle(_complete, result)
@@ -2129,11 +2133,12 @@ async def _place_predict_order(uid: int, body: PredictOrderBody) -> dict:
                         )
                     )
             else:
-                db_order.status = "failed"
+                db_order.status = "unconfirmed" if result.outcome_unknown else "failed"
                 db_order.error_message = result.error
 
     if result.outcome_unknown and body.idempotencyKey:
-        raise HTTPException(status_code=502, detail=_ORDER_UNCONFIRMED)
+        # _place_order_once keeps the claim and words the reply.
+        raise HTTPException(status_code=502, detail="Polymarket did not confirm the order.")
     return {
         "ok": result.success,
         "orderId": result.order_id,

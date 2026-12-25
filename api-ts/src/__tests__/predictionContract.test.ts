@@ -5,7 +5,7 @@ import { PolymarketService, PolymarketServiceLive } from '../services/Polymarket
 
 describe('prediction order request contract', () => {
 	const valid = {
-		tokenId: 'yes-token',
+		tokenId: '1234567890',
 		price: '0.42',
 		size: '10',
 		side: 'BUY' as const,

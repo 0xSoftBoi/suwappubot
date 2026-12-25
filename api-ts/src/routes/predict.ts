@@ -452,8 +452,12 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 				builder: builderCode,
 			}
 
-			const typedData = buildOrderTypedData(orderData, negRisk)
-			const orderHash = hashEip712Order(typedData)
+			// Encoding throws on amounts it cannot express (e.g. a size of 1e30). Fail
+			// normally, so the claim is released: nothing has been signed.
+			const orderHash = yield* Effect.try({
+				try: () => hashEip712Order(buildOrderTypedData(orderData, negRisk)),
+				catch: () => new ValidationError({ message: 'Order cannot be encoded. Check price and size.' }),
+			})
 
 			// Sign via Turnkey (pre-hashed, use NO_OP)
 			const hashHex = orderHash.startsWith('0x') ? orderHash.slice(2) : orderHash
@@ -477,7 +481,8 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 			}).pipe(
 				Effect.mapError((e) => {
 					const { status } = e as { status?: number }
-					outcomeUnknown = !(status !== undefined && status >= 400 && status < 500)
+					// 408 is a timeout, not a refusal.
+					outcomeUnknown = !(status !== undefined && status >= 400 && status < 500 && status !== 408)
 					return new ExternalServiceError({
 						message: `CLOB order placement failed: ${e.message}`,
 						service: 'polymarket-clob',

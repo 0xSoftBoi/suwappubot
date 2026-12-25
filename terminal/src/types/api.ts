@@ -530,6 +530,7 @@ export interface PerpsExecuteParams {
 
 export interface PerpsExecuteResult {
   ok: boolean
+  replayed?: boolean // the first result for a repeated key; no new order was sent
   kind?: 'position' | 'order'
   // Present for a filled market order.
   position?: {
@@ -579,6 +580,7 @@ export interface PredictOrderParams {
 
 export interface PredictOrderResult {
   ok: boolean
+  replayed?: boolean // the first result for a repeated key; no new order was sent
   orderId?: string
   error?: string
 }
