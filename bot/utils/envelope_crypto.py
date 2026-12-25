@@ -6,14 +6,17 @@ Uses AES-256-GCM with KMS-wrapped data encryption keys (DEKs).
 
 import os
 import base64
+import contextvars
 import logging
 import ctypes
-from typing import Optional
+from typing import Callable, Optional, TypeVar
 from dataclasses import dataclass
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 
 # Encryption scheme identifiers
@@ -143,6 +146,28 @@ def decrypt_private_key_v2(
     finally:
         # Best-effort zeroize
         zeroize(plaintext_dek)
+
+
+async def run_key_op(fn: Callable[..., T], *args) -> T:
+    """
+    Run a blocking key operation (a decrypt, or a decrypt + sign) off the event loop.
+
+    Decrypting costs a KMS round-trip or a 480k-iteration PBKDF2, plus a wallet row
+    read, so async code must not call it directly. Uses the DB executor, and keeps the
+    caller's context variables; `fn`'s exceptions reach the caller unchanged.
+
+    - Prefer a `fn` that decrypts, signs and scrubs in one go, so only the signature
+      comes back to the event loop. The result is never cached here.
+    - Pass loaded, detached wallet rows, and do not await this inside an open
+      get_session() block: `fn` checks out its own connection.
+    - `fn` must stay synchronous and must not wait on run_in_db() itself: a DB worker
+      waiting for another DB worker can deadlock the pool.
+    - This is a suspension point. Decrypt before reading a nonce that has to stay
+      valid until broadcast.
+    """
+    from database.db import run_in_db
+
+    return await run_in_db(contextvars.copy_context().run, fn, *args)
 
 
 # --- Database field encoding/decoding ---

@@ -50,6 +50,7 @@ from bot.services.sniping.snipe_executor import (
 from bot.services.sniping.launch_detector import TokenLaunch, LaunchPlatform
 from bot.services.token_security.address_gate import check_address_gate
 from bot.services.wallet import WalletService
+from bot.utils.envelope_crypto import run_key_op
 from bot.utils.rate_limiter import UserRateLimiter
 from bot.utils.tos_utils import enforce_tos
 from bot.utils.gating import require_tier
@@ -539,7 +540,7 @@ async def confirm_snipe_callback(update: Update, context: ContextTypes.DEFAULT_T
             if not wallet:
                 raise Exception("Wallet not found")
 
-            private_key = wallet_service.get_private_key(wallet)
+        private_key = await run_key_op(wallet_service.get_private_key, wallet)
 
         try:
             key_bytes = base58.b58decode(private_key)

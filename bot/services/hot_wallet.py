@@ -21,6 +21,7 @@ from bot.utils.envelope_crypto import (
     encrypt_private_key_v2,
     encode_for_db,
     get_private_key_with_auto_migrate,
+    run_key_op,
     SCHEME_LEGACY_FERNET_V1,
     SCHEME_KMS_AESGCM_V2,
 )
@@ -961,6 +962,13 @@ class HotWalletService:
                 auto_migrate=auto_migrate,
             )
 
+    async def _local_evm_key(self, wallet: HotWallet) -> Optional[str]:
+        """0x-prefixed key of a local EVM hot wallet; None for Turnkey wallets."""
+        if wallet.is_turnkey_wallet:
+            return None
+        private_key = await run_key_op(self.get_private_key, wallet)
+        return private_key if private_key.startswith("0x") else "0x" + private_key
+
     # === Balance Management ===
 
     def get_custodial_balance(
@@ -1536,6 +1544,10 @@ class HotWalletService:
 
         amount_wei = int(amount * Decimal(10**18))
 
+        # Decrypt before reading the nonce: for a local key nothing below awaits, so
+        # concurrent sends from this wallet cannot pick up the same nonce.
+        private_key = await self._local_evm_key(wallet)
+
         # Build transaction
         nonce = web3.eth.get_transaction_count(Web3.to_checksum_address(wallet.address))
         gas_price = web3.eth.gas_price
@@ -1556,9 +1568,6 @@ class HotWalletService:
             signed_tx_hex = await self._sign_via_turnkey(wallet, tx)
             raw_tx = bytes.fromhex(signed_tx_hex.replace("0x", ""))
         else:
-            private_key = self.get_private_key(wallet)
-            if not private_key.startswith("0x"):
-                private_key = "0x" + private_key
             signed = Account.sign_transaction(tx, private_key)
             # eth-account >= 0.13 uses raw_transaction (snake_case)
             raw_tx = getattr(signed, "raw_transaction", None) or signed.rawTransaction
@@ -1612,7 +1621,7 @@ class HotWalletService:
             raise ValueError("Solana RPC URL not configured")
 
         # Decrypt private key and restore keypair
-        private_key = self.get_private_key(wallet)
+        private_key = await run_key_op(self.get_private_key, wallet)
         key_bytes = base58.b58decode(private_key)
         keypair = Keypair.from_bytes(key_bytes)
 
@@ -1693,7 +1702,7 @@ class HotWalletService:
             raise ValueError("Solana RPC URL not configured")
 
         # Decrypt private key and restore keypair
-        private_key = self.get_private_key(wallet)
+        private_key = await run_key_op(self.get_private_key, wallet)
         key_bytes = base58.b58decode(private_key)
         keypair = Keypair.from_bytes(key_bytes)
 
@@ -1797,6 +1806,9 @@ class HotWalletService:
 
         amount_raw = int(amount * Decimal(10**decimals))
 
+        # Before the nonce read, for the same reason as in send_native_token.
+        private_key = await self._local_evm_key(wallet)
+
         nonce = web3.eth.get_transaction_count(Web3.to_checksum_address(wallet.address))
         gas_price = web3.eth.gas_price
 
@@ -1858,9 +1870,6 @@ class HotWalletService:
             signed_tx_hex = await self._sign_via_turnkey(wallet, tx)
             raw_tx = bytes.fromhex(signed_tx_hex.replace("0x", ""))
         else:
-            private_key = self.get_private_key(wallet)
-            if not private_key.startswith("0x"):
-                private_key = "0x" + private_key
             signed = Account.sign_transaction(tx, private_key)
             # eth-account >= 0.13 uses raw_transaction (snake_case)
             raw_tx = getattr(signed, "raw_transaction", None) or signed.rawTransaction
