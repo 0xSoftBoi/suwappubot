@@ -2053,7 +2053,9 @@ class SwapEngine:
             # adds no real latency; only fetched when ranking will actually
             # run (single-quote races short-circuit before using it). Bounded
             # because a cache miss goes through a rate limiter and retries,
-            # which would otherwise sit on top of the race's own budget.
+            # which would otherwise sit on top of the race's own budget. A fetch
+            # that overruns finishes in the background and fills the cache for
+            # the next quote.
             # Failure here must never block quoting — falls back to the
             # coarser 5% clamp inside the ranker.
             input_price_usd = None
@@ -2061,8 +2063,8 @@ class SwapEngine:
                 try:
                     from bot.services.price_service import price_service
 
-                    input_price_usd = await asyncio.wait_for(
-                        price_service.get_price(from_token), timeout=PRICE_TIMEOUT
+                    input_price_usd = await price_service.get_price_within(
+                        from_token, timeout=PRICE_TIMEOUT
                     )
                 except Exception:
                     input_price_usd = None
