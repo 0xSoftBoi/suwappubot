@@ -19,6 +19,12 @@ from database.db import get_session
 
 logger = logging.getLogger(__name__)
 
+_TWAP_TERMINAL = ("finished", "terminated", "error")
+
+
+def _twap_entry_status(entry: Optional[dict]) -> Optional[str]:
+    return ((entry or {}).get("status") or {}).get("status")
+
 
 class HLEcosystemMonitor:
     """Polls and reconciles HyperLiquid staking, vault, and TWAP state."""
@@ -29,6 +35,7 @@ class HLEcosystemMonitor:
         self._running = False
         self._task = None
         self._bot = None
+        self._ambiguous_twaps: set[int] = set()  # row ids already logged as ambiguous
 
     async def start(self, bot=None):
         if self._running:
@@ -71,10 +78,10 @@ class HLEcosystemMonitor:
 
     @staticmethod
     def _match_twap_entry(history: list, market: str, side: str, created_at) -> Optional[dict]:
-        """Match our local TWAP record to a twapHistory entry.
+        """Closest twapHistory entry by coin + side + start time (5-minute window).
 
-        twapHistory has no twapId, so we correlate on coin + side + start time
-        (within a 5-minute window, picking the closest). Returns the entry or None.
+        Only a similarity test: two like orders can both match one entry. Callers
+        go through ``_resolve_twap_entry``, which prefers the venue's twapId.
         """
         coin = market.split("-")[0].upper()
         want_side = "B" if side == "long" else "A"
@@ -91,13 +98,67 @@ class HLEcosystemMonitor:
                 best, best_dt = e, dt
         return best
 
+    def _resolve_twap_entry(self, history: list, row, rows: list) -> Optional[dict]:
+        """Return the twapHistory entry that belongs to ``row``, or None.
+
+        An entry with a ``twapId`` belongs to that order and no other. The venue
+        documents the field as optional, so an entry without one is matched by
+        coin/side/start time, but only if it is the sole order that fits this row
+        and no other row in ``rows`` (the user's nearby orders in any status, as a
+        closed or cancelled one still owns its entry) could own it. Otherwise the
+        row stays open: its own slice fills or its deadline will close it.
+        """
+
+        def pick(entries):
+            # One order can have several records (activated, then finished).
+            return next((e for e in entries if _twap_entry_status(e) in _TWAP_TERMINAL), entries[0])
+
+        by_id: dict = {}
+        without_id = []
+        for e in history:
+            if e.get("twapId") is None:
+                without_id.append(e)
+            else:
+                by_id.setdefault(str(e["twapId"]), []).append(e)
+
+        if row.twap_id in by_id:
+            return pick(by_id[row.twap_id])
+
+        def fits(entry, r):
+            return self._match_twap_entry([entry], r.market, r.side, r.created_at) is not None
+
+        candidates = [e for e in without_id if fits(e, row)]
+        if not candidates:
+            return None
+        starts = {(e.get("state") or {}).get("timestamp") for e in candidates}
+        ended = [e for e in candidates if _twap_entry_status(e) in _TWAP_TERMINAL]
+        rivals = [
+            r.id
+            for r in rows
+            if r.id != row.id and r.twap_id not in by_id and any(fits(e, r) for e in candidates)
+        ]
+        if len(starts) == 1 and len(ended) <= 1 and not rivals:
+            return pick(candidates)
+        if row.id not in self._ambiguous_twaps:
+            self._ambiguous_twaps.add(row.id)
+            logger.warning(
+                "TWAP row %s (twapId %s): history match is ambiguous "
+                "(%d candidate orders, rival rows %s); leaving it open",
+                row.id,
+                row.twap_id,
+                len(starts),
+                rivals,
+            )
+        return None
+
     async def _sync_twaps(self):
         """Reconcile running TWAPs against on-chain state.
 
         Exact ``filled_size`` and notional come from per-twapId slice fills
         (userTwapSliceFills — the ground truth for amount); terminal status
-        (finished/terminated/error) comes from twapHistory. A TWAP is also
-        resolved when its exact fill reaches the ordered size.
+        (finished/terminated/error) comes from the twapHistory entry that belongs
+        to this order (see ``_resolve_twap_entry``). A TWAP is also resolved when
+        its exact fill reaches the ordered size.
         """
         now = datetime.now(timezone.utc)
         with get_session() as session:
@@ -128,6 +189,16 @@ class HLEcosystemMonitor:
                         .filter_by(user_id=user_id, status="running")
                         .all()
                     )
+                    if not rows:
+                        continue
+                    # Closed rows still own their history entry, so load every order
+                    # that could compete for one (two 5-minute match windows apart).
+                    oldest = min(t.created_at for t in rows) - timedelta(minutes=10)
+                    nearby = (
+                        session.query(HLTwapOrder)
+                        .filter(HLTwapOrder.user_id == user_id, HLTwapOrder.created_at >= oldest)
+                        .all()
+                    )
                     for t in rows:
                         # Exact fill for THIS twap by id (ground truth).
                         exact = filled_by_id.get(str(t.twap_id))
@@ -137,14 +208,14 @@ class HLEcosystemMonitor:
                             t.filled_size = Decimal(str(filled))
 
                         ordered = float(t.size or 0)
-                        entry = self._match_twap_entry(history, t.market, t.side, t.created_at)
-                        status = (entry.get("status", {}) or {}).get("status") if entry else None
+                        entry = self._resolve_twap_entry(history, t, nearby)
+                        status = _twap_entry_status(entry)
                         # Fall back to executedNtl from history if no slice fills yet.
                         if entry and not ntl:
                             ntl = float((entry.get("state", {}) or {}).get("executedNtl", 0) or 0)
 
                         terminal = None
-                        if status in ("finished", "terminated", "error"):
+                        if status in _TWAP_TERMINAL:
                             terminal = status
                         elif filled is not None and ordered > 0 and filled >= ordered * 0.999:
                             terminal = "finished"
@@ -159,6 +230,7 @@ class HLEcosystemMonitor:
                         if terminal:
                             t.status = terminal
                             t.finished_at = now
+                            self._ambiguous_twaps.discard(t.id)
                             notes.append(
                                 (
                                     terminal,
