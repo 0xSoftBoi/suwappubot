@@ -29,6 +29,7 @@ from bot.models.copy_trading import (
     TraderPosition,
 )
 from bot.services.points_service import points_service, POINT_ACTIONS
+from bot.services.social_feed.preferences import stop_sharing
 from bot.services.spending_limits import spending_limit_service
 from database.db import get_session
 
@@ -136,6 +137,8 @@ class CopyService:
             if avatar_emoji is not None:
                 profile.avatar_emoji = avatar_emoji[:10]
             if is_public is not None:
+                if bool(profile.is_public) != is_public:
+                    stop_sharing(session, user_id)
                 profile.is_public = is_public
 
         return self.get_or_create_profile(user_id)
@@ -156,6 +159,7 @@ class CopyService:
 
             profile.is_public = not profile.is_public
             new_status = profile.is_public
+            stop_sharing(session, user_id)
 
         if new_status:
             return True, (
