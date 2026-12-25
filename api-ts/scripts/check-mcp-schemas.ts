@@ -26,6 +26,7 @@ import { toJsonSchema, type Json } from '../src/lib/zodJsonSchema'
 import {
 	McpGetPortfolioSchema,
 	McpGetPricesSchema,
+	McpGetQuoteSchema,
 	McpGetSwapHistorySchema,
 	McpGetSwapStatusSchema,
 	McpLendMarketSchema,
@@ -36,7 +37,6 @@ import {
 	McpPredictMarketsSchema,
 	McpPredictTradesSchema,
 	PerpsQuoteSchema,
-	QuoteRequestSchema,
 	SimulateSwapSchema,
 } from '../src/routes/validators'
 
@@ -50,7 +50,7 @@ import {
  * mapping them would assert a contract that does not exist.
  */
 const TOOL_VALIDATORS: Record<string, z.ZodTypeAny> = {
-	get_quote: QuoteRequestSchema,
+	get_quote: McpGetQuoteSchema,
 	simulate_swap: SimulateSwapSchema,
 	perps_quote: PerpsQuoteSchema,
 	get_portfolio: McpGetPortfolioSchema,

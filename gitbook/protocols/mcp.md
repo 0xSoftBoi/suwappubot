@@ -173,7 +173,7 @@ Get a swap quote for a token pair.
 | `from_chain` | string | No | Source chain for cross-chain swaps |
 | `to_chain` | string | No | Destination chain for cross-chain swaps |
 | `wallet_address` | string | No | Wallet address for the quote |
-| `slippage` | string | No | Slippage tolerance (e.g., "0.5" for 0.5%) |
+| `slippage` | number | No | Fraction, not percent: 0.005 = 0.5%, 0.03 = 3%. Max 0.5 |
 
 **Example call:**
 
