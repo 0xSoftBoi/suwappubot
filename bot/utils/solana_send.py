@@ -1,10 +1,12 @@
 """Building and broadcasting the Solana transfers the server signs. [MONEY-PATH]"""
 
+import logging
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Optional
 
 from solana.exceptions import SolanaRpcException
 from solana.rpc.async_api import AsyncClient
+from solana.rpc.commitment import Finalized
 from solana.rpc.core import RPCException
 from solders.instruction import Instruction
 from solders.pubkey import Pubkey
@@ -18,6 +20,7 @@ from solders.rpc.errors import (
     SendTransactionPreflightFailureMessage,
     UnsupportedTransactionVersionMessage,
 )
+from solders.signature import Signature
 from solders.system_program import ID as SYSTEM_PROGRAM_ID
 from solders.transaction_status import TransactionErrorFieldless
 from spl.token.constants import TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID
@@ -27,6 +30,13 @@ from spl.token.instructions import (
     transfer_checked,
 )
 from spl.token.models import TransferCheckedParams
+
+logger = logging.getLogger(__name__)
+
+_EXPIRY_NOTE = "solana_last_valid_block_height:"
+_BLOCKHASH_LIFETIME = 150  # blocks
+# One more lifetime, for a height reported a little low or a node that lags.
+_EXPIRY_MARGIN = 150
 
 # Errors with which a node answers sendTransaction before it forwards anything.
 _REFUSALS = (
@@ -107,6 +117,60 @@ def solana_refusal_reason(exc: Exception) -> Optional[str]:
     # The gateway turned the request away (auth, rate limit).
     status = getattr(getattr(exc.__cause__, "response", None), "status_code", None)
     return f"HTTP {status}" if status in (401, 403, 429) else None
+
+
+def expiry_note(last_valid_block_height: int) -> str:
+    """What to write into a withdrawal row's notes so that it can expire."""
+    return f"{_EXPIRY_NOTE}{last_valid_block_height}"
+
+
+def noted_expiry(notes: Optional[str]) -> Optional[int]:
+    """The height ``expiry_note`` wrote, or None."""
+    for line in (notes or "").splitlines():
+        height = line.removeprefix(_EXPIRY_NOTE)
+        if height != line and height.isdecimal():
+            return int(height)
+    return None
+
+
+async def can_never_land(signature: str, last_valid_block_height: int) -> bool:
+    """True only if ``signature`` is not on-chain and its blockhash has expired.
+
+    The caller refunds on True, so everything short of proof is False. An endpoint
+    counts only if its finalized chain is past the expiry by ``_EXPIRY_MARGIN`` and
+    its history reaches back to before the transaction was signed (a node that has
+    pruned those blocks also answers "not found"). Two such endpoints must agree
+    where there are two.
+    """
+    from bot.services.rpc_manager import rpc_manager
+
+    agreed = 0
+    for url in rpc_manager.get_healthy_urls("solana"):
+        try:
+            async with solana_client(url) as client:
+                epoch = (await client.get_epoch_info(Finalized)).value
+                if epoch.block_height <= last_valid_block_height + _EXPIRY_MARGIN:
+                    return False
+                # Blocks since signing, doubled because some slots have no block.
+                age = epoch.block_height - last_valid_block_height + _BLOCKHASH_LIFETIME
+                oldest_slot = (await client.get_first_available_block()).value
+                if oldest_slot > epoch.absolute_slot - 2 * age:
+                    continue
+                status = (
+                    await client.get_signature_statuses(
+                        [Signature.from_string(signature)], search_transaction_history=True
+                    )
+                ).value[0]
+        except Exception as e:
+            # Type only: HTTP errors carry the RPC URL and its key.
+            logger.warning("Solana expiry check of %s failed: %s", signature, type(e).__name__)
+            continue
+        if status is not None:
+            return False
+        agreed += 1
+        if agreed == 2:
+            break
+    return agreed > 0
 
 
 async def spl_transfer_instructions(

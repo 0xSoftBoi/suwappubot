@@ -1254,26 +1254,32 @@ class HotWalletService:
         tx_hash: str,
         from_address: Optional[str] = None,
     ) -> None:
-        """Mark a claimed (pending) idempotency placeholder as completed once
-        the on-chain send has actually succeeded."""
+        """Record a successful send on the claimed placeholder and complete it.
+
+        A Solana row stays PENDING: the node accepting the transaction says nothing
+        about its result, and COMPLETED rows are never looked at again. The withdraw
+        reconciler completes or refunds it from the finalized chain state."""
         with get_session() as session:
             tx = (
                 session.query(CustodialTransaction).filter(CustodialTransaction.id == tx_id).first()
             )
             if tx:
-                tx.status = TransactionStatus.COMPLETED.value
                 tx.tx_hash = tx_hash
                 if from_address:
                     tx.from_address = from_address
+                if (tx.chain or "").lower() in ("solana", "sol"):
+                    return
+                tx.status = TransactionStatus.COMPLETED.value
                 tx.completed_at = datetime.now(timezone.utc)
 
-    def stamp_pending_tx_hash(self, tx_id: int, tx_hash: str) -> None:
+    def stamp_pending_tx_hash(self, tx_id: int, tx_hash: str, note: Optional[str] = None) -> None:
         """Persist the deterministic tx hash/signature onto a PENDING claimed
         placeholder BEFORE the broadcast call is made. This is what lets the
         withdraw reconciler resolve an ambiguous send (PostBroadcastAmbiguous)
         against real chain state instead of ever having to blind-refund a
         withdrawal purely by age — the hash is known before the risky call,
-        so it is always available even if the broadcast call itself throws."""
+        so it is always available even if the broadcast call itself throws.
+        ``note`` is added to the row's notes in the same write."""
         if not tx_hash:
             return
         with get_session() as session:
@@ -1282,6 +1288,8 @@ class HotWalletService:
             )
             if tx and not tx.tx_hash:
                 tx.tx_hash = tx_hash
+                if note:
+                    tx.notes = f"{tx.notes}\n{note}" if tx.notes else note
 
     def record_pending_tx_hash(self, tx_id: int, tx_hash: str) -> bool:
         """Record a tx hash/signature on a PENDING placeholder WITHOUT
@@ -1603,15 +1611,18 @@ class HotWalletService:
         network and raises PostBroadcastAmbiguous, which they must not."""
         from solders.message import Message
         from solders.transaction import Transaction
-        from bot.utils.solana_send import solana_refusal_reason
+        from bot.utils.solana_send import expiry_note, solana_refusal_reason
 
-        blockhash = (await client.get_latest_blockhash()).value.blockhash
+        latest = (await client.get_latest_blockhash()).value
+        blockhash = latest.blockhash
         message = Message.new_with_blockhash(instructions, keypair.pubkey(), blockhash)
         tx = Transaction([keypair], message, blockhash)
 
         signature = str(tx.signatures[0])
         if claimed_tx_id is not None:
-            self.stamp_pending_tx_hash(claimed_tx_id, signature)
+            self.stamp_pending_tx_hash(
+                claimed_tx_id, signature, note=expiry_note(latest.last_valid_block_height)
+            )
             # Same recipient, amount and blockhash give the same transaction, which
             # the network runs once: a second withdrawal must not be paid by it.
             with get_session() as session:

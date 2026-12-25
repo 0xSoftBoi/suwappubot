@@ -2431,7 +2431,8 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
         )
 
     # Balance was already debited by the reserve step above. Finalize the
-    # claimed idempotency placeholder.
+    # claimed idempotency placeholder (a Solana one stays pending until the
+    # withdraw reconciler has seen its result on-chain).
     hot_wallet_service.finalize_claimed_transaction(
         tx_id=claimed_tx_id, tx_hash=tx_hash, from_address=hot_wallet.address
     )

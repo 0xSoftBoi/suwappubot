@@ -22,6 +22,8 @@ resolves each one against real chain state:
       * Confirmed/mined -> mark COMPLETED. Never refund.
       * Definitively failed/reverted on-chain -> refund + mark FAILED (no
         value moved, so this is safe).
+      * A Solana transaction that is not on-chain and whose blockhash has
+        expired can never land -> refund + mark FAILED.
       * Not found yet / RPC error / unknown -> leave PENDING; try again next
         cycle. We never refund a row with an unresolved tx_hash purely due to
         age, because doing so risks a double-spend if the tx later confirms.
@@ -178,6 +180,9 @@ class WithdrawReconciler:
                 # to refund.
                 self._refund_and_fail(row)
                 return
+            if await self._can_never_land(row):
+                self._refund_and_fail(row)
+                return
             # Unknown/still pending/RPC error — never refund a row with a
             # recorded hash purely on age; leave it for the next cycle.
             #
@@ -264,6 +269,16 @@ class WithdrawReconciler:
             row["amount"],
             row["token_symbol"],
         )
+
+    async def _can_never_land(self, row: dict) -> bool:
+        """True if the row's transaction is provably absent and expired. Only Solana
+        transactions expire, and only rows that recorded when can be judged."""
+        if (row["chain"] or "").lower() not in ("solana", "sol"):
+            return False
+        from bot.utils.solana_send import can_never_land, noted_expiry
+
+        expiry = noted_expiry(row.get("notes"))
+        return expiry is not None and await can_never_land(row["tx_hash"], expiry)
 
     async def _check_chain_status(self, chain: str, tx_hash: str) -> Optional[bool]:
         """Returns True if confirmed/mined successfully, False if
