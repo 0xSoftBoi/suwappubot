@@ -461,6 +461,7 @@ async def redeem_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reward_type=reward_type,
             reward_value=reward_value,
             duration_days=reward_duration_days,
+            reward_id=reward_id,
         )
         # fee-discount / gas-rebate EFFECTS now auto-apply at swap time:
         #  • fee_discount — takes a PROPORTION off your tier fee on every swap

@@ -4,12 +4,14 @@ Uses the LayerZero OFT REST API for supported OFT tokens and
 Stargate V2 pool contracts for USDC/USDT/ETH bridging.
 """
 
+import asyncio
 import logging
 from typing import Optional, List
 from dataclasses import dataclass
 
 from bot.config.chains import get_chain_by_name
 from bot.utils.http_client import get_session
+from bot.utils.rate_limiter import api_limiter
 from bot.utils.tx_hash import rpc_tx_hash
 
 logger = logging.getLogger(__name__)
@@ -20,8 +22,9 @@ LZ_API_BASE = "https://metadata.layerzero-api.com/v1/metadata/experiment/ofts"
 # Stargate V2 metadata API
 STARGATE_API_URL = "https://mainnet.stargate-api.com/v1/metadata?version=v2"
 
-# LayerZero Scan API for tracking
-LAYERZERO_SCAN_API = "https://api-mainnet.layerzero-scan.com"
+# LayerZero Scan API for tracking (public, no key):
+# https://docs.layerzero.network/v2/tools/layerzeroscan/api
+LAYERZERO_SCAN_API = "https://scan.layerzero-api.com/v1"
 
 # LayerZero V2 Endpoint IDs (eid) per chain
 LZ_ENDPOINT_IDS = {
@@ -210,13 +213,13 @@ class LayerZeroQuote:
 
 @dataclass
 class LayerZeroStatus:
-    """Status of a LayerZero transaction."""
+    """Status of a LayerZero message."""
 
-    src_tx_hash: str
+    # NOT_FOUND, or LayerZero Scan's status.name: INFLIGHT, CONFIRMING,
+    # DELIVERED, FAILED, BLOCKED, PAYLOAD_STORED, APPLICATION_BURNED,
+    # APPLICATION_SKIPPED
+    status: str
     dst_tx_hash: Optional[str]
-    status: str  # INFLIGHT, DELIVERED, FAILED
-    src_chain_id: int
-    dst_chain_id: int
     raw_response: dict
 
 
@@ -319,7 +322,11 @@ class LayerZeroAPI:
 
         fee_is_real = True
         try:
-            fee = pool.functions.quoteSend(send_param, False).call()
+            # Synchronous web3 call: off the event loop, or one slow RPC stalls
+            # every other provider in the quote race (and the race's own timers).
+            fee = await asyncio.to_thread(
+                lambda: pool.functions.quoteSend(send_param, False).call()
+            )
             native_fee = fee[0]  # nativeFee in wei
         except Exception as e:
             logger.warning(f"quoteSend failed for {token_symbol} {src_chain}->{dst_chain}: {e}")
@@ -462,44 +469,49 @@ class LayerZeroAPI:
         return result
 
     async def get_transaction_status(self, src_tx_hash: str) -> LayerZeroStatus:
-        """Get the status of a LayerZero transaction via LZ Scan."""
+        """Look a message up by its origin transaction hash via LayerZero Scan.
+
+        Raises LayerZeroError for anything that is not a real answer about this
+        transaction (HTTP error, unusable body, a different transaction), so a
+        caller can never mistake an outage for a status. NOT_FOUND means Scan
+        has not indexed a message for it, which is normal shortly after it
+        mines and permanent if the origin transaction reverted.
+        """
+        src_tx_hash = rpc_tx_hash(src_tx_hash)
+        await api_limiter.wait_and_acquire("layerzero_scan")
+
         session = await get_session()
 
-        url = f"{self.scan_url}/v1/messages/tx/{rpc_tx_hash(src_tx_hash)}"
-
-        async with session.get(url) as response:
+        async with session.get(f"{self.scan_url}/messages/tx/{src_tx_hash}") as response:
             if response.status == 404:
-                return LayerZeroStatus(
-                    src_tx_hash=src_tx_hash,
-                    dst_tx_hash=None,
-                    status="PENDING",
-                    src_chain_id=0,
-                    dst_chain_id=0,
-                    raw_response={},
-                )
-
+                return LayerZeroStatus(status="NOT_FOUND", dst_tx_hash=None, raw_response={})
+            if response.status != 200:
+                raise LayerZeroError(f"LayerZero Scan error: HTTP {response.status}")
             data = await response.json()
 
-            if not data.get("messages"):
-                return LayerZeroStatus(
-                    src_tx_hash=src_tx_hash,
-                    dst_tx_hash=None,
-                    status="PENDING",
-                    src_chain_id=0,
-                    dst_chain_id=0,
-                    raw_response=data,
-                )
+        messages = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(messages, list):
+            raise LayerZeroError("LayerZero Scan response has no message list")
+        if not messages:
+            return LayerZeroStatus(status="NOT_FOUND", dst_tx_hash=None, raw_response=data)
 
-            msg = data["messages"][0]
+        parsed = []
+        for message in messages:
+            try:
+                name = message["status"]["name"].upper()
+                observed = ((message.get("source") or {}).get("tx") or {}).get("txHash")
+                destination = ((message.get("destination") or {}).get("tx") or {}).get("txHash")
+            except (AttributeError, KeyError, TypeError) as e:
+                raise LayerZeroError("LayerZero Scan message has no usable status") from e
+            # Omitted is fine (the lookup was keyed by our hash); a different one is not.
+            if observed and str(observed).lower() != src_tx_hash.lower():
+                raise LayerZeroError("LayerZero Scan message is for a different transaction")
+            parsed.append((name, destination))
 
-            return LayerZeroStatus(
-                src_tx_hash=src_tx_hash,
-                dst_tx_hash=msg.get("dstTxHash"),
-                status=msg.get("status", "INFLIGHT"),
-                src_chain_id=msg.get("srcChainId", 0),
-                dst_chain_id=msg.get("dstChainId", 0),
-                raw_response=data,
-            )
+        # Our sends emit one message each. If there are ever more, the transfer
+        # is delivered only once every one of them is.
+        name, destination = next((m for m in parsed if m[0] != "DELIVERED"), parsed[0])
+        return LayerZeroStatus(status=name, dst_tx_hash=destination, raw_response=data)
 
     def get_supported_tokens(self, chain_name: str = None) -> List[str]:
         """Get supported tokens, optionally filtered by chain."""

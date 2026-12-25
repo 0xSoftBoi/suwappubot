@@ -18,7 +18,7 @@
  *      user's inbound payment txHash (sender-spoof).
  */
 
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray, sql } from 'drizzle-orm'
 import { consumedPayments } from '../db/schema'
 import { rpcTxHash, txHashVariants } from './txHash'
 
@@ -82,7 +82,7 @@ export async function consumePayment(
 		const prior = await tx
 			.select({ id: consumedPayments.id })
 			.from(consumedPayments)
-			.where(and(eq(consumedPayments.chain, chain), inArray(consumedPayments.txHash, variants)))
+			.where(and(eq(consumedPayments.chain, chain), inArray(sql`lower(${consumedPayments.txHash})`, variants)))
 			.limit(1)
 		if (prior.length > 0) return false
 	}

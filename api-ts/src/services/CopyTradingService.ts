@@ -406,7 +406,12 @@ export const CopyTradingServiceLive = Layer.succeed(
 							try: () =>
 								db
 									.update(copyFollows)
-									.set({ isActive: true, updatedAt: new Date() })
+									.set({
+										isActive: true,
+										consecutiveFailures: 0,
+										autoPausedAt: null,
+										updatedAt: new Date(),
+									})
 									.where(eq(copyFollows.id, current.id))
 									.returning(),
 							catch: (e) => new DatabaseError({ message: `Failed to reactivate follow: ${e}` }),

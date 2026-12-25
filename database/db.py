@@ -1,4 +1,5 @@
 from sqlalchemy import create_engine, event, text, inspect
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker, DeclarativeBase, Session
 from contextlib import contextmanager
 from typing import Generator, TypeVar, Callable
@@ -7,6 +8,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import os
 import time
 
 logger = logging.getLogger(__name__)
@@ -42,6 +44,39 @@ def normalize_database_url(database_url: str) -> str:
             return "postgresql://" + rest
     return database_url
 
+
+def _env_int(name: str, default: int, minimum: int) -> int:
+    """Read an integer setting, keeping the default when it is unset or unusable.
+
+    The minimum matters: SQLAlchemy reads pool_size=0 and max_overflow=-1 as
+    "no limit", which would let one process take every Postgres connection.
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = None
+    if value is None or value < minimum:
+        logger.warning(f"Ignoring {name}: need an integer >= {minimum}, using {default}")
+        return default
+    return value
+
+
+# Postgres pool limits, per process. Read from the process environment rather than
+# Settings: scripts import this module without the bot's required secrets. The same
+# names and defaults are declared in bot/config/settings.py (the env contract).
+# Budget across services: docs/deployment/railway.md, "Postgres connection budget".
+DB_POOL_SIZE = _env_int("DB_POOL_SIZE", 15, minimum=1)
+DB_MAX_OVERFLOW = _env_int("DB_MAX_OVERFLOW", 25, minimum=0)
+if DB_POOL_SIZE + DB_MAX_OVERFLOW < 2:
+    # init_db can hold one connection for a lock while it migrates on another, so a
+    # single connection would fail every boot on the pool timeout.
+    logger.warning("DB_POOL_SIZE + DB_MAX_OVERFLOW must allow 2 connections; using overflow 1")
+    DB_MAX_OVERFLOW = 1
+DB_POOL_TIMEOUT_SECONDS = _env_int("DB_POOL_TIMEOUT_SECONDS", 10, minimum=1)
+DB_EXECUTOR_WORKERS = _env_int("DB_EXECUTOR_WORKERS", 24, minimum=1)
 
 # These will be initialized when init_db is called
 engine = None
@@ -99,10 +134,11 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
                 connect_args=connect_args,
                 echo=False,
                 pool_pre_ping=True,  # Check connections before use
-                pool_size=15 if not is_sqlite else 5,  # 15 base connections per instance
-                max_overflow=(25 if not is_sqlite else 5),  # 40 max per instance
+                pool_size=DB_POOL_SIZE if not is_sqlite else 5,
+                max_overflow=DB_MAX_OVERFLOW if not is_sqlite else 5,
                 pool_recycle=3600,  # Recycle connections hourly
-                pool_timeout=10,  # Fail fast instead of hanging when pool exhausted
+                # Fail fast instead of hanging when pool exhausted
+                pool_timeout=DB_POOL_TIMEOUT_SECONDS,
             )
 
             # Test the connection
@@ -126,6 +162,20 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
                 )
                 engine = None
                 return False
+
+    if not is_sqlite:
+        max_connections = DB_POOL_SIZE + DB_MAX_OVERFLOW
+        logger.info(
+            f"DB pool: size={DB_POOL_SIZE} overflow={DB_MAX_OVERFLOW} "
+            f"timeout={DB_POOL_TIMEOUT_SECONDS}s executor={DB_EXECUTOR_WORKERS}"
+        )
+        if DB_EXECUTOR_WORKERS >= max_connections:
+            # Handlers also open sessions outside the executor, so it must not be
+            # able to hold the whole pool by itself.
+            logger.warning(
+                f"DB_EXECUTOR_WORKERS={DB_EXECUTOR_WORKERS} can use all {max_connections} "
+                "pooled connections; other callers will hit the pool timeout"
+            )
 
     # SQLite optimizations
     if is_sqlite and engine:
@@ -289,23 +339,29 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
         # Token Intel / Dev Tracking — watched deployers + detected new deploys
         from bot.models.intel import DeployerWatch, DeployerWatchHit
 
+        # Terminal portfolio chart (total wallet value over time)
+        from bot.models.portfolio_snapshot import PortfolioValueSnapshot
+
+        _create_table_under_lock(engine, PortfolioValueSnapshot.__table__)
+
         # AEGIS per-user trust adaptation (Phase 2.3 of docs/plans/aegis-fork-extend.md)
         from bot.models.aegis_trust import AegisUserTrust
 
-        # Reconcile a cross-ORM table collision before create_all (which only creates
-        # MISSING tables, never fixes an existing one): api-ts (Drizzle) historically created
-        # `limit_orders` with an incompatible schema (no wallet_id). api-ts now owns
-        # `limit_orders_ts`, so drop an empty, wrong-shaped `limit_orders` and let create_all
-        # rebuild the SQLAlchemy schema.
-        _reconcile_cross_orm_tables(engine)
+        # python-api, python-worker and the capture worker all run this on boot, so take
+        # turns: concurrent create_all / _ensure_schema runs race each other's DDL.
+        with _schema_init_lock(engine):
+            # Reconcile a cross-ORM table collision before create_all (which only creates
+            # MISSING tables, never fixes an existing one): Drizzle's first migration creates
+            # `limit_orders` / `dca_orders` with an incompatible schema (no wallet_id).
+            _reconcile_cross_orm_tables(engine)
 
-        # Create all tables
-        Base.metadata.create_all(bind=engine)
-        logger.info("✓ Database tables created/verified")
+            # Create all tables
+            Base.metadata.create_all(bind=engine)
+            logger.info("✓ Database tables created/verified")
 
-        # Lightweight schema migrations (no Alembic)
-        _ensure_schema(engine)
-        logger.info("✓ Database schema migrations complete")
+            # Lightweight schema migrations (no Alembic)
+            _ensure_schema(engine)
+            logger.info("✓ Database schema migrations complete")
 
     except Exception as e:
         logger.error(f"Failed to create database tables: {e}")
@@ -315,54 +371,139 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
     return True
 
 
+# How long a booting process waits for another one's schema init before going ahead
+# without the lock. Must stay well under Railway's healthcheckTimeout (300 s).
+SCHEMA_INIT_LOCK_WAIT_SECONDS = 60
+
+
+@contextmanager
+def _schema_init_lock(db_engine) -> Generator[None, None, None]:
+    """Serialise schema init across the Python processes sharing one Postgres.
+
+    Best effort by design: the wait is bounded and every failure is logged and ignored, so
+    the lock can never stop a boot. Nothing may rely on it for data safety. api-ts and
+    older revisions do not take it, which is why the one destructive step
+    (_reconcile_cross_orm_tables) takes its own table lock.
+
+    The lock is transaction-scoped on a dedicated connection: Postgres releases it when
+    that connection closes, including when the process dies.
+    """
+    if db_engine.dialect.name != "postgresql":
+        yield
+        return
+
+    conn = None
+    try:
+        conn = db_engine.connect()
+        deadline = time.monotonic() + SCHEMA_INIT_LOCK_WAIT_SECONDS
+        # Poll instead of blocking, so the wait does not depend on server-side timeouts.
+        while not conn.execute(
+            text("SELECT pg_try_advisory_xact_lock(hashtext('suwappu:schema_init'))")
+        ).scalar():
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Schema init lock still held after %ss; continuing without it",
+                    SCHEMA_INIT_LOCK_WAIT_SECONDS,
+                )
+                break
+            time.sleep(1)
+    except Exception as e:
+        logger.warning("Schema init lock unavailable, continuing without it: %s", e)
+
+    try:
+        yield
+    finally:
+        if conn is not None:
+            try:
+                conn.close()  # ends the transaction, which releases the lock
+            except Exception as e:
+                logger.warning("Schema init lock release failed: %s", e)
+
+
 def _reconcile_cross_orm_tables(db_engine) -> None:
     """One-time corrective for cross-ORM table collisions on the shared database.
 
-    api-ts (Drizzle) creates several feature tables (limit_orders, dca_orders, ...) with
-    schemas incompatible with the python SQLAlchemy models. `create_all` only creates
-    MISSING tables — it never fixes an existing one — so when api-ts created a table first,
+    The first Drizzle migration creates limit_orders and dca_orders with schemas
+    incompatible with the python SQLAlchemy models. `create_all` only creates MISSING
+    tables — it never fixes an existing one — so when api-ts created a table first,
     python's expected columns are absent and the bot's background services error
     (e.g. `column limit_orders.wallet_id does not exist`).
 
-    For each affected python-owned table: if it exists, is EMPTY, and is missing columns the
-    SQLAlchemy model defines, drop it so create_all rebuilds the correct schema. Drops ONLY
-    when empty, to never lose data.
+    This is the only DROP TABLE that runs at startup, so it is deliberately narrow:
+
+    - Only a table with the Drizzle shape (wallet_address, no wallet_id) qualifies. A python
+      table that merely lacks a newly added model column is a live table that
+      _ensure_schema will ALTER, never one to drop.
+    - The shape check, the emptiness check and the DROP share one transaction that holds
+      ACCESS EXCLUSIVE on the table. A writer on any service has either committed (its row
+      is counted, so no drop) or is still waiting (its INSERT errors, never vanishes).
+    - lock_timeout bounds the wait. If the table is busy it is left alone and the next boot
+      tries again.
+
+    dca_executions is not listed: both ORMs declare the same columns for it. SQLite is
+    skipped because Drizzle never touches it.
     """
-    try:
-        from bot.models.advanced import LimitOrder, DCAOrder, DCAExecution
-    except Exception:
+    if db_engine.dialect.name != "postgresql":
         return
+
+    def _is_drizzle_shape(bind, table: str) -> bool:
+        cols = {c["name"] for c in inspect(bind).get_columns(table)}
+        return "wallet_address" in cols and "wallet_id" not in cols
+
     try:
-        inspector = inspect(db_engine)
-        existing = set(inspector.get_table_names())
-        for model in (LimitOrder, DCAOrder, DCAExecution):
-            table = model.__tablename__
-            if table not in existing:
+        existing = set(inspect(db_engine).get_table_names())
+        for table in ("limit_orders", "dca_orders"):
+            # Lock-free check first: a healthy table is never locked at boot.
+            if table not in existing or not _is_drizzle_shape(db_engine, table):
                 continue
-            db_cols = {c["name"] for c in inspector.get_columns(table)}
-            model_cols = {c.name for c in model.__table__.columns}
-            missing = model_cols - db_cols
-            if not missing:
-                continue  # already matches the SQLAlchemy schema
             with db_engine.begin() as conn:
-                count = conn.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar() or 0
-                if count > 0:
+                # Also bounds the locks DROP needs on referenced tables (users).
+                conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+                conn.execute(text(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
+                # Another process may have rebuilt the table since the check above.
+                if not _is_drizzle_shape(conn, table):
+                    continue
+                count = conn.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar()
+                if count != 0:
                     logger.warning(
-                        "%s is missing python columns %s but has %s row(s); NOT dropping — "
-                        "resolve manually.",
+                        "%s has the Drizzle schema (no wallet_id) but holds %s row(s); "
+                        "NOT dropping — resolve manually.",
                         table,
-                        sorted(missing),
                         count,
                     )
                     continue
                 conn.execute(text(f"DROP TABLE {table} CASCADE"))
             logger.info(
-                "Reconciled cross-ORM table %s: dropped empty wrong-shaped table; "
+                "Reconciled cross-ORM table %s: dropped empty Drizzle-shaped table; "
                 "create_all will rebuild the SQLAlchemy schema",
                 table,
             )
     except Exception as e:
         logger.warning("cross-ORM table reconcile skipped: %s", e)
+
+
+def _create_table_under_lock(db_engine, table) -> None:
+    """Create a new table while other booting services wait for it.
+
+    python-api and python-worker boot together on a deploy. If both let
+    ``create_all`` create a new table, the slower one gets a duplicate-table
+    error and starts without a database. The lock makes it wait and then find
+    the table. Best effort: if this fails, ``create_all`` still creates it.
+    """
+    # A fresh database has no users table to reference yet; create_all does it all.
+    if db_engine.dialect.name != "postgresql" or not inspect(db_engine).has_table("users"):
+        return
+    try:
+        with db_engine.begin() as conn:
+            # Also bounds the wait for the locks that foreign keys need.
+            conn.execute(text("SET LOCAL lock_timeout = '10s'"))
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:name))"),
+                {"name": f"migrate:{table.name}"},
+            )
+            table.create(conn, checkfirst=True)
+    except Exception as e:
+        logger.warning("%s was not created ahead of the other tables: %s", table.name, e)
 
 
 def _ensure_schema(db_engine) -> None:
@@ -614,6 +755,9 @@ def _ensure_schema(db_engine) -> None:
     # --- referral_rewards: multi-tier column ---
     _add_referral_tier_column(db_engine, inspector, is_sqlite)
 
+    # --- referrals: legacy referred_id table -> columns the ORM model reads ---
+    _add_referral_referee_id_column(db_engine, inspector, is_sqlite)
+
     # --- referral v2 columns ---
     _add_referral_v2_columns(db_engine, inspector, is_sqlite)
 
@@ -769,7 +913,8 @@ def _ensure_schema(db_engine) -> None:
             with db_engine.begin() as conn:
                 conn.execute(text(ddl))
             logger.info(f"Added p2p_trades.{col_name}")
-        # Additive: dispute/arbitration columns. Idempotent, typed per column.
+        # Additive: dispute/arbitration columns and the escrow transaction in
+        # flight. Idempotent, typed per column.
         for col_name, col_type in (
             ("dispute_reason", "TEXT"),
             ("disputed_at", "TIMESTAMP"),
@@ -778,6 +923,9 @@ def _ensure_schema(db_engine) -> None:
             ("resolved_by", "BIGINT"),
             ("resolved_at", "TIMESTAMP"),
             ("resolution_note", "TEXT"),
+            ("escrow_payout", "VARCHAR(16)"),
+            ("escrow_tx_from", "VARCHAR(255)"),
+            ("escrow_tx_nonce", "BIGINT"),
         ):
             if col_name in cols:
                 continue
@@ -867,6 +1015,7 @@ def _ensure_schema(db_engine) -> None:
     _create_prediction_snapshots_table(db_engine, inspector, is_sqlite)
     _create_lend_metrics_table(db_engine, inspector, is_sqlite)
     _create_autopilot_tables(db_engine, inspector, is_sqlite)
+    _create_tenant_bot_tables(db_engine, is_sqlite)
     _create_x402_channels_table(db_engine, inspector, is_sqlite)
     _create_x402_payment_ids_table(db_engine, inspector, is_sqlite)
 
@@ -1256,7 +1405,8 @@ def _add_digest_columns(db_engine, inspector, is_sqlite: bool) -> None:
 
 def _add_agent_drizzle_columns(db_engine, inspector, table_name: str, is_sqlite: bool) -> None:
     """Add columns to agents table to match Drizzle schema."""
-    cols = {c["name"] for c in inspector.get_columns(table_name)}
+    columns = {c["name"]: c for c in inspector.get_columns(table_name)}
+    cols = set(columns)
 
     new_columns = [
         ("uuid", "VARCHAR(36)", "NULL"),
@@ -1269,6 +1419,10 @@ def _add_agent_drizzle_columns(db_engine, inspector, table_name: str, is_sqlite:
         # Crypto-native subscription overlay (api-ts resolves effective tier from these).
         ("subscription_tier", "VARCHAR(20)", "NULL"),
         ("subscription_expires_at", "TIMESTAMP", "NULL"),
+        # Every Drizzle select on agents reads these two. A database the Python side
+        # created first (or api-ts run with SKIP_SCHEMA_SYNC=true) gets them only here.
+        ("organization_id", "VARCHAR(36)" if is_sqlite else "UUID", "NULL"),
+        ("last_active_at", "TIMESTAMP", "NULL"),
     ]
 
     for col_name, col_type, default in new_columns:
@@ -1279,6 +1433,22 @@ def _add_agent_drizzle_columns(db_engine, inspector, table_name: str, is_sqlite:
                 ddl = f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_type} DEFAULT {default}"
             with db_engine.begin() as conn:
                 conn.execute(text(ddl))
+
+    # api-ts inserts leave is_active and uuid to the database, but a table created by
+    # the Python models has no server default for them, so new agents got NULL and a
+    # NULL is_active reads as inactive (401 on a fresh key). Only acts where the
+    # default is missing; a deliberately deactivated agent is FALSE, never NULL.
+    if not is_sqlite:
+        for col_name, default in (("is_active", "TRUE"), ("uuid", "gen_random_uuid()")):
+            if (columns.get(col_name) or {}).get("default") is not None:
+                continue
+            with db_engine.begin() as conn:
+                conn.execute(
+                    text(f"ALTER TABLE {table_name} ALTER COLUMN {col_name} SET DEFAULT {default}")
+                )
+                conn.execute(
+                    text(f"UPDATE {table_name} SET {col_name} = {default} WHERE {col_name} IS NULL")
+                )
 
     # Unique index on uuid
     with db_engine.begin() as conn:
@@ -1617,6 +1787,9 @@ def _add_performance_indexes(db_engine, inspector, is_sqlite: bool) -> None:
             tables = set(inspector.get_table_names())
             if table in tables:
                 with db_engine.begin() as conn:
+                    if db_engine.dialect.name == "postgresql":
+                        # Even when the index exists this waits for writers on the table.
+                        conn.execute(text("SET LOCAL lock_timeout = '3s'"))
                     conn.execute(
                         text(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {table}({columns})")
                     )
@@ -2234,6 +2407,93 @@ def _add_referral_tier_column(db_engine, inspector, is_sqlite: bool) -> None:
             conn.execute(text(ddl))
 
 
+def _add_referral_referee_id_column(db_engine, inspector, is_sqlite: bool) -> None:
+    """Give a legacy ``referrals`` table the columns bot/models/referral.py reads (idempotent).
+
+    A table created by the api-ts schema names the referred user ``referred_id`` and has no
+    ``is_active``; the ORM model reads ``referee_id`` and ``is_active``, so every ORM query on
+    it failed. Adds both, copies referred_id into referee_id, and (Postgres) relaxes the
+    legacy NOT NULL so inserts that only set referee_id succeed. referred_id is kept.
+
+    Last, in its own transaction, referee_id gets the unique index the ORM model declares
+    (one referrer per user). If duplicates already exist they are logged and left alone, and
+    the index is a plain one. A lock wait is cut off after 3 s, and the next boot retries.
+    """
+    try:
+        if "referrals" not in set(inspector.get_table_names()):
+            return
+        cols = {c["name"]: c for c in inspector.get_columns("referrals")}
+        exists = "" if is_sqlite else "IF NOT EXISTS "
+        true = "1" if is_sqlite else "TRUE"
+
+        with db_engine.begin() as conn:
+            if not is_sqlite:
+                conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+            if "referee_id" not in cols:
+                conn.execute(text(f"ALTER TABLE referrals ADD COLUMN {exists}referee_id INTEGER"))
+            if "is_active" not in cols:
+                conn.execute(
+                    text(
+                        f"ALTER TABLE referrals ADD COLUMN {exists}is_active BOOLEAN DEFAULT {true}"
+                    )
+                )
+            if "referred_id" in cols:
+                conn.execute(
+                    text(
+                        "UPDATE referrals SET referee_id = referred_id"
+                        " WHERE referee_id IS NULL AND referred_id IS NOT NULL"
+                    )
+                )
+                if not is_sqlite and not cols["referred_id"].get("nullable", True):
+                    conn.execute(
+                        text("ALTER TABLE referrals ALTER COLUMN referred_id DROP NOT NULL")
+                    )
+        if "referee_id" not in cols:
+            logger.info("Added referrals.referee_id (copied from referred_id)")
+    except Exception as e:
+        logger.warning(f"Failed to reconcile referrals.referee_id: {e}")
+        return
+
+    try:
+        # A new inspector: the one passed in has cached the table as it was.
+        fresh = inspect(db_engine)
+        unique = [c["column_names"] for c in fresh.get_unique_constraints("referrals")]
+        unique += [i["column_names"] for i in fresh.get_indexes("referrals") if i["unique"]]
+        if ["referee_id"] in unique:
+            return
+        with db_engine.begin() as conn:
+            if not is_sqlite:
+                conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+            duplicated = conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM (SELECT referee_id FROM referrals"
+                    " WHERE referee_id IS NOT NULL"
+                    " GROUP BY referee_id HAVING COUNT(*) > 1) AS d"
+                )
+            ).scalar()
+            if duplicated:
+                logger.warning(
+                    "referrals.referee_id is not unique: %s user(s) have more than one referral "
+                    "row. Remove the extra rows, and the next start adds the unique index.",
+                    duplicated,
+                )
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_referrals_referee_id"
+                        " ON referrals(referee_id)"
+                    )
+                )
+            else:
+                conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS ux_referrals_referee_id"
+                        " ON referrals(referee_id)"
+                    )
+                )
+    except Exception as e:
+        logger.warning(f"Failed to index referrals.referee_id: {e}")
+
+
 def _add_referral_v2_columns(db_engine, inspector, is_sqlite: bool) -> None:
     """Add Referral v2 columns to referrals, referral_codes, and referral_payouts (idempotent)."""
     try:
@@ -2272,6 +2532,8 @@ def _add_referral_v2_columns(db_engine, inspector, is_sqlite: bool) -> None:
             with db_engine.begin() as conn:
                 conn.execute(text(ddl))
 
+    _add_legacy_referral_stat_columns(db_engine, inspector, tables, is_sqlite)
+
     # referral_payouts.needs_review — large-claim flag (>$500 held for manual review)
     if "referral_payouts" in tables:
         cols = {c["name"] for c in inspector.get_columns("referral_payouts")}
@@ -2301,6 +2563,65 @@ def _add_referral_v2_columns(db_engine, inspector, is_sqlite: bool) -> None:
                         "ON referral_rewards(payout_id)"
                     )
                 )
+
+
+def _add_legacy_referral_stat_columns(db_engine, inspector, tables, is_sqlite: bool) -> None:
+    """Add the ORM columns that api-ts-created referral tables lack (idempotent).
+
+    The first Drizzle migration created referral_codes with total_referrals /
+    total_rewards and referral_rewards with a status string. bot/models/referral.py
+    reads times_used / total_rewards_earned / last_used_at and is_paid / paid_at, so
+    every ORM query on such a table failed. Existing totals are carried over when a
+    column is first added; the legacy columns are kept.
+
+    MONEY-PATH: is_paid = FALSE makes a reward claimable, so a legacy row counts as
+    unpaid only while its status is still 'pending' (or unset).
+    """
+    new_columns = {
+        "referral_codes": [
+            ("times_used", "INTEGER DEFAULT 0"),
+            ("total_rewards_earned", "FLOAT DEFAULT 0.0"),
+            ("last_used_at", "TIMESTAMP"),
+        ],
+        "referral_rewards": [
+            ("is_paid", "BOOLEAN DEFAULT FALSE"),
+            ("paid_at", "TIMESTAMP"),
+        ],
+    }
+    # (table, new column) -> (legacy column, copy statement)
+    backfills = {
+        ("referral_codes", "times_used"): (
+            "total_referrals",
+            "UPDATE referral_codes SET times_used = total_referrals"
+            " WHERE times_used = 0 AND total_referrals > 0",
+        ),
+        ("referral_codes", "total_rewards_earned"): (
+            "total_rewards",
+            "UPDATE referral_codes SET total_rewards_earned = total_rewards"
+            " WHERE total_rewards_earned = 0 AND total_rewards > 0",
+        ),
+        ("referral_rewards", "is_paid"): (
+            "status",
+            "UPDATE referral_rewards SET is_paid = TRUE WHERE status <> 'pending'",
+        ),
+    }
+    if_not_exists = "" if is_sqlite else "IF NOT EXISTS "
+
+    for table, columns in new_columns.items():
+        if table not in tables:
+            continue
+        existing = {c["name"] for c in inspector.get_columns(table)}
+        missing = [(name, ddl) for name, ddl in columns if name not in existing]
+        if not missing:
+            continue
+        # One transaction per table: a column is never visible without its backfill.
+        with db_engine.begin() as conn:
+            for name, ddl in missing:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {if_not_exists}{name} {ddl}"))
+                legacy_column, copy_sql = backfills.get((table, name), (None, None))
+                if legacy_column in existing:
+                    conn.execute(text(copy_sql))
+        logger.info(f"Added {table} columns: {', '.join(name for name, _ in missing)}")
 
 
 def _add_swap_price_columns(db_engine, inspector, is_sqlite: bool) -> None:
@@ -2675,6 +2996,12 @@ def _add_user_settings_trading_prefs(db_engine, inspector, is_sqlite: bool) -> N
                 conn.execute(text(ddl))
 
 
+def _is_lock_timeout(error: OperationalError) -> bool:
+    """True when Postgres gave up waiting for a lock (SQLSTATE 55P03)."""
+    # psycopg2 calls it pgcode, psycopg 3 sqlstate.
+    return "55P03" in (getattr(error.orig, "pgcode", None), getattr(error.orig, "sqlstate", None))
+
+
 def _add_advanced_order_columns(db_engine, inspector, is_sqlite: bool) -> None:
     """Add advanced order columns to limit_orders table idempotently."""
     cols = {c["name"] for c in inspector.get_columns("limit_orders")}
@@ -2697,8 +3024,21 @@ def _add_advanced_order_columns(db_engine, inspector, is_sqlite: bool) -> None:
                 ddl = f"ALTER TABLE limit_orders ADD COLUMN {col_name} {col_type} DEFAULT {default}"
             else:
                 ddl = f"ALTER TABLE limit_orders ADD COLUMN IF NOT EXISTS {col_name} {col_type} DEFAULT {default}"
-            with db_engine.begin() as conn:
-                conn.execute(text(ddl))
+            try:
+                with db_engine.begin() as conn:
+                    if db_engine.dialect.name == "postgresql":
+                        # A table _reconcile_cross_orm_tables found busy is still busy here.
+                        # Waiting for statement_timeout would fail the whole schema init.
+                        conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+                    conn.execute(text(ddl))
+            except OperationalError as e:
+                if not _is_lock_timeout(e):
+                    raise
+                logger.warning(
+                    "limit_orders is locked by another transaction; its missing columns were "
+                    "not added. Features that read them fail until a restart adds them."
+                )
+                return
 
 
 def _add_prediction_redeem_columns(db_engine, inspector, is_sqlite: bool) -> None:
@@ -3350,6 +3690,8 @@ def _add_copy_trading_columns(db_engine, inspector, is_sqlite: bool) -> None:
         ("min_trade_usd", "FLOAT", "NULL"),
         ("min_wallet_pnl_pct", "FLOAT", "NULL"),
         ("min_token_age_hours", "FLOAT", "NULL"),
+        ("consecutive_failures", "INTEGER", "0"),
+        ("auto_paused_at", "TIMESTAMP", "NULL"),
     ]
 
     for col_name, col_type, default in new_columns:
@@ -3410,7 +3752,7 @@ def get_session() -> Generator[Session, None, None]:
 T = TypeVar("T")
 
 # Dedicated thread pool for DB operations — avoids starving the default executor
-_db_executor = ThreadPoolExecutor(max_workers=24, thread_name_prefix="db")
+_db_executor = ThreadPoolExecutor(max_workers=DB_EXECUTOR_WORKERS, thread_name_prefix="db")
 
 
 async def run_in_db(fn: Callable[..., T], *args, **kwargs) -> T:
@@ -5180,9 +5522,7 @@ def _create_x402_payment_ids_table(db_engine, inspector, is_sqlite: bool) -> Non
     ts = "DATETIME DEFAULT CURRENT_TIMESTAMP" if is_sqlite else "TIMESTAMP DEFAULT NOW()"
     json_type = "TEXT" if is_sqlite else "JSONB"
     with db_engine.begin() as conn:
-        conn.execute(
-            text(
-                f"""
+        conn.execute(text(f"""
                 CREATE TABLE IF NOT EXISTS x402_payment_ids (
                     payment_id VARCHAR(160) PRIMARY KEY,
                     fingerprint VARCHAR(64) NOT NULL,
@@ -5191,9 +5531,7 @@ def _create_x402_payment_ids_table(db_engine, inspector, is_sqlite: bool) -> Non
                     uses INTEGER NOT NULL DEFAULT 1,
                     created_at {ts}
                 )
-                """
-            )
-        )
+                """))
 
 
 def _create_x402_channels_table(db_engine, inspector, is_sqlite: bool) -> None:
@@ -5228,6 +5566,82 @@ def _create_x402_channels_table(db_engine, inspector, is_sqlite: bool) -> None:
         conn.execute(
             text("CREATE INDEX IF NOT EXISTS ix_x402_channels_network ON x402_channels(network)")
         )
+
+
+def _create_tenant_bot_tables(db_engine, is_sqlite: bool) -> None:
+    """Create the hosted-bot tables idempotently.
+
+    Mirrors api-ts's Drizzle schema (db/schema/tenantBots.ts) per ADR 0003. api-ts
+    writes them; bot/services/tenant_bot_runtime.py reads tenant_bots.
+    """
+    ts = "DATETIME DEFAULT CURRENT_TIMESTAMP" if is_sqlite else "TIMESTAMP DEFAULT NOW()"
+    dt = "DATETIME" if is_sqlite else "TIMESTAMP"
+    json_type = "TEXT" if is_sqlite else "JSONB"
+    uuid_type = "TEXT" if is_sqlite else "UUID"
+    pk = "TEXT PRIMARY KEY" if is_sqlite else "UUID PRIMARY KEY DEFAULT gen_random_uuid()"
+    # organizations and users belong to other modules and may not exist yet on a
+    # fresh database, so only references between these three tables are declared.
+    statements = (
+        f"""CREATE TABLE IF NOT EXISTS tenant_bots (
+            id {pk},
+            organization_id {uuid_type} NOT NULL,
+            created_by INTEGER,
+            name VARCHAR(120) NOT NULL,
+            brief TEXT,
+            telegram_bot_id BIGINT,
+            telegram_username VARCHAR(64),
+            bot_token_ciphertext TEXT,
+            bot_token_nonce VARCHAR(64),
+            bot_token_hash VARCHAR(64) UNIQUE,
+            webhook_secret VARCHAR(64),
+            status VARCHAR(20) NOT NULL DEFAULT 'draft',
+            branding {json_type} NOT NULL DEFAULT '{{}}',
+            skills {json_type} NOT NULL DEFAULT '[]',
+            token_chain VARCHAR(32),
+            token_address VARCHAR(100),
+            token_symbol VARCHAR(32),
+            messages_handled INTEGER NOT NULL DEFAULT 0,
+            last_update_at {dt},
+            provisioned_at {dt},
+            created_at {ts} NOT NULL,
+            updated_at {ts} NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS tenant_bots_org_idx ON tenant_bots (organization_id)",
+        f"""CREATE TABLE IF NOT EXISTS tenant_bot_automations (
+            id {pk},
+            bot_id {uuid_type} NOT NULL REFERENCES tenant_bots(id) ON DELETE CASCADE,
+            kind VARCHAR(32) NOT NULL,
+            name VARCHAR(120) NOT NULL,
+            enabled BOOLEAN NOT NULL DEFAULT FALSE,
+            cron VARCHAR(64) NOT NULL,
+            chat_id VARCHAR(64),
+            last_run_at {dt},
+            next_run_at {dt},
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            created_at {ts} NOT NULL,
+            updated_at {ts} NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS tenant_bot_automations_bot_idx "
+        "ON tenant_bot_automations (bot_id)",
+        "CREATE INDEX IF NOT EXISTS tenant_bot_automations_due_idx "
+        "ON tenant_bot_automations (enabled, next_run_at)",
+        f"""CREATE TABLE IF NOT EXISTS tenant_bot_runs (
+            id {pk},
+            automation_id {uuid_type} NOT NULL
+                REFERENCES tenant_bot_automations(id) ON DELETE CASCADE,
+            bot_id {uuid_type} NOT NULL REFERENCES tenant_bots(id) ON DELETE CASCADE,
+            status VARCHAR(16) NOT NULL,
+            reason TEXT,
+            started_at {ts} NOT NULL
+        )""",
+        "CREATE INDEX IF NOT EXISTS tenant_bot_runs_bot_idx ON tenant_bot_runs (bot_id, started_at)",
+    )
+    try:
+        with db_engine.begin() as conn:
+            for stmt in statements:
+                conn.execute(text(stmt))
+    except Exception as e:
+        logger.warning(f"Failed to create tenant bot tables: {e}")
 
 
 def _create_autopilot_tables(db_engine, inspector, is_sqlite: bool) -> None:

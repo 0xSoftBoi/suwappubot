@@ -246,16 +246,18 @@ class PositionCardsService:
             import aiohttp
 
             from bot.config.chains import CHAINS
+            from bot.utils.http_client import get_session
 
             base = CHAINS[CHAIN].explorer_url.rstrip("/")
             url = f"{base}/api/v2/addresses/{address}/nft"
-            timeout = aiohttp.ClientTimeout(total=6)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url, params={"type": "ERC-721"}) as resp:
-                    if resp.status != 200:
-                        logger.debug("Positions: indexer HTTP %s for %s", resp.status, address)
-                        return []
-                    data = await resp.json()
+            session = await get_session()
+            async with session.get(
+                url, params={"type": "ERC-721"}, timeout=aiohttp.ClientTimeout(total=6)
+            ) as resp:
+                if resp.status != 200:
+                    logger.debug("Positions: indexer HTTP %s for %s", resp.status, address)
+                    return []
+                data = await resp.json()
             for item in (data or {}).get("items", []) or []:
                 token = item.get("token") or {}
                 if (token.get("address") or "").lower() != contract.lower():

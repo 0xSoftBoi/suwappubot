@@ -93,35 +93,34 @@ async def sign_transaction(
             )
             raise HTTPException(status_code=403, detail="Wallet does not belong to user")
 
-        try:
-            if request.chain_type == "evm":
-                signed = await wallet_service.sign_evm_transaction(
-                    wallet, request.unsigned_transaction
-                )
-            elif request.chain_type == "solana":
-                tx_bytes = bytes.fromhex(request.unsigned_transaction.get("hex", ""))
-                signed_bytes = await wallet_service.sign_solana_transaction(wallet, tx_bytes)
-                signed = signed_bytes.hex()
-            else:
-                raise HTTPException(
-                    status_code=400, detail=f"Unsupported chain type: {request.chain_type}"
-                )
-
-            # Check if fallback was used
-            from bot.services.turnkey_fallback import get_circuit_breaker
-
-            used_fallback = get_circuit_breaker().is_open
-
-            return SignTransactionResponse(
-                signed_transaction=signed,
-                used_fallback=used_fallback,
+    # Session closed: signing opens its own, and a Turnkey call can take seconds.
+    try:
+        if request.chain_type == "evm":
+            signed = await wallet_service.sign_evm_transaction(wallet, request.unsigned_transaction)
+        elif request.chain_type == "solana":
+            tx_bytes = bytes.fromhex(request.unsigned_transaction.get("hex", ""))
+            signed_bytes = await wallet_service.sign_solana_transaction(wallet, tx_bytes)
+            signed = signed_bytes.hex()
+        else:
+            raise HTTPException(
+                status_code=400, detail=f"Unsupported chain type: {request.chain_type}"
             )
 
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        except Exception as e:
-            logger.error(f"Internal signing failed for wallet {request.wallet_id}: {e}")
-            raise HTTPException(status_code=500, detail="Signing failed") from e
+        # Check if fallback was used
+        from bot.services.turnkey_fallback import get_circuit_breaker
+
+        used_fallback = get_circuit_breaker().is_open
+
+        return SignTransactionResponse(
+            signed_transaction=signed,
+            used_fallback=used_fallback,
+        )
+
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Internal signing failed for wallet {request.wallet_id}: {e}")
+        raise HTTPException(status_code=500, detail="Signing failed") from e
 
 
 # ─── Tempo TIP-20 metadata ─────────────────────────────────

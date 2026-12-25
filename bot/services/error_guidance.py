@@ -30,7 +30,7 @@ import secrets
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from bot.utils.exceptions import ErrorCode, SwapError
+from bot.utils.exceptions import ErrorCode, SwapBroadcastUnknown, SwapError
 
 logger = logging.getLogger(__name__)
 
@@ -46,11 +46,25 @@ CAT_ALLOWANCE_MISSING = "allowance_missing"
 CAT_RPC_TIMEOUT = "rpc_timeout"
 CAT_BRIDGE_TIMEOUT = "bridge_timeout"
 CAT_SIMULATION_REVERT = "simulation_revert"
+CAT_SIGNING_REFUSED = "signing_refused"
 CAT_USER_REJECTED = "user_rejected"
 CAT_NO_ROUTE = "no_route"
 CAT_UNSUPPORTED = "unsupported"
 CAT_ALLOWLIST_GATED = "allowlist_gated"
+CAT_SCREENING_UNAVAILABLE = "screening_unavailable"
+CAT_UNCONFIRMED = "unconfirmed"
 CAT_UNKNOWN = "unknown"
+
+# For a swap that was sent but whose outcome is not known yet. Channel-neutral:
+# it promises no message, because not every channel gets the poller's result.
+SWAP_UNCONFIRMED_TEXT = (
+    "Your swap was sent, but the network hasn't confirmed yet whether it went "
+    "through. We keep checking, usually for a few minutes, and your swap history "
+    "will show the result."
+)
+SWAP_UNCONFIRMED_NEXT = (
+    "Please wait for the result before trying again, so the swap can't go through twice."
+)
 
 
 @dataclass
@@ -188,6 +202,16 @@ _CATEGORY_COPY: dict[str, dict[str, Any]] = {
         "action_payload": {"retry": True, "button_text": "🔄 Try again"},
         "is_fund_loss": False,
     },
+    CAT_SIGNING_REFUSED: {
+        "title": "This transaction was not signed",
+        "explanation": (
+            "The service that protects your wallet's key did not accept it, "
+            "so this transaction was not signed."
+        ),
+        "next_action": "Check the amount and details. If they look right, contact support.",
+        "action_payload": {"retry": False},
+        "is_fund_loss": False,
+    },
     CAT_NO_ROUTE: {
         "title": "No route available right now",
         "explanation": (
@@ -217,6 +241,27 @@ _CATEGORY_COPY: dict[str, dict[str, Any]] = {
         ),
         "next_action": "Get allowlisted with the issuer, or pick a different token.",
         "action_payload": {"retry": False},
+        "is_fund_loss": False,
+    },
+    CAT_SCREENING_UNAVAILABLE: {
+        "title": "Security checks are briefly down",
+        "explanation": (
+            "We couldn't run our sanctions screening, so we didn't start this swap. "
+            "Your funds are safe — nothing was spent."
+        ),
+        "next_action": "Try again in a few minutes.",
+        "action_payload": {"retry": True, "button_text": "🔄 Try again"},
+        "is_fund_loss": False,
+    },
+    CAT_UNCONFIRMED: {
+        "title": "We're confirming your swap",
+        "explanation": SWAP_UNCONFIRMED_TEXT,
+        "next_action": SWAP_UNCONFIRMED_NEXT,
+        "action_payload": {
+            "retry": False,
+            "button_text": "📜 History",
+            "button_callback": "history",
+        },
         "is_fund_loss": False,
     },
     CAT_UNKNOWN: {
@@ -250,6 +295,7 @@ _CODE_TO_CATEGORY: dict[ErrorCode, str] = {
     ErrorCode.PRICE_IMPACT_TOO_HIGH: CAT_SLIPPAGE_EXCEEDED,
     ErrorCode.CHAIN_NOT_SUPPORTED: CAT_UNSUPPORTED,
     ErrorCode.TOKEN_NOT_SUPPORTED: CAT_UNSUPPORTED,
+    ErrorCode.SCREENING_UNAVAILABLE: CAT_SCREENING_UNAVAILABLE,
 }
 
 
@@ -355,15 +401,53 @@ def _extract_message(exc_or_message: Any) -> str:
     return str(exc_or_message)
 
 
+def _is_signing_refusal(exc_or_message: Any) -> bool:
+    """True when Turnkey refused to sign, looking through ``raise ... from``."""
+    from bot.services.turnkey_client import is_turnkey_refusal
+
+    seen: set[int] = set()
+    cur = exc_or_message if isinstance(exc_or_message, BaseException) else None
+    while cur is not None and id(cur) not in seen:
+        if is_turnkey_refusal(cur):
+            return True
+        seen.add(id(cur))
+        cur = cur.__cause__
+    return False
+
+
+def is_outcome_unknown(exc: Any) -> bool:
+    """True if ``exc`` says a swap was sent and may still land.
+
+    Walks the cause chain, because the engine wraps what its executors raise. An
+    approval or permit with a lost reply does not count: the swap was never sent.
+    """
+    seen: set[int] = set()
+    while isinstance(exc, BaseException) and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, SwapBroadcastUnknown):
+            return exc.leg == "swap"
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 def _classify_category(exc_or_message: Any, message: str) -> str:
     """Decide the category from ErrorCode (preferred) then substrings."""
+    # 0. A swap that may still land is never described as a failure to retry.
+    if is_outcome_unknown(exc_or_message):
+        return CAT_UNCONFIRMED
+
     # 1. Trust an explicit ErrorCode when present and meaningful.
     if isinstance(exc_or_message, SwapError):
         code = getattr(exc_or_message, "code", None)
         if isinstance(code, ErrorCode) and code in _CODE_TO_CATEGORY:
             return _CODE_TO_CATEGORY[code]
 
-    # 2. Fall back to ordered substring matching on the message text.
+    # 2. A signer refusal, also when the swap engine wrapped it: its text can
+    #    hold words that match an unrelated rule below.
+    if _is_signing_refusal(exc_or_message):
+        return CAT_SIGNING_REFUSED
+
+    # 3. Fall back to ordered substring matching on the message text.
     lowered = message.lower()
     for category, needles in _SUBSTRING_RULES:
         if any(needle in lowered for needle in needles):
@@ -564,6 +648,12 @@ def user_facing_error(
 
             text = escape_markdown(text)
         return f"{prefix}{text}"
+
+    if _is_signing_refusal(exc_or_message):
+        return (
+            f"{prefix}The wallet service did not accept this request, so this transaction was "
+            f"not signed. Contact support if it looks right. _Reference: `{reference_id}`_"
+        )
 
     lowered = message.lower()
     if any(needle in lowered for needle in _GENERIC_RATE_LIMIT_NEEDLES):

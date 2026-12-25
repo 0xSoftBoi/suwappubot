@@ -6245,6 +6245,40 @@ policy = res.json()
 
 You can only delete policies your agent created; admin/guardrail policies are protected.
 
+### Spend policies (USD)
+
+A spend policy limits what the API will build for your agent, in dollars and including ERC-20 amounts. It works alongside the wallet policies above: every limit is checked and the strictest wins.
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/v1/agent/policies` | POST | Install a spend policy (at most 20 per agent) |
+| `/v1/agent/policies` | GET | List your agent's spend policies |
+| `/v1/agent/policies/:id` | DELETE | Remove one (only while the agent has no linked owner) |
+| `/v1/agent/owner/policies` | GET | Owner, signed in: list spend policies on your linked agents |
+| `/v1/agent/owner/policies/:id` | DELETE | Owner, signed in: remove one |
+
+```bash
+curl -X POST https://api.suwappu.bot/v1/agent/policies \
+  -H "Authorization: Bearer suwappu_sk_YOUR_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "Daily limits", "max_tx_usd": 250, "daily_cap_usd": 1000, "max_slippage_bps": 100, "allowed_chains": ["base", "arbitrum"]}'
+```
+
+You can also set `session_cap_usd` (trailing hour), `max_tx_per_hour`, `max_gas_usd`, token, contract and destination lists, `approval_mode`, and `expires_at`. Pass `replaces` with earlier policy ids to swap them out in one step (only while the agent has no linked owner).
+
+**Covered:** swaps through `/v1/agent/swap`, `/v1/agent/swap/execute` and the MCP `execute_swap` tool, and Suwappu Bank transfers and currency exchange by the agent.
+
+**Not covered:** prediction-market orders, Bank earn and credit, and transactions you sign with your own wallet without calling these endpoints.
+
+**Know before you rely on it:**
+
+- While an agent has no linked owner, anyone holding its key, the agent included, can remove a policy. It guards against runaway logic, not a compromised key.
+- Once a human owner is linked (`POST /v1/agent/link/code`, then `/claim` in the Telegram bot), the agent key can only add policies. Removing or replacing one returns `403`; the owner removes it with the owner endpoints above, which accept a signed-in Suwappu session and never an agent key.
+- Quotes default to 3% slippage. With a lower `max_slippage_bps`, set `slippage` on each quote or the swap is blocked.
+- Solana swaps are priced from the token sold; one that cannot be priced (a token outside the known list, or the price feed is down) is blocked by any USD limit.
+- A cross-chain swap needs both chains on `allowed_chains`.
+- Caps count what the API approved, even if a transaction later fails or is never sent.
+
 ### Errors
 
 | Status | Cause |
@@ -6504,7 +6538,7 @@ Requires authentication.
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `command` | string | Yes | The natural-language instruction, up to 500 chars |
-| `wallet_address` | string | No | Your managed EVM wallet. When provided, swap commands return executable `transaction` data |
+| `wallet_address` | string | No | Your managed EVM wallet. When provided, swap commands return executable `transaction` data and are checked against your agent's spend policies first |
 
 ```bash
 curl -X POST https://api.suwappu.bot/v1/agent/execute \
@@ -6565,6 +6599,8 @@ result = res.json()
 
 A swap command produces a quote (and a `transaction` when `wallet_address` is supplied). Sign and submit it yourself, or take the `quote_id` to [`POST /v1/agent/swap/execute`](swap-execute.md) for managed execution.
 
+This route checks your agent's hourly and daily policy limits but does not use them up. Managed execution checks again and counts the trade.
+
 ### Supported commands
 
 | Pattern | Example | Result |
@@ -6578,6 +6614,7 @@ An unrecognized command returns `action: "unknown"` with the list of supported c
 ### Notes
 
 - If `wallet_address` is provided it must be your agent's own managed wallet, or the request returns `403`.
+- With `wallet_address`, a swap goes through the same policy check as [`POST /v1/agent/swap`](swap.md). If a policy asks for approval, the response is `202` with an `approval_id`; once approved, send that `approval_id` to `POST /v1/agent/swap` or `POST /v1/agent/swap/execute`. If the check stops the swap, credits charged for the call are returned.
 - The `chain` defaults to `ethereum` when not specified in the command.
 - For precise, structured swaps, prefer [`POST /v1/agent/quote`](quote.md) over natural language.
 
@@ -6585,9 +6622,10 @@ An unrecognized command returns `action: "unknown"` with the list of supported c
 
 | Status | Cause |
 |--------|-------|
-| `400` | Invalid JSON, empty/oversized command, or unparseable swap format |
-| `403` | `wallet_address` is not your managed wallet |
+| `400` | Invalid JSON, empty/oversized command, unparseable swap format, or a trade that cannot be priced in USD |
+| `403` | `wallet_address` is not your managed wallet, or a spend policy blocked the trade |
 | `401` | Missing or invalid API key |
+| `503` | The spend-policy check is temporarily unavailable. No transaction was returned; retry shortly |
 
 
 ---
@@ -6894,7 +6932,16 @@ curl -X POST https://api.suwappu.bot/v1/agent/predict/order \
 
 Response: `{ "order": { ... } }`, where `order` is the current upstream CLOB order response.
 
-Prediction-order placement does not currently expose the same durable request-idempotency contract as managed swap execution. If the client loses the response after submission, do not blindly retry the order. Reconcile account/venue state first.
+To retry safely, send an optional `Idempotency-Key` header (1-64 characters from `A-Za-z0-9_.:-`), unique per intended order. Keys are scoped to your agent and do not expire.
+
+| Repeat with the same key | Result |
+|---|---|
+| Same order, first request succeeded | The first response again; no second order |
+| Same order, first request still running or its outcome is unknown | `409`; no second order |
+| Different `tokenId`, `side`, `price` or `size` | `409`; no second order |
+| First request certainly placed nothing (validation, signing or a venue refusal) | Placed as a new request |
+
+Without a key, or after a `409` for an unknown outcome, do not blindly retry the order. Reconcile account/venue state first.
 
 ### DELETE /v1/agent/predict/order/:id
 
@@ -7545,7 +7592,7 @@ Get a swap quote for a token pair.
 | `from_chain` | string | No | Source chain for cross-chain swaps |
 | `to_chain` | string | No | Destination chain for cross-chain swaps |
 | `wallet_address` | string | No | Wallet address for the quote |
-| `slippage` | string | No | Slippage tolerance (e.g., "0.5" for 0.5%) |
+| `slippage` | number | No | Fraction, not percent: 0.005 = 0.5%, 0.03 = 3%. Max 0.5 |
 
 **Example call:**
 
@@ -7569,6 +7616,8 @@ Get a swap quote for a token pair.
 ### 2. execute_swap
 
 Prepare an unsigned self-custody transaction from a previously obtained quote. The caller remains responsible for reviewing, signing, and broadcasting the returned transaction.
+
+`execute_swap` prepares one transaction per `quote_id`. Once it returns one, the quote is used up, so a repeat call asks you to get a new quote; a failed or blocked call leaves it usable until it expires. This covers `execute_swap` only: a `get_quote` call with an EVM `wallet_address` already returns a transaction you could sign, so sign the one from `get_quote` or the one from `execute_swap`, never both.
 
 `idempotency_key` on this MCP tool is an optional **correlation value**: the server echoes it with the prepared transaction so your own submission workflow can carry the same intent identifier forward. MCP preparation itself does not submit an on-chain transaction, so this field does not create server-side submission deduplication. For Suwappu-managed execution, use the REST `Idempotency-Key` header on `POST /v1/agent/swap/execute` instead.
 

@@ -565,7 +565,8 @@ async function placeOrderImpl(
 	})
 	if (!res.ok) {
 		const text = await res.text().catch(() => '')
-		throw new Error(`CLOB place order error ${res.status}: ${text}`)
+		// `status` lets the caller tell a refusal (4xx) from an order that may be live.
+		throw Object.assign(new Error(`CLOB place order error ${res.status}: ${text}`), { status: res.status })
 	}
 	return (await res.json()) as ClobOrder
 }

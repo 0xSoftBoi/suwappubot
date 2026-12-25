@@ -36,6 +36,7 @@ from typing import Optional, Union
 
 from bot.config import starknet_addresses as sn
 from bot.config.settings import settings
+from bot.utils.envelope_crypto import run_key_op
 
 logger = logging.getLogger(__name__)
 
@@ -386,7 +387,7 @@ class StarknetYieldService:
             except Exception as e:
                 logger.warning("Yield paymaster eligibility check failed: %s", str(e)[:200])
 
-        private_key = self.wallet_service.get_private_key(wallet)
+        private_key = await run_key_op(self.wallet_service.get_private_key, wallet)
         try:
             account = await get_starknet_account(private_key, wallet.address)
 

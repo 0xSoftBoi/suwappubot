@@ -300,8 +300,10 @@ ADRs 0001–0005.
   v1 short names only.
 - **Decision**: `bot/services/x402_protocol.py` wraps `x402.server.x402ResourceServer`
   + `x402.http.HTTPFacilitatorClient` (exact EVM scheme). CAIP-2 ids
-  (`eip155:8453`) are accepted at every boundary and normalized to the short
-  chain name (`base`) internally via `normalize_network()`. The internal verify
+  (`eip155:8453`) are accepted in x402 payloads and by `X402Service`, and
+  normalized to the short chain name (`base`) via `normalize_network()`. The
+  internal verify endpoint is the exception: it takes short names only (see
+  the review fixes below). The internal verify
   contract is additive only: `tx_hash` still works; `payment_payload` is the new
   alternative and is verified **and settled**.
 - **Gotchas**: requirements are server-built, never taken from the payload's
@@ -317,8 +319,12 @@ ADRs 0001–0005.
   names only** until api-ts consumes under the returned canonical `chain`. Settled
   payloads are re-confirmed on-chain (facilitator's word isn't enough). The
   internal endpoint takes short names on BOTH paths (a payload's settlement tx
-  also passes the tx_hash path). Receipt-lag after settle is retried and the
-  settlement hash is always surfaced. The internal payload path requires
+  also passes the tx_hash path). Receipt-lag after settle is retried. A
+  settlement hash the facilitator returned is recorded on the payment row, which
+  stays PENDING (never FAILED) while the outcome is unverified. A facilitator
+  timeout returns no hash at all: only the signer and nonce survive, in the log
+  and the `x402-settle-intent` marker on `payment.receipt`, and that row needs
+  manual reconciliation — no job resolves it yet. The internal payload path requires
   `expected_payers` and binds the signer before
   settling. Open: api-ts's 15s verify timeout is below the facilitator's 90s
   settle timeout — raise it before api-ts starts sending payloads.
@@ -460,3 +466,31 @@ ADRs 0001–0005.
   underscore separators, while the TS `hexBody` used `/^[0-9a-fA-F]+$/`. Both
   write the same `consumed_payments` table, so `aa_bb` would have been two
   different keys for one value. Both now use the regex.
+
+
+## 2026-11-21 — A broadcast that raised is not a broadcast that failed
+
+- **What**: an exception from `send_raw_transaction` does not prove the
+  transaction failed to reach the network. A client-side read timeout on a
+  congested RPC raises *after* the node already has it. Every `except` around a
+  broadcast treats the outcome as **unknown**, never as "nothing happened".
+- **The rule**: draw a hard line at the broadcast call. Failures before it
+  (quote rejected, no sponsor wallet, signing, encoding) are safe to retry or to
+  fall back from, and that fallback is worth keeping. Failures at or after it
+  raise a distinct type that carries `keccak(signed payload)`, computed locally
+  *before* the send so the hash is known even when the RPC returned nothing.
+  Callers must not retry, re-sign, refund, or fall back to another path that
+  broadcasts.
+- **Where it lives**: `SwapBroadcastUnknown` (`bot/utils/exceptions.py`), raised
+  by `SwapEngine._send_raw_swap_tx` and `_broadcast_evm_tx`;
+  `PostBroadcastAmbiguous` (`bot/services/hot_wallet.py`) for custodial
+  withdrawals; `PaymasterSubmittedError` vs `PaymasterUnavailableError` on the
+  Starknet gasless path. Send every swap leg through `_send_raw_swap_tx`, not
+  through a bare `send_raw_transaction`.
+- **The hash needs its leg**: only a swap-leg hash may be stored as a swap row's
+  `tx_hash`. An approval's hash mines successfully and would settle a swap that
+  was never sent. `SwapBroadcastUnknown.leg` carries this.
+- **Not instances of this** (checked, don't "fix" them): the private-relay to
+  public fallback in `_broadcast_evm_tx` resubmits the *same* signed bytes, so
+  there is only one hash; retrying an ERC20 approval is safe because `approve()`
+  sets an absolute allowance.

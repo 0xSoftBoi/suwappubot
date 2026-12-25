@@ -111,8 +111,7 @@
   --sw-cosmic-ink: #E8EEF6;
   --sw-cosmic-muted: #93A5BC;
 
-  /* Terminal / data-viz — syntax-style colours for LiveTerminal.tsx and
-     Terminal.tsx (command stream, sparkline, prompt caret). Kept as their
+  /* Terminal / data-viz — syntax-style colours (command stream, sparkline, prompt caret). Kept as their
      own semantic group rather than forced onto the brand ramps above:
      these are chart/console conventions (sky = command, green = success/
      up, amber = gas/warning), not brand accents. Values unchanged from the
@@ -5495,7 +5494,6 @@ button:focus:not(:focus-visible) {
 /* ================================================================
    Journey atmosphere — No Man's Sky cosmos (top) → Japanese ground
    (Fuji · ocean · waves · sakura) at the bottom.
-   Rendered by components/CosmicAtmosphere.tsx, behind all content.
    ================================================================ */
 
 /* Full vertical morph: dusk-space lavender → pink nebula → peach dawn →

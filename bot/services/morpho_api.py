@@ -53,6 +53,8 @@ from bot.config.morpho_config import (
     WAD,
     assert_market_id,
 )
+from bot.services.evm_broadcast import broadcast_signed_tx, unconfirmed_message
+from bot.services.hot_wallet import PostBroadcastAmbiguous
 
 T = TypeVar("T")
 
@@ -306,7 +308,14 @@ class MorphoError(Exception):
 
 
 class _SentTx(Exception):
-    """A raw tx was broadcast but a follow-up step failed — never retry elsewhere."""
+    """A raw tx was, or may have been, broadcast — never retry elsewhere.
+
+    ``tx_hash`` is the transaction whose outcome is not known, when there is one.
+    """
+
+    def __init__(self, message: str, tx_hash: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.tx_hash = tx_hash
 
 
 # ── Pure math (unit-tested, no web3) ─────────────────────────────────────────
@@ -431,11 +440,18 @@ class MorphoAPI:
         tx["gas"] = int(web3.eth.estimate_gas(tx) * 1.2)
 
         raw = self._sign_transaction(wallet, tx)
-        tx_hash = web3.eth.send_raw_transaction(raw)
+        # Point of no return: once a broadcast was attempted without a clear
+        # refusal, failure must surface as _SentTx so _failover never re-signs.
+        try:
+            tx_hash = broadcast_signed_tx(web3, raw, "base")
+        except PostBroadcastAmbiguous as e:
+            raise _SentTx(str(e), e.tx_hash) from e
         try:
             receipt = web3.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
         except Exception as e:
-            raise _SentTx(f"receipt wait failed for {tx_hash.hex()}: {e}") from e
+            raise _SentTx(
+                f"receipt wait failed for {tx_hash.hex()}: {e}", Web3.to_hex(tx_hash)
+            ) from e
         if receipt.get("status") != 1:
             raise MorphoError("Transaction failed on-chain. No funds were moved.")
         return tx_hash.hex()
@@ -606,19 +622,22 @@ class MorphoAPI:
         try:
             import aiohttp
 
-            timeout = aiohttp.ClientTimeout(total=10)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(
-                    GRAPHQL_URL, json={"query": query, "variables": variables or {}}
-                ) as resp:
-                    if resp.status != 200:
-                        logger.warning(f"morpho graphql HTTP {resp.status}")
-                        return None
-                    body = await resp.json()
-                    if body.get("errors"):
-                        logger.warning(f"morpho graphql errors: {str(body['errors'])[:200]}")
-                        return None
-                    return body.get("data")
+            from bot.utils.http_client import get_session
+
+            session = await get_session()
+            async with session.post(
+                GRAPHQL_URL,
+                json={"query": query, "variables": variables or {}},
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status != 200:
+                    logger.warning(f"morpho graphql HTTP {resp.status}")
+                    return None
+                body = await resp.json()
+                if body.get("errors"):
+                    logger.warning(f"morpho graphql errors: {str(body['errors'])[:200]}")
+                    return None
+                return body.get("data")
         except Exception as e:
             logger.warning(f"morpho graphql unavailable: {str(e)[:200]}")
             return None
@@ -1053,10 +1072,7 @@ class MorphoAPI:
             raise
         except _SentTx as e:
             logger.error(f"morpho {label} post-send failure: {e}")
-            raise MorphoError(
-                f"Your {label} was submitted but confirmation timed out. "
-                "Check your wallet on basescan before retrying."
-            )
+            raise MorphoError(unconfirmed_message(label, e.tx_hash)) from e
         except Exception as e:
             logger.error(f"morpho {label} failed: {e}", exc_info=True)
             raise MorphoError(

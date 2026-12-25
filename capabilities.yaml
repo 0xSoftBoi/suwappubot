@@ -132,7 +132,7 @@ capabilities:
         required_to_enable: false
       - name: HL_WHALE_ALERT_COINS
         required_to_enable: false
-    enabled_when: "HL_WS_ALERTS_ENABLED=true (default true) — also gated behind ENABLE_BACKGROUND_SERVICES."
+    enabled_when: "HL_WS_ALERTS_ENABLED=true (default false) — also gated behind ENABLE_BACKGROUND_SERVICES."
     evidence: "bot/main.py:868 (if settings.hl_ws_alerts_enabled); api/main.py:1066 (health/ready watches hl_ws_alerts heartbeat when either flag is true)"
     verify: "curl -s https://<python-api-host>/health/ready | python3 -m json.tool  # checks.background_services.hl_ws_alerts"
 
@@ -253,6 +253,21 @@ capabilities:
     enabled_when: "COMPLIANCE_ROUTING_ENABLED=true (default false)."
     evidence: bot/config/settings.py (compliance_routing_enabled field docstring)
     verify: "python3 -c \"from bot.config.settings import get_settings; print(get_settings().compliance_routing_enabled)\""
+
+  - name: across_bridge
+    description: >
+      Across as a same-token bridge in swaps. One switch gates both quoting and
+      execution. HyperLiquid funding through Across and the tracking of
+      transfers already sent do not depend on it.
+    service: python-bot
+    env_vars:
+      - name: ACROSS_BRIDGE_ENABLED
+        required_to_enable: true
+      - name: ACROSS_API_KEY
+        required_to_enable: false
+    enabled_when: "ACROSS_BRIDGE_ENABLED=true (default false), only once destination-fill tracking for Across is deployed and a $1 test transfer has arrived."
+    evidence: bot/config/settings.py (across_bridge_enabled field docstring); bot/services/swap_engine.py (_is_across_route)
+    verify: "python3 -c \"from bot.config.settings import get_settings; print(get_settings().across_bridge_enabled)\""
 
   - name: cctp_generic_relayer
     description: >

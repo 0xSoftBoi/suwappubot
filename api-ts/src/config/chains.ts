@@ -7,7 +7,8 @@
 // (eth_chainId + eth_blockNumber + eth_call) — do not re-add dead hosts:
 // llamarpc (525), blockpi, meowrpc, 1rpc.io, fantom-rpc.publicnode.com,
 // *.gateway.tenderly.co for worldchain, developer-access-mainnet.base.org,
-// rpc.api.lisk.com, swell-mainnet.alt.technology, rpc.starknet.lava.build.
+// rpc.api.lisk.com, swell-mainnet.alt.technology, rpc.starknet.lava.build,
+// solana-rpc.publicnode.com (403).
 //
 // Consumers: use rpcFetch()/getRpcUrls() (raw JSON-RPC) or getEvmTransport()
 // (viem) so a dead/rate-limited endpoint fails over automatically.
@@ -42,7 +43,7 @@ export const RPC_ENDPOINT_LISTS: Record<string, string[]> = {
 	polygon: endpoints('POLYGON_RPC_URL', ['https://polygon-bor-rpc.publicnode.com', 'https://polygon.drpc.org', 'https://polygon.gateway.tenderly.co'], 'polygon-mainnet'),
 	base: endpoints('BASE_RPC_URL', ['https://base-rpc.publicnode.com', 'https://mainnet.base.org', 'https://base.gateway.tenderly.co'], 'base-mainnet'),
 	bsc: endpoints('BSC_RPC_URL', ['https://bsc-rpc.publicnode.com', 'https://bsc-dataseed.bnbchain.org', 'https://bsc.drpc.org']),
-	solana: endpoints('SOLANA_RPC_URL', ['https://api.mainnet-beta.solana.com', 'https://solana-rpc.publicnode.com']),
+	solana: endpoints('SOLANA_RPC_URL', ['https://api.mainnet-beta.solana.com']),
 	tempo: endpoints('TEMPO_RPC_URL', ['https://tempo-mainnet.drpc.org', 'https://rpc.tempo.xyz']),
 	plasma: endpoints('PLASMA_RPC_URL', ['https://rpc.plasma.to', 'https://plasma.gateway.tenderly.co']),
 	// Robinhood Chain — Arbitrum Orbit L2 (chain 4663), native gas ETH. Alchemy
@@ -72,6 +73,8 @@ export const RPC_ENDPOINT_LISTS: Record<string, string[]> = {
 	worldchain: endpoints('WORLDCHAIN_RPC_URL', ['https://worldchain-mainnet.g.alchemy.com/public', 'https://worldchain.drpc.org', 'https://480.rpc.thirdweb.com']),
 	flow: endpoints('FLOW_RPC_URL', ['https://mainnet.evm.nodes.onflow.org']),
 	hyperevm: endpoints('HYPEREVM_RPC_URL', ['https://rpc.hyperliquid.xyz/evm', 'https://hyperliquid.drpc.org', 'https://hyperliquid-json-rpc.stakely.io']),
+	// Lisk Chain was shut down in November 2026 (lisk.com/blog/posts/lisk-chain-has-closed).
+	// No live RPC exists; this gateway answers 404. Kept until the chain is delisted.
 	lisk: endpoints('LISK_RPC_URL', ['https://lisk.gateway.tenderly.co']),
 	sei: endpoints('SEI_RPC_URL', ['https://evm-rpc.sei-apis.com', 'https://sei-evm-rpc.publicnode.com', 'https://sei.drpc.org']),
 	soneium: endpoints('SONEIUM_RPC_URL', ['https://rpc.soneium.org', 'https://soneium.drpc.org']),

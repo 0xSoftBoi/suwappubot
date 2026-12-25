@@ -59,3 +59,8 @@ export function getCachedQuote(quoteId: string): CachedQuote | null {
 export function deleteCachedQuote(quoteId: string): void {
 	quoteCache.delete(quoteId)
 }
+
+/** Take a quote so no concurrent call can use it; `restore` puts it back with its original expiry. */
+export function claimCachedQuote(quoteId: string): { value: CachedQuote; restore: () => void } | null {
+	return quoteCache.claim(quoteId)
+}

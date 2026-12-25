@@ -30,7 +30,7 @@ class CctpDeposit(Base):
     # Status machine:
     #   burned   -> source burn submitted, awaiting Circle attestation
     #   attested -> attestation retrieved, ready to mint on HyperEVM
-    #   minted   -> receiveMessage done (native USDC on HyperEVM) + gas-dropped
+    #   minted   -> receiveMessage done (native USDC on HyperEVM)
     #   credited -> ERC20 transfer to system address done (HyperCore spot credited)
     #   failed   -> a step errored; last_error has detail
     status = Column(String(20), default="burned", index=True)

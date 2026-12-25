@@ -7,9 +7,14 @@ from datetime import datetime, timezone, timedelta
 
 from bot.services.hyperliquid_client import hyperliquid_client, HLOrderResult
 from bot.models.perps import PerpPosition, PerpOrder, HyperLiquidAccount
+from bot.utils.envelope_crypto import run_key_op
 from database.db import get_session
 
 logger = logging.getLogger(__name__)
+
+
+class OrderNotPlacedError(Exception):
+    """HyperLiquid certainly holds no order from this attempt, so it can be retried."""
 
 
 class PerpsService:
@@ -57,7 +62,7 @@ class PerpsService:
             if approved >= fee:
                 return builder_address
 
-            _, api_secret = self._decrypt_credentials(account)
+            _, api_secret = await run_key_op(self._decrypt_credentials, account)
             ok = await self._client.approve_builder_fee(
                 api_secret, builder_address, settings.hl_builder_max_fee_rate
             )
@@ -140,7 +145,7 @@ class PerpsService:
             raise ValueError("HyperLiquid account not set up. Use /perps setup first.")
 
         # Decrypt API credentials
-        api_key, api_secret = self._decrypt_credentials(account)
+        api_key, api_secret = await run_key_op(self._decrypt_credentials, account)
 
         # Ensure the builder fee is approved so Suwappu earns on this order.
         builder_address = await self.ensure_builder_approved(account)
@@ -164,10 +169,11 @@ class PerpsService:
             sl_price=sl_price,
             builder_address=builder_address,
             builder_fee_tenths_bps=builder_fee if builder_address else None,
+            raise_if_unknown=True,
         )
 
         if not result:
-            raise Exception("Failed to place order on HyperLiquid")
+            raise OrderNotPlacedError("Failed to place order on HyperLiquid")
 
         # Get mark price for entry
         mark_price = await self._client.get_mark_price(market)
@@ -354,7 +360,7 @@ class PerpsService:
         if not account:
             raise ValueError("HyperLiquid account not set up. Use /perps setup first.")
 
-        api_key, api_secret = self._decrypt_credentials(account)
+        api_key, api_secret = await run_key_op(self._decrypt_credentials, account)
 
         # Builder fee + referral, same as the market path, so Suwappu earns on
         # the order when it fills.
@@ -375,10 +381,11 @@ class PerpsService:
             is_cross=margin_mode == "cross",
             builder_address=builder_address,
             builder_fee_tenths_bps=builder_fee if builder_address else None,
+            raise_if_unknown=True,
         )
 
         if not result:
-            raise Exception("Failed to place limit order on HyperLiquid")
+            raise OrderNotPlacedError("Failed to place limit order on HyperLiquid")
 
         # A GTC limit usually rests ("open"); it may fill instantly if it crosses
         # the book (then the position shows up in the live poll).
@@ -420,7 +427,7 @@ class PerpsService:
         account = self.get_account(user_id)
         if not account:
             raise ValueError("HyperLiquid account not found")
-        api_key, api_secret = self._decrypt_credentials(account)
+        api_key, api_secret = await run_key_op(self._decrypt_credentials, account)
         return await self._client.cancel_order(
             address=account.hl_address,
             api_key=api_key,
@@ -454,7 +461,7 @@ class PerpsService:
         if not account:
             raise ValueError("HyperLiquid account not found")
 
-        api_key, api_secret = self._decrypt_credentials(account)
+        api_key, api_secret = await run_key_op(self._decrypt_credentials, account)
 
         builder_address, builder_fee = self._builder_config()
 
@@ -677,7 +684,7 @@ class PerpsService:
         account = self.get_account(user_id)
         if not account:
             return
-        api_key, api_secret = self._decrypt_credentials(account)
+        api_key, api_secret = await run_key_op(self._decrypt_credentials, account)
 
         for row_id, hl_order_id in stale:
             if hl_order_id:
@@ -840,7 +847,7 @@ class PerpsService:
         price: float,
         position_id: int,
     ) -> bool:
-        api_key, api_secret = self._decrypt_credentials(account)
+        api_key, api_secret = await run_key_op(self._decrypt_credentials, account)
         result = await self._client.place_order(
             address=account.hl_address,
             api_key=api_key,
@@ -889,7 +896,7 @@ class PerpsService:
             state = await self._client.get_referral_state(account.hl_address)
             if (state or {}).get("referredBy"):
                 return  # already referred (by us or anyone) — nothing to do
-            _, api_secret = self._decrypt_credentials(account)
+            _, api_secret = await run_key_op(self._decrypt_credentials, account)
             ok = await self._client.set_referrer(api_secret, code)
             if ok:
                 logger.info("Set referrer %s for user %s", code, account.user_id)
@@ -950,7 +957,7 @@ class PerpsService:
         account = self.get_account(user_id)
         if not account:
             return None
-        api_key, api_secret = self._decrypt_credentials(account)
+        api_key, api_secret = await run_key_op(self._decrypt_credentials, account)
         builder_address, _ = self._builder_config()
         if builder_address:
             await self.ensure_builder_approved(account)
@@ -1005,7 +1012,7 @@ class PerpsService:
         account = self.get_account(user_id)
         if not account:
             return False
-        _, api_secret = self._decrypt_credentials(account)
+        _, api_secret = await run_key_op(self._decrypt_credentials, account)
 
         if not is_undelegate:
             # Ensure enough sits in the staking balance before delegating.
@@ -1066,7 +1073,7 @@ class PerpsService:
         account = self.get_account(user_id)
         if not account:
             return False
-        _, api_secret = self._decrypt_credentials(account)
+        _, api_secret = await run_key_op(self._decrypt_credentials, account)
         return await self._client.staking_transfer(api_secret, amount_hype, is_deposit)
 
     async def vault_transfer(
@@ -1076,7 +1083,7 @@ class PerpsService:
         account = self.get_account(user_id)
         if not account:
             return False
-        _, api_secret = self._decrypt_credentials(account)
+        _, api_secret = await run_key_op(self._decrypt_credentials, account)
         ok = await self._client.vault_transfer(api_secret, vault_address, is_deposit, usd)
         if ok:
             try:
@@ -1109,7 +1116,7 @@ class PerpsService:
         account = self.get_account(user_id)
         if not account:
             return False
-        _, api_secret = self._decrypt_credentials(account)
+        _, api_secret = await run_key_op(self._decrypt_credentials, account)
         return await self._client.usd_class_transfer(api_secret, amount, to_perp)
 
     async def cancel_twap(self, user_id: int, record_id: int) -> bool:
@@ -1125,7 +1132,7 @@ class PerpsService:
                 return False
             market, twap_id = rec.market, int(rec.twap_id)
 
-        api_key, api_secret = self._decrypt_credentials(account)
+        api_key, api_secret = await run_key_op(self._decrypt_credentials, account)
         ok = await self._client.cancel_twap(
             account.hl_address, api_key, api_secret, market, twap_id
         )
@@ -1194,7 +1201,7 @@ class PerpsService:
         account = self.get_account(user_id)
         if not account:
             return None
-        api_key, api_secret = self._decrypt_credentials(account)
+        api_key, api_secret = await run_key_op(self._decrypt_credentials, account)
 
         asset = await self._client.resolve_spot_asset(coin)
         if not asset:

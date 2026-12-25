@@ -11,6 +11,7 @@ from bot.utils.formatters import format_amount, format_usd, format_tx_link
 from database.db import get_session
 from bot.utils.tos_utils import enforce_tos
 from bot.services.pnl import pnl_service
+from bot.services.tx_poller import tx_poller
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +111,31 @@ async def history_command(
         if nav_buttons:
             keyboard.append(nav_buttons)
 
+        # Bridges still waiting for their destination side. Other routes are left
+        # out: the refresh could settle those from a status API that does not
+        # track them.
+        unsettled = [
+            s
+            for s in swaps
+            if s.tx_hash
+            and s.status
+            in (
+                SwapStatus.SUBMITTED.value,
+                SwapStatus.CONFIRMING.value,
+                SwapStatus.UNKNOWN.value,
+            )
+            and tx_poller.is_direct_bridge(s)
+        ]
+        for s in unsettled:
+            keyboard.append(
+                [
+                    InlineKeyboardButton(
+                        f"🔄 Refresh Status: {s.from_token} → {s.to_token}",
+                        callback_data=f"swap_status_{s.id}",
+                    )
+                ]
+            )
+
         # Share PnL buttons for the completed swaps on this page (up to 4), two
         # per row. Each routes to the read-only pnl_share_ callback, which renders
         # the branded card with the sharer's referral link + QR baked in. Capped
@@ -192,6 +218,12 @@ async def history_stats_callback(update: Update, context: ContextTypes.DEFAULT_T
                 func.sum(
                     sa_case((SwapTransaction.status == SwapStatus.FAILED.value, 1), else_=0)
                 ).label("failed"),
+                func.sum(
+                    sa_case((SwapTransaction.status == SwapStatus.CANCELLED.value, 1), else_=0)
+                ).label("cancelled"),
+                func.sum(
+                    sa_case((SwapTransaction.status == SwapStatus.UNKNOWN.value, 1), else_=0)
+                ).label("unverified"),
                 func.coalesce(
                     func.sum(
                         sa_case(
@@ -221,7 +253,9 @@ async def history_stats_callback(update: Update, context: ContextTypes.DEFAULT_T
 
         completed = row.completed or 0
         failed = row.failed or 0
-        pending = total_swaps - completed - failed
+        cancelled = row.cancelled or 0
+        unverified = row.unverified or 0
+        pending = total_swaps - completed - failed - cancelled - unverified
         total_volume = float(row.volume or 0)
         total_gas = float(row.gas or 0)
         total_bridge = float(row.bridge or 0)
@@ -245,12 +279,18 @@ async def history_stats_callback(update: Update, context: ContextTypes.DEFAULT_T
 
         top_pairs = [(f"{r.from_token}→{r.to_token}", r.cnt) for r in top_pairs_raw]
 
+        # Neither of these is still running, so they are not "Pending".
+        ended = f"  🚫 Cancelled: {cancelled}\n" if cancelled else ""
+        if unverified:
+            ended += f"  ⚠️ Unverified, may have gone through: {unverified}\n"
+
         text = (
             f"📊 *Your Swap Statistics*\n\n"
             f"*Total Swaps:* {total_swaps}\n"
             f"  ✅ Completed: {completed}\n"
             f"  ❌ Failed: {failed}\n"
-            f"  ⏳ Pending: {pending}\n\n"
+            f"  ⏳ Pending: {pending}\n"
+            f"{ended}\n"
             f"*Volume:* {format_usd(total_volume)}\n"
             f"*Fees Paid:*\n"
             f"  ⛽ Gas: {format_usd(total_gas)}\n"
@@ -299,7 +339,11 @@ async def share_pnl_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     except ValueError:
         await query.message.reply_text("❌ Invalid swap reference.")
         return
-    data = await pnl_service.get_swap_pnl_data(swap_id)
+    with get_session() as session:
+        db_user = session.query(User).filter(User.telegram_id == update.effective_user.id).first()
+        user_id = db_user.id if db_user else None
+
+    data = await pnl_service.get_swap_pnl_data(swap_id, user_id) if user_id is not None else None
 
     if not data:
         await query.message.reply_text(
@@ -585,6 +629,7 @@ async def execution_receipt_callback(update: Update, context: ContextTypes.DEFAU
 history_callback = CallbackQueryHandler(history_command, pattern="^history$")
 history_menu_callback = CallbackQueryHandler(history_command, pattern="^history_menu$")
 history_page_handler = CallbackQueryHandler(history_page_callback, pattern="^history_page_")
+history_stats_handler = CallbackQueryHandler(history_stats_callback, pattern="^history_stats$")
 share_pnl_handler = CallbackQueryHandler(share_pnl_callback, pattern=r"^pnl_share_\d+$")
 execution_receipt_handler = CallbackQueryHandler(
     execution_receipt_callback, pattern=r"^exec_receipt_\d+$"

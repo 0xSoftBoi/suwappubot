@@ -3,8 +3,10 @@
 import logging
 import secrets
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import TelegramError
 from telegram.ext import ContextTypes, CommandHandler
 
+from bot.models.swap import SwapStatus
 from bot.models.user import User, Wallet
 from bot.services.wallet import WalletService
 from bot.services.swap_engine import SwapEngine
@@ -15,8 +17,9 @@ from bot.utils.validators import validate_amount
 from bot.utils.formatters import format_amount, format_usd
 from bot.utils.rate_limiter import swap_limiter, enforce_rate_limit_for_update
 from database.db import get_session
+from bot.utils.telegram_safe import show_progress
 from bot.utils.tos_utils import enforce_tos
-from bot.services.error_guidance import classify_swap_failure
+from bot.services.error_guidance import classify_swap_failure, is_outcome_unknown
 
 logger = logging.getLogger(__name__)
 
@@ -298,7 +301,7 @@ async def quickswap_confirm_callback(update: Update, context: ContextTypes.DEFAU
             context.user_data.pop("quickswap", None)
             return
 
-    await query.edit_message_text("⏳ Executing swap...")
+    await show_progress(query.edit_message_text, "⏳ Executing swap...")
 
     try:
         # Note: SwapEngine returns a SwapTransaction (not a dict)
@@ -330,8 +333,14 @@ async def quickswap_confirm_callback(update: Update, context: ContextTypes.DEFAU
                 ),
             )
         else:
+            still_running = swap_tx and swap_tx.status == SwapStatus.EXECUTING.value
             await query.edit_message_text(
-                "❌ Swap submitted but missing transaction hash. Please check /hx in a moment.",
+                (
+                    "⏳ This swap is still processing. Check /hx in a moment."
+                    if still_running
+                    else "❌ Swap submitted but missing transaction hash. "
+                    "Please check /hx in a moment."
+                ),
                 reply_markup=InlineKeyboardMarkup(
                     [
                         [InlineKeyboardButton("📜 History", callback_data="history")],
@@ -345,8 +354,23 @@ async def quickswap_confirm_callback(update: Update, context: ContextTypes.DEFAU
                     ]
                 ),
             )
+    except TelegramError as e:
+        # The swap ran. Only its result could not be shown: never invite a second one.
+        logger.warning(f"Quick swap result not shown: {e}")
+        await show_progress(
+            query.edit_message_text, "Your swap was processed. Check /hx for the result."
+        )
     except Exception as e:
         logger.error(f"Error in quickswap_confirm: {e}", exc_info=True)
+        if is_outcome_unknown(e):
+            await query.edit_message_text(
+                classify_swap_failure(e).to_message(),
+                parse_mode="Markdown",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("📜 History", callback_data="history")]]
+                ),
+            )
+            return
         await query.edit_message_text("❌ An unexpected error occurred. Please try again.")
     finally:
         context.user_data.pop("quickswap", None)

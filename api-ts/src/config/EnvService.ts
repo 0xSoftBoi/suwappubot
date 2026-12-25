@@ -14,6 +14,9 @@ export const EnvSchema = Schema.Struct({
 
 	// Database
 	DATABASE_URL: Schema.optional(Schema.String),
+	// Max connections per postgres.js pool. Applied in src/db/client.ts, which reads
+	// process.env because some callers open a pool outside Effect.
+	DB_POOL_SIZE: Schema.optionalWith(Schema.NumberFromString, { default: () => 20 }),
 
 	// Telegram
 	TELEGRAM_BOT_TOKEN: Schema.optional(Schema.String),
@@ -147,6 +150,15 @@ export const EnvSchema = Schema.Struct({
 	AUTOPILOT_LLM_MAX_CALLS: Schema.optionalWith(Schema.NumberFromString, { default: () => 8 }),
 	/** Minutes between scheduled cycles. 0 disables the scheduler entirely. */
 	AUTOPILOT_CYCLE_MINUTES: Schema.optionalWith(Schema.NumberFromString, { default: () => 0 }),
+	// Hosted white-label Telegram bots (services/TenantBotService.ts). 'true' mounts the API;
+	// set it on python-api too, which answers the bots' messages.
+	TENANT_BOTS_ENABLED: Schema.optionalWith(Schema.String, { default: () => 'false' }),
+	// Encrypts bot tokens at rest, 32+ characters. The same value must be set on python-api.
+	TENANT_BOT_ENC_KEY: Schema.optional(Schema.String),
+	// Public base URL of python-api, where Telegram delivers the bots' messages.
+	TENANT_BOT_WEBHOOK_BASE_URL: Schema.optional(Schema.String),
+	// Seconds between checks for due scheduled posts. 0 disables them.
+	TENANT_BOT_TICK_SECONDS: Schema.optionalWith(Schema.NumberFromString, { default: () => 0 }),
 	// Bank pending-transfer reconciler interval in seconds (0 = disabled).
 	// Bank job registry (services/bank/jobs.ts). BANK_JOBS_ENABLED=false stops every bank job.
 	// BANK_JOB_INTERVALS: comma list of `jobName=seconds` overrides (0 disables that job), e.g. "bills=120,partner-webhooks=0".
@@ -191,6 +203,10 @@ export const EnvSchema = Schema.Struct({
 	// MPP (Micropayment Protocol)
 	MPP_ENABLED: Schema.optionalWith(Schema.String, { default: () => 'false' }),
 	MPP_SWAP_PRICE_USD: Schema.optionalWith(Schema.String, { default: () => '0.001' }),
+
+	// Limits the MCP server to read-only tools when true (routes/mcp.ts reads it
+	// from process.env on every request).
+	MCP_READ_ONLY: Schema.optionalWith(Schema.String, { default: () => 'false' }),
 
 	// Agent pay-per-call metering (x402 prepaid credits).
 	// Default OFF so deploying this never blocks existing free agents.
@@ -345,6 +361,9 @@ export const EnvSchema = Schema.Struct({
 	// collector). Traces are POSTed to `${OTEL_EXPORTER_OTLP_ENDPOINT}/v1/traces`.
 	// When unset, the exporter's own default (http://localhost:4318) is used.
 	OTEL_EXPORTER_OTLP_ENDPOINT: Schema.optional(Schema.String),
+
+	// Simulated order book at /v1/clob: no funds, in-memory only. Ignored in production.
+	CLOB_SIM_ENABLED: Schema.optionalWith(Schema.String, { default: () => 'false' }),
 
 	// ETHGlobal Tokyo 2026 hackathon trust layer — additive, default OFF.
 	// The master flag gates the whole layer; per-sponsor flags default to the

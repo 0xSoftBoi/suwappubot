@@ -3,6 +3,7 @@
 import logging
 import asyncio
 from telegram import Update, MenuButtonWebApp, WebAppInfo, BotCommand
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -79,6 +80,7 @@ from bot.handlers.history import (
     history_callback,
     history_menu_callback,
     history_page_handler,
+    history_stats_handler,
     share_pnl_handler,
     execution_receipt_handler,
 )
@@ -260,6 +262,7 @@ from bot.handlers.copy import (
     view_trader_callback_handler,
     follow_callback_handler,
     unfollow_callback_handler,
+    resume_callback_handler,
     following_callback_handler,
     profile_callback_handler,
     toggle_public_callback_handler,
@@ -276,6 +279,7 @@ from bot.handlers.copy import (
 # Token Sniping handlers
 from bot.handlers.snipe import snipe_conversation_handler
 from bot.handlers.predict import predict_conversation_handler
+from bot.handlers.pmdata import pmdata_handler
 from bot.handlers.savings import savings_conversation_handler
 from bot.handlers.earn import earn_conversation_handler
 from bot.handlers.borrow import borrow_conversation_handler
@@ -287,6 +291,7 @@ from bot.handlers.admin_p2p import (
     p2p_refund_handler,
     p2p_disputes_handler,
     p2p_resolve_handler,
+    p2p_settle_handler,
     p2p_dispute_handler,
 )
 from bot.handlers.approvals import approval_decision_handler, approvals_command_handler
@@ -332,6 +337,7 @@ from bot.handlers.claim_agent import claim_agent_handler, unlink_agent_handler
 from bot.handlers.aegis_scan import aegis_scan_update
 from bot.handlers.inline_query import inline_query_handler
 from bot.handlers.chart import chart_handler
+from bot.services.compliance import start_sdn_feed, stop_sdn_feed
 from bot.services.sniping import launch_detector
 from bot.services.fee_sweeper import fee_sweeper
 from bot.services.alerts import alert_service
@@ -344,6 +350,7 @@ from bot.services.swap_engine import SwapEngine
 from bot.services.support_notifier import support_notifier
 from bot.services.battle_monitor import battle_monitor
 from bot.utils.errors import handle_swap_error
+from bot.utils.envelope_crypto import shutdown_key_executor
 from bot.utils.http_client import close_session as close_http_session
 from bot.utils.preload import preload_config
 from bot.utils.db_monitor import setup_db_monitoring
@@ -369,8 +376,56 @@ configure_logging()
 logger = logging.getLogger(__name__)
 
 
+# Telegram BadRequests that mean "nothing to do", not "something broke": re-rendering identical
+# content, editing or deleting a message that is gone.
+_BENIGN_TELEGRAM_ERRORS = (
+    "message is not modified",
+    "message to edit not found",
+    "message can't be deleted",
+)
+
+
+def _is_benign_telegram_error(error: BaseException) -> bool:
+    text = str(error).lower()
+    return isinstance(error, BadRequest) and any(m in text for m in _BENIGN_TELEGRAM_ERRORS)
+
+
+# Raised by query.answer() when a tap reaches us after Telegram's callback window. Handlers answer
+# first, so everything after it (a Confirm tap's swap included) did not run and the user must know.
+_LATE_TAP_MARKER = "query is too old"
+_LATE_TAP_MESSAGE = (
+    "⌛ That button timed out before I could act on it. Please tap it again. "
+    "If you were confirming a swap or a transfer, check /hx first."
+)
+
+# The handler stopped at an edit of a deleted message. That can be before or after it moved money.
+_GONE_MARKER = "message to edit not found"
+_GONE_MESSAGE = (
+    "That message was deleted, so I could not show the result there. "
+    "If you were confirming a swap or a transfer, check /hx before you try again."
+)
+
+
 async def error_handler(update: Update, context) -> None:
     """Handle errors with user-friendly messages."""
+    if isinstance(context.error, BadRequest) and _LATE_TAP_MARKER in str(context.error).lower():
+        logger.warning(f"Button tap arrived after its callback window: {context.error}")
+        if update and update.effective_message:
+            try:
+                await update.effective_message.reply_text(_LATE_TAP_MESSAGE)
+            except Exception as reply_err:
+                logger.warning(f"Could not tell the user their tap timed out: {reply_err}")
+        return
+
+    if _is_benign_telegram_error(context.error):
+        logger.warning(f"Ignoring benign Telegram error: {context.error}")
+        if _GONE_MARKER in str(context.error).lower() and update and update.effective_chat:
+            try:
+                await update.effective_chat.send_message(_GONE_MESSAGE)
+            except Exception as reply_err:
+                logger.warning(f"Could not tell the user their message is gone: {reply_err}")
+        return
+
     logger.error(f"Exception while handling an update: {context.error}")
 
     if update and update.effective_message:
@@ -522,6 +577,7 @@ def add_handlers(application: Application) -> None:
     application.add_handler(perps_conversation_handler)  # Perps trading /perps
     application.add_handler(battle_conversation_handler)  # MONEY-PATH: gamified /battle
     application.add_handler(predict_conversation_handler)  # Prediction markets /predict
+    application.add_handler(pmdata_handler)  # Polymarket historical data /pmdata
     application.add_handler(savings_conversation_handler)  # USDC savings /save (Aave V3 Base)
     application.add_handler(
         earn_conversation_handler
@@ -534,6 +590,7 @@ def add_handlers(application: Application) -> None:
     application.add_handler(p2p_dispute_handler)  # /p2pdispute — party freezes escrow
     application.add_handler(p2p_disputes_handler)  # admin /p2pdisputes — arbiter queue
     application.add_handler(p2p_resolve_handler)  # admin /p2presolve — arbitrate
+    application.add_handler(p2p_settle_handler)  # admin /p2psettle — settle a hold from the chain
     application.add_handler(approvals_command_handler)  # /approvals (agent control-plane)
     application.add_handler(approval_decision_handler)  # apprv:<id>:yes|no callback
     application.add_handler(kill_switch_handler)  # admin /ks — agent-policy kill switch
@@ -612,6 +669,7 @@ def add_handlers(application: Application) -> None:
     application.add_handler(history_callback)
     application.add_handler(history_menu_callback)
     application.add_handler(history_page_handler)
+    application.add_handler(history_stats_handler)
     application.add_handler(share_pnl_handler)  # "^pnl_share_\d+$" Share PnL button
     application.add_handler(
         execution_receipt_handler
@@ -759,6 +817,7 @@ def add_handlers(application: Application) -> None:
     application.add_handler(view_trader_callback_handler)
     application.add_handler(follow_callback_handler)
     application.add_handler(unfollow_callback_handler)
+    application.add_handler(resume_callback_handler)
     application.add_handler(following_callback_handler)
     application.add_handler(profile_callback_handler)
     application.add_handler(toggle_public_callback_handler)
@@ -823,6 +882,10 @@ async def post_init(application) -> None:
     """Called after the application is initialized."""
     logger.info("Starting background services...")
 
+    # Live OFAC feed, no-op unless COMPLIANCE_SDN_FEED_ENABLED. Outside the
+    # background-services gate: this process screens swaps from its own blocklist.
+    start_sdn_feed()
+
     # Set up Telegram Mini App menu button
     try:
         await application.bot.set_chat_menu_button(
@@ -847,6 +910,7 @@ async def post_init(application) -> None:
             BotCommand("s", "💱 Swap a token"),
             BotCommand("perps", "📈 Perps trading"),
             BotCommand("predict", "🔮 Prediction markets"),
+            BotCommand("pmdata", "🗄 Polymarket historical data"),
             BotCommand("p", "📊 Portfolio overview"),
             BotCommand("pos", "💼 Positions & PnL"),
             BotCommand("w", "👛 Wallets"),
@@ -990,6 +1054,7 @@ async def post_init(application) -> None:
 async def post_shutdown(application) -> None:
     """Called when the application shuts down."""
     logger.info("Stopping background services...")
+    stop_sdn_feed()
 
     if settings.enable_background_services:
         await fee_sweeper.stop()
@@ -1012,11 +1077,14 @@ async def post_shutdown(application) -> None:
 
     logger.info("Closing HTTP session pool...")
     await close_http_session()
+    shutdown_key_executor()
 
 
 async def run_headless() -> None:
     """Run background services without Telegram polling."""
     logger.warning("⚠️ Starting in HEADLESS MODE (Telegram token invalid/missing)")
+
+    start_sdn_feed()
 
     # Initialize background services manually
     admin_ids = getattr(settings, "admin_ids", [])

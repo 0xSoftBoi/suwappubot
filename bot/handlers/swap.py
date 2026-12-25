@@ -4,6 +4,8 @@ import asyncio
 import logging
 import secrets
 import time
+from datetime import datetime, timezone
+
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import TelegramError
 from telegram.ext import (
@@ -19,7 +21,12 @@ from bot.models.user import User, Wallet
 from bot.models.swap import SwapTransaction, SwapStatus
 from bot.services.swap_engine import SwapEngine, SwapQuote
 from bot.utils.exceptions import SwapError
-from bot.services.error_guidance import classify_swap_failure, ErrorGuidance
+from bot.services.error_guidance import (
+    SWAP_UNCONFIRMED_NEXT,
+    SWAP_UNCONFIRMED_TEXT,
+    ErrorGuidance,
+    classify_swap_failure,
+)
 from bot.services.wallet import WalletService
 from bot.services.fee_service import fee_service
 from bot.services.position_cards_service import position_cards_service
@@ -32,7 +39,7 @@ from bot.config.tokens import (
 from bot.utils.formatters import format_amount, format_usd, format_time_estimate, format_tx_link
 from bot.utils.validators import validate_amount
 from bot.utils.rate_limiter import swap_limiter, enforce_rate_limit_for_update
-from database.db import get_session
+from database.db import get_session, run_in_db
 from bot.config.xstocks import (
     XSTOCKS_BLOCKED_REGION_NAMES,
     is_xstock_mint,
@@ -48,7 +55,7 @@ from bot.services.twofa import twofa_service
 from bot.services.x402_service import x402_service
 from bot.utils.quote_validator import quote_validator
 from bot.utils.cache import quote_cache
-from bot.utils.telegram_safe import safe_md
+from bot.utils.telegram_safe import safe_md, send_md_safe, show_progress
 
 logger = logging.getLogger(__name__)
 
@@ -1523,7 +1530,7 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
                 "🛡️ *Running Deep State Simulation...*\n_Verifying tokens are tradeable and safe._"
             )
 
-    await edit(status_text, parse_mode="Markdown")
+    await show_progress(edit, status_text, parse_mode="Markdown")
 
     try:
         attempt_id = swap_data.get("attempt_id") or "no_attempt"
@@ -1531,7 +1538,8 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
 
         # Progress update: building transactions
         if len(selected_wallet_ids) > 1:
-            await edit(
+            await show_progress(
+                edit,
                 f"⏳ Building transactions for {len(selected_wallet_ids)} wallets...",
                 parse_mode="Markdown",
             )
@@ -1549,16 +1557,25 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
         )
 
         # Progress update: processing results
-        await edit("⏳ Processing results...", parse_mode="Markdown")
+        await show_progress(edit, "⏳ Processing results...", parse_mode="Markdown")
 
         # Process results
         num_success = 0
+        num_new = 0  # successes whose fee and points are not recorded yet
         total_fee_usd = 0
         total_points = 0
 
         for swap_tx in swap_results:
-            if swap_tx.status == SwapStatus.SUBMITTED.value:
+            # The poller can move a swap past SUBMITTED before execute_swap returns.
+            if swap_tx.status in (
+                SwapStatus.SUBMITTED.value,
+                SwapStatus.CONFIRMING.value,
+                SwapStatus.COMPLETED.value,
+            ):
                 num_success += 1
+                if fee_service.has_fee(swap_tx.id):
+                    continue  # a replay of a swap that was already accounted for
+                num_new += 1
                 fee_amount = swap_data.get("fee_amount", 0)
                 fee_percentage = swap_data.get("fee_percentage", 1.0)
                 fee_usd = swap_data.get("fee_usd", 0)
@@ -1608,7 +1625,9 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
                 )
                 total_points += points_earned
 
-        num_fail = len(selected_wallet_ids) - num_success
+        # Sent, but not known to have landed: neither a success nor a failure.
+        num_unconfirmed = sum(tx.status == SwapStatus.UNKNOWN.value for tx in swap_results)
+        num_fail = len(selected_wallet_ids) - num_success - num_unconfirmed
 
         # Gas rebate (one-shot points redemption): consume EXACTLY ONCE, and only
         # if a swap actually went through (don't burn the rebate on a fully-failed
@@ -1616,10 +1635,10 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
         # so it can rebate a single swap and never re-applies. Floor the displayed
         # net gas at 0 — a rebate can offset the gas shown but never go negative.
         gas_rebate_usd = 0.0
-        if num_success > 0:
+        if num_new > 0:
             gas_rebate_usd = points_service.consume_gas_rebate(user_id)
 
-        total_gas_usd = (quote.gas_cost_usd or 0.0) * num_success
+        total_gas_usd = (quote.gas_cost_usd or 0.0) * num_new
         net_gas_usd = max(0.0, total_gas_usd - gas_rebate_usd)
         rebate_line = ""
         if gas_rebate_usd > 0:
@@ -1641,10 +1660,20 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
                 f"vs next-best ({runner_up_provider})\n"
             )
 
+        title = "✅ *Multi-Swap Submitted!*"
+        unconfirmed_line = ""
+        if num_unconfirmed:
+            if not num_success:
+                title = "⏳ *We're confirming your swap*"
+            unconfirmed_line = (
+                f"• Not confirmed yet: *{num_unconfirmed}* wallets\n\n"
+                f"{SWAP_UNCONFIRMED_TEXT} {SWAP_UNCONFIRMED_NEXT}\n"
+            )
         text = (
-            f"✅ *Multi-Swap Submitted!*\n\n"
+            f"{title}\n\n"
             f"• Success: *{num_success}* wallets\n"
-            f"• Failed: *{num_fail}* wallets\n\n"
+            f"• Failed: *{num_fail}* wallets\n"
+            f"{unconfirmed_line}\n"
             f"💰 *+{total_points} XP earned!*\n"
             f"Total platform fee: {format_usd(total_fee_usd)} ({swap_data.get('fee_percentage', 0.8)}%)\n"
             f"{rebate_line}"
@@ -1670,7 +1699,10 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
             [InlineKeyboardButton("« Main Menu", callback_data="main_menu")],
         ]
 
-        await edit(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
+        markup = InlineKeyboardMarkup(keyboard)
+        if not await show_progress(edit, text, parse_mode="Markdown", reply_markup=markup):
+            # The swap ran. Only its result card could not be shown: never call that a failure.
+            await show_progress(edit, "Your swap was processed. Check /hx for the result.")
 
     except SwapError as e:
         logger.error(
@@ -1897,77 +1929,93 @@ async def check_swap_status(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await query.edit_message_text("❌ Invalid swap reference.")
         return
 
-    with get_session() as session:
-        swap_tx = session.query(SwapTransaction).filter(SwapTransaction.id == swap_id).first()
+    telegram_id = update.effective_user.id
 
-        if not swap_tx:
-            await query.edit_message_text("❌ Swap not found.")
-            return
+    def _load_own_swap():
+        # Looked up among the caller's own swaps, like the history screen.
+        with get_session() as session:
+            user_id = session.query(User.id).filter(User.telegram_id == telegram_id).scalar()
+            if user_id is None:
+                return None, None
+            swap = (
+                session.query(SwapTransaction)
+                .filter(SwapTransaction.id == swap_id, SwapTransaction.user_id == user_id)
+                .first()
+            )
+            if swap:
+                session.expunge(swap)
+            return swap, user_id
 
-        # Update status
-        swap_tx = await swap_engine.check_status(swap_tx)
+    swap_tx, user_id = await run_in_db(_load_own_swap)
+    if not swap_tx:
+        await query.edit_message_text("❌ Swap not found.")
+        return
 
-        from_chain_config = get_chain_by_name(swap_tx.from_chain)
-        to_chain_config = get_chain_by_name(swap_tx.to_chain)
+    # Update status
+    swap_tx = await swap_engine.check_status(swap_tx, user_id=user_id)
 
-        status_emoji = {
-            SwapStatus.PENDING.value: "⏳",
-            SwapStatus.EXECUTING.value: "🔄",
-            SwapStatus.SUBMITTED.value: "📤",
-            SwapStatus.CONFIRMING.value: "⏳",
-            SwapStatus.COMPLETED.value: "✅",
-            SwapStatus.FAILED.value: "❌",
-            SwapStatus.UNKNOWN.value: "⚠️",
-        }.get(swap_tx.status, "❓")
+    from_chain_config = get_chain_by_name(swap_tx.from_chain)
+    to_chain_config = get_chain_by_name(swap_tx.to_chain)
 
-        text = (
-            f"📊 *Swap Status*\n\n"
-            f"*{from_chain_config.logo_emoji} {swap_tx.from_token}* → *{to_chain_config.logo_emoji} {swap_tx.to_token}*\n\n"
-            f"*Status:* {status_emoji} {swap_tx.status.upper()}\n\n"
+    status_emoji = {
+        SwapStatus.PENDING.value: "⏳",
+        SwapStatus.EXECUTING.value: "🔄",
+        SwapStatus.SUBMITTED.value: "📤",
+        SwapStatus.CONFIRMING.value: "⏳",
+        SwapStatus.COMPLETED.value: "✅",
+        SwapStatus.FAILED.value: "❌",
+        SwapStatus.UNKNOWN.value: "⚠️",
+    }.get(swap_tx.status, "❓")
+
+    text = (
+        f"📊 *Swap Status*\n\n"
+        f"*{from_chain_config.logo_emoji} {swap_tx.from_token}* → *{to_chain_config.logo_emoji} {swap_tx.to_token}*\n\n"
+        f"*Status:* {status_emoji} {swap_tx.status.upper()}\n\n"
+    )
+
+    if swap_tx.status == SwapStatus.UNKNOWN.value:
+        # Say plainly that we do not know, rather than implying either
+        # outcome. This swap is not retried on purpose, so the user needs
+        # to know it will not resolve itself.
+        text += (
+            "This swap was interrupted after it may already have been sent. "
+            "We cannot confirm whether it went through, so it has not been "
+            "retried — sending again could spend your funds twice. "
+            "Please check your balance, and contact support to have it "
+            "verified on-chain.\n\n"
         )
 
-        if swap_tx.status == SwapStatus.UNKNOWN.value:
-            # Say plainly that we do not know, rather than implying either
-            # outcome. This swap is not retried on purpose, so the user needs
-            # to know it will not resolve itself.
-            text += (
-                "This swap was interrupted after it may already have been sent. "
-                "We cannot confirm whether it went through, so it has not been "
-                "retried — sending again could spend your funds twice. "
-                "Please check your balance, and contact support to have it "
-                "verified on-chain.\n\n"
-            )
+    if swap_tx.tx_hash:
+        text += f"*Source TX:*\n{format_tx_link(swap_tx.tx_hash, swap_tx.from_chain)}\n\n"
 
-        if swap_tx.tx_hash:
-            text += f"*Source TX:*\n{format_tx_link(swap_tx.tx_hash, swap_tx.from_chain)}\n\n"
+    if swap_tx.destination_tx_hash:
+        text += f"*Destination TX:*\n{format_tx_link(swap_tx.destination_tx_hash, swap_tx.to_chain)}\n\n"
 
-        if swap_tx.destination_tx_hash:
-            text += f"*Destination TX:*\n{format_tx_link(swap_tx.destination_tx_hash, swap_tx.to_chain)}\n\n"
+    if swap_tx.error_message:
+        text += f"*Error:* {swap_tx.error_message}\n"
 
-        if swap_tx.error_message:
-            text += f"*Error:* {swap_tx.error_message}\n"
-
-        keyboard = []
-        if swap_tx.status not in [SwapStatus.COMPLETED.value, SwapStatus.FAILED.value]:
-            keyboard.append(
-                [InlineKeyboardButton("🔄 Refresh Status", callback_data=f"swap_status_{swap_id}")]
-            )
-
-        # Surface the shareable PnL card at the natural moment — right after a
-        # swap completes — instead of only behind /hx. Routes to the existing
-        # read-only pnl_share_ callback (renders the branded card with the
-        # sharer's referral link/QR baked in). This is the organic-growth loop.
-        if swap_tx.status == SwapStatus.COMPLETED.value:
-            keyboard.append(
-                [InlineKeyboardButton("📤 Share PnL", callback_data=f"pnl_share_{swap_id}")]
-            )
-
-        keyboard.append([InlineKeyboardButton("🔄 New Swap", callback_data="swap_start")])
-        keyboard.append([InlineKeyboardButton("« Main Menu", callback_data="main_menu")])
-
-        await query.edit_message_text(
-            text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard)
+    keyboard = []
+    if swap_tx.status not in [SwapStatus.COMPLETED.value, SwapStatus.FAILED.value]:
+        keyboard.append(
+            [InlineKeyboardButton("🔄 Refresh Status", callback_data=f"swap_status_{swap_id}")]
         )
+        text += f"_Checked {datetime.now(timezone.utc):%H:%M:%S} UTC_\n"
+
+    # Surface the shareable PnL card at the natural moment — right after a
+    # swap completes — instead of only behind /hx. Routes to the existing
+    # read-only pnl_share_ callback (renders the branded card with the
+    # sharer's referral link/QR baked in). This is the organic-growth loop.
+    if swap_tx.status == SwapStatus.COMPLETED.value:
+        keyboard.append(
+            [InlineKeyboardButton("📤 Share PnL", callback_data=f"pnl_share_{swap_id}")]
+        )
+
+    keyboard.append([InlineKeyboardButton("🔄 New Swap", callback_data="swap_start")])
+    keyboard.append([InlineKeyboardButton("« Main Menu", callback_data="main_menu")])
+
+    # Refreshing an unchanged swap would otherwise edit in the same text, which
+    # Telegram rejects.
+    await send_md_safe(update, text, reply_markup=InlineKeyboardMarkup(keyboard))
 
 
 async def _notify_followers(bot, followers_to_notify, swap_data, swap_tx):

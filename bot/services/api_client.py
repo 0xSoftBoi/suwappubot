@@ -65,8 +65,12 @@ class InternalAPIClient:
         path: str,
         params: Optional[dict] = None,
         json_data: Optional[dict] = None,
+        acting_telegram_id: Optional[int] = None,
     ) -> dict:
         """Make an authenticated request to api-ts.
+
+        ``acting_telegram_id`` names the Telegram user the call is made for. Routes
+        that act for a person require it: the internal key alone is not a user.
 
         Raises:
             APIClientError: If the request fails or returns non-200.
@@ -75,9 +79,16 @@ class InternalAPIClient:
             await self.init()
 
         url = f"{self._base_url}{path}"
+        headers = (
+            {"X-Acting-Telegram-Id": str(acting_telegram_id)}
+            if acting_telegram_id is not None
+            else None
+        )
 
         try:
-            async with self._session.request(method, url, params=params, json=json_data) as resp:
+            async with self._session.request(
+                method, url, params=params, json=json_data, headers=headers
+            ) as resp:
                 body = await resp.json()
 
                 if resp.status >= 400:
@@ -205,43 +216,59 @@ class InternalAPIClient:
 
     # ─── Enterprise Endpoints ────────────────────────────────
 
+    # user_id is always the Telegram id of the person using the bot. api-ts resolves
+    # it to their account and checks their membership and role in the organisation.
+
     async def get_my_org(self, user_id: int) -> Optional[dict]:
-        """GET /enterprise/orgs/me — returns org or None if user has no org."""
+        """GET /internal/enterprise/orgs/me — { org, role }, or None if user has no org."""
         try:
             return await self._request(
                 "GET",
-                "/enterprise/orgs/me",
-                params={"telegram_id": user_id},
+                "/internal/enterprise/orgs/me",
+                acting_telegram_id=user_id,
             )
         except APIClientError as e:
             if e.status == 404:
                 return None
             raise
 
-    async def get_org_members(self, user_id: int, org_id: str) -> list:
-        """GET /enterprise/orgs/:orgId/members."""
+    async def get_org(self, user_id: int, org_id: str) -> dict:
+        """GET /internal/enterprise/orgs/:orgId — org with memberCount and activeKeyCount."""
         result = await self._request(
             "GET",
-            f"/enterprise/orgs/{org_id}/members",
-            params={"telegram_id": user_id},
+            f"/internal/enterprise/orgs/{org_id}",
+            acting_telegram_id=user_id,
+        )
+        return result["org"]
+
+    async def get_org_members(self, user_id: int, org_id: str) -> list:
+        """GET /internal/enterprise/orgs/:orgId/members."""
+        result = await self._request(
+            "GET",
+            f"/internal/enterprise/orgs/{org_id}/members",
+            acting_telegram_id=user_id,
         )
         return result if isinstance(result, list) else result.get("members", [])
 
     async def get_org_api_keys(self, user_id: int, org_id: str) -> list:
-        """GET /enterprise/orgs/:orgId/api-keys."""
+        """GET /internal/enterprise/orgs/:orgId/api-keys (includes revoked keys)."""
         result = await self._request(
             "GET",
-            f"/enterprise/orgs/{org_id}/api-keys",
-            params={"telegram_id": user_id},
+            f"/internal/enterprise/orgs/{org_id}/api-keys",
+            acting_telegram_id=user_id,
         )
         return result if isinstance(result, list) else result.get("keys", [])
 
     async def create_org_api_key(self, user_id: int, org_id: str, name: str, scopes: list) -> dict:
-        """POST /enterprise/orgs/:orgId/api-keys — returns { key } (raw key, shown once)."""
+        """POST /internal/enterprise/orgs/:orgId/api-keys — returns { key, rawKey }.
+
+        rawKey is shown once. Only read-only scopes are accepted on this route.
+        """
         return await self._request(
             "POST",
-            f"/enterprise/orgs/{org_id}/api-keys",
-            json_data={"telegram_id": user_id, "name": name, "scopes": scopes},
+            f"/internal/enterprise/orgs/{org_id}/api-keys",
+            json_data={"name": name, "scopes": scopes},
+            acting_telegram_id=user_id,
         )
 
     # ─── Health ──────────────────────────────────────────────

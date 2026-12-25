@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import os
-from typing import Any, Optional, Tuple
+from typing import Any, Awaitable, Callable, Optional, Tuple
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from web3 import Web3
@@ -17,10 +17,13 @@ from bot.services.rpc_manager import rpc_manager
 from bot.config.chains import apply_min_gas_price, get_chain_by_name
 from bot.config.tokens import get_token_address, NATIVE_TOKEN_ADDRESS
 from bot.utils.encryption import encrypt_private_key
+from bot.utils.evm_send_slot import evm_send_slot
+from bot.utils.exceptions import WithdrawalRejected
 from bot.utils.envelope_crypto import (
     encrypt_private_key_v2,
     encode_for_db,
     get_private_key_with_auto_migrate,
+    run_key_op,
     SCHEME_LEGACY_FERNET_V1,
     SCHEME_KMS_AESGCM_V2,
 )
@@ -77,6 +80,20 @@ class ComplianceBlockedError(RuntimeError):
     """Raised when a withdrawal recipient fails sanctions screening."""
 
 
+class ComplianceUnavailableError(ComplianceBlockedError):
+    """Screening could not run while enforcement is on. Nothing was decided about
+    the recipient, so the same withdrawal can be retried later.
+
+    A subclass, so a caller that only knows ComplianceBlockedError still refuses.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Withdrawals are briefly unavailable because our sanctions screening is "
+            "down. Your balance is unchanged. Please try again in a few minutes."
+        )
+
+
 def _assert_recipient_compliant(
     to_address: str, chain_name: str, token_address: Optional[str] = None
 ) -> None:
@@ -126,13 +143,28 @@ def _assert_recipient_compliant(
                 chain_name,
                 e,
             )
-            raise ComplianceBlockedError(
-                "Compliance screening is temporarily unavailable; withdrawal blocked "
-                "until it recovers."
-            ) from e
+            raise ComplianceUnavailableError() from e
         logger.warning("Compliance screening errored for %s on %s: %s", to_address, chain_name, e)
         return
 
+    if getattr(result, "unavailable", False):
+        raise ComplianceUnavailableError()
+    if not result.allowed:
+        raise ComplianceBlockedError(result.reason or "Recipient failed compliance screening.")
+
+
+async def _assert_recipient_compliant_remote(to_address: str, chain_name: str) -> None:
+    """On-chain sanctions oracle check, after ``_assert_recipient_compliant``.
+
+    A separate async step because it is network I/O. No-op unless screening is
+    on; MONITOR logs and allows; ENFORCE raises on a sanctioned hit. An
+    unreachable oracle never blocks (``screen_recipient_remote`` fails open).
+    """
+    from bot.services.compliance import compliance_service
+
+    if not compliance_service.enabled:
+        return
+    result = await compliance_service.screen_recipient_remote(to_address, chain=chain_name)
     if not result.allowed:
         raise ComplianceBlockedError(result.reason or "Recipient failed compliance screening.")
 
@@ -953,13 +985,22 @@ class HotWalletService:
             )
 
         with get_session() as session:
-            # Re-attach wallet to session for potential migration update
-            wallet = session.merge(wallet)
+            # Read the stored row; never session.merge() the caller's copy. Merge writes
+            # every stale attribute back on commit, which can undo another writer's
+            # key migration or re-wrap.
+            row = session.get(type(wallet), wallet.id) if wallet.id is not None else None
             return get_private_key_with_auto_migrate(
-                wallet_row=wallet,
-                session=session,
+                wallet_row=wallet if row is None else row,
+                session=None if row is None else session,
                 auto_migrate=auto_migrate,
             )
+
+    async def _local_evm_key(self, wallet: HotWallet) -> Optional[str]:
+        """0x-prefixed key of a local EVM hot wallet; None for Turnkey wallets."""
+        if wallet.is_turnkey_wallet:
+            return None
+        private_key = await run_key_op(self.get_private_key, wallet)
+        return private_key if private_key.startswith("0x") else "0x" + private_key
 
     # === Balance Management ===
 
@@ -1254,26 +1295,32 @@ class HotWalletService:
         tx_hash: str,
         from_address: Optional[str] = None,
     ) -> None:
-        """Mark a claimed (pending) idempotency placeholder as completed once
-        the on-chain send has actually succeeded."""
+        """Record a successful send on the claimed placeholder and complete it.
+
+        A Solana row stays PENDING: the node accepting the transaction says nothing
+        about its result, and COMPLETED rows are never looked at again. The withdraw
+        reconciler completes or refunds it from the finalized chain state."""
         with get_session() as session:
             tx = (
                 session.query(CustodialTransaction).filter(CustodialTransaction.id == tx_id).first()
             )
             if tx:
-                tx.status = TransactionStatus.COMPLETED.value
                 tx.tx_hash = tx_hash
                 if from_address:
                     tx.from_address = from_address
+                if (tx.chain or "").lower() in ("solana", "sol"):
+                    return
+                tx.status = TransactionStatus.COMPLETED.value
                 tx.completed_at = datetime.now(timezone.utc)
 
-    def stamp_pending_tx_hash(self, tx_id: int, tx_hash: str) -> None:
+    def stamp_pending_tx_hash(self, tx_id: int, tx_hash: str, note: Optional[str] = None) -> None:
         """Persist the deterministic tx hash/signature onto a PENDING claimed
         placeholder BEFORE the broadcast call is made. This is what lets the
         withdraw reconciler resolve an ambiguous send (PostBroadcastAmbiguous)
         against real chain state instead of ever having to blind-refund a
         withdrawal purely by age — the hash is known before the risky call,
-        so it is always available even if the broadcast call itself throws."""
+        so it is always available even if the broadcast call itself throws.
+        ``note`` is added to the row's notes in the same write."""
         if not tx_hash:
             return
         with get_session() as session:
@@ -1282,6 +1329,8 @@ class HotWalletService:
             )
             if tx and not tx.tx_hash:
                 tx.tx_hash = tx_hash
+                if note:
+                    tx.notes = f"{tx.notes}\n{note}" if tx.notes else note
 
     def record_pending_tx_hash(self, tx_id: int, tx_hash: str) -> bool:
         """Record a tx hash/signature on a PENDING placeholder WITHOUT
@@ -1524,6 +1573,7 @@ class HotWalletService:
         """
         _assert_withdrawals_enabled()
         _assert_recipient_compliant(to_address, chain_name)
+        await _assert_recipient_compliant_remote(to_address, chain_name)
         if wallet.chain_type == "solana":
             return await self._send_sol_native(
                 wallet, to_address, amount, claimed_tx_id=claimed_tx_id
@@ -1536,35 +1586,41 @@ class HotWalletService:
 
         amount_wei = int(amount * Decimal(10**18))
 
+        # Decrypt off the event loop, before taking the wallet's send slot.
+        private_key = await self._local_evm_key(wallet)
+
         # Build transaction
-        nonce = web3.eth.get_transaction_count(Web3.to_checksum_address(wallet.address))
-        gas_price = web3.eth.gas_price
+        async with evm_send_slot(chain_name, wallet.address) as slot:
+            nonce = await slot.next_nonce(web3)
+            gas_price = web3.eth.gas_price
 
-        tx = {
-            "nonce": nonce,
-            "to": Web3.to_checksum_address(to_address),
-            "value": amount_wei,
-            "gas": 21000,
-            "gasPrice": gas_price,
-            "chainId": chain.chain_id,
-        }
+            tx = {
+                "nonce": nonce,
+                "to": Web3.to_checksum_address(to_address),
+                "value": amount_wei,
+                "gas": 21000,
+                "gasPrice": gas_price,
+                "chainId": chain.chain_id,
+            }
 
-        # Sign based on wallet provider. Signing itself is pre-broadcast and
-        # safe to let fail normally; only the send_raw_transaction call is
-        # ambiguous once invoked.
-        if wallet.is_turnkey_wallet:
-            signed_tx_hex = await self._sign_via_turnkey(wallet, tx)
-            raw_tx = bytes.fromhex(signed_tx_hex.replace("0x", ""))
-        else:
-            private_key = self.get_private_key(wallet)
-            if not private_key.startswith("0x"):
-                private_key = "0x" + private_key
-            signed = Account.sign_transaction(tx, private_key)
-            # eth-account >= 0.13 uses raw_transaction (snake_case)
-            raw_tx = getattr(signed, "raw_transaction", None) or signed.rawTransaction
+            # Sign based on wallet provider. Signing itself is pre-broadcast and
+            # safe to let fail normally; only the send_raw_transaction call is
+            # ambiguous once invoked.
+            if wallet.is_turnkey_wallet:
+                signed_tx_hex = await self._sign_via_turnkey(wallet, tx)
+                raw_tx = bytes.fromhex(signed_tx_hex.replace("0x", ""))
+            else:
+                signed = Account.sign_transaction(tx, private_key)
+                # eth-account >= 0.13 uses raw_transaction (snake_case)
+                raw_tx = getattr(signed, "raw_transaction", None) or signed.rawTransaction
 
-        tx_hash = self._broadcast_evm_raw_tx(web3, raw_tx, claimed_tx_id=claimed_tx_id)
-        return tx_hash.hex()
+            try:
+                tx_hash = self._broadcast_evm_raw_tx(web3, raw_tx, claimed_tx_id=claimed_tx_id)
+            except PostBroadcastAmbiguous as exc:
+                slot.mark_maybe_sent(nonce, exc.tx_hash)
+                raise
+            slot.mark_sent(nonce)
+            return Web3.to_hex(tx_hash)
 
     def _broadcast_evm_raw_tx(self, web3: Web3, raw_tx: bytes, claimed_tx_id: Optional[int] = None):
         """Submit a signed raw EVM transaction. The tx hash is deterministic
@@ -1580,7 +1636,7 @@ class HotWalletService:
         PostBroadcastAmbiguous — the node may have already accepted the tx
         even though the call raised. Callers must NOT refund/release on this
         path; leave it for the reconciler."""
-        precomputed_hash = Web3.keccak(raw_tx).hex()
+        precomputed_hash = Web3.to_hex(Web3.keccak(raw_tx))
         if claimed_tx_id is not None:
             self.stamp_pending_tx_hash(claimed_tx_id, precomputed_hash)
         try:
@@ -1591,6 +1647,128 @@ class HotWalletService:
                 tx_hash=precomputed_hash,
             ) from e
 
+    async def _check_worth_a_token_account(
+        self, claimed_tx_id: Optional[int], amount: Decimal
+    ) -> None:
+        """Refuse a small withdrawal for which we would pay the recipient's token
+        account. One that has no row can't be counted per user, so it is refused too."""
+        from bot.services.price_service import price_service
+
+        with get_session() as session:
+            row = (
+                session.query(CustodialTransaction.token_symbol)
+                .filter(CustodialTransaction.id == claimed_tx_id)
+                .first()
+            )
+        price = await price_service.get_price(row.token_symbol) if row else None
+        if not price:
+            raise WithdrawalRejected(
+                "This wallet has never held this token, and we can't send a first amount "
+                "right now. Try again later."
+            )
+        minimum = Decimal(str(settings.solana_new_account_min_usd))
+        if amount * Decimal(str(price)) < minimum:
+            raise WithdrawalRejected(
+                f"This wallet has never held {row.token_symbol}. "
+                f"The first withdrawal to it must be worth at least ${minimum:.2f}."
+            )
+
+    def _check_token_account_cap(self, claimed_tx_id: int) -> None:
+        """Refuse once the user has had as many token accounts paid as a day allows.
+
+        Runs after this withdrawal's own row is marked, so of two at the same time at
+        least one sees the other and the cap holds."""
+        from bot.utils.solana_send import FUNDED_ACCOUNT_NOTE
+
+        since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=1)
+        with get_session() as session:
+            user_id = (
+                session.query(CustodialTransaction.user_id)
+                .filter(CustodialTransaction.id == claimed_tx_id)
+                .scalar_subquery()
+            )
+            others = (
+                session.query(CustodialTransaction.id)
+                .filter(
+                    CustodialTransaction.user_id == user_id,
+                    CustodialTransaction.id != claimed_tx_id,
+                    CustodialTransaction.created_at >= since,
+                    CustodialTransaction.notes.contains(FUNDED_ACCOUNT_NOTE, autoescape=True),
+                )
+                .count()
+            )
+        if others >= settings.solana_new_accounts_per_user_per_day:
+            raise WithdrawalRejected(
+                "You've reached today's limit of token withdrawals to wallets that never "
+                "held the token. Use a wallet that already holds it, or try again tomorrow."
+            )
+
+    async def _sign_and_send_solana(
+        self,
+        client,
+        keypair,
+        instructions: list,
+        claimed_tx_id: Optional[int] = None,
+        opens_account: bool = False,
+    ) -> str:
+        """Sign and submit a Solana transaction. Returns its signature.
+
+        Like _broadcast_evm_raw_tx: the signature is known from the signed bytes,
+        so it is stamped onto the claimed placeholder BEFORE the node is called.
+        If the node refuses the transaction, nothing was sent and a plain error is
+        raised, which callers may refund. Any other failure may have reached the
+        network and raises PostBroadcastAmbiguous, which they must not."""
+        from solders.message import Message
+        from solders.transaction import Transaction
+        from bot.utils.solana_send import (
+            FUNDED_ACCOUNT_NOTE,
+            expiry_note,
+            solana_refusal_reason,
+        )
+
+        latest = (await client.get_latest_blockhash()).value
+        blockhash = latest.blockhash
+        message = Message.new_with_blockhash(instructions, keypair.pubkey(), blockhash)
+        tx = Transaction([keypair], message, blockhash)
+
+        signature = str(tx.signatures[0])
+        if claimed_tx_id is not None:
+            note = expiry_note(latest.last_valid_block_height)
+            if opens_account:
+                note = f"{note}\n{FUNDED_ACCOUNT_NOTE}"
+            self.stamp_pending_tx_hash(claimed_tx_id, signature, note=note)
+            # Same recipient, amount and blockhash give the same transaction, which
+            # the network runs once: a second withdrawal must not be paid by it.
+            with get_session() as session:
+                duplicate = (
+                    session.query(CustodialTransaction.id)
+                    .filter(
+                        CustodialTransaction.tx_hash == signature,
+                        CustodialTransaction.id != claimed_tx_id,
+                    )
+                    .first()
+                )
+            if duplicate:
+                raise WithdrawalRejected(
+                    "An identical withdrawal was just sent. Try this one again in a minute."
+                )
+            if opens_account:
+                self._check_token_account_cap(claimed_tx_id)
+        # ``from None``: the chained HTTP error carries the RPC URL and its key.
+        try:
+            await client.send_transaction(tx)
+        except Exception as e:
+            reason = solana_refusal_reason(e)
+            if reason is not None:
+                raise RuntimeError(
+                    f"Solana refused the transfer, nothing was sent: {reason}"
+                ) from None
+            raise PostBroadcastAmbiguous(
+                f"Solana send_transaction failed ambiguously (tx may already be broadcast): {e}",
+                tx_hash=signature,
+            ) from None
+        return signature
+
     async def _send_sol_native(
         self,
         wallet: HotWallet,
@@ -1599,20 +1777,12 @@ class HotWalletService:
         claimed_tx_id: Optional[int] = None,
     ) -> str:
         """Send native SOL from hot wallet. Returns transaction signature."""
-        from solana.rpc.async_api import AsyncClient
         from solders.keypair import Keypair
         from solders.pubkey import Pubkey
-        from solders.system_program import transfer, TransferParams
-        from solders.transaction import Transaction
-        from solders.message import Message
-
-        # Get Solana RPC URL
-        rpc_url = getattr(settings, "solana_rpc_url", None)
-        if not rpc_url:
-            raise ValueError("Solana RPC URL not configured")
+        from bot.utils.solana_send import sol_transfer_instructions, solana_client
 
         # Decrypt private key and restore keypair
-        private_key = self.get_private_key(wallet)
+        private_key = await run_key_op(self.get_private_key, wallet)
         key_bytes = base58.b58decode(private_key)
         keypair = Keypair.from_bytes(key_bytes)
 
@@ -1620,48 +1790,17 @@ class HotWalletService:
         lamports = int(amount * Decimal(10**9))
 
         # Create async client
-        async with AsyncClient(rpc_url) as client:
-            # Build transfer instruction
-            transfer_ix = transfer(
-                TransferParams(
-                    from_pubkey=keypair.pubkey(),
-                    to_pubkey=Pubkey.from_string(to_address),
-                    lamports=lamports,
-                )
+        async with solana_client() as client:
+            instructions = await sol_transfer_instructions(
+                client,
+                sender=keypair.pubkey(),
+                recipient=Pubkey.from_string(to_address),
+                lamports=lamports,
             )
 
-            # Get recent blockhash
-            blockhash_resp = await client.get_latest_blockhash()
-            recent_blockhash = blockhash_resp.value.blockhash
-
-            # Create and sign transaction
-            message = Message.new_with_blockhash(
-                [transfer_ix],
-                keypair.pubkey(),
-                recent_blockhash,
+            signature = await self._sign_and_send_solana(
+                client, keypair, instructions, claimed_tx_id
             )
-            tx = Transaction.new_unsigned(message)
-            tx.sign([keypair], recent_blockhash)
-
-            # The signature is deterministic from the signed tx — derive and
-            # stamp it onto the claimed idempotency placeholder BEFORE
-            # sending, same rationale as the EVM path: an ambiguous send
-            # failure must always leave a resolvable hash behind.
-            precomputed_sig = str(tx.signatures[0])
-            if claimed_tx_id is not None:
-                self.stamp_pending_tx_hash(claimed_tx_id, precomputed_sig)
-
-            # Send transaction. Any exception here is ambiguous — the RPC node
-            # may have already accepted/relayed the transaction even if this
-            # call raised. Do not let callers treat this as safe-to-refund.
-            try:
-                result = await client.send_transaction(tx)
-            except Exception as e:
-                raise PostBroadcastAmbiguous(
-                    f"Solana send_transaction failed ambiguously (tx may already be broadcast): {e}",
-                    tx_hash=precomputed_sig,
-                ) from e
-            signature = str(result.value)
 
             logger.info(f"Sent {amount} SOL to {to_address}, signature: {signature}")
             return signature
@@ -1676,85 +1815,34 @@ class HotWalletService:
         claimed_tx_id: Optional[int] = None,
     ) -> str:
         """Send SPL token from hot wallet. Returns transaction signature."""
-        from solana.rpc.async_api import AsyncClient
         from solders.keypair import Keypair
         from solders.pubkey import Pubkey
-        from solders.transaction import Transaction
-        from solders.message import Message
-        from spl.token.instructions import (
-            transfer_checked,
-            TransferCheckedParams,
-            get_associated_token_address,
-        )
-
-        # Get Solana RPC URL
-        rpc_url = getattr(settings, "solana_rpc_url", None)
-        if not rpc_url:
-            raise ValueError("Solana RPC URL not configured")
+        from bot.utils.solana_send import solana_client, spl_transfer_instructions
 
         # Decrypt private key and restore keypair
-        private_key = self.get_private_key(wallet)
+        private_key = await run_key_op(self.get_private_key, wallet)
         key_bytes = base58.b58decode(private_key)
         keypair = Keypair.from_bytes(key_bytes)
-
-        # Convert token addresses to Pubkey
-        mint_pubkey = Pubkey.from_string(token_address)
-        dest_pubkey = Pubkey.from_string(to_address)
-
-        # Get associated token accounts
-        source_ata = get_associated_token_address(keypair.pubkey(), mint_pubkey)
-        dest_ata = get_associated_token_address(dest_pubkey, mint_pubkey)
 
         # Convert amount to token units
         amount_raw = int(amount * Decimal(10**decimals))
 
         # Create async client
-        async with AsyncClient(rpc_url) as client:
-            # Build transfer_checked instruction (validates decimals for safety)
-            transfer_ix = transfer_checked(
-                TransferCheckedParams(
-                    program_id=Pubkey.from_string(
-                        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-                    ),  # SPL Token program
-                    source=source_ata,
-                    mint=mint_pubkey,
-                    dest=dest_ata,
-                    owner=keypair.pubkey(),
-                    amount=amount_raw,
-                    decimals=decimals,
-                )
+        async with solana_client() as client:
+            instructions, opens_account = await spl_transfer_instructions(
+                client,
+                sender=keypair.pubkey(),
+                mint=Pubkey.from_string(token_address),
+                recipient=Pubkey.from_string(to_address),
+                amount_raw=amount_raw,
+                decimals=decimals,
             )
+            if opens_account:
+                await self._check_worth_a_token_account(claimed_tx_id, amount)
 
-            # Get recent blockhash
-            blockhash_resp = await client.get_latest_blockhash()
-            recent_blockhash = blockhash_resp.value.blockhash
-
-            # Create and sign transaction
-            message = Message.new_with_blockhash(
-                [transfer_ix],
-                keypair.pubkey(),
-                recent_blockhash,
+            signature = await self._sign_and_send_solana(
+                client, keypair, instructions, claimed_tx_id, opens_account=opens_account
             )
-            tx = Transaction.new_unsigned(message)
-            tx.sign([keypair], recent_blockhash)
-
-            # See _send_sol_native: stamp the deterministic signature onto the
-            # claimed idempotency placeholder BEFORE sending.
-            precomputed_sig = str(tx.signatures[0])
-            if claimed_tx_id is not None:
-                self.stamp_pending_tx_hash(claimed_tx_id, precomputed_sig)
-
-            # Send transaction. Any exception here is ambiguous — see
-            # _send_sol_native for why this must not be treated as safe to
-            # refund/release by callers.
-            try:
-                result = await client.send_transaction(tx)
-            except Exception as e:
-                raise PostBroadcastAmbiguous(
-                    f"Solana send_transaction failed ambiguously (tx may already be broadcast): {e}",
-                    tx_hash=precomputed_sig,
-                ) from e
-            signature = str(result.value)
 
             logger.info(
                 f"Sent {amount} of token {token_address} to {to_address}, signature: {signature}"
@@ -1771,6 +1859,7 @@ class HotWalletService:
         decimals: int,
         memo: str = "",
         claimed_tx_id: Optional[int] = None,
+        on_signed: Optional[Callable[[Any], Awaitable[None]]] = None,
     ) -> str:
         """Send ERC20/SPL token from hot wallet. Returns tx hash/signature.
 
@@ -1782,10 +1871,24 @@ class HotWalletService:
 
         ``claimed_tx_id`` — see send_native_token: stamps the deterministic
         pre-broadcast hash onto the caller's claimed idempotency placeholder.
+
+        ``on_signed`` (EVM only) is for a caller that keeps its own record of the
+        payment, not a withdrawal row. It is awaited with the signed transaction
+        (``evm_broadcast.SignedTx``) before anything is broadcast, and raising
+        there cancels the send. Such a send is also followed further: the same
+        bytes go to the chain's other endpoints when the first reply is unclear,
+        and a reply that proves a refusal is raised as the node's own error
+        instead of PostBroadcastAmbiguous.
         """
         _assert_withdrawals_enabled()
         _assert_recipient_compliant(to_address, chain_name, token_address)
+        await _assert_recipient_compliant_remote(to_address, chain_name)
         if wallet.chain_type == "solana":
+            # The token list gives SOL the wrapped-SOL mint. The ledger owes plain SOL.
+            if token_address == "So11111111111111111111111111111111111111112":
+                return await self._send_sol_native(
+                    wallet, to_address, amount, claimed_tx_id=claimed_tx_id
+                )
             return await self._send_spl_token(
                 wallet, token_address, to_address, amount, decimals, claimed_tx_id=claimed_tx_id
             )
@@ -1797,76 +1900,92 @@ class HotWalletService:
 
         amount_raw = int(amount * Decimal(10**decimals))
 
-        nonce = web3.eth.get_transaction_count(Web3.to_checksum_address(wallet.address))
-        gas_price = web3.eth.gas_price
+        # Before the slot, for the same reason as in send_native_token.
+        private_key = await self._local_evm_key(wallet)
 
-        if chain_name == "tempo":
-            # TIP-20 transferWithMemo (Tempo native). build_transfer_with_memo
-            # returns {to, data, value}; we add the standard tx fields here.
-            from bot.services.tempo_tip20 import tempo_tip20
+        async with evm_send_slot(chain_name, wallet.address) as slot:
+            nonce = await slot.next_nonce(web3)
+            gas_price = web3.eth.gas_price
 
-            base = tempo_tip20.build_transfer_with_memo(
-                token_address=token_address,
-                to=to_address,
-                amount=amount_raw,
-                memo=memo or "",
-            )
-            tx = {
-                "from": Web3.to_checksum_address(wallet.address),
-                "to": base["to"],
-                "data": base["data"],
-                "value": base.get("value", 0),
-                "nonce": nonce,
-                "gasPrice": gas_price,
-                "chainId": chain.chain_id,
-            }
-        else:
-            # ERC20 transfer ABI
-            abi = [
-                {
-                    "constant": False,
-                    "inputs": [
-                        {"name": "_to", "type": "address"},
-                        {"name": "_value", "type": "uint256"},
-                    ],
-                    "name": "transfer",
-                    "outputs": [{"name": "", "type": "bool"}],
-                    "type": "function",
-                }
-            ]
+            if chain_name == "tempo":
+                # TIP-20 transferWithMemo (Tempo native). build_transfer_with_memo
+                # returns {to, data, value}; we add the standard tx fields here.
+                from bot.services.tempo_tip20 import tempo_tip20
 
-            contract = web3.eth.contract(address=Web3.to_checksum_address(token_address), abi=abi)
-
-            # Build transaction
-            tx = contract.functions.transfer(
-                Web3.to_checksum_address(to_address), amount_raw
-            ).build_transaction(
-                {
+                base = tempo_tip20.build_transfer_with_memo(
+                    token_address=token_address,
+                    to=to_address,
+                    amount=amount_raw,
+                    memo=memo or "",
+                )
+                tx = {
+                    "from": Web3.to_checksum_address(wallet.address),
+                    "to": base["to"],
+                    "data": base["data"],
+                    "value": base.get("value", 0),
                     "nonce": nonce,
                     "gasPrice": gas_price,
                     "chainId": chain.chain_id,
                 }
-            )
+            else:
+                # ERC20 transfer ABI
+                abi = [
+                    {
+                        "constant": False,
+                        "inputs": [
+                            {"name": "_to", "type": "address"},
+                            {"name": "_value", "type": "uint256"},
+                        ],
+                        "name": "transfer",
+                        "outputs": [{"name": "", "type": "bool"}],
+                        "type": "function",
+                    }
+                ]
 
-        # Estimate gas
-        tx["gas"] = web3.eth.estimate_gas(tx)
+                contract = web3.eth.contract(
+                    address=Web3.to_checksum_address(token_address), abi=abi
+                )
 
-        # Sign based on wallet provider. Signing itself is pre-broadcast and
-        # safe to let fail normally; only the send_raw_transaction call is
-        # ambiguous once invoked.
-        if wallet.is_turnkey_wallet:
-            signed_tx_hex = await self._sign_via_turnkey(wallet, tx)
-            raw_tx = bytes.fromhex(signed_tx_hex.replace("0x", ""))
-        else:
-            private_key = self.get_private_key(wallet)
-            if not private_key.startswith("0x"):
-                private_key = "0x" + private_key
-            signed = Account.sign_transaction(tx, private_key)
-            # eth-account >= 0.13 uses raw_transaction (snake_case)
-            raw_tx = getattr(signed, "raw_transaction", None) or signed.rawTransaction
+                # Build transaction
+                tx = contract.functions.transfer(
+                    Web3.to_checksum_address(to_address), amount_raw
+                ).build_transaction(
+                    {
+                        "nonce": nonce,
+                        "gasPrice": gas_price,
+                        "chainId": chain.chain_id,
+                    }
+                )
 
-        tx_hash = self._broadcast_evm_raw_tx(web3, raw_tx, claimed_tx_id=claimed_tx_id)
-        return tx_hash.hex()
+            # Estimate gas
+            tx["gas"] = web3.eth.estimate_gas(tx)
+
+            # Sign based on wallet provider. Signing itself is pre-broadcast and
+            # safe to let fail normally; only the send_raw_transaction call is
+            # ambiguous once invoked.
+            if wallet.is_turnkey_wallet:
+                signed_tx_hex = await self._sign_via_turnkey(wallet, tx)
+                raw_tx = bytes.fromhex(signed_tx_hex.replace("0x", ""))
+            else:
+                signed = Account.sign_transaction(tx, private_key)
+                # eth-account >= 0.13 uses raw_transaction (snake_case)
+                raw_tx = getattr(signed, "raw_transaction", None) or signed.rawTransaction
+
+            try:
+                if on_signed is None:
+                    tx_hash = self._broadcast_evm_raw_tx(web3, raw_tx, claimed_tx_id=claimed_tx_id)
+                else:
+                    from bot.services.evm_broadcast import SignedTx, broadcast_signed_tx
+
+                    await on_signed(
+                        SignedTx(Web3.to_hex(Web3.keccak(raw_tx)), wallet.address, nonce)
+                    )
+                    tx_hash = await asyncio.to_thread(broadcast_signed_tx, web3, raw_tx, chain_name)
+            except PostBroadcastAmbiguous as exc:
+                slot.mark_maybe_sent(nonce, exc.tx_hash)
+                raise
+            slot.mark_sent(nonce)
+            return Web3.to_hex(tx_hash)
 
     async def _sign_via_turnkey(self, wallet: HotWallet, transaction: dict) -> str:
         """Sign a transaction via Turnkey API."""

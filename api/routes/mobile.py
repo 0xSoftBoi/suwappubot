@@ -1294,6 +1294,7 @@ def redeem_reward(request: Request, reward_id: int):
                     reward_value=reward_value,
                     duration_days=reward_duration_days,
                     idempotency_key=idempotency_key,
+                    reward_id=reward_id,
                 )
                 result = {"success": success, "message": message}
         except HTTPException as he:
@@ -1554,13 +1555,13 @@ async def get_trader_leaderboard(request: Request, limit: int = Query(default=50
                 "userId": t.user_id,
                 "displayName": t.display_name,
                 "bio": t.bio,
-                "emoji": t.emoji,
+                "emoji": t.avatar_emoji,
                 "isPublic": t.is_public,
                 "totalTrades": t.total_trades,
                 "winRate": t.win_rate,
-                "totalPnl": float(t.total_pnl or 0),
-                "bestTrade": float(t.best_trade or 0),
-                "worstTrade": float(t.worst_trade or 0),
+                "totalPnl": float(t.total_pnl_usd or 0),
+                "bestTrade": float(t.best_trade_pnl_usd or 0),
+                "worstTrade": float(t.worst_trade_pnl_usd or 0),
                 "followerCount": t.follower_count,
                 "timesCopied": t.times_copied,
                 "rankScore": float(t.rank_score or 0),
@@ -1572,27 +1573,28 @@ async def get_trader_leaderboard(request: Request, limit: int = Query(default=50
 
 @router.get("/copy-trading/trader/{trader_id}")
 async def get_trader_profile(request: Request, trader_id: int):
-    _jwt_user(request)
+    payload = _jwt_user(request)
     _require_db()
 
     from bot.models.copy_trading import TraderProfile
 
     with get_session() as session:
         t = session.query(TraderProfile).filter(TraderProfile.id == trader_id).first()
-        if not t:
+        # Profiles are opt-in: a private one is visible only to its owner.
+        if not t or not (t.is_public or t.user_id == payload["user_id"]):
             raise HTTPException(status_code=404, detail="Trader not found")
         return {
             "id": t.id,
             "userId": t.user_id,
             "displayName": t.display_name,
             "bio": t.bio,
-            "emoji": t.emoji,
+            "emoji": t.avatar_emoji,
             "isPublic": t.is_public,
             "totalTrades": t.total_trades,
             "winRate": t.win_rate,
-            "totalPnl": float(t.total_pnl or 0),
-            "bestTrade": float(t.best_trade or 0),
-            "worstTrade": float(t.worst_trade or 0),
+            "totalPnl": float(t.total_pnl_usd or 0),
+            "bestTrade": float(t.best_trade_pnl_usd or 0),
+            "worstTrade": float(t.worst_trade_pnl_usd or 0),
             "followerCount": t.follower_count,
             "timesCopied": t.times_copied,
             "rankScore": float(t.rank_score or 0),
@@ -1683,7 +1685,8 @@ async def get_my_follows(request: Request):
             session.query(CopyFollow, TraderProfile)
             .join(
                 TraderProfile,
-                CopyFollow.trader_id == TraderProfile.id,
+                # copy_follows.trader_id references users.id, not the profile id.
+                CopyFollow.trader_id == TraderProfile.user_id,
             )
             .filter(
                 CopyFollow.follower_id == payload["user_id"],
@@ -1699,12 +1702,12 @@ async def get_my_follows(request: Request):
                 "traderName": t.display_name,
                 "copyMode": f.copy_mode,
                 "copyType": f.copy_type,
-                "copyAmount": f.copy_amount,
+                "copyAmount": f.copy_amount_usd,
                 "copyPercentage": f.copy_percentage,
-                "maxPerTrade": f.max_per_trade,
-                "dailyLimit": f.daily_limit,
-                "totalCopied": f.total_copied or 0,
-                "totalPnl": float(f.total_pnl or 0),
+                "maxPerTrade": f.max_trade_usd,
+                "dailyLimit": f.daily_limit_usd,
+                "totalCopied": f.total_copied_trades or 0,
+                "totalPnl": float(f.total_copy_pnl or 0),
                 "isActive": f.is_active,
                 "createdAt": f.created_at.isoformat() if f.created_at else None,
             }
@@ -1717,13 +1720,14 @@ async def get_copy_trades(request: Request, limit: int = Query(default=50, le=20
     payload = _jwt_user(request)
     _require_db()
 
-    from bot.models.copy_trading import CopyTrade
+    from bot.models.copy_trading import CopyTrade, TraderProfile
 
     with get_session() as session:
-        trades = (
-            session.query(CopyTrade)
+        rows = (
+            session.query(CopyTrade, TraderProfile)
+            .outerjoin(TraderProfile, CopyTrade.trader_id == TraderProfile.user_id)
             .filter(
-                CopyTrade.follower_id == payload["user_id"],
+                CopyTrade.copier_id == payload["user_id"],
             )
             .order_by(CopyTrade.created_at.desc())
             .limit(limit)
@@ -1734,17 +1738,17 @@ async def get_copy_trades(request: Request, limit: int = Query(default=50, le=20
             {
                 "id": ct.id,
                 "traderId": ct.trader_id,
-                "traderName": getattr(ct, "trader_name", None),
+                "traderName": trader.display_name if trader else None,
                 "fromToken": ct.from_token,
                 "toToken": ct.to_token,
                 "fromChain": ct.from_chain,
-                "fromAmount": ct.from_amount,
-                "toAmount": ct.to_amount,
-                "pnl": float(ct.pnl) if ct.pnl else None,
+                "fromAmount": ct.trader_amount_usd,
+                "toAmount": ct.copy_amount_usd,
+                "pnl": float(ct.pnl_usd) if ct.pnl_usd is not None else None,
                 "status": ct.status,
                 "createdAt": ct.created_at.isoformat() if ct.created_at else None,
             }
-            for ct in trades
+            for ct, trader in rows
         ]
 
 

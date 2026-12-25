@@ -5,7 +5,10 @@ list team members, list API keys, and create new API keys.
 """
 
 import logging
+from typing import Optional
+
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ForceReply
+from telegram.constants import ChatType
 from telegram.ext import (
     ContextTypes,
     CommandHandler,
@@ -16,15 +19,17 @@ from telegram.ext import (
 )
 
 from bot.models.subscription import SubscriptionTier
-from bot.services.x402_service import x402_service
 from bot.services.api_client import api_client, APIClientError
+from bot.utils.access_control import get_user_tier
+from bot.utils.formatters import escape_markdown
 
 logger = logging.getLogger(__name__)
 
 # Conversation state
 AWAITING_KEY_NAME = 0
 
-DEFAULT_KEY_SCOPES = ["trade:read", "portfolio:read"]
+# api-ts accepts only these read-only scopes from the bot (BOT_KEY_SCOPES there).
+DEFAULT_KEY_SCOPES = ["trade:read", "portfolio"]
 
 _ORG_URL = "www.suwappu.bot/enterprise"
 _PRICING_URL = "suwappu.bot/pricing"
@@ -45,13 +50,21 @@ def _org_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+async def _load_org(telegram_id: int) -> Optional[dict]:
+    """The user's organisation with member and key counts, or None if they have none."""
+    mine = await api_client.get_my_org(telegram_id)
+    if not mine:
+        return None
+    return await api_client.get_org(telegram_id, mine["org"]["id"])
+
+
 async def org_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /org command — show org overview."""
     user = update.effective_user
     if not user:
         return
 
-    tier = await x402_service.get_tier(user.id)
+    tier = await get_user_tier(user.id)
 
     if tier != SubscriptionTier.ENTERPRISE:
         await update.message.reply_text(
@@ -61,9 +74,9 @@ async def org_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     try:
-        org = await api_client.get_my_org(user.id)
+        org = await _load_org(user.id)
     except APIClientError as e:
-        logger.error(f"[Enterprise] get_my_org failed for {user.id}: {e}")
+        logger.error(f"[Enterprise] loading org failed for {user.id}: {e}")
         await update.message.reply_text("Failed to fetch org data. Please try again later.")
         return
 
@@ -84,17 +97,11 @@ async def org_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 def _format_org_overview(org: dict) -> str:
-    name = org.get("name", "Unknown")
-    seats_used = org.get("seatsUsed", org.get("seats_used", "?"))
-    seats_total = org.get("seatsTotal", org.get("seats_total", "?"))
-    active_keys = org.get("activeApiKeys", org.get("active_api_keys", "?"))
-    plan = org.get("plan", "Enterprise").upper()
-
     return (
-        f"*{name}*\n"
-        f"Plan: {plan}\n"
-        f"Seats: {seats_used} / {seats_total}\n"
-        f"Active API Keys: {active_keys}"
+        f"🏢 {escape_markdown(org.get('name', 'Unknown'))}\n"
+        f"Plan: {str(org.get('tier', 'free')).upper()}\n"
+        f"Seats: {org.get('memberCount', '?')} / {org.get('seatLimit', '?')}\n"
+        f"Active API Keys: {org.get('activeKeyCount', '?')}"
     )
 
 
@@ -122,9 +129,8 @@ async def org_members_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     else:
         lines = ["*Team Members*\n"]
         for m in members:
-            handle = m.get("username") or m.get("email") or m.get("id", "unknown")
             role = m.get("role", "member").lower()
-            lines.append(f"• {handle} — _{role}_")
+            lines.append(f"• User #{m.get('userId', '?')} — _{role}_")
         text = "\n".join(lines)
 
     await query.edit_message_text(
@@ -155,15 +161,16 @@ async def org_keys_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await query.edit_message_text("Failed to fetch API keys. Please try again.")
         return
 
+    keys = [k for k in keys if not k.get("revokedAt")]
     if not keys:
         text = "No active API keys."
     else:
         lines = ["*API Keys*\n"]
         for k in keys:
-            prefix = k.get("prefix", k.get("id", "???"))
-            name = k.get("name", "Unnamed")
-            scopes = ", ".join(k.get("scopes", []))
-            lines.append(f"• `{prefix}…` — *{name}*\n  Scopes: {scopes or 'none'}")
+            prefix = k.get("keyPrefix", "???")
+            name = escape_markdown(k.get("name", "Unnamed"))
+            scopes = escape_markdown(", ".join(k.get("scopes") or []))
+            lines.append(f"• `{prefix}…` — {name}\n  Scopes: {scopes or 'none'}")
         text = "\n".join(lines)
 
     await query.edit_message_text(
@@ -188,6 +195,13 @@ async def org_newkey_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     org_id = context.user_data.get("org_id", "")
     if not org_id:
         await query.edit_message_text("Session expired. Run /org again.")
+        return ConversationHandler.END
+
+    # The new key is posted in the chat, so never do this in a group.
+    if update.effective_chat.type != ChatType.PRIVATE:
+        await query.edit_message_text(
+            "API keys can only be created in a private chat with me. Open one and run /org there."
+        )
         return ConversationHandler.END
 
     await query.message.reply_text(
@@ -218,12 +232,12 @@ async def org_newkey_name_received(update: Update, context: ContextTypes.DEFAULT
         await update.message.reply_text(f"Failed to create API key: {e}\nPlease try again later.")
         return ConversationHandler.END
 
-    raw_key = result.get("key", "")
+    raw_key = result["rawKey"]
     scopes = ", ".join(DEFAULT_KEY_SCOPES)
 
     await update.message.reply_text(
         f"*New API Key Created*\n\n"
-        f"Name: {name}\n"
+        f"Name: {escape_markdown(name)}\n"
         f"Scopes: {scopes}\n\n"
         f"`{raw_key}`\n\n"
         f"⚠️ Save this key — it will not be shown again.",
@@ -252,9 +266,9 @@ async def org_back_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     try:
-        org = await api_client.get_my_org(user.id)
+        org = await _load_org(user.id)
     except APIClientError as e:
-        logger.error(f"[Enterprise] get_my_org (back) failed: {e}")
+        logger.error(f"[Enterprise] loading org (back) failed: {e}")
         await query.edit_message_text("Failed to reload org. Run /org again.")
         return
 

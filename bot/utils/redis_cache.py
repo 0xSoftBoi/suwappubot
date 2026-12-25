@@ -119,6 +119,22 @@ class RedisCache:
         self._maybe_cleanup_memory()
         return True
 
+    async def set_shared(self, key: str, value: Any, ttl_seconds: int) -> bool:
+        """Set in Redis only. False when Redis is absent or the write failed.
+
+        ``set`` silently degrades to this process's memory. Callers that must know whether
+        other replicas can see the key (single-use tokens) use this and choose their own
+        fallback.
+        """
+        if not (self._redis and self._connected):
+            return False
+        try:
+            await self._redis.setex(key, ttl_seconds, json.dumps(value))
+            return True
+        except Exception as e:
+            logger.warning(f"Redis SET failed for {key}: {type(e).__name__}")
+            return False
+
     def _maybe_cleanup_memory(self):
         """Evict expired entries from in-memory cache periodically."""
         now = time.time()

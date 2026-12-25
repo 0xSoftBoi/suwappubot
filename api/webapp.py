@@ -5,6 +5,7 @@ This module handles Telegram Mini App initData validation
 per https://core.telegram.org/bots/webapps#validating-data
 """
 
+import asyncio
 import hmac
 import hashlib
 import json
@@ -14,7 +15,7 @@ import re
 import time
 import uuid
 from urllib.parse import parse_qs, unquote
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional, Dict, List, Any, Literal
 
@@ -27,12 +28,21 @@ import httpx
 
 from api.authz import require_proof_of_possession
 from bot.config.chains import CHAINS, ChainType
-from bot.config.tokens import TOKENS, NATIVE_TOKEN_ADDRESS, get_token_by_symbol, get_token_decimals
+from bot.config.tokens import TOKENS, get_token_by_symbol, get_token_decimals
 from bot.config.settings import settings
 from bot.utils.tx_hash import canonical_tx_hash, tx_hash_variants
+from bot.models.portfolio_snapshot import PortfolioValueSnapshot
+from bot.utils.visitor_limit import limit_visitor, visitor_ip
 from bot.models.user import User, Wallet
 from bot.models.swap import SwapTransaction
 from bot.models.support import SupportTicket, TicketKind, TicketStatus
+from bot.services.portfolio_value import (
+    Holding,
+    WalletRef,
+    holdings_from_balances,
+    price_holdings,
+    read_wallets,
+)
 from database.db import get_session
 
 logger = logging.getLogger(__name__)
@@ -342,7 +352,7 @@ class WebAppPortfolioToken(BaseModel):
     address: str
     chain: str
     balance: str
-    usdValue: float
+    usdValue: Optional[float]  # None: no price, so it is not in totalUsdValue
     logoUrl: Optional[str] = None
     decimals: Optional[int] = None
 
@@ -351,6 +361,19 @@ class WebAppPortfolio(BaseModel):
     totalUsdValue: float
     tokens: List[WebAppPortfolioToken]
     lastUpdated: str
+    # Something could not be read or priced just now, so the total may be low.
+    partial: bool = False
+    unreadChains: List[str] = []
+
+
+class WebAppPortfolioHistoryPoint(BaseModel):
+    time: int  # unix seconds
+    value: float
+
+
+class WebAppPortfolioHistoryResponse(BaseModel):
+    period: str
+    points: List[WebAppPortfolioHistoryPoint]
 
 
 class WebAppSwap(BaseModel):
@@ -780,11 +803,18 @@ def _token_symbol_for_address(chain: str, address_or_symbol: str) -> str:
     value = address_or_symbol.strip()
     if value.upper() in TOKENS:
         return value.upper()
-    if value.lower() in {
-        "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-        "0x0000000000000000000000000000000000000000",
-    }:
-        return "ETH"
+    if _is_native_token_address(value):
+        # The placeholder means "this chain's own coin", not ETH. Only a chain
+        # whose coin the registry lists at a native address qualifies: Polygon's
+        # is registered as the ERC-20 style 0x…1010, which the swap engine would
+        # try to approve like a token.
+        for symbol, token in TOKENS.items():
+            if _is_native_token_address(token.addresses.get(chain.lower()) or ""):
+                return symbol
+        raise HTTPException(
+            status_code=400,
+            detail=f"{chain.title()}'s own coin can't be swapped here yet. Choose another token.",
+        )
 
     for symbol, token in TOKENS.items():
         token_address = token.addresses.get(chain.lower())
@@ -831,6 +861,45 @@ def _human_min_received(quote) -> str:
         return format(round(human, 12).normalize(), "f")
     except Exception:
         return raw_min
+
+
+def _iso_utc(dt: datetime) -> str:
+    """Serialize a server timestamp with an explicit UTC offset.
+
+    `datetime.utcnow().isoformat()` yields a *naive* string ("...T11:25:49").
+    Browsers parse a naive ISO string as LOCAL time, so every client east of
+    UTC saw quotes/sessions as already expired the instant they arrived.
+    """
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _plain_amount(value) -> str:
+    """Render a token amount as a plain decimal string — never `4.2e-05`."""
+    try:
+        d = Decimal(str(value))
+    except Exception:
+        return str(value)
+    if not d.is_finite():
+        return str(value)
+    text = format(d, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _quote_expires_at(quote) -> str:
+    """When this quote stops being executable, as the engine judges it.
+
+    The engine measures freshness from the quote's own creation time. A quote
+    replayed from its cache is already some seconds old, so counting from "now"
+    told the user they had longer than they did.
+    """
+    created = getattr(quote, "timestamp", None) or datetime.now(timezone.utc)
+    return _iso_utc(
+        created + timedelta(seconds=getattr(quote, "expires_in", None) or _QUOTE_TTL_SECONDS)
+    )
 
 
 def _webapp_swap_token(symbol: str, chain: str) -> WebAppSwapToken:
@@ -1150,7 +1219,7 @@ def _tracked_wallet_response(wallet) -> Dict[str, Any]:
         "address": wallet.address,
         "label": wallet.label,
         "chain": wallet.chain,
-        "addedAt": wallet.created_at.isoformat() if wallet.created_at else "",
+        "addedAt": _iso_utc(wallet.created_at) if wallet.created_at else "",
     }
 
 
@@ -1178,7 +1247,7 @@ def _twitter_account_response(account) -> Dict[str, Any]:
         "handle": account.handle,
         "displayName": account.display_name,
         "avatarColor": account.avatar_color,
-        "addedAt": account.created_at.isoformat() if account.created_at else "",
+        "addedAt": _iso_utc(account.created_at) if account.created_at else "",
     }
 
 
@@ -1395,7 +1464,7 @@ def _public_trader_trade(trade) -> Dict[str, Any]:
         "toChain": trade.to_chain,
         "amountUsd": float(trade.amount_usd or 0),
         "pnlUsd": float(trade.pnl_usd or 0),
-        "timestamp": trade.created_at.isoformat() if trade.created_at else "",
+        "timestamp": _iso_utc(trade.created_at) if trade.created_at else "",
     }
 
 
@@ -1409,8 +1478,8 @@ def _alert_response(alert) -> Dict[str, Any]:
         "targetValue": float(alert.target_price or alert.percent_threshold or 0),
         "currentPrice": alert.triggered_price,
         "status": status,
-        "createdAt": alert.created_at.isoformat() if alert.created_at else "",
-        "triggeredAt": alert.triggered_at.isoformat() if alert.triggered_at else None,
+        "createdAt": _iso_utc(alert.created_at) if alert.created_at else "",
+        "triggeredAt": _iso_utc(alert.triggered_at) if alert.triggered_at else None,
     }
 
 
@@ -1454,8 +1523,8 @@ def _dca_order_response(order) -> Dict[str, Any]:
         "totalOrders": int(order.max_executions or 0),
         "completedOrders": int(order.executions_completed or 0),
         "status": order.status,
-        "nextExecution": order.next_execution_at.isoformat() if order.next_execution_at else None,
-        "createdAt": order.created_at.isoformat() if order.created_at else "",
+        "nextExecution": _iso_utc(order.next_execution_at) if order.next_execution_at else None,
+        "createdAt": _iso_utc(order.created_at) if order.created_at else "",
     }
 
 
@@ -1472,10 +1541,10 @@ def _limit_order_response(order) -> Dict[str, Any]:
         "triggerPrice": float(order.trigger_price or 0),
         "executionPrice": order.execution_price,
         "slippage": float(order.slippage or 0),
-        "expiresAt": order.expires_at.isoformat() if order.expires_at else None,
-        "executedAt": order.executed_at.isoformat() if order.executed_at else None,
+        "expiresAt": _iso_utc(order.expires_at) if order.expires_at else None,
+        "executedAt": _iso_utc(order.executed_at) if order.executed_at else None,
         "txHash": order.tx_hash,
-        "createdAt": order.created_at.isoformat() if order.created_at else "",
+        "createdAt": _iso_utc(order.created_at) if order.created_at else "",
     }
 
 
@@ -1648,7 +1717,7 @@ async def submit_enterprise_lead(payload: EnterpriseLeadRequest):
 
 
 @router.post("/mobile-waitlist", response_model=MobileWaitlistResponse)
-async def submit_mobile_waitlist(payload: MobileWaitlistRequest):
+async def submit_mobile_waitlist(payload: MobileWaitlistRequest, request: Request):
     """Capture a mobile-app (iOS/Android + Suwappu Card by Rain) waitlist signup
     from the marketing site.
 
@@ -1657,6 +1726,8 @@ async def submit_mobile_waitlist(payload: MobileWaitlistRequest):
     the support group, and Linear within its poll interval. Returns
     ``{ok: true, id}`` on success.
     """
+    await limit_visitor("mobile_waitlist", request, 10, network_max=30)
+
     # Honeypot: bots fill the hidden "website" field; humans never see it.
     if (payload.website or "").strip():
         # Pretend success so the bot doesn't retry, but persist nothing.
@@ -1752,36 +1823,13 @@ async def submit_mobile_waitlist(payload: MobileWaitlistRequest):
 # ---------------------------------------------------------------------------
 
 
-async def _waitlist_rate_limit(
-    endpoint_func, request: Request, max_requests: int, window_seconds: int
-):
-    """Per-IP rate limit for a waitlist route. Same UserRateLimiter pattern as
-    terminal_token_intel (api/routes/terminal.py) — lazy-inits one limiter
-    per endpoint function and keys it by client IP."""
-    from bot.utils.rate_limiter import RateLimitExceeded, UserRateLimiter
-
-    limiter = getattr(endpoint_func, "_limiter", None)
-    if limiter is None:
-        limiter = UserRateLimiter(max_requests=max_requests, window_seconds=window_seconds)
-        endpoint_func._limiter = limiter
-    client_ip = request.client.host if request.client else "unknown"
-    try:
-        await limiter.check(client_ip)
-    except RateLimitExceeded as e:
-        raise HTTPException(
-            status_code=429,
-            detail="Rate limit exceeded, try again shortly",
-            headers={"Retry-After": str(max(1, int(getattr(e, "retry_after", 60))))},
-        )
-
-
 @router.get("/waitlist/availability", response_model=WaitlistAvailabilityResponse)
 async def waitlist_availability(request: Request, handle: str = Query(...)):
     """Live handle-availability check for the reservation waitlist's keystroke
     debounce. Public, no auth. Rate-limited per IP (called on every keystroke,
     must respond fast) — see contract at /webapp/waitlist/availability."""
-    # 60/min per IP: generous enough for keystroke debounce, still bounds abuse.
-    await _waitlist_rate_limit(waitlist_availability, request, 60, 60)
+    # 60/min per visitor: generous enough for keystroke debounce, still bounds abuse.
+    await limit_visitor("waitlist_availability", request, 60)
 
     from bot.models.waitlist import WaitlistSignup
     from bot.services.waitlist_service import normalize_handle, validate_handle_format
@@ -1812,7 +1860,7 @@ async def waitlist_reserve(payload: WaitlistReserveRequest, request: Request):
     honeypot (same pattern as /mobile-waitlist): a non-empty value returns a
     fake success and persists nothing.
     """
-    await _waitlist_rate_limit(waitlist_reserve, request, 10, 60)
+    await limit_visitor("waitlist_reserve", request, 10, network_max=30)
 
     if (payload.website or "").strip():
         return WaitlistReserveResponse(ok=True)
@@ -1842,8 +1890,7 @@ async def waitlist_reserve(payload: WaitlistReserveRequest, request: Request):
     attribution_json = (
         json.dumps(payload.attribution) if isinstance(payload.attribution, dict) else None
     )
-    client_ip = request.client.host if request.client else None
-    ip_hash_val = hash_ip(client_ip)
+    ip_hash_val = hash_ip(visitor_ip(request))
 
     try:
         with get_session() as session:
@@ -1928,7 +1975,7 @@ async def waitlist_status(request: Request, code: str = Query(...)):
 
     Public, no auth. Never exposes email/telegram/attribution/ip_hash.
     """
-    await _waitlist_rate_limit(waitlist_status, request, 30, 60)
+    await limit_visitor("waitlist_status", request, 30)
 
     from bot.models.waitlist import WaitlistSignup
     from bot.services.waitlist_service import (
@@ -1967,7 +2014,7 @@ async def waitlist_status(request: Request, code: str = Query(...)):
 async def waitlist_leaderboard(request: Request, limit: int = Query(10)):
     """Public referral leaderboard. Only ever exposes rank/handle/referral_count
     — never email, telegram, or attribution."""
-    await _waitlist_rate_limit(waitlist_leaderboard, request, 30, 60)
+    await limit_visitor("waitlist_leaderboard", request, 30)
 
     from bot.services.waitlist_service import get_leaderboard, get_total_signups
 
@@ -2147,7 +2194,7 @@ def _dex_pair_to_pool(pair: Dict[str, Any]) -> Dict[str, Any]:
         "name": pair.get("pairAddress")
         or f"{base_token.get('symbol', 'UNKNOWN')}/{quote_token.get('symbol', 'UNKNOWN')}",
         "address": pair.get("pairAddress") or "",
-        "createdAt": datetime.utcfromtimestamp(created_at / 1000).isoformat() if created_at else "",
+        "createdAt": _iso_utc(datetime.utcfromtimestamp(created_at / 1000)) if created_at else "",
         "baseToken": {
             "symbol": base_token.get("symbol") or "UNKNOWN",
             "address": base_token.get("address") or "",
@@ -2165,19 +2212,88 @@ def _dex_pair_to_pool(pair: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-async def _fetch_dex_pools(chain: str, limit: int, mode: str) -> List[Dict[str, Any]]:
-    chain_key = chain.lower()
+# GeckoTerminal network ids for the discovery feeds. The previous source was a
+# DexScreener *text search* ("ETH USDC") filtered by chain, which for Ethereum
+# returned a single years-old pool named by its address — the New Pairs and
+# Trending tabs looked broken. GeckoTerminal has real per-network
+# new_pools / trending_pools feeds; DexScreener stays as the fallback.
+_GECKO_DISCOVERY_NETWORK = {
+    "ethereum": "eth",
+    "eth": "eth",
+    "base": "base",
+    "arbitrum": "arbitrum",
+    "solana": "solana",
+    "bsc": "bsc",
+    "polygon": "polygon_pos",
+    "optimism": "optimism",
+    "avalanche": "avax",
+}
+
+
+def _gecko_pool_to_pool(
+    pool: Dict[str, Any], included: Dict[str, Dict[str, Any]]
+) -> Dict[str, Any]:
+    attrs = pool.get("attributes") or {}
+    rel = pool.get("relationships") or {}
+
+    def token(kind: str) -> Dict[str, str]:
+        ref = ((rel.get(kind) or {}).get("data") or {}).get("id") or ""
+        inc = included.get(ref) or {}
+        address = inc.get("address") or (ref.split("_", 1)[1] if "_" in ref else "")
+        return {"symbol": inc.get("symbol") or "UNKNOWN", "address": address}
+
+    volume = attrs.get("volume_usd") or {}
+    change = attrs.get("price_change_percentage") or {}
+
+    def num(value: Any) -> Optional[float]:
+        try:
+            return float(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    return {
+        "name": attrs.get("name") or "",
+        "address": attrs.get("address") or "",
+        "createdAt": attrs.get("pool_created_at") or "",
+        "baseToken": token("base_token"),
+        "quoteToken": token("quote_token"),
+        "priceUsd": attrs.get("base_token_price_usd"),
+        "fdvUsd": attrs.get("fdv_usd"),
+        "volumeH24": volume.get("h24"),
+        "reserveUsd": attrs.get("reserve_in_usd"),
+        "priceChangeH1": num(change.get("h1")),
+        "priceChangeH24": num(change.get("h24")),
+    }
+
+
+async def _fetch_gecko_pools(network: str, limit: int, mode: str) -> List[Dict[str, Any]]:
+    feed = "new_pools" if mode == "new" else "trending_pools"
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        response = await client.get(
+            f"https://api.geckoterminal.com/api/v2/networks/{network}/{feed}",
+            params={"include": "base_token,quote_token", "page": 1},
+            headers={"Accept": "application/json"},
+        )
+        response.raise_for_status()
+        payload = response.json()
+    included = {
+        item.get("id"): (item.get("attributes") or {})
+        for item in payload.get("included") or []
+        if item.get("type") == "token"
+    }
+    pools = [_gecko_pool_to_pool(pool, included) for pool in payload.get("data") or []]
+    return pools[:limit]
+
+
+async def _fetch_dexscreener_pools(chain_key: str, limit: int, mode: str) -> List[Dict[str, Any]]:
     dex_chain_id = _DEX_CHAIN_IDS.get(chain_key, chain_key)
     query = _DEX_SEARCH_QUERY.get(chain_key, chain_key)
-    try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            response = await client.get(
-                "https://api.dexscreener.com/latest/dex/search", params={"q": query}
-            )
-            response.raise_for_status()
-            payload = response.json()
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Discovery provider failed: {exc}")
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        response = await client.get(
+            "https://api.dexscreener.com/latest/dex/search", params={"q": query}
+        )
+        response.raise_for_status()
+        payload = response.json()
 
     pairs = [
         pair
@@ -2192,6 +2308,37 @@ async def _fetch_dex_pools(chain: str, limit: int, mode: str) -> List[Dict[str, 
             reverse=True,
         )
     return [_dex_pair_to_pool(pair) for pair in pairs[:limit]]
+
+
+# The discovery routes are public and the terminal polls them, so every visitor asking
+# for the same feed within this window shares one upstream call.
+_DISCOVERY_TTL_SECONDS = 30.0
+_DISCOVERY_MAX_LIMIT = 50
+_discovery_cache: Dict[tuple, tuple] = {}  # (chain, mode) -> (monotonic expiry, pools)
+
+
+async def _fetch_dex_pools(chain: str, limit: int, mode: str) -> List[Dict[str, Any]]:
+    chain_key = chain.lower()
+    cached = _discovery_cache.get((chain_key, mode))
+    if cached and time.monotonic() < cached[0]:
+        return cached[1][:limit]
+    # The whole page is cached, so callers with different limits share it.
+    pools: List[Dict[str, Any]] = []
+    network = _GECKO_DISCOVERY_NETWORK.get(chain_key)
+    if network:
+        try:
+            pools = await _fetch_gecko_pools(network, _DISCOVERY_MAX_LIMIT, mode)
+        except Exception as exc:
+            logger.debug(f"GeckoTerminal {mode} pools unavailable for {chain_key}: {exc}")
+    if not pools:
+        try:
+            pools = await _fetch_dexscreener_pools(chain_key, _DISCOVERY_MAX_LIMIT, mode)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Discovery provider failed: {exc}")
+    if len(_discovery_cache) >= 200:  # `chain` is caller-supplied text
+        _discovery_cache.clear()
+    _discovery_cache[(chain_key, mode)] = (time.monotonic() + _DISCOVERY_TTL_SECONDS, pools)
+    return pools[:limit]
 
 
 @router.get("/tokens/popular", response_model=List[WebAppToken])
@@ -2255,14 +2402,14 @@ async def search_tokens(q: str, chain: str = "ethereum"):
 
 @router.get("/discovery/new")
 async def get_terminal_new_pools(
-    chain: str = "ethereum", limit: int = Query(default=20, ge=1, le=50)
+    chain: str = "ethereum", limit: int = Query(default=20, ge=1, le=_DISCOVERY_MAX_LIMIT)
 ):
     return await _fetch_dex_pools(chain, limit, "new")
 
 
 @router.get("/discovery/trending")
 async def get_terminal_trending_pools(
-    chain: str = "ethereum", limit: int = Query(default=20, ge=1, le=50)
+    chain: str = "ethereum", limit: int = Query(default=20, ge=1, le=_DISCOVERY_MAX_LIMIT)
 ):
     return await _fetch_dex_pools(chain, limit, "trending")
 
@@ -2622,6 +2769,8 @@ async def follow_terminal_trader(
         db.add(follow)
 
     follow.is_active = True
+    follow.consecutive_failures = 0
+    follow.auto_paused_at = None
     _apply_copy_settings(follow, settings)
     profile.follower_count = int(profile.follower_count or 0) + 1
     db.commit()
@@ -2666,6 +2815,7 @@ async def get_terminal_following(
 ):
     user_id = _require_terminal_user(auth_payload)
     from bot.models.copy_trading import CopyFollow, TraderProfile
+    from bot.services.copy_service import is_auto_copy_paused
 
     rows = (
         db.query(CopyFollow, TraderProfile)
@@ -2686,6 +2836,7 @@ async def get_terminal_following(
             "address": _trader_address(db, profile.user_id),
             "name": _trader_name(profile),
             "copyMode": _copy_mode_for_response(follow),
+            "autoCopyPaused": is_auto_copy_paused(follow),
             "dailyPnl": 0,
             "totalPnl": float(follow.total_copy_pnl or 0),
             "settings": _copy_settings_response(follow),
@@ -2722,7 +2873,7 @@ async def get_terminal_copy_trades(
             "amount": float(trade.copy_amount_usd or 0),
             "pnl": float(trade.pnl_usd or 0),
             "status": trade.status,
-            "timestamp": trade.created_at.isoformat() if trade.created_at else "",
+            "timestamp": _iso_utc(trade.created_at) if trade.created_at else "",
         }
         for trade in trades
     ]
@@ -3452,7 +3603,7 @@ async def get_my_portfolio(
     user = db.query(User).filter(User.telegram_id == tg_user.id).first()
     if not user:
         return WebAppPortfolio(
-            totalUsdValue=0.0, tokens=[], lastUpdated=datetime.utcnow().isoformat()
+            totalUsdValue=0.0, tokens=[], lastUpdated=_iso_utc(datetime.utcnow())
         )
 
     # Get all active wallets
@@ -3462,85 +3613,53 @@ async def get_my_portfolio(
         .all()  # noqa: E712
     )  # noqa: E712
 
-    tokens = []
-    total_usd = 0.0
-
-    # Native-coin sentinel expected by the webapp's isNativeToken() allowlist.
-    # Empty string is treated as "native" client-side and is used consistently
-    # for every chain's native asset (ETH/BNB/POL/SOL/...).
-    NATIVE_ADDRESS_SENTINEL = ""
-    # Explicit placeholder for ERC-20-like tokens whose contract address we do
-    # NOT have in bot/config/tokens.py for a given chain. This is intentionally
-    # NOT a valid address (and NOT the native sentinel) so the webapp's
-    # isAddress()-based send gate stays disabled for it.
-    UNKNOWN_ADDRESS_PLACEHOLDER = "0x..."
-    # Addresses/markers in bot/config/tokens.py that actually mean "this is the
-    # chain's native asset", not a real ERC-20 contract. Some TOKENS entries
-    # (e.g. BTC on citrea, which is really native cBTC) resolve to one of
-    # these for a given chain. The webapp's isNativeToken() allowlist accepts
-    # the zero address as native too, so shipping it verbatim would both
-    # mislabel the row AND double-count the same underlying native balance
-    # (once from the chain's native_token key, once from this TOKENS entry).
-    NATIVE_ADDRESS_MARKERS = {
-        NATIVE_TOKEN_ADDRESS.lower(),  # 0x000...000
-        "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-        "native",
-    }
-
+    tokens: List[WebAppPortfolioToken] = []
     for wallet in wallets:
         try:
             balances = await wallet_service.get_all_balances(wallet)
-            for chain_name, chain_tokens in balances.items():
-                chain_config = CHAINS.get(chain_name)
-                for symbol, balance in chain_tokens.items():
-                    if balance > 0:
-                        # Simple USD estimation (would use price service in production)
-                        usd_value = balance  # Placeholder
-
-                        is_native = bool(chain_config and symbol == chain_config.native_token)
-                        if is_native:
-                            address = NATIVE_ADDRESS_SENTINEL
-                            decimals = chain_config.native_decimals if chain_config else None
-                        else:
-                            token_config = TOKENS.get(symbol.upper())
-                            token_address = (
-                                token_config.addresses.get(chain_name) if token_config else None
-                            )
-                            if token_address and token_address.lower() in NATIVE_ADDRESS_MARKERS:
-                                # This TOKENS entry is actually the chain's native
-                                # asset under a different symbol (e.g. BTC ==
-                                # native cBTC on citrea). The chain's real
-                                # native_token balance is already emitted above
-                                # (or will be, from its own dict key) — emitting
-                                # this row too would double-count the same
-                                # underlying balance, so skip it entirely.
-                                continue
-                            elif token_address:
-                                address = token_address
-                                decimals = get_token_decimals(symbol, chain_name)
-                            else:
-                                # No known contract address for this token on this
-                                # chain — keep the send gate disabled client-side.
-                                address = UNKNOWN_ADDRESS_PLACEHOLDER
-                                decimals = None
-
-                        tokens.append(
-                            WebAppPortfolioToken(
-                                symbol=symbol,
-                                name=symbol,
-                                address=address,
-                                chain=chain_name,
-                                balance=str(balance),
-                                usdValue=usd_value,
-                                decimals=decimals,
-                            )
-                        )
-                        total_usd += usd_value
+            # Simple USD estimation (would use price service in production)
+            tokens.extend(_portfolio_token(h, h.balance) for h in holdings_from_balances(balances))
         except Exception:
             continue
 
     return WebAppPortfolio(
-        totalUsdValue=total_usd, tokens=tokens, lastUpdated=datetime.utcnow().isoformat()
+        totalUsdValue=sum(t.usdValue or 0.0 for t in tokens),
+        tokens=tokens,
+        lastUpdated=_iso_utc(datetime.utcnow()),
+    )
+
+
+def _portfolio_token(holding: Holding, usd_value: Optional[float]) -> WebAppPortfolioToken:
+    return WebAppPortfolioToken(
+        symbol=holding.symbol,
+        name=holding.symbol,
+        address=holding.address,
+        chain=holding.chain,
+        balance=_plain_amount(holding.balance),
+        usdValue=usd_value,
+        decimals=holding.decimals,
+    )
+
+
+# One build per user at a time: a second tab waits for the first one's answer.
+_terminal_portfolio_builds: Dict[int, "asyncio.Task[Optional[WebAppPortfolio]]"] = {}
+# Under the terminal's 20s request timeout.
+_TERMINAL_PORTFOLIO_TIMEOUT_SECONDS = 16
+
+
+async def _build_terminal_portfolio(wallets: List[WalletRef]) -> Optional[WebAppPortfolio]:
+    """Balances and values for these wallets, or None if nothing could be read."""
+    read = await read_wallets(wallets)
+    if wallets and read.read_at is None:
+        return None
+    priced = await price_holdings(read.holdings)
+    as_of = time.time() if read.read_at is None else read.read_at
+    return WebAppPortfolio(
+        totalUsdValue=sum(usd or 0.0 for _, usd in priced.rows),
+        tokens=[_portfolio_token(h, usd) for h, usd in priced.rows],
+        lastUpdated=datetime.fromtimestamp(as_of, timezone.utc).isoformat(),
+        partial=bool(read.unread_chains) or priced.prices_missing,
+        unreadChains=sorted(CHAINS[c].display_name for c in read.unread_chains),
     )
 
 
@@ -3558,23 +3677,85 @@ async def get_terminal_portfolio(
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
 
-    wallets = (
-        db.query(Wallet)
-        .filter(Wallet.user_id == user.id, Wallet.is_active == True)  # noqa: E712
-        .all()  # noqa: E712
-    )  # noqa: E712
+    user_id = user.id
+    build = _terminal_portfolio_builds.get(user_id)
+    if build is None:
+        wallets = [
+            (address, chain_type)
+            for address, chain_type in db.query(Wallet.address, Wallet.chain_type)
+            .filter(Wallet.user_id == user_id, Wallet.is_active == True)  # noqa: E712
+            .order_by(Wallet.is_default.desc(), Wallet.id)
+            if address
+        ]
+        build = asyncio.create_task(_build_terminal_portfolio(wallets))
+        _terminal_portfolio_builds[user_id] = build
+        build.add_done_callback(lambda _: _terminal_portfolio_builds.pop(user_id, None))
+    # Hand the connection back to the pool before any slow balance read.
+    db.commit()
 
-    tokens: List[WebAppPortfolioToken] = []
-    total_usd = 0.0
+    try:
+        # Shielded: another tab may be waiting for the same build.
+        portfolio = await asyncio.wait_for(
+            asyncio.shield(build), _TERMINAL_PORTFOLIO_TIMEOUT_SECONDS
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=503, detail="Balances are still loading") from exc
+    if portfolio is None:
+        # Never an empty portfolio: that would tell the user their money is gone.
+        raise HTTPException(status_code=503, detail="Balances could not be read right now")
+    return portfolio
 
-    # New Turnkey wallets usually have no balances. Return an empty portfolio
-    # quickly instead of forcing the UI through slow multi-chain balance scans.
-    for wallet in wallets:
-        if not wallet.address:
-            continue
 
-    return WebAppPortfolio(
-        totalUsdValue=total_usd, tokens=tokens, lastUpdated=datetime.utcnow().isoformat()
+_PORTFOLIO_HISTORY_PERIODS: Dict[str, Optional[timedelta]] = {
+    "24h": timedelta(hours=24),
+    "7d": timedelta(days=7),
+    "30d": timedelta(days=30),
+    "all": None,
+}
+_PORTFOLIO_HISTORY_MAX_POINTS = 300
+
+
+def _downsample_evenly(rows: List, max_points: int) -> List:
+    """At most max_points rows, evenly spaced, always keeping the first and last."""
+    if len(rows) <= max_points:
+        return rows
+    step = (len(rows) - 1) / (max_points - 1)
+    return [rows[round(i * step)] for i in range(max_points)]
+
+
+@router.get("/portfolio/history", response_model=WebAppPortfolioHistoryResponse)
+async def get_terminal_portfolio_history(
+    period: str = Query("7d"),
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    """The signed-in user's total wallet value over time, for the terminal chart."""
+    user_id = _require_terminal_user(auth_payload)
+
+    if period not in _PORTFOLIO_HISTORY_PERIODS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown period. Expected one of: {', '.join(_PORTFOLIO_HISTORY_PERIODS)}.",
+        )
+
+    # captured_at is stored as naive UTC.
+    query = db.query(PortfolioValueSnapshot.captured_at, PortfolioValueSnapshot.total_usd).filter(
+        PortfolioValueSnapshot.user_id == user_id
+    )
+    window = _PORTFOLIO_HISTORY_PERIODS[period]
+    if window is not None:
+        cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - window
+        query = query.filter(PortfolioValueSnapshot.captured_at >= cutoff)
+    rows = query.order_by(PortfolioValueSnapshot.captured_at).all()
+
+    return WebAppPortfolioHistoryResponse(
+        period=period,
+        points=[
+            WebAppPortfolioHistoryPoint(
+                time=int(captured_at.replace(tzinfo=timezone.utc).timestamp()), value=total_usd
+            )
+            for captured_at, total_usd in _downsample_evenly(rows, _PORTFOLIO_HISTORY_MAX_POINTS)
+        ],
     )
 
 
@@ -4056,11 +4237,30 @@ def _bridge_transfer_response(db, transfer) -> WebAppBridgeTransferResponse:
         sourceTxHash=transfer.source_tx_hash,
         destinationTxHash=transfer.destination_tx_hash,
         depositAddress=transfer.deposit_address,
-        startedAt=(transfer.created_at.isoformat() if transfer.created_at else ""),
-        updatedAt=(transfer.updated_at.isoformat() if transfer.updated_at else ""),
+        startedAt=(_iso_utc(transfer.created_at) if transfer.created_at else ""),
+        updatedAt=(_iso_utc(transfer.updated_at) if transfer.updated_at else ""),
         estimatedTime=transfer.estimated_time or 0,
         statusDetail=detail,
     )
+
+
+_SWAP_ENGINE = None
+
+
+def _swap_engine():
+    """Process-wide SwapEngine, like the Telegram handlers use.
+
+    The engine's in-flight quote de-duplication and per-wallet locks only work
+    when callers share one instance.
+    """
+    global _SWAP_ENGINE
+    from bot.services.swap_engine import SwapEngine
+
+    # Rebuild if the class was swapped (tests monkeypatch it), so an instance of
+    # the previous class never leaks across.
+    if _SWAP_ENGINE is None or type(_SWAP_ENGINE) is not SwapEngine:
+        _SWAP_ENGINE = SwapEngine()
+    return _SWAP_ENGINE
 
 
 @router.post("/swap/quote", response_model=WebAppSwapQuoteResponse)
@@ -4072,7 +4272,7 @@ async def create_terminal_swap_quote(
     """
     Create a live swap quote for the terminal.
     """
-    from bot.services.swap_engine import SwapEngine, SwapError
+    from bot.services.swap_engine import SwapError
 
     try:
         amount = float(body.amount)
@@ -4094,7 +4294,7 @@ async def create_terminal_swap_quote(
             from_address = wallet.address
 
     try:
-        quote = await SwapEngine().get_quote(
+        quote = await _swap_engine().get_quote(
             from_chain=body.fromChain,
             to_chain=body.toChain,
             from_token=from_symbol,
@@ -4124,10 +4324,6 @@ async def create_terminal_swap_quote(
 
     from_token = _webapp_swap_token(from_symbol, body.fromChain)
     to_token = _webapp_swap_token(to_symbol, body.toChain)
-    expires_at = datetime.utcnow() + timedelta(
-        seconds=getattr(quote, "expires_in", _QUOTE_TTL_SECONDS)
-    )
-
     # Real USD values (was: `float(quote.to_amount_human)` — a TOKEN amount
     # reported as if it were USD, e.g. quoting 1000 PEPE would have shown
     # "$1000"). Priced via the same cached price service used for balances/
@@ -4159,18 +4355,18 @@ async def create_terminal_swap_quote(
         id=quote_id,
         fromToken=from_token,
         toToken=to_token,
-        fromAmount=str(quote.from_amount_human),
-        toAmount=str(quote.to_amount_human),
+        fromAmount=_plain_amount(quote.from_amount_human),
+        toAmount=_plain_amount(quote.to_amount_human),
         fromAmountUsd=from_amount_usd,
         toAmountUsd=to_amount_usd,
         exchangeRate=float(quote.exchange_rate),
         priceImpact=float(quote.price_impact),
-        estimatedGas=str(quote.gas_cost_usd),
+        estimatedGas=_plain_amount(quote.gas_cost_usd),
         gasUsd=float(quote.gas_cost_usd),
         route=quote.provider,
         priceImprovementUsd=getattr(quote, "price_improvement_usd", None),
         runnerUpProvider=getattr(quote, "runner_up_provider", None),
-        expiresAt=expires_at.isoformat(),
+        expiresAt=_quote_expires_at(quote),
         minReceived=_human_min_received(quote),
         slippage=body.slippage or 0.5,
         estimatedDuration=quote.estimated_time,
@@ -4186,7 +4382,7 @@ async def execute_terminal_swap(
     """
     Execute a previously created terminal quote for the authenticated user.
     """
-    from bot.services.swap_engine import SwapEngine, SwapError
+    from bot.services.swap_engine import SwapError
 
     user_id = require_proof_of_possession(auth_payload)
 
@@ -4222,14 +4418,30 @@ async def execute_terminal_swap(
         )
     _require_server_signing_wallet(wallet)
 
+    # execute_swap can wait a long time for this wallet's lock and then for the
+    # chain. Give the pooled connection back first: the engine opens its own
+    # short sessions, and nothing below reads from this one.
+    signing_wallet_id = wallet.id
+    db.close()
+
     try:
-        swap = await SwapEngine().execute_swap(
+        swap = await _swap_engine().execute_swap(
             quote=quote,
-            wallet_id=wallet.id,
+            wallet_id=signing_wallet_id,
             user_id=user_id,
             idempotency_key=body.quoteId,
         )
     except SwapError as exc:
+        from bot.services.error_guidance import (
+            SWAP_UNCONFIRMED_NEXT,
+            SWAP_UNCONFIRMED_TEXT,
+            is_outcome_unknown,
+        )
+
+        if is_outcome_unknown(exc):
+            raise HTTPException(
+                status_code=400, detail=f"{SWAP_UNCONFIRMED_TEXT} {SWAP_UNCONFIRMED_NEXT}"
+            )
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Swap execution failed: {exc}")
@@ -4264,7 +4476,7 @@ async def build_terminal_swap(
     client-side; the server never holds the key. Returns the unsigned swap tx plus
     an optional ERC-20 approval tx. Pair with POST /swap/record after broadcast.
     """
-    from bot.services.swap_engine import SwapEngine, SwapError
+    from bot.services.swap_engine import SwapError
 
     try:
         amount = float(body.amount)
@@ -4288,7 +4500,7 @@ async def build_terminal_swap(
             tier = _SOLANA_PRIORITY_TIERS.get(
                 (body.priority or "normal").lower(), _SOLANA_PRIORITY_TIERS["normal"]
             )
-            quote, payload = await SwapEngine().build_external_solana_swap(
+            quote, payload = await _swap_engine().build_external_solana_swap(
                 from_token=from_symbol,
                 to_token=to_symbol,
                 amount=amount,
@@ -4303,7 +4515,7 @@ async def build_terminal_swap(
                 ),
             )
         else:
-            quote, payload = await SwapEngine().build_external_evm_swap(
+            quote, payload = await _swap_engine().build_external_evm_swap(
                 from_chain=body.fromChain,
                 to_chain=body.toChain,
                 from_token=from_symbol,
@@ -4331,23 +4543,19 @@ async def build_terminal_swap(
         "to_symbol": to_symbol,
     }
 
-    expires_at = datetime.utcnow() + timedelta(
-        seconds=getattr(quote, "expires_in", _QUOTE_TTL_SECONDS)
-    )
-
     common = dict(
         quoteId=quote_id,
         fromToken=_webapp_swap_token(from_symbol, body.fromChain),
         toToken=_webapp_swap_token(to_symbol, body.toChain),
-        fromAmount=str(quote.from_amount_human),
-        toAmount=str(quote.to_amount_human),
+        fromAmount=_plain_amount(quote.from_amount_human),
+        toAmount=_plain_amount(quote.to_amount_human),
         minReceived=_human_min_received(quote),
         priceImpact=float(quote.price_impact),
         gasUsd=float(quote.gas_cost_usd),
         route=quote.provider,
         priceImprovementUsd=getattr(quote, "price_improvement_usd", None),
         runnerUpProvider=getattr(quote, "runner_up_provider", None),
-        expiresAt=expires_at.isoformat(),
+        expiresAt=_quote_expires_at(quote),
     )
 
     if is_solana:
@@ -4564,8 +4772,8 @@ async def get_terminal_swaps(
             txHash=swap.tx_hash,
             bridgeTxHash=swap.bridge_tx_hash,
             destinationTxHash=swap.destination_tx_hash,
-            createdAt=swap.created_at.isoformat() if swap.created_at else "",
-            completedAt=swap.completed_at.isoformat() if swap.completed_at else None,
+            createdAt=_iso_utc(swap.created_at) if swap.created_at else "",
+            completedAt=_iso_utc(swap.completed_at) if swap.completed_at else None,
             errorMessage=swap.error_message,
         )
         for swap in swaps
@@ -4612,8 +4820,8 @@ async def get_my_swaps(
             txHash=swap.tx_hash,
             bridgeTxHash=swap.bridge_tx_hash,
             destinationTxHash=swap.destination_tx_hash,
-            createdAt=swap.created_at.isoformat() if swap.created_at else "",
-            completedAt=swap.completed_at.isoformat() if swap.completed_at else None,
+            createdAt=_iso_utc(swap.created_at) if swap.created_at else "",
+            completedAt=_iso_utc(swap.completed_at) if swap.completed_at else None,
             errorMessage=swap.error_message,
         )
         for swap in swaps
@@ -4664,8 +4872,8 @@ async def get_my_swap_detail(
         txHash=swap.tx_hash,
         bridgeTxHash=swap.bridge_tx_hash,
         destinationTxHash=swap.destination_tx_hash,
-        createdAt=swap.created_at.isoformat() if swap.created_at else "",
-        completedAt=swap.completed_at.isoformat() if swap.completed_at else None,
+        createdAt=_iso_utc(swap.created_at) if swap.created_at else "",
+        completedAt=_iso_utc(swap.completed_at) if swap.completed_at else None,
         errorMessage=swap.error_message,
     )
 
@@ -4716,7 +4924,7 @@ async def get_my_wallets(
         LinkedWallet(
             address=wallet.address,
             chainType=wallet.chain_type or "evm",
-            linkedAt=wallet.created_at.isoformat() if wallet.created_at else "",
+            linkedAt=_iso_utc(wallet.created_at) if wallet.created_at else "",
             provider=wallet.wallet_provider or "local",
             name=wallet.name,
         )
@@ -4957,8 +5165,8 @@ def _battle_response(battle) -> WebAppBattleEntry:
         status=battle.status,
         outcome=battle.outcome,
         pnl_usd=float(battle.pnl_usd) if battle.pnl_usd is not None else None,
-        expiry_at=battle.expiry_at.isoformat() if battle.expiry_at else "",
-        created_at=battle.created_at.isoformat() if battle.created_at else "",
+        expiry_at=_iso_utc(battle.expiry_at) if battle.expiry_at else "",
+        created_at=_iso_utc(battle.created_at) if battle.created_at else "",
     )
 
 
@@ -5241,7 +5449,7 @@ def _ticket_to_webapp(ticket: SupportTicket) -> Dict:
         "message": ticket.message,
         "category": ticket.category,
         "adminReply": ticket.admin_reply,
-        "createdAt": ticket.created_at.isoformat() if ticket.created_at else None,
+        "createdAt": _iso_utc(ticket.created_at) if ticket.created_at else None,
     }
 
 

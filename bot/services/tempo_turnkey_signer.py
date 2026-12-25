@@ -12,6 +12,7 @@ No raw key ever leaves Turnkey — strictly more secure than the local-key path.
 """
 
 import logging
+from typing import Optional
 
 from pytempo.models import Signature, SECP256K1_N, SECP256K1_HALF_N
 
@@ -44,12 +45,14 @@ def normalize_vrs(r: int, s: int, v: int) -> Signature:
     return Signature(r=r, s=s, v=v)
 
 
-async def sign_tempo_hash(address: str, hash32: bytes) -> Signature:
+async def sign_tempo_hash(address: str, hash32: bytes, organization_id: Optional[str]) -> Signature:
     """Sign a 32-byte Tempo signing hash via Turnkey; return a pytempo Signature.
 
     Args:
         address: The signer's address (sender or fee payer) — Turnkey ``signWith``.
         hash32: The 32-byte keccak hash from ``tx.get_signing_hash(...)``.
+        organization_id: The Turnkey org holding the key: the user's sub-org for a
+            user wallet, None (parent org) for a hot wallet.
     """
     if len(hash32) != 32:
         raise ValueError(f"hash must be 32 bytes, got {len(hash32)}")
@@ -62,7 +65,7 @@ async def sign_tempo_hash(address: str, hash32: bytes) -> Signature:
         sign_with=address,
         encoding="PAYLOAD_ENCODING_HEXADECIMAL",
         hash_function="HASH_FUNCTION_NO_OP",  # payload is already the final hash
-        organization_id=None,  # main org — matches hot-wallet + user signing
+        organization_id=organization_id,
     )
 
     r = _to_int("r", result.get("r", ""))

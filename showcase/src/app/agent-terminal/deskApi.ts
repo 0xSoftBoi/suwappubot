@@ -1,13 +1,14 @@
 /**
- * Thin, browser-safe client for the public Suwappu endpoints the Agent Desk
- * exposes as WebMCP site tools.
+ * Thin, browser-safe client for the Suwappu endpoints the Agent Desk uses.
  *
- * Every endpoint here is unauthenticated and read-only. Nothing in this file
- * can move funds: the only "write" in the Desk is a proposal that a human has
- * to approve in the page UI, and the signing itself happens in the user's own
- * wallet surface (Telegram / Terminal), never here.
+ * Everything exposed as a WebMCP site tool is unauthenticated and read-only.
+ * The one exception is the spend-policy section at the end, which only the
+ * human's own buttons call, with a key they paste. Nothing in this file can
+ * move funds: trades are proposals a human approves in the page UI, and the
+ * signing happens in the user's own wallet surface (Telegram / Terminal).
  */
 import { API_BASE_URL } from '@/lib/links';
+import type { SpendPolicyBody } from './mandate';
 
 export interface ChainInfo {
   id: number;
@@ -93,7 +94,15 @@ export interface PreviewParams {
   order?: RouteOrder;
 }
 
-class DeskApiError extends Error {}
+export class DeskApiError extends Error {
+  constructor(
+    message: string,
+    /** The API's stable error_code, when it sent one. */
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
 
 async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${API_BASE_URL}${path}`, {
@@ -152,4 +161,58 @@ export function previewSwap(
   });
   if (params.slippage !== undefined) qs.set('slippage', String(params.slippage));
   return getJson<SwapPreview>(`/public/swap/preview?${qs}`, signal);
+}
+
+// ── Server-side enforcement: agent spend policies ───────────────────
+//
+// GET/POST/DELETE /v1/agent/policies, called with the agent's bearer token,
+// which the human pastes into the page and which lives only in this tab's
+// session storage.
+
+export interface SpendPolicy {
+  id: string;
+  name: string;
+}
+
+async function authedJson<T>(
+  method: 'GET' | 'POST' | 'DELETE',
+  path: string,
+  apiKey: string,
+  body?: unknown,
+): Promise<T> {
+  const res = await fetch(`${API_BASE_URL}${path}`, {
+    method,
+    headers: {
+      Accept: 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const parsed = (await res.json().catch(() => null)) as
+    | (T & { error?: string; error_code?: string; hint?: string; details?: unknown })
+    | null;
+  if (!res.ok || parsed === null) {
+    const detail =
+      (parsed && [parsed.error, parsed.hint, parsed.details && JSON.stringify(parsed.details)].filter(Boolean).join(' ')) ||
+      `${res.status} ${res.statusText}`;
+    throw new DeskApiError(detail, parsed?.error_code);
+  }
+  return parsed as T;
+}
+
+/** `replaced` lists the earlier policies this install actually retired. */
+export function installSpendPolicy(
+  apiKey: string,
+  body: SpendPolicyBody,
+): Promise<{ policy: SpendPolicy; replaced: string[] }> {
+  return authedJson('POST', '/v1/agent/policies', apiKey, body);
+}
+
+export function listSpendPolicies(apiKey: string): Promise<{ policies: SpendPolicy[] }> {
+  return authedJson('GET', '/v1/agent/policies', apiKey);
+}
+
+export function deleteSpendPolicy(apiKey: string, id: string): Promise<{ deleted: boolean }> {
+  return authedJson('DELETE', `/v1/agent/policies/${encodeURIComponent(id)}`, apiKey);
 }

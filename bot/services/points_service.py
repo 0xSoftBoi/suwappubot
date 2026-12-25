@@ -33,9 +33,44 @@ from database.db import get_session
 
 logger = logging.getLogger(__name__)
 
+OUT_OF_STOCK_MESSAGE = "That reward is out of stock — your points were not spent."
+
+
+class _OutOfStockError(Exception):
+    """Raised inside a redemption transaction so the whole transaction rolls back."""
+
 
 class PointsService:
     """Service for managing user points, XP, and rewards."""
+
+    @staticmethod
+    def _take_reward_stock(session: Session, reward_id: int) -> bool:
+        """Take one unit of a limited reward inside the caller's transaction.
+
+        MONEY-PATH: the check and the decrement are one conditional UPDATE, so two
+        users racing for the last unit cannot both get it (the UserPoints lock does
+        not serialize them, because they hold different rows). Mirrors api-ts
+        PointsService.redeemReward, including its lock order: points row, then reward.
+
+        Call it AFTER flushing the PointRedemption row, so a retry with the same
+        idempotency key conflicts there and replays the original outcome instead of
+        seeing the stock that its first attempt used up.
+
+        Returns True if a unit was taken, False if the reward is unlimited (stock is
+        NULL). Raises _OutOfStockError when none is left; the caller must let it leave
+        ``get_session()`` so that nothing is spent.
+        """
+        row = session.query(Reward.stock).filter(Reward.id == reward_id).first()
+        if row is not None and row.stock is None:
+            return False
+        taken = (
+            session.query(Reward)
+            .filter(Reward.id == reward_id, Reward.stock >= 1)
+            .update({Reward.stock: Reward.stock - 1}, synchronize_session=False)
+        )
+        if taken != 1:
+            raise _OutOfStockError()
+        return True
 
     def _get_locked_points_account(
         self, session: Session, user_id: int, create: bool = False
@@ -428,6 +463,7 @@ class PointsService:
         reward_value: str,
         duration_days: Optional[int] = None,
         idempotency_key: Optional[str] = None,
+        reward_id: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """
         Spend points on a reward.
@@ -444,6 +480,9 @@ class PointsService:
         double-charging points — caught below and replayed as the original
         success (H6 durable guard; the in-process cache in mobile.py is the
         fast path, this is the durable one that survives worker restarts).
+
+        ``reward_id`` is the catalogue reward being redeemed. Pass it whenever there
+        is one: it is what makes a limited reward's stock count down.
 
         Returns:
             Tuple of (success, message)
@@ -500,6 +539,12 @@ class PointsService:
                     extra_data={"reward_type": reward_type, "reward_value": reward_value},
                 )
                 session.add(tx)
+
+                if reward_id is not None:
+                    session.flush()
+                    self._take_reward_stock(session, reward_id)
+        except _OutOfStockError:
+            return False, OUT_OF_STOCK_MESSAGE
         except IntegrityError:
             success, message, _redemption = self._replay_idempotent_redemption(
                 user_id, idempotency_key, amount
@@ -810,11 +855,15 @@ class PointsService:
                         extra_data={"reward_type": "subscription", "tier": reward_value},
                     )
                 )
+                session.flush()
+                self._take_reward_stock(session, reward_id)
 
             logger.info(
                 f"User {user_id} redeemed {reward_cost} pts -> {granted_tier} until {expiry_iso}"
             )
             return True, f"{granted_tier} active until {expiry_iso}", expiry_iso
+        except _OutOfStockError:
+            return False, OUT_OF_STOCK_MESSAGE, None
         except IntegrityError:
             # H6 durable replay: the retried INSERT conflicted on
             # UNIQUE(user_id, idempotency_key) — replay the original outcome
@@ -961,6 +1010,7 @@ class PointsService:
                 # without ending the transaction.
                 session.flush()
                 order_id = order.id
+                stock_taken = self._take_reward_stock(session, reward_id)
 
                 # --- (4) call the provider ---
                 # TODO(redemption): move fulfill outside the debit txn — a slow/
@@ -994,6 +1044,11 @@ class PointsService:
                 # --- (5b) failed/disabled: REFUND inside the SAME transaction ---
                 account.current_points += reward_cost
                 account.points_spent -= reward_cost
+                if stock_taken:
+                    # Return the unit too; this transaction still holds the reward row.
+                    session.query(Reward).filter(
+                        Reward.id == reward_id, Reward.stock.isnot(None)
+                    ).update({Reward.stock: Reward.stock + 1}, synchronize_session=False)
                 redemption.status = "refunded"
                 order.status = "refunded"
                 order.provider_ref = provider_ref
@@ -1016,6 +1071,8 @@ class PointsService:
                     f"(order {order_id}, {reward_cost} pts, reason={order.error})"
                 )
                 return False, refund_message, order_id
+        except _OutOfStockError:
+            return False, OUT_OF_STOCK_MESSAGE, None
         except IntegrityError:
             # H6 durable replay: the retried INSERT/flush conflicted on
             # UNIQUE(user_id, idempotency_key) — replay the original outcome

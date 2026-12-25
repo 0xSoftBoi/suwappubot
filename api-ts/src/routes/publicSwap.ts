@@ -14,6 +14,7 @@ import { withSigningFallback } from '../services/FallbackSigningService'
 import { type AuthUser, flexAuth } from '../middleware/flexAuth'
 import { ipRateLimit } from '../middleware/ipRateLimit'
 import { runEffectEither } from '../runtime'
+import { parseSlippageParam } from './validators'
 import {
 	cacheKeys,
 	chainKeyFromId,
@@ -617,6 +618,13 @@ publicSwapRoutes.get('/quote', flexAuth(), async (c) => {
 				)
 			}
 
+			const slippageFraction = parseSlippageParam(slippage, DEFAULT_SLIPPAGE)
+			if (slippageFraction === null) {
+				return yield* Effect.fail(
+					new ValidationError({ message: 'slippage must be a fraction between 0 and 0.5' }),
+				)
+			}
+
 			const quoteParams: QuoteParams = {
 				fromChain,
 				toChain,
@@ -624,7 +632,7 @@ publicSwapRoutes.get('/quote', flexAuth(), async (c) => {
 				toToken,
 				fromAmount,
 				fromAddress: walletAddress,
-				slippage: slippage ? parseFloat(slippage) : DEFAULT_SLIPPAGE,
+				slippage: slippageFraction,
 				order: order || 'RECOMMENDED',
 			}
 

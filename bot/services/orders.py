@@ -19,8 +19,11 @@ from bot.models.advanced import (
 )
 from bot.models.swap import SwapStatus, SwapTransaction
 from bot.models.favorites import UserSettings
+from bot.services.compliance import compliance_service
+from bot.services.error_guidance import SWAP_UNCONFIRMED_NEXT, SWAP_UNCONFIRMED_TEXT
 from bot.services.price_service import price_service
 from bot.services.swap_engine import SwapEngine
+from bot.utils.exceptions import ScreeningUnavailableError
 from database.db import get_session, run_in_db
 
 logger = logging.getLogger(__name__)
@@ -188,6 +191,19 @@ _PREMATURE_FAILURE_SENTINEL = "[unstarted]"
 # Past this, an order with no swap row never had one, and re-scanning it
 # forever would grow the reconciler's working set without bound.
 _PREMATURE_REEXAMINE_WINDOW = timedelta(hours=24)
+
+# FAILED-with-uncertainty verdicts (funds may have left the wallet; the swap row
+# is UNKNOWN or carries a hash). The tx_poller can later resolve that swap to
+# COMPLETED, but nothing updates the order, so the reconciler re-reads these and
+# _complete_limit_order lets a confirmed submit override the failure. Longer
+# window than the premature one: chain/bridge resolution can take days.
+_UNVERIFIED_FAILURE_PREFIXES = (
+    "The swap could not be completed and its outcome could not be verified",
+    "Execution outcome could not be verified",
+    "The swap was broadcast on-chain but did not complete",
+    SWAP_UNCONFIRMED_TEXT,
+)
+_UNVERIFIED_REEXAMINE_WINDOW = timedelta(days=7)
 
 
 def _unresolved_legacy_dca_attempt(session, order):
@@ -875,6 +891,11 @@ class OrderService:
         )
 
         try:
+            # execute_swap would refuse anyway. Asking first saves a provider quote
+            # per order per tick while the sanctions list is down.
+            if compliance_service.screening_unavailable:
+                raise ScreeningUnavailableError()
+
             # 1. Get Wallet
             from bot.services.wallet import WalletService
 
@@ -1052,6 +1073,17 @@ class OrderService:
                         order, reason, needs_verification=needs_verification
                     )
 
+        except ScreeningUnavailableError:
+            # An outage on our side, raised before anything was signed or recorded.
+            # Failing the order would kill a stop-loss for good, so it goes back to
+            # PENDING and the next ticks try again while its price condition holds.
+            requeued = await run_in_db(lambda: self._requeue_limit_order(order.id))
+            logger.warning(
+                "Limit order %d not executed: sanctions screening is unavailable. %s",
+                order.id,
+                "Back to PENDING." if requeued else "Its status had already changed; left alone.",
+            )
+
         except Exception as e:
             logger.error(f"Limit order execution failed for order {order.id}: {e}")
             # Record WHY and tell the user. This path used to write a bare
@@ -1105,7 +1137,11 @@ class OrderService:
             sent_maybe = existing is not None and (
                 existing[2] is not None or existing[1] == SwapStatus.UNKNOWN.value
             )
-            if sent_maybe:
+            if existing is not None and existing[1] == SwapStatus.UNKNOWN.value and existing[2]:
+                # tx_poller follows this hash to a real outcome, so the user has
+                # something to wait for rather than a chain to go and read.
+                reason = f"{SWAP_UNCONFIRMED_TEXT} {SWAP_UNCONFIRMED_NEXT}"
+            elif sent_maybe:
                 reason = (
                     "The swap could not be completed and its outcome could not be "
                     "verified. Funds may have left your wallet, so do NOT assume nothing "
@@ -1135,6 +1171,31 @@ class OrderService:
                     order.id,
                     notify_exc,
                 )
+
+    @staticmethod
+    def _requeue_limit_order(order_id: int) -> bool:
+        """Put a TRIGGERED limit order back to PENDING. True if it changed.
+
+        Only for an attempt known to have ended before a swap row or a broadcast.
+        Conditional on TRIGGERED, like _fail_limit_order: if another replica's
+        reconciliation pass got here first, its verdict stands.
+        """
+        with get_session() as session:
+            changed = (
+                session.query(LimitOrder)
+                .filter(
+                    LimitOrder.id == order_id,
+                    LimitOrder.status == OrderStatus.TRIGGERED.value,
+                )
+                .update(
+                    {
+                        LimitOrder.status: OrderStatus.PENDING.value,
+                        LimitOrder.execution_price: None,
+                    },
+                    synchronize_session=False,
+                )
+            )
+            return bool(changed)
 
     @staticmethod
     def _complete_limit_order(order_id: int, tx_hash: Optional[str]):
@@ -1236,6 +1297,11 @@ class OrderService:
                 # never reopened or re-notified.
                 if not (db_order.error_message or "").startswith(_PREMATURE_FAILURE_SENTINEL):
                     return False
+                # Another premature verdict is not a correction. It leaves the
+                # sentinel in place, so accepting it would report "changed" and
+                # message the user again on every pass.
+                if reason.startswith(_PREMATURE_FAILURE_SENTINEL):
+                    return False
 
             db_order.status = OrderStatus.FAILED.value
             db_order.error_message = _truncate_reason(reason)
@@ -1260,6 +1326,7 @@ class OrderService:
             # wrong (see _PREMATURE_FAILURE_SENTINEL); a hash, an UNKNOWN
             # outcome or a real swap failure is settled and is not reopened.
             reexamine_cutoff = datetime.utcnow() - _PREMATURE_REEXAMINE_WINDOW
+            unverified_cutoff = datetime.utcnow() - _UNVERIFIED_REEXAMINE_WINDOW
             orders = (
                 session.query(LimitOrder)
                 .filter(
@@ -1271,6 +1338,16 @@ class OrderService:
                             LimitOrder.error_message.like(f"{_PREMATURE_FAILURE_SENTINEL}%"),
                             LimitOrder.updated_at >= reexamine_cutoff,
                         ),
+                        and_(
+                            LimitOrder.status == OrderStatus.FAILED.value,
+                            or_(
+                                *[
+                                    LimitOrder.error_message.like(f"{p}%")
+                                    for p in _UNVERIFIED_FAILURE_PREFIXES
+                                ]
+                            ),
+                            LimitOrder.updated_at >= unverified_cutoff,
+                        ),
                     )
                 )
                 .all()
@@ -1278,6 +1355,9 @@ class OrderService:
             out = []
             for o in orders:
                 swap = _find_swap_for_key(session, _limit_order_key(o))
+                if swap is None and o.status == OrderStatus.FAILED.value:
+                    # Still no swap row, so the recorded verdict stands.
+                    continue
                 out.append(
                     (
                         o.id,
@@ -1524,9 +1604,27 @@ class OrderService:
                         DCAOrder.id == order.id,
                         DCAOrder.executions_completed == expected,
                     )
+                    # Row lock: without it two replicas recovering the same
+                    # settled tranche both pass the counter check before either
+                    # writes. The loser blocks here, then re-evaluates the
+                    # counter filter against the winner's commit and gets None.
+                    .with_for_update()
                     .first()
                 )
                 if db_order is None:
+                    return False
+                # Belt and braces (and the only guard on dialects that ignore
+                # FOR UPDATE): the same settled trade is never recorded twice.
+                if (
+                    tx_hash
+                    and session.query(DCAExecution.id)
+                    .filter(
+                        DCAExecution.dca_order_id == order.id,
+                        DCAExecution.tx_hash == tx_hash,
+                    )
+                    .first()
+                    is not None
+                ):
                     return False
                 db_order.executions_completed += 1
                 # `or 0` on both: the column has a "0" default but a row

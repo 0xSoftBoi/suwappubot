@@ -1,13 +1,15 @@
 import { randomBytes, createHash } from 'node:crypto'
 import { and, eq, gte, isNull, ne, sql } from 'drizzle-orm'
 import { Effect, Either, Option } from 'effect'
-import { Hono } from 'hono'
+import { type Context, Hono } from 'hono'
 import { z } from 'zod'
 import { requireDb, organizations, organizationMembers, apiKeys, apiUsageEvents, subscriptions } from '../db'
 import { mapErrorToResponse } from '../errors'
 import { flexAuth } from '../middleware'
+import { internalActingUser } from '../middleware/internalAuth'
 import { runEffectEither } from '../runtime'
 import { UserService } from '../services'
+import { isUniqueViolation } from '../services/bank/db'
 
 export const enterpriseRoutes = new Hono()
 
@@ -144,7 +146,9 @@ enterpriseRoutes.post('/orgs', async (c) => {
 						.where(eq(organizations.ownerId, userId)),
 				catch: (e) => (e instanceof Error ? e : new Error(String(e))),
 			})
-			if (ownedCount >= MAX_ORGS_PER_OWNER) throw new Error('Organization limit reached')
+			if (ownedCount >= MAX_ORGS_PER_OWNER) {
+				return yield* Effect.fail(new Error('Organization limit reached'))
+			}
 
 			// One transaction: an org whose owner-membership insert failed is
 			// unmanageable through the API and permanently burns its slug.
@@ -175,7 +179,7 @@ enterpriseRoutes.post('/orgs', async (c) => {
 		// The unique constraint is the real uniqueness check (a pre-check
 		// SELECT races with concurrent creates); normalize the Postgres
 		// violation to the 409 the dashboard's retry logic expects.
-		if (/duplicate key|unique constraint|Slug already taken/i.test(err.message)) {
+		if (isUniqueViolation(err)) {
 			return c.json({ error: 'Slug already taken' }, 409)
 		}
 		if (err.message === 'Organization limit reached') {
@@ -198,7 +202,7 @@ enterpriseRoutes.post('/orgs', async (c) => {
 // left the dashboard permanently org-less and re-showing workspace
 // creation on every load.
 
-enterpriseRoutes.get('/orgs/me', async (c) => {
+const getMyOrg = async (c: Context) => {
 	const userId = await resolveUserId(c)
 	if (!userId) return c.json({ error: 'User not found' }, 401)
 
@@ -215,7 +219,7 @@ enterpriseRoutes.get('/orgs/me', async (c) => {
 				catch: (e) => (e instanceof Error ? e : new Error(String(e))),
 			})
 
-			if (!membership) throw new Error('No organization found')
+			if (!membership) return yield* Effect.fail(new Error('No organization found'))
 
 			const org = yield* Effect.tryPromise({
 				try: () =>
@@ -225,7 +229,7 @@ enterpriseRoutes.get('/orgs/me', async (c) => {
 				catch: (e) => (e instanceof Error ? e : new Error(String(e))),
 			})
 
-			if (!org) throw new Error('No organization found')
+			if (!org) return yield* Effect.fail(new Error('No organization found'))
 
 			return { org, role: membership.role }
 		}),
@@ -239,11 +243,12 @@ enterpriseRoutes.get('/orgs/me', async (c) => {
 	}
 
 	return c.json(result.right)
-})
+}
+enterpriseRoutes.get('/orgs/me', getMyOrg)
 
 // ─── GET /enterprise/orgs/:orgId ────────────────────────────────────────────
 
-enterpriseRoutes.get('/orgs/:orgId', async (c) => {
+const getOrg = async (c: Context<any, '/orgs/:orgId'>) => {
 	const membership = await resolveMembership(c, c.req.param('orgId'), ['owner', 'admin', 'member', 'viewer'])
 	if (!membership) return c.json({ error: 'Not a member of this organization' }, 403)
 	const orgId = membership.orgId
@@ -261,7 +266,7 @@ enterpriseRoutes.get('/orgs/:orgId', async (c) => {
 						.limit(1),
 				catch: (e) => (e instanceof Error ? e : new Error(String(e))),
 			})
-			if (!org) throw new Error('Organization not found')
+			if (!org) return yield* Effect.fail(new Error('Organization not found'))
 
 			const [{ count }] = yield* Effect.tryPromise({
 				try: () =>
@@ -295,7 +300,8 @@ enterpriseRoutes.get('/orgs/:orgId', async (c) => {
 	}
 
 	return c.json({ org: result.right })
-})
+}
+enterpriseRoutes.get('/orgs/:orgId', getOrg)
 
 // ─── PATCH /enterprise/orgs/:orgId ──────────────────────────────────────────
 
@@ -325,7 +331,7 @@ enterpriseRoutes.patch('/orgs/:orgId', async (c) => {
 						}),
 					catch: (e) => (e instanceof Error ? e : new Error(String(e))),
 				})
-				if (existing) throw new Error('Slug already taken')
+				if (existing) return yield* Effect.fail(new Error('Slug already taken'))
 			}
 
 			const [updated] = yield* Effect.tryPromise({
@@ -343,7 +349,9 @@ enterpriseRoutes.patch('/orgs/:orgId', async (c) => {
 
 	if (Either.isLeft(result)) {
 		const err = result.left as Error
-		if (err.message === 'Slug already taken') return c.json({ error: err.message }, 409)
+		if (err.message === 'Slug already taken' || isUniqueViolation(err)) {
+			return c.json({ error: 'Slug already taken' }, 409)
+		}
 		const { status, body } = mapErrorToResponse(result.left)
 		return c.json(body, status as 200)
 	}
@@ -353,7 +361,7 @@ enterpriseRoutes.patch('/orgs/:orgId', async (c) => {
 
 // ─── GET /enterprise/orgs/:orgId/members ────────────────────────────────────
 
-enterpriseRoutes.get('/orgs/:orgId/members', async (c) => {
+const listMembers = async (c: Context<any, '/orgs/:orgId/members'>) => {
 	const membership = await resolveMembership(c, c.req.param('orgId'), ['owner', 'admin', 'member', 'viewer'])
 	if (!membership) return c.json({ error: 'Not a member of this organization' }, 403)
 	const orgId = membership.orgId
@@ -384,7 +392,8 @@ enterpriseRoutes.get('/orgs/:orgId/members', async (c) => {
 	}
 
 	return c.json({ members: result.right })
-})
+}
+enterpriseRoutes.get('/orgs/:orgId/members', listMembers)
 
 // ─── POST /enterprise/orgs/:orgId/members ───────────────────────────────────
 
@@ -438,11 +447,11 @@ enterpriseRoutes.post('/orgs/:orgId/members', async (c) => {
 					}),
 				catch: (e) => {
 					const err = e instanceof Error ? e : new Error(String(e))
-					if (err.message === 'SEAT_LIMIT_EXCEEDED') throw new Error('Seat limit reached')
-					if (err.message.includes('unique') || err.message.includes('duplicate')) {
-						throw new Error('User is already a member')
-					}
-					throw err
+					if (err.message === 'SEAT_LIMIT_EXCEEDED') return new Error('Seat limit reached')
+					// Drizzle wraps the Postgres error ("Failed query: ..."), so the
+					// 23505 code on the cause is the check, not the message text.
+					if (isUniqueViolation(err)) return new Error('User is already a member')
+					return err
 				},
 			})
 
@@ -455,8 +464,8 @@ enterpriseRoutes.post('/orgs/:orgId/members', async (c) => {
 		if (err.message === 'Seat limit reached' || err.message === 'User is already a member') {
 			return c.json({ error: err.message }, 409)
 		}
-		const { status, body } = mapErrorToResponse(result.left)
-		return c.json(body, status as 200)
+		// Unexpected: app.onError logs it and answers a generic 500.
+		throw err
 	}
 
 	return c.json({ member: result.right }, 201)
@@ -498,7 +507,7 @@ enterpriseRoutes.patch('/orgs/:orgId/members/:targetUserId', async (c) => {
 						.returning(),
 				catch: (e) => (e instanceof Error ? e : new Error(String(e))),
 			})
-			if (!updated) throw new Error('Member not found')
+			if (!updated) return yield* Effect.fail(new Error('Member not found'))
 			return updated
 		}),
 	)
@@ -540,11 +549,13 @@ enterpriseRoutes.delete('/orgs/:orgId/members/:targetUserId', async (c) => {
 				catch: (e) => (e instanceof Error ? e : new Error(String(e))),
 			})
 
-			if (!targetMember) throw new Error('Member not found')
-			if (targetMember.role === 'owner') throw new Error('Cannot remove the org owner')
+			if (!targetMember) return yield* Effect.fail(new Error('Member not found'))
+			if (targetMember.role === 'owner') {
+				return yield* Effect.fail(new Error('Cannot remove the org owner'))
+			}
 			// Admins may not remove peer admins — only the owner can do that
 			if (membership.role === 'admin' && targetMember.role === 'admin') {
-				throw new Error('Admins cannot remove other admins')
+				return yield* Effect.fail(new Error('Admins cannot remove other admins'))
 			}
 
 			yield* Effect.tryPromise({
@@ -577,7 +588,7 @@ enterpriseRoutes.delete('/orgs/:orgId/members/:targetUserId', async (c) => {
 
 // ─── GET /enterprise/orgs/:orgId/api-keys ───────────────────────────────────
 
-enterpriseRoutes.get('/orgs/:orgId/api-keys', async (c) => {
+const listApiKeys = async (c: Context<any, '/orgs/:orgId/api-keys'>) => {
 	const membership = await resolveMembership(c, c.req.param('orgId'), ['owner', 'admin', 'member', 'viewer'])
 	if (!membership) return c.json({ error: 'Not a member of this organization' }, 403)
 	const orgId = membership.orgId
@@ -613,7 +624,8 @@ enterpriseRoutes.get('/orgs/:orgId/api-keys', async (c) => {
 	}
 
 	return c.json({ keys: result.right })
-})
+}
+enterpriseRoutes.get('/orgs/:orgId/api-keys', listApiKeys)
 
 // ─── POST /enterprise/orgs/:orgId/api-keys ──────────────────────────────────
 
@@ -639,7 +651,7 @@ const CreateKeySchema = z.object({
 	expiresAt: z.string().datetime().optional(),
 })
 
-enterpriseRoutes.post('/orgs/:orgId/api-keys', async (c) => {
+const createApiKey = async (c: Context<any, '/orgs/:orgId/api-keys'>) => {
 	const membership = await resolveMembership(c, c.req.param('orgId'), ['owner', 'admin'])
 	if (!membership) return c.json({ error: 'Owner or admin role required' }, 403)
 	const orgId = membership.orgId
@@ -690,7 +702,8 @@ enterpriseRoutes.post('/orgs/:orgId/api-keys', async (c) => {
 
 	// Return the raw key ONCE — it cannot be retrieved again
 	return c.json({ key: result.right, rawKey }, 201)
-})
+}
+enterpriseRoutes.post('/orgs/:orgId/api-keys', createApiKey)
 
 // ─── DELETE /enterprise/orgs/:orgId/api-keys/:keyId ─────────────────────────
 
@@ -718,7 +731,7 @@ enterpriseRoutes.delete('/orgs/:orgId/api-keys/:keyId', async (c) => {
 						.returning({ id: apiKeys.id }),
 				catch: (e) => (e instanceof Error ? e : new Error(String(e))),
 			})
-			if (!updated) throw new Error('Key not found or already revoked')
+			if (!updated) return yield* Effect.fail(new Error('Key not found or already revoked'))
 			return updated
 		}),
 	)
@@ -832,4 +845,32 @@ enterpriseRoutes.get('/orgs/:orgId/usage', async (c) => {
 	}
 
 	return c.json(result.right)
+})
+
+// ─── /internal/enterprise — the Telegram bot's /org command ──────────────────
+
+/** Scopes a key created from the bot may carry: read-only. Anything stronger is
+ *  created in the dashboard, behind the user's own login. */
+const BOT_KEY_SCOPES: readonly string[] = ['trade:read', 'portfolio']
+
+/**
+ * The few enterprise operations the Telegram bot performs for a user. Mounted
+ * under /internal, so internalAuth checks X-Internal-Key first; internalActingUser
+ * then requires a named user, and the handlers (the same ones as above) check
+ * that user's membership and role in the organisation. Nothing else from
+ * enterpriseRoutes is reachable with the internal key.
+ */
+export const internalEnterpriseRoutes = new Hono()
+internalEnterpriseRoutes.use('*', internalActingUser())
+internalEnterpriseRoutes.get('/orgs/me', getMyOrg) // before /orgs/:orgId, see above
+internalEnterpriseRoutes.get('/orgs/:orgId', getOrg)
+internalEnterpriseRoutes.get('/orgs/:orgId/members', listMembers)
+internalEnterpriseRoutes.get('/orgs/:orgId/api-keys', listApiKeys)
+internalEnterpriseRoutes.post('/orgs/:orgId/api-keys', async (c) => {
+	const body = await c.req.json().catch(() => null)
+	const scopes = body?.scopes ?? []
+	if (!Array.isArray(scopes) || !scopes.every((s) => BOT_KEY_SCOPES.includes(s))) {
+		return c.json({ error: 'Only read-only scopes can be granted here' }, 403)
+	}
+	return createApiKey(c)
 })

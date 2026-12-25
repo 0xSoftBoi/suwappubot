@@ -4,14 +4,30 @@ export interface Token {
   address: string
   chain: string
   balance: string
-  usdValue: number
+  /** null: no price, so this token is not in the total */
+  usdValue: number | null
   logoUrl?: string
 }
 
 export interface Portfolio {
   totalUsdValue: number
   tokens: Token[]
+  /** When the oldest of these balances was read */
   lastUpdated: string
+  /** Something could not be read or priced just now, so the total may be low */
+  partial?: boolean
+  /** Display names of the chains where some balance could not be read */
+  unreadChains?: string[]
+}
+
+export interface PortfolioHistoryPoint {
+  time: number
+  value: number
+}
+
+export interface PortfolioHistoryResponse {
+  period: string
+  points: PortfolioHistoryPoint[]
 }
 
 export interface ApiError {
@@ -525,10 +541,12 @@ export interface PerpsExecuteParams {
   limitPrice?: number // required when orderType === 'limit'
   tpPrice?: number // market only
   slPrice?: number // market only
+  idempotencyKey?: string // same key on a retry returns the first result
 }
 
 export interface PerpsExecuteResult {
   ok: boolean
+  replayed?: boolean // the first result for a repeated key; no new order was sent
   kind?: 'position' | 'order'
   // Present for a filled market order.
   position?: {
@@ -573,10 +591,12 @@ export interface PredictOrderParams {
   side: 'BUY' | 'SELL'
   amount: number
   price: number
+  idempotencyKey?: string // same key on a retry returns the first result
 }
 
 export interface PredictOrderResult {
   ok: boolean
+  replayed?: boolean // the first result for a repeated key; no new order was sent
   orderId?: string
   error?: string
 }
@@ -674,6 +694,7 @@ export interface FollowedTrader {
   address: string
   name?: string
   copyMode: CopyMode
+  autoCopyPaused?: boolean
   dailyPnl: number
   totalPnl: number
   settings: FollowSettings

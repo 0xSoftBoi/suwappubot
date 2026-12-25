@@ -143,6 +143,10 @@ const requireAsset = (symbol: string, c: string): BankAsset => {
 	return a
 }
 
+/** For use inside Effect.gen: a bare throw there is a defect, which skips Effect.either and stops the whole settle pass. */
+const assetFx = (symbol: string, c: string): Effect.Effect<BankAsset, BankError> =>
+	Effect.try({ try: () => requireAsset(symbol, c), catch: (e) => e as BankError })
+
 const loadWallet = (acct: Pick<BankAccount, 'walletId' | 'walletUserId' | 'address'>): Effect.Effect<Wallet, BankError, DrizzleService> =>
 	bankDb(async (db) => {
 		if (acct.walletId == null || !acct.address) throw bankErr('WALLET_UNAVAILABLE', 'Account has no custody wallet')
@@ -391,7 +395,7 @@ const advance = (t0: BankTransfer): Fx<BankTransfer> =>
 			if (parent.status !== 'confirmed') return t
 		}
 		const from = yield* ledger.getAccountById(t.fromAccount!)
-		const asset = requireAsset(t.asset, t.chain)
+		const asset = yield* assetFx(t.asset, t.chain)
 		const amount = BigInt(t.amountMinor)
 
 		// Atomic, single-row claim: only one worker may execute a pending transfer.
@@ -503,7 +507,7 @@ const settle = (t: BankTransfer): Fx<BankTransfer> =>
 			// fx never persisted a hash => nothing was broadcast; release after a grace period.
 			return Date.now() - t.updatedAt.getTime() > 10 * 60_000 ? yield* failAndReverse(t, 'fx transfer never reached the network', true) : t
 		}
-		const asset = requireAsset(t.asset, t.chain)
+		const asset = yield* assetFx(t.asset, t.chain)
 		const clearing = clearingFor(t)
 		if (!clearing) return yield* patchTransfer(t.id, { metadata: mergeMeta(t, { reviewRequired: true }) })
 
@@ -800,7 +804,7 @@ export const BankTransferServiceLive = Layer.succeed(BankTransferService, {
 			// MONEY-PATH: escrow/pool accounts are owned by the payer/operator but are not theirs to spend.
 			const sysErr = assertSpendable(from, input.systemDebit)
 			if (sysErr) return yield* Effect.fail(sysErr)
-			const asset = yield* Effect.try({ try: () => requireAsset(from.asset, from.chain), catch: (e) => e as BankError })
+			const asset = yield* assetFx(from.asset, from.chain)
 
 			let to: BankAccount | null = null
 			if (input.toAccountId) {
@@ -917,7 +921,7 @@ export const BankTransferServiceLive = Layer.succeed(BankTransferService, {
 			// MONEY-PATH: partner-customer deposits are only attributable on a dedicated per-customer address; legacy shared-wallet accounts cannot sync.
 			if (owner.ownerType === 'partner_customer' && (acct.metadata as Record<string, unknown> | null)?.dedicatedWallet !== true)
 				return yield* Effect.fail(bankErr('POLICY_BLOCKED', 'Deposit sync is disabled for partner accounts on a shared wallet; open a new account (dedicated deposit address)'))
-			const asset = requireAsset(acct.asset, acct.chain)
+			const asset = yield* assetFx(acct.asset, acct.chain)
 			const address = acct.address
 			const onchain = yield* Effect.tryPromise({
 				try: () => (asset.family === 'evm' ? chain.evmTokenBalance(asset, address) : chain.solTokenBalance(asset, address)),

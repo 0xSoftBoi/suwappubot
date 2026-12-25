@@ -4,16 +4,22 @@ Envelope encryption utilities for wallet private keys.
 Uses AES-256-GCM with KMS-wrapped data encryption keys (DEKs).
 """
 
+import asyncio
 import os
 import base64
+import contextvars
 import logging
 import ctypes
-from typing import Optional
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Optional, TypeVar
 from dataclasses import dataclass
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 
 # Encryption scheme identifiers
@@ -143,6 +149,69 @@ def decrypt_private_key_v2(
     finally:
         # Best-effort zeroize
         zeroize(plaintext_dek)
+
+
+# A key operation that has not finished by then fails. It must stay far below the
+# withdraw reconciler's never_broadcast_after (30 min): past that, a claimed
+# withdrawal with no hash is refunded, and a late decrypt would still broadcast it.
+KEY_OP_TIMEOUT_SECONDS = 120.0
+
+# Own small pool, so that hung KMS calls cannot use up the shared DB workers.
+_KEY_OP_WORKERS = 8
+_key_executor: Optional[ThreadPoolExecutor] = None
+_key_executor_lock = threading.Lock()
+
+
+def _get_key_executor() -> ThreadPoolExecutor:
+    global _key_executor
+    with _key_executor_lock:
+        if _key_executor is None:
+            _key_executor = ThreadPoolExecutor(
+                max_workers=_KEY_OP_WORKERS, thread_name_prefix="key-op"
+            )
+        return _key_executor
+
+
+def shutdown_key_executor() -> None:
+    """Drop queued key operations at process shutdown; running ones finish on their own."""
+    global _key_executor
+    with _key_executor_lock:
+        executor, _key_executor = _key_executor, None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+async def run_key_op(fn: Callable[..., T], *args) -> T:
+    """
+    Run a blocking key operation (a decrypt, or a decrypt + sign) off the event loop.
+
+    Decrypting costs a KMS round-trip or a 480k-iteration PBKDF2, plus a wallet row
+    read, so async code must not call it directly. Uses a small executor of its own,
+    and keeps the caller's context variables.
+
+    Raises TimeoutError after KEY_OP_TIMEOUT_SECONDS, queueing included. `fn` may
+    still finish in its thread, but its result is discarded, so nothing it signed can
+    be broadcast. Any other exception of `fn` reaches the caller unchanged.
+
+    - Prefer a `fn` that decrypts, signs and scrubs in one go, so only the signature
+      comes back to the event loop. The result is never cached here.
+    - `fn` must stay synchronous, must not broadcast (a timeout has to mean that nothing
+      was sent), and must not wait on run_key_op() itself, which can deadlock the pool.
+    - Pass loaded, detached wallet rows, and do not await this inside an open
+      get_session() block: `fn` checks out its own connection.
+    - This is a suspension point. Read a nonce that has to stay valid until broadcast
+      after it, or read it again.
+    """
+    future = asyncio.get_running_loop().run_in_executor(
+        _get_key_executor(), contextvars.copy_context().run, fn, *args
+    )
+    try:
+        return await asyncio.wait_for(future, KEY_OP_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError as e:
+        # Worded without "timeout": swap code retries on that word as an RPC fault.
+        raise TimeoutError(
+            f"Wallet key operation abandoned: not finished after {KEY_OP_TIMEOUT_SECONDS:.0f} s"
+        ) from e
 
 
 # --- Database field encoding/decoding ---
@@ -287,6 +356,60 @@ def migrate_to_v2(
             del private_key
 
 
+def _persist_v2_migration(wallet_row, session, private_key: str) -> bool:
+    """
+    Re-encrypt a legacy row with v2 and store it, if nobody else has changed it.
+
+    Every key column is written by one UPDATE that only matches while the row still
+    holds the scheme and ciphertext we decrypted, so the stored ciphertext, nonce and
+    wrapped DEK always come from the same writer. KMS is only called before that
+    UPDATE, never while its row lock is held.
+
+    Commits `session`, or rolls it back and re-raises if the write fails.
+
+    Returns:
+        True if this call migrated the row, False if the row was left as it is
+    """
+    model = type(wallet_row)
+    wallet_id = wallet_row.id
+    old_scheme = wallet_row.encryption_scheme  # may be NULL, which means legacy
+    old_ciphertext = wallet_row.encrypted_private_key
+
+    new_fields = migrate_to_v2(
+        encrypted_private_key=old_ciphertext,
+        encryption_scheme=old_scheme,
+    )
+    if not new_fields:
+        return False
+
+    # The legacy ciphertext is about to be overwritten: prove the new record is readable.
+    if decrypt_wallet_key(**new_fields) != private_key:
+        logger.error(
+            f"Auto-migration of {model.__name__} {wallet_id} failed its round-trip check; "
+            "keeping the legacy record"
+        )
+        return False
+
+    try:
+        migrated = (
+            session.query(model)
+            .filter(
+                model.id == wallet_id,
+                model.encryption_scheme == old_scheme,
+                model.encrypted_private_key == old_ciphertext,
+            )
+            .update(new_fields, synchronize_session=False)
+        )
+        # Win or lose, leave the in-memory row matching what is stored now.
+        session.refresh(wallet_row)
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+
+    return bool(migrated)
+
+
 def get_private_key_with_auto_migrate(
     wallet_row,
     session=None,
@@ -295,9 +418,13 @@ def get_private_key_with_auto_migrate(
     """
     Get a decrypted private key, optionally auto-migrating legacy wallets.
 
+    A failed or lost migration never affects the result: the key has already been
+    decrypted, and the stored row stays readable.
+
     Args:
         wallet_row: SQLAlchemy wallet or hot_wallet row
-        session: Optional DB session for migration commit
+        session: DB session that `wallet_row` was loaded in. Needed to migrate, and must
+            hold no other pending work, because a migration commits it (or rolls it back)
         auto_migrate: Whether to migrate legacy wallets to v2
 
     Returns:
@@ -318,20 +445,21 @@ def get_private_key_with_auto_migrate(
     )
 
     # Auto-migrate if enabled and still on legacy
-    if auto_migrate and settings.auto_migrate_legacy_wallets and scheme != SCHEME_KMS_AESGCM_V2:
+    if (
+        auto_migrate
+        and session is not None
+        and settings.auto_migrate_legacy_wallets
+        and scheme != SCHEME_KMS_AESGCM_V2
+    ):
+        label = f"{type(wallet_row).__name__} {wallet_row.id}"
         try:
-            new_fields = migrate_to_v2(
-                encrypted_private_key=wallet_row.encrypted_private_key,
-                encryption_scheme=scheme,
-            )
-
-            if new_fields and session:
-                for field, value in new_fields.items():
-                    if hasattr(wallet_row, field):
-                        setattr(wallet_row, field, value)
-                session.flush()
-                logger.info(f"Auto-migrated wallet {wallet_row.id} to v2 encryption")
+            if _persist_v2_migration(wallet_row, session, private_key):
+                logger.info(f"Auto-migrated {label} to v2 encryption")
+            else:
+                logger.info(f"Auto-migration of {label} not applied by this call")
         except Exception as e:
-            logger.warning(f"Auto-migration failed for wallet {wallet_row.id}: {e}")
+            # Type only: a SQLAlchemy error's text includes the statement's parameters,
+            # which here are the wallet's encrypted key and wrapped DEK.
+            logger.warning(f"Auto-migration failed for {label}: {type(e).__name__}")
 
     return private_key

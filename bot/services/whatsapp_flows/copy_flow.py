@@ -248,6 +248,19 @@ class CopyFlow(BaseWhatsAppFlow):
                 logger.error(f"unfollow_trader failed for user {db_uid} trader {trader_id}: {exc}")
                 return FlowResponse("Failed to unfollow. Please try again.")
 
+        if text.startswith("resume_"):
+            try:
+                trader_id = int(text.replace("resume_", ""))
+            except ValueError:
+                await self._clear(user_id)
+                return FlowResponse("Invalid selection. Type *copy* to try again.")
+
+            await self._clear(user_id)
+            from bot.services.copy_service import copy_service
+
+            _, message = copy_service.resume_auto_copy(db_uid, trader_id)
+            return FlowResponse(f"{message}\n\nType *copy* to manage copy trades.")
+
         if text.startswith("exec_"):
             try:
                 copy_trade_id = int(text.replace("exec_", ""))
@@ -375,6 +388,15 @@ class CopyFlow(BaseWhatsAppFlow):
             amount = f.get("copy_amount") or 0.0
             pnl = f.get("copy_pnl") or 0.0
             copied = f.get("total_copied") or 0
+            if f.get("auto_paused"):
+                mode = "auto (paused)"
+                rows.append(
+                    {
+                        "id": f"resume_{f['trader_id']}",
+                        "title": f"Resume {name}",
+                        "description": "Auto-copy is paused after repeated failures",
+                    }
+                )
             lines.append(
                 f"{name} | {mode} | ${amount:.0f}/trade | {copied} copies | PnL ${pnl:,.2f}"
             )

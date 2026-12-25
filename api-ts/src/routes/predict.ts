@@ -1,19 +1,47 @@
-import { randomBytes } from 'crypto'
+import { createHash, randomBytes } from 'crypto'
 import { Effect, Either } from 'effect'
 import { Hono } from 'hono'
 import type { Agent } from '../db'
-import { ExternalServiceError, mapErrorToResponse, ValidationError } from '../errors'
+import { ExternalServiceError, mapErrorToResponse, NotFoundError, ValidationError } from '../errors'
 import { buildClobAuthMessage, buildOrderTypedData, hashEip712Order, resolveBuilderCode, ZERO_BYTES32, type ClobOrderData } from '../lib/polymarket-eip712'
 import { logger } from '../lib/logger'
 import { agentError } from '../lib/agentError'
 import { lookupAgentNativeCap } from '../lib/agentWalletCapLookup'
+import { claimIntent, completeIntent, releaseIntent } from '../lib/executionIntentClaim'
 import { agentBearerAuth, regionGate } from '../middleware'
 import { runEffectEither } from '../runtime'
 import { PolymarketService } from '../services/PolymarketService'
 import { PolymarketCredentialService } from '../services/PolymarketCredentialService'
 import { writeAuditLog } from '../services/audit'
+import {
+	type ArchiveEra,
+	ArchiveNotFoundError,
+	ArchiveValidationError,
+	PolymarketArchiveService,
+} from '../services/PolymarketArchiveService'
 import { TurnkeyService } from '../services/TurnkeyService'
 import { formatZodErrors, PlaceOrderSchema } from './validators'
+
+const VALID_ARCHIVE_ERAS: ArchiveEra[] = ['pmxt/v1', 'pmxt/v2', 'third-party/ag6', 'v3']
+
+function parseArchiveEra(raw: string | undefined): ArchiveEra | undefined {
+	if (!raw) return undefined
+	if ((VALID_ARCHIVE_ERAS as string[]).includes(raw)) return raw as ArchiveEra
+	throw new ArchiveValidationError(`Unknown era "${raw}" — expected one of ${VALID_ARCHIVE_ERAS.join(', ')}`)
+}
+
+// Maps archive-specific errors onto the shared AppError taxonomy so
+// mapErrorToResponse produces the right HTTP status (400 for a malformed
+// range/era, 404 for a missing manifest, 502 for anything else upstream).
+function mapArchiveError(e: Error) {
+	if (e instanceof ArchiveValidationError) {
+		return new ValidationError({ message: e.message })
+	}
+	if (e instanceof ArchiveNotFoundError) {
+		return new NotFoundError({ message: e.message, resource: 'archive-manifest' })
+	}
+	return new ExternalServiceError({ message: e.message, service: 'polymarket-archive' })
+}
 
 type AgentContext = {
 	Variables: {
@@ -236,6 +264,14 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 	const orderParams = parsed.data
 	const agentId = String(agent.id)
 
+	// Same header and format as POST /v1/agent/swap/execute.
+	const idempotencyKey = c.req.header('Idempotency-Key')?.trim()
+	if (idempotencyKey && !/^[A-Za-z0-9_.:-]{1,64}$/.test(idempotencyKey)) {
+		return agentError(c, 400, 'VALIDATION_ERROR', 'Invalid Idempotency-Key', {
+			hint: 'Use 1-64 characters from A-Za-z0-9_.:-',
+		})
+	}
+
 	// MONEY-PATH. Fail-closed wallet cap gate. Prediction orders move USDC via
 	// signed EIP-712 payloads, so a native-value cap cannot be evaluated for
 	// them: block placement entirely while any cap policy exists. Same lookup as
@@ -287,11 +323,65 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 		}
 	}
 
+	// MONEY-PATH. With a key, claim it before anything is signed. The claim is only
+	// given up when the order certainly was not placed; an unknown outcome keeps
+	// it, so the same key can never place a second order.
+	let claimId: string | null = null
+	const fingerprint = createHash('sha256')
+		.update(JSON.stringify([orderParams.tokenId, orderParams.side, orderParams.price, orderParams.size]))
+		.digest('hex')
+	if (idempotencyKey) {
+		const claim = await runEffectEither(
+			claimIntent({
+				principalKey: `agent:${agentId}:predict_order`,
+				idempotencyKey,
+				intentType: 'predict_order',
+				fingerprint,
+			}),
+		)
+		if (Either.isLeft(claim)) {
+			logger.error({ event: 'predict_order_claim_failed', agentId, error: String(claim.left) }, '[Predict] idempotency claim failed')
+			c.header('Retry-After', '5')
+			return agentError(c, 503, 'INTERNAL', 'Could not record the Idempotency-Key, so nothing was signed or sent. Retry shortly with the same key.')
+		}
+		if (claim.right.id === null) {
+			const { prior } = claim.right
+			if (prior.fingerprint !== fingerprint) {
+				return agentError(c, 409, 'VALIDATION_ERROR', 'This Idempotency-Key was already used for a different order.', {
+					hint: 'Use a new key for a new order.',
+				})
+			}
+			if (prior.response !== undefined) return c.json({ order: prior.response })
+			return agentError(c, 409, 'VALIDATION_ERROR', 'This order was already submitted and has no confirmed result yet.', {
+				hint: 'Check GET /v1/agent/predict/orders and /positions before placing it again with a new key.',
+			})
+		}
+		claimId = claim.right.id
+	}
+	// If this write fails the claim simply stays, which can only block a repeat.
+	const settle = async (write: ReturnType<typeof completeIntent> | ReturnType<typeof releaseIntent>) => {
+		const settled = await runEffectEither(write)
+		if (Either.isLeft(settled)) {
+			logger.error({ event: 'predict_order_claim_not_updated', agentId, claimId, error: String(settled.left) }, '[Predict] idempotency claim not updated')
+		}
+	}
+	// True from the moment the order is sent until the CLOB gives a clear answer.
+	let outcomeUnknown = false
+
 	const result = await runEffectEither(
 		Effect.gen(function* () {
 			const pm = yield* PolymarketService
 			const credService = yield* PolymarketCredentialService
 			const turnkey = yield* TurnkeyService
+
+			// MONEY-PATH: everything below signs with this sub-org, so check with
+			// Turnkey that it is this agent's before the first signature.
+			const signer = { address: managedWalletAddress(agent), subOrgId: managedSubOrgId(agent) }
+			if (signer.address && signer.subOrgId) {
+				yield* turnkey.verifyAgentWallet(agent.id, signer.subOrgId, signer.address, 'evm').pipe(
+					Effect.mapError((e) => new ExternalServiceError({ message: e.message, service: 'turnkey' })),
+				)
+			}
 
 			// Step 1: Get or lazy-init CLOB API credentials
 			let credentials = yield* credService.getCredentials(agentId, managedWalletAddress(agent))
@@ -398,8 +488,12 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 				builder: builderCode,
 			}
 
-			const typedData = buildOrderTypedData(orderData, negRisk)
-			const orderHash = hashEip712Order(typedData)
+			// Encoding throws on amounts it cannot express (e.g. a size of 1e30). Fail
+			// normally, so the claim is released: nothing has been signed.
+			const orderHash = yield* Effect.try({
+				try: () => hashEip712Order(buildOrderTypedData(orderData, negRisk)),
+				catch: () => new ValidationError({ message: 'Order cannot be encoded. Check price and size.' }),
+			})
 
 			// Sign via Turnkey (pre-hashed, use NO_OP)
 			const hashHex = orderHash.startsWith('0x') ? orderHash.slice(2) : orderHash
@@ -415,15 +509,21 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 			// the digest above so the serialized REST body matches the signature.
 			// orderType defaults to GTC (resting limit order); FOK/FAK/GTD can be
 			// surfaced later via the request schema.
+			outcomeUnknown = true
 			const clobOrder = yield* pm.placeOrder(credentials, walletAddress, {
 				order: orderData,
 				signature: sig.signature,
 				orderType: 'GTC',
 			}).pipe(
-				Effect.mapError((e) => new ExternalServiceError({
-					message: `CLOB order placement failed: ${e.message}`,
-					service: 'polymarket-clob',
-				})),
+				Effect.mapError((e) => {
+					const { status } = e as { status?: number }
+					// 408 is a timeout, not a refusal.
+					outcomeUnknown = !(status !== undefined && status >= 400 && status < 500 && status !== 408)
+					return new ExternalServiceError({
+						message: `CLOB order placement failed: ${e.message}`,
+						service: 'polymarket-clob',
+					})
+				}),
 			)
 
 			return clobOrder
@@ -432,9 +532,25 @@ predictRoutes.post('/order', agentBearerAuth(), regionGate(), async (c) => {
 
 	if (Either.isLeft(result)) {
 		const { status, body } = mapErrorToResponse(result.left)
+		if (claimId && !outcomeUnknown) await settle(releaseIntent(claimId))
+		if (claimId && outcomeUnknown) {
+			return c.json(
+				{
+					...body,
+					retryable: false,
+					error_guidance: 'The order may have been placed. Check GET /v1/agent/predict/orders and /positions before placing it again with a new key.',
+				},
+				status,
+			)
+		}
 		return c.json(body, status)
 	}
 
+	if (claimId) {
+		// The CLOB can answer 200 with success=false: nothing was placed.
+		const refused = (result.right as { success?: boolean }).success === false
+		await settle(refused ? releaseIntent(claimId) : completeIntent(claimId, fingerprint, result.right))
+	}
 	return c.json({ order: result.right })
 })
 
@@ -581,6 +697,128 @@ predictRoutes.get('/orders', agentBearerAuth(), regionGate(), async (c) => {
 	}
 
 	return c.json({ orders: result.right })
+})
+
+// ---------- Historical archive (archive.pendulumflow.com) ----------
+//
+// Read-only metadata + deterministic URL construction over the free,
+// donation-funded, no-auth Polymarket orderbook Parquet archive. No trade
+// execution or wallet involvement here — these are informational endpoints
+// for agents doing historical research. See PolymarketArchiveService for the
+// era registry (pmxt/v1, pmxt/v2, v3) and their caveats.
+
+// GET /v1/agent/predict/archive/info — static era registry + license/attribution
+predictRoutes.get('/archive/info', async (c) => {
+	const result = await runEffectEither(
+		Effect.gen(function* () {
+			const archive = yield* PolymarketArchiveService
+			return yield* archive.getInfo()
+		}),
+	)
+
+	if (Either.isLeft(result)) {
+		const { status, body } = mapErrorToResponse(result.left)
+		return c.json(body, status)
+	}
+
+	return c.json(result.right)
+})
+
+// GET /v1/agent/predict/archive/coverage?era= — fetch <prefix>COVERAGE.json (cached)
+predictRoutes.get('/archive/coverage', async (c) => {
+	const result = await runEffectEither(
+		Effect.gen(function* () {
+			const era = yield* Effect.try({
+				try: () => {
+					const parsed = parseArchiveEra(c.req.query('era'))
+					if (!parsed) {
+						throw new ArchiveValidationError('Missing required query param "era" (pmxt/v1, pmxt/v2, third-party/ag6, or v3)')
+					}
+					return parsed
+				},
+				catch: (e) => e as Error,
+			}).pipe(Effect.mapError(mapArchiveError))
+
+			const archive = yield* PolymarketArchiveService
+			return yield* archive.getCoverage(era).pipe(Effect.mapError(mapArchiveError))
+		}),
+	)
+
+	if (Either.isLeft(result)) {
+		const { status, body } = mapErrorToResponse(result.left)
+		return c.json(body, status)
+	}
+
+	return c.json(result.right)
+})
+
+// GET /v1/agent/predict/archive/incidents — fetch INCIDENTS.json (cached)
+predictRoutes.get('/archive/incidents', async (c) => {
+	const result = await runEffectEither(
+		Effect.gen(function* () {
+			const archive = yield* PolymarketArchiveService
+			return yield* archive.getIncidents().pipe(Effect.mapError(mapArchiveError))
+		}),
+	)
+
+	if (Either.isLeft(result)) {
+		const { status, body } = mapErrorToResponse(result.left)
+		return c.json(body, status)
+	}
+
+	return c.json(result.right)
+})
+
+// GET /v1/agent/predict/archive/hours?start=&end=&era= — resolve an hour range
+// to per-hour {era, url, manifestUrl} without downloading anything.
+predictRoutes.get('/archive/hours', async (c) => {
+	const start = c.req.query('start')
+	const end = c.req.query('end')
+
+	const result = await runEffectEither(
+		Effect.gen(function* () {
+			if (!start || !end) {
+				return yield* Effect.fail(
+					new ValidationError({ message: 'Both "start" and "end" query params (ISO 8601 UTC) are required' }),
+				)
+			}
+
+			const era = yield* Effect.try({
+				try: () => parseArchiveEra(c.req.query('era')),
+				catch: (e) => e as Error,
+			}).pipe(Effect.mapError(mapArchiveError))
+
+			const archive = yield* PolymarketArchiveService
+			return yield* archive.getHours({ start, end, era }).pipe(Effect.mapError(mapArchiveError))
+		}),
+	)
+
+	if (Either.isLeft(result)) {
+		const { status, body } = mapErrorToResponse(result.left)
+		return c.json(body, status)
+	}
+
+	return c.json({ hours: result.right })
+})
+
+// GET /v1/agent/predict/archive/hour/:date/:hour/manifest — v3-only manifest.json sidecar
+predictRoutes.get('/archive/hour/:date/:hour/manifest', async (c) => {
+	const date = c.req.param('date')
+	const hour = c.req.param('hour')
+
+	const result = await runEffectEither(
+		Effect.gen(function* () {
+			const archive = yield* PolymarketArchiveService
+			return yield* archive.getHourManifest(date, hour).pipe(Effect.mapError(mapArchiveError))
+		}),
+	)
+
+	if (Either.isLeft(result)) {
+		const { status, body } = mapErrorToResponse(result.left)
+		return c.json(body, status)
+	}
+
+	return c.json(result.right)
 })
 
 export { predictRoutes }

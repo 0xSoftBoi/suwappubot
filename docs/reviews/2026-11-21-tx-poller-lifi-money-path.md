@@ -14,6 +14,10 @@ Ranked most to least severe.
 
 ## 1. Li.Fi `substatus` is ignored, so a refunded bridge reports as completed
 
+**Resolved.** `_check_lifi_status_dict` now reads `substatus`: `REFUNDED` maps to
+FAILED, `PARTIAL` completes without a realized amount, and any other non-`COMPLETED`
+substatus holds the row in CONFIRMING. The text below is the original finding.
+
 `bot/services/tx_poller.py::_check_lifi_status_dict` branches on
 `status.status == "DONE"` alone. `substatus` is parsed by `lifi_api.py:39` /
 `lifi_api.py:255` and read nowhere in the poller.
@@ -94,6 +98,9 @@ falsely COMPLETE them on the origin receipt, so this needs a decision about
 which resolver is authoritative per provider, not a filter change.
 
 ## 5. No row lock in `_apply_status_update`
+
+**Resolved.** `_apply_status_update` now re-reads the row `with_for_update()`.
+The text below is the original finding.
 
 The status re-read uses a fresh session with no `with_for_update()`.
 

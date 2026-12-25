@@ -1,30 +1,34 @@
 """Performance tracking and metrics."""
 
 import time
-import asyncio
 import logging
-from typing import Dict, Optional, Callable, Any
+from typing import Deque, Dict, Optional, Callable, Any, Sequence
 from functools import wraps
-from collections import defaultdict
-from datetime import datetime, timezone, timedelta
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass
-class Metric:
-    """A single metric measurement."""
+# Percentiles cover this many most recent values per metric, which bounds memory
+# to a few tens of KB per metric name however long the process runs.
+PERCENTILE_WINDOW = 1000
 
-    name: str
-    value: float
-    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
-    tags: Dict[str, str] = field(default_factory=dict)
+
+def percentile(ordered: Sequence[float], pct: int) -> float:
+    """Nearest-rank percentile of already sorted values (0 when there are none)."""
+    if not ordered:
+        return 0
+    return ordered[max(0, -(-pct * len(ordered) // 100) - 1)]
 
 
 @dataclass
 class MetricStats:
-    """Statistics for a metric."""
+    """Statistics for a metric.
+
+    Percentiles cover the last PERCENTILE_WINDOW values; everything else covers
+    the time since process start or the last reset.
+    """
 
     count: int = 0
     total: float = 0
@@ -32,6 +36,7 @@ class MetricStats:
     max_value: float = float("-inf")
     last_value: float = 0
     errors: int = 0
+    recent: Deque[float] = field(default_factory=lambda: deque(maxlen=PERCENTILE_WINDOW))
 
     @property
     def avg(self) -> float:
@@ -43,6 +48,7 @@ class MetricStats:
         self.min_value = min(self.min_value, value)
         self.max_value = max(self.max_value, value)
         self.last_value = value
+        self.recent.append(value)
         if is_error:
             self.errors += 1
 
@@ -50,11 +56,8 @@ class MetricStats:
 class PerformanceTracker:
     """Track performance metrics across the application."""
 
-    def __init__(self, retention_hours: int = 24):
+    def __init__(self):
         self._metrics: Dict[str, MetricStats] = defaultdict(MetricStats)
-        self._history: list = []
-        self._retention = timedelta(hours=retention_hours)
-        self._lock = asyncio.Lock()
 
     async def record(
         self,
@@ -64,20 +67,7 @@ class PerformanceTracker:
         is_error: bool = False,
     ):
         """Record a metric value."""
-        async with self._lock:
-            self._metrics[name].record(value, is_error)
-
-            self._history.append(
-                Metric(
-                    name=name,
-                    value=value,
-                    tags=tags or {},
-                )
-            )
-
-            # Cleanup old history
-            cutoff = datetime.now(timezone.utc) - self._retention
-            self._history = [m for m in self._history if m.timestamp > cutoff]
+        self.record_sync(name, value, tags, is_error)
 
     def record_sync(
         self,
@@ -88,7 +78,6 @@ class PerformanceTracker:
     ):
         """Record a metric value (sync version)."""
         self._metrics[name].record(value, is_error)
-        self._history.append(Metric(name=name, value=value, tags=tags or {}))
 
     def get_stats(self, name: str) -> Optional[MetricStats]:
         """Get statistics for a metric."""
@@ -102,11 +91,14 @@ class PerformanceTracker:
         """Get a summary of all metrics."""
         summary = {}
         for name, stats in self._metrics.items():
+            ordered = sorted(stats.recent)
             summary[name] = {
                 "count": stats.count,
                 "avg": round(stats.avg, 3),
                 "min": round(stats.min_value, 3) if stats.min_value != float("inf") else 0,
                 "max": round(stats.max_value, 3) if stats.max_value != float("-inf") else 0,
+                "p95": round(percentile(ordered, 95), 3),
+                "p99": round(percentile(ordered, 99), 3),
                 "errors": stats.errors,
                 "error_rate": round(stats.errors / stats.count * 100, 1) if stats.count > 0 else 0,
             }
@@ -115,7 +107,6 @@ class PerformanceTracker:
     def reset(self):
         """Reset all metrics."""
         self._metrics.clear()
-        self._history.clear()
 
 
 # Global tracker

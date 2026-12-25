@@ -30,11 +30,28 @@ class Settings(BaseSettings):
     webhook_secret_token: Optional[str] = Field(
         default=None, description="Secret token for webhook verification"
     )
+    # Hosted white-label bots (bot/services/tenant_bot_runtime.py)
+    tenant_bots_enabled: bool = Field(
+        default=False,
+        description="Answer messages for hosted white-label Telegram bots. Also set it on api-ts, which serves their dashboard API.",
+    )
+    tenant_bot_enc_key: Optional[str] = Field(
+        default=None,
+        description="Decrypts hosted bots' Telegram tokens. Must equal api-ts's TENANT_BOT_ENC_KEY.",
+    )
     bot_concurrent_updates: int = Field(
         default=256,
         description=(
             "Max concurrent Telegram updates (per-user serialized). "
             "Defaults to 256; set 0 to use sequential PTB processing."
+        ),
+    )
+
+    portfolio_snapshot_interval_seconds: int = Field(
+        default=3600,
+        description=(
+            "How often the background worker records each user's total wallet value for the "
+            "terminal's portfolio chart. Set 0 to turn snapshots off."
         ),
     )
 
@@ -81,6 +98,30 @@ class Settings(BaseSettings):
 
     # Database
     database_url: str = Field(default="sqlite:///bot.db", description="Database connection URL")
+    # Per-process Postgres limits, applied by database/db.py (which reads the env vars
+    # directly). Budget: docs/deployment/railway.md, "Postgres connection budget".
+    db_pool_size: int = Field(default=15, ge=1, description="Connections kept open")
+    db_max_overflow: int = Field(default=25, ge=0, description="Extra connections under load")
+    db_pool_timeout_seconds: int = Field(
+        default=10, ge=1, description="Wait for a free connection before failing"
+    )
+    db_executor_workers: int = Field(
+        default=24, ge=1, description="run_in_db threads; keep below pool size + overflow"
+    )
+
+    @field_validator(
+        "db_pool_size",
+        "db_max_overflow",
+        "db_pool_timeout_seconds",
+        "db_executor_workers",
+        mode="before",
+    )
+    @classmethod
+    def _blank_db_limit_is_unset(cls, v, info):
+        """Read a blank variable as unset, like database/db.py does."""
+        if isinstance(v, str) and not v.strip():
+            return cls.model_fields[info.field_name].default
+        return v
 
     # Encryption
     encryption_key: str = Field(
@@ -497,6 +538,31 @@ class Settings(BaseSettings):
             "rate limits; quotes work without it in dev/testnet."
         ),
     )
+    relay_enabled: bool = Field(
+        default=False,
+        description="Offer Relay (relay.link) as a cross-chain swap provider. OFF by default: "
+        "no quote is requested and no Relay swap can be executed while it is off.",
+    )
+    relay_api_key: Optional[str] = Field(
+        default=None,
+        description="Relay (relay.link) API key, sent as x-api-key. Required when "
+        "relay_enabled is true: Relay refuses quotes without a key, so the provider stays off.",
+    )
+    relay_app_fee_recipient: Optional[str] = Field(
+        default=None,
+        description="EVM address that accrues our platform fee on Relay swaps. It must be able "
+        "to sign, because Relay fees are claimed later with a signature. Unset = "
+        "fee_collector_address; with neither set, Relay swaps carry no platform fee.",
+    )
+
+    across_bridge_enabled: bool = Field(
+        default=False,
+        description="Offer Across as a same-token bridge in swaps. OFF by default: no Across "
+        "quote is requested and execute_swap refuses one while it is off. Turn it on only once "
+        "destination-fill tracking for Across is deployed (tx_poller) and a $1 test transfer "
+        "has arrived. Does not affect HyperLiquid funding, which uses the Across Swap API, or "
+        "the tracking of transfers already sent.",
+    )
 
     # CCTP V2 native-USDC deposit relayer (completes burns on HyperEVM). The
     # relayer wallet pays HYPE gas for the destination mint + a small gas-drop so
@@ -540,9 +606,11 @@ class Settings(BaseSettings):
     )
 
     lisk_rpc_url: str = Field(
-        # rpc.api.lisk.com no longer resolves (NXDOMAIN / 502 via proxy). Verified
-        # 2026-11-21: lisk.gateway.tenderly.co eth_chainId -> 0x46f (1135) and
-        # eth_call -> 0x. lisk.drpc.org has chain id but rejects eth_call.
+        # Lisk Chain itself was shut down in November 2026
+        # (https://lisk.com/blog/posts/lisk-chain-has-closed), so there is no
+        # replacement to configure. This gateway has answered HTTP 404 in
+        # production since it was deployed on 2026-12-11. It stays only so the
+        # chain keeps a (circuit-open) entry until Lisk is delisted from CHAINS.
         default="https://lisk.gateway.tenderly.co",
         description="Lisk RPC",
     )
@@ -579,9 +647,21 @@ class Settings(BaseSettings):
     ink_rpc_url: str = Field(default="https://rpc-gel.inkonchain.com", description="Ink RPC")
 
     # Solana RPC
+    # solana-rpc.publicnode.com removed: HTTP 403 on every retry in production,
+    # 2026-11-28 to 2026-12-24. Helius is added by rpc_manager when its key is set.
     solana_rpc_url: str = Field(
-        default="https://api.mainnet-beta.solana.com,https://solana-rpc.publicnode.com",
+        default="https://api.mainnet-beta.solana.com",
         description="Solana mainnet RPC URL(s)",
+    )
+    # A withdrawal to a wallet that never held the token makes our hot wallet pay
+    # about 0.002 SOL for its token account, which the recipient can close and keep.
+    solana_new_account_min_usd: float = Field(
+        default=5.0,
+        description="Smallest token withdrawal (USD) that may open a recipient token account.",
+    )
+    solana_new_accounts_per_user_per_day: int = Field(
+        default=3,
+        description="Recipient token accounts we pay for per user in 24 hours. 0 allows none.",
     )
 
     # TRON RPC
@@ -705,8 +785,8 @@ class Settings(BaseSettings):
     compliance_blocklist: str = Field(
         default="",
         description=(
-            "Comma-separated EVM addresses to block, in addition to the bundled "
-            "OFAC seed list (recipient/router/token interactions are refused)."
+            "Comma-separated addresses to block, in addition to the OFAC lists "
+            "(recipient/router/token interactions are refused)."
         ),
     )
     compliance_allowlist: str = Field(
@@ -720,8 +800,35 @@ class Settings(BaseSettings):
         default="",
         description=(
             "Optional path to a newline-delimited file of OFAC-sanctioned "
-            "addresses, merged with the bundled seed list at load time."
+            "addresses, merged into the blocklist at load time."
         ),
+    )
+    # All three below do nothing while compliance_mode is 'disabled'.
+    compliance_oracle_enabled: bool = Field(
+        default=True,
+        description=(
+            "Also ask the free on-chain Chainalysis sanctions oracle about EVM "
+            "recipients. Fails open; adds at most ~3s per new recipient."
+        ),
+    )
+    compliance_sdn_feed_enabled: bool = Field(
+        default=False,
+        description=(
+            "Keep the blocklist current from a live OFAC SDN address feed. In "
+            "'enforce' mode, swaps and withdrawals are refused until the feed has "
+            "loaded once and again if it goes stale."
+        ),
+    )
+    compliance_sdn_feed_interval_hours: int = Field(
+        default=24, description="Hours between OFAC SDN feed refreshes."
+    )
+    compliance_sdn_feed_base_url: str = Field(
+        default=(
+            "https://raw.githubusercontent.com/0xB10C/"
+            "ofac-sanctioned-digital-currency-addresses/lists/"
+            "sanctioned_addresses_{ticker}.txt"
+        ),
+        description="OFAC SDN feed URL template; must contain '{ticker}'.",
     )
 
     # Compliant transaction routing (UBS × Nethermind PoC, stage 2): route
@@ -770,6 +877,21 @@ class Settings(BaseSettings):
     morpho_vault_default: str = Field(
         default="0xbeeF010f9cb27031ad51e3333f9aF9C6B1228183",
         description="Default MetaMorpho USDC earn vault on Base (Steakhouse USDC)",
+    )
+
+    # Automatic copy trading guards (bot/services/copy_service.py). Per follow and
+    # for entries only: neither guard holds back a copied exit. The follow's own
+    # limits (daily, per trade, chains, minimum size) still apply to exits.
+    # 0 disables a guard.
+    copy_breaker_max_failures: int = Field(
+        default=3,
+        ge=0,
+        description="Pause a follow's auto-copy after this many consecutive failed entries",
+    )
+    copy_cooldown_seconds: int = Field(
+        default=30,
+        ge=0,
+        description="Minimum seconds between automatically copied entries for one follow",
     )
 
     # Rug Protection auto-sell (bot/services/token_security/rug_service.py).
@@ -826,12 +948,19 @@ class Settings(BaseSettings):
     # HyperLiquid real-time WebSocket alert feed (fills / liquidations / funding / whales).
     # Connects to wss://api.hyperliquid.xyz/ws and pushes Telegram alerts. OFF by default.
     hl_ws_alerts_enabled: bool = Field(
-        default=True,
-        description="Enable the HyperLiquid WebSocket alert feed (per-user fills/liquidations/funding).",
+        default=False,
+        description=(
+            "Enable the HyperLiquid WebSocket alert feed (per-user fills/liquidations/funding). "
+            "Off by default: every partial fill is its own DM, with no per-user opt-out."
+        ),
     )
     hl_whale_alerts_enabled: bool = Field(
-        default=True,
-        description="Enable HyperLiquid whale-trade alerts (large single trades on major coins).",
+        default=False,
+        description=(
+            "Enable HyperLiquid whale-trade alerts (large single trades on major coins). "
+            "Off by default: each one is DMed to every user with an active HyperLiquid "
+            "account, with no per-user opt-out."
+        ),
     )
     hl_whale_alert_threshold_usd: float = Field(
         default=1_000_000.0,
@@ -1151,6 +1280,10 @@ class Settings(BaseSettings):
     )
     admin_telegram_ids: str = Field(
         default="", description="Comma-separated Telegram user IDs for admin access"
+    )
+    support_group_chat_id: Optional[str] = Field(
+        default=None,
+        description="Telegram group that also gets admin alerts and tickets; empty = admin DMs only",
     )
 
     # Natural-language trade intent parsing (Anthropic). OFF by default — NL

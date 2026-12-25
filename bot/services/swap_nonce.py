@@ -142,7 +142,9 @@ question and deliberately not answered here.
 import asyncio
 import contextlib
 import contextvars
+import json
 import logging
+import time
 from typing import Optional, Union
 
 from web3 import Web3
@@ -396,8 +398,20 @@ SWAP_LEG = "swap"  # the transaction that moves the funds
 PREP_LEG = "prep"  # an allowance reset, ERC20 approval or EIP-2612 permit
 
 
+# Key in `SwapTransaction.route_data` holding {tx hash: expiry (Unix seconds)} for
+# a transaction that carries its own on-chain expiry (Tempo's `valid_before`).
+TX_EXPIRY_KEY = "tx_valid_before"
+
+# How far past its expiry the chain must be before a transaction with no receipt
+# is called dead. Covers a node that serves receipts a little behind its head.
+_EXPIRY_MARGIN_SECONDS = 300
+
+
 async def record_intended_hash(
-    signed: Union[str, bytes, bytearray, None], *, leg: str = PREP_LEG
+    signed: Union[str, bytes, bytearray, None],
+    *,
+    leg: str = PREP_LEG,
+    valid_before: Optional[int] = None,
 ) -> None:
     """Record the hash of a signed payload on the active swap row, BEFORE sending.
 
@@ -431,6 +445,10 @@ async def record_intended_hash(
     the previous send wrote — which is safe precisely because that value
     carries its own leg: a stale approval hash stays marked PREP_LEG and can
     never settle an outcome.
+
+    `valid_before` is the transaction's own on-chain expiry, where it has one. It
+    is stored next to the hash so `expired_without_landing` can later prove that a
+    transaction nobody can find is dead, rather than only not found.
 
     Accepts the signed payload in any form the executors hold it in — a hex
     string with or without `0x`, or raw bytes (the Tempo type-0x76 path encodes
@@ -479,6 +497,10 @@ async def record_intended_hash(
             # approval's receipt into a completed swap.
             db_tx.intended_tx_hash = tx_hash
             db_tx.intended_tx_leg = leg
+            if valid_before is not None:
+                route_data = _route_data_dict(db_tx.route_data)
+                route_data[TX_EXPIRY_KEY] = {tx_hash: int(valid_before)}
+                db_tx.route_data = json.dumps(route_data)
 
     try:
         await run_in_db(_work)
@@ -492,6 +514,24 @@ async def record_intended_hash(
         )
 
 
+def _route_data_dict(route_data: Optional[str]) -> dict:
+    """`SwapTransaction.route_data` as a dict; empty if absent or not an object."""
+    try:
+        parsed = json.loads(route_data or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def recorded_expiry(route_data: Optional[str], tx_hash: Optional[str]) -> Optional[int]:
+    """The expiry recorded for `tx_hash`, or None if it has none."""
+    expiries = _route_data_dict(route_data).get(TX_EXPIRY_KEY)
+    if not isinstance(expiries, dict):
+        return None
+    value = expiries.get(canonical_tx_hash(tx_hash))
+    return value if isinstance(value, int) else None
+
+
 # ---------------------------------------------------------------------------
 # Resolution (post-hoc, from the chain)
 # ---------------------------------------------------------------------------
@@ -499,6 +539,15 @@ async def record_intended_hash(
 
 async def _rpc(rpc_url: str, method: str, params: list):
     """One JSON-RPC call. Returns the `result` field, or None on any failure."""
+    answer = await _rpc_answer(rpc_url, method, params)
+    return answer.get("result") if answer else None
+
+
+async def _rpc_answer(rpc_url: str, method: str, params: list) -> Optional[dict]:
+    """One JSON-RPC call. Returns the whole reply, or None if there was no answer.
+
+    Lets a caller tell "the node says null" from "the node did not say".
+    """
     http_session = await get_session()
     payload = {"jsonrpc": "2.0", "method": method, "params": params, "id": 1}
 
@@ -510,7 +559,7 @@ async def _rpc(rpc_url: str, method: str, params: list):
             if data.get("error"):
                 logger.debug("RPC %s error: %s", method, data["error"])
                 return None
-            return data.get("result")
+            return data
 
     try:
         return await asyncio.wait_for(_do(), timeout=_RPC_TIMEOUT)
@@ -519,6 +568,33 @@ async def _rpc(rpc_url: str, method: str, params: list):
     except Exception as e:
         logger.debug("RPC %s failed against %s: %s", method, rpc_url, e)
         return None
+
+
+async def expired_without_landing(chain_name: str, tx_hash: str, valid_before: int) -> bool:
+    """True only if `tx_hash` was never mined and its expiry rules out that it will be.
+
+    Needs a head past the expiry (plus a margin) and an explicit null receipt
+    after it, from each of up to two endpoints. Any missing answer means False:
+    the caller treats True as "no funds moved, a retry is safe".
+    """
+    deadline = valid_before + _EXPIRY_MARGIN_SECONDS
+    tx_hash = canonical_tx_hash(tx_hash)
+    if not tx_hash or time.time() < deadline:
+        return False
+
+    rpc_urls = rpc_manager.get_healthy_urls(chain_name)[:2]
+    for rpc_url in rpc_urls:
+        head = await _rpc(rpc_url, "eth_getBlockByNumber", ["latest", False])
+        try:
+            head_time = int(head["timestamp"], 16)
+        except (KeyError, TypeError, ValueError):
+            return False
+        if head_time < deadline:
+            return False
+        answer = await _rpc_answer(rpc_url, "eth_getTransactionReceipt", [tx_hash])
+        if not isinstance(answer, dict) or "result" not in answer or answer["result"] is not None:
+            return False
+    return bool(rpc_urls)
 
 
 async def _nonce_count(rpc_url: str, sender: str, block: str) -> Optional[int]:

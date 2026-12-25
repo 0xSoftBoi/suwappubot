@@ -36,6 +36,7 @@ class ErrorCode(IntEnum):
     RPC_ERROR = 4001
     DB_ERROR = 4002
     CACHE_ERROR = 4003
+    SCREENING_UNAVAILABLE = 4004
 
     # Generic
     UNKNOWN = 9999
@@ -88,6 +89,21 @@ class SwapBroadcastUnknown(SwapError):
         self.leg = leg
 
 
+class ScreeningUnavailableError(SwapError):
+    """Sanctions screening could not run, so the swap was not started.
+
+    An outage, not a verdict on any address: nothing was signed or recorded, and
+    the same request can be retried once the sanctions list has loaded.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Sanctions screening is temporarily unavailable, so nothing was sent. "
+            "Please try again in a few minutes.",
+            code=ErrorCode.SCREENING_UNAVAILABLE,
+        )
+
+
 class ValidationError(Exception):
     """Error during validation."""
 
@@ -102,3 +118,7 @@ class APIError(Exception):
 
 class RateLimitError(Exception):
     """Rate limit exceeded."""
+
+
+class WithdrawalRejected(ValueError):
+    """The withdrawal breaks a rule and nothing was sent. The message is for the user."""

@@ -1,5 +1,6 @@
 import { and, desc, eq, gte, isNull, or, sql } from 'drizzle-orm'
 import { Context, Effect, Layer } from 'effect'
+import { CHAIN_ID_TO_KEY } from '../config/chains'
 import { type DrizzleService, requireDb } from '../db'
 import type { DbClient } from '../db/client'
 import { approvalRequests } from '../db/schema/approvals'
@@ -36,8 +37,10 @@ export interface PolicyIntent {
 	 */
 	organizationId?: string | null
 	agentId?: string | null
-	/** Chain key/id, lowercased for comparison (e.g. '1', 'solana', 'base'). */
+	/** Source chain key or numeric EVM id ('base', '8453', 'solana'); compared as a key. */
 	chain: string
+	/** Destination chain when it differs from `chain` (bridge / cross-chain swap). */
+	toChain?: string | null
 	/** Source + destination token contract addresses (lowercased). */
 	fromToken?: string | null
 	toToken?: string | null
@@ -47,6 +50,12 @@ export interface PolicyIntent {
 	contractAddress?: string | null
 	/** USD value of the trade. */
 	valueUsd: number
+	/**
+	 * True when the caller could not price the trade (valueUsd is then a
+	 * placeholder 0). Any USD limit fails CLOSED: counting the trade as $0 would
+	 * let it slip under every cap.
+	 */
+	valueUnpriced?: boolean
 	slippageBps?: number | null
 	gasUsd?: number | null
 }
@@ -69,14 +78,21 @@ export interface PolicyDecisionResult {
 export type ReserveResult = { id: number; created: boolean } | { blocked: true; reason: string }
 
 export interface PolicyServiceInterface {
+	/**
+	 * An `allow` is written to policy_decisions, and those rows ARE the daily,
+	 * session and velocity usage. Pass `countAllow: false` only where the trade
+	 * cannot execute without a later evaluate() that does count it: the verdict is
+	 * the same, but an `allow` leaves no row. Blocks and approvals are always logged.
+	 */
 	readonly evaluate: (
 		intent: PolicyIntent,
+		options?: { countAllow?: boolean },
 	) => Effect.Effect<PolicyDecisionResult, DatabaseError, DrizzleService>
 
 	/**
 	 * Atomically re-checks daily/session/velocity caps AND inserts the
 	 * cap-accounting 'allow' row for an approved human-in-the-loop trade, all
-	 * inside one DB transaction serialized by a per-org advisory lock. This
+	 * inside one DB transaction serialized by advisory locks (see lockCapScope). This
 	 * MUST run BEFORE the transaction is built (see agent.ts's approval-resubmit
 	 * path) — it is the reservation that closes the TOCTOU where two concurrent
 	 * approved resubmits both read the pre-insert cap sum and jointly exceed it.
@@ -113,6 +129,61 @@ export class PolicyService extends Context.Tag('PolicyService')<
 const lc = (s: string | null | undefined): string | null =>
 	s == null ? null : s.toLowerCase()
 
+/** Li.Fi's numeric id for Solana, as it appears on EVM <-> Solana quotes. */
+const SOLANA_LIFI_CHAIN_ID = '1151111081099710'
+
+/**
+ * Chains arrive in two spellings: the swap gate passes the quote's numeric EVM
+ * id ("8453"), policy authors and the bank write keys ("base"). Compare on the
+ * key, so a list binds whichever way it was written.
+ */
+export function canonicalChain(v: string): string {
+	const s = v.trim().toLowerCase()
+	if (s === SOLANA_LIFI_CHAIN_ID) return 'solana'
+	return /^\d+$/.test(s) ? (CHAIN_ID_TO_KEY[Number(s)] ?? s) : s
+}
+
+/** True when the policy sets any limit that needs a USD value to evaluate. */
+const hasUsdLimit = (p: Policy): boolean =>
+	p.maxTxUsd != null ||
+	p.dailyCapUsd != null ||
+	p.sessionCapUsd != null ||
+	(p.approvalMode !== 'autonomous' && p.requireApprovalAboveUsd != null)
+
+/**
+ * Policy rows that govern an intent: the org's rows (org-wide or narrowed to
+ * this agent) when there is org context, plus ALWAYS the agent's own org-less
+ * rows. A row can only restrict, so adding the agent's rows to an org request
+ * never loosens the org's; leaving them out would let the same agent step
+ * around its own caps on whichever path carries org context (MCP, bank).
+ * Org-less rows are pinned to this agentId, so no other tenant's row matches.
+ */
+const governingRows = (orgId: string | null, agentId: string | null | undefined) =>
+	or(
+		orgId
+			? and(
+					eq(policies.organizationId, orgId),
+					agentId ? or(isNull(policies.agentId), eq(policies.agentId, agentId)) : isNull(policies.agentId),
+				)
+			: undefined,
+		agentId ? and(isNull(policies.organizationId), eq(policies.agentId, agentId)) : undefined,
+	)
+
+/**
+ * Serialize cap reads per org AND per agent. Both are needed because an agent's
+ * own caps count its spend across org and org-less requests. Always org first,
+ * then agent, so two transactions can never wait on each other.
+ */
+async function lockCapScope(
+	tx: CapTx,
+	orgId: string | null,
+	agentId: string | null | undefined,
+): Promise<void> {
+	for (const key of [orgId, agentId ? `agent:${agentId}` : null]) {
+		if (key) await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${key})::bigint)`)
+	}
+}
+
 /**
  * Evaluate the per-transaction (stateless) rules of a single policy.
  * Returns a block reason, an approval reason, or null (passes).
@@ -121,11 +192,16 @@ function evalStateless(
 	p: Policy,
 	intent: PolicyIntent,
 ): { block?: string; approval?: string } {
-	const chain = lc(intent.chain)
+	const chains = [intent.chain, intent.toChain]
+		.filter((v): v is string => !!v)
+		.map(canonicalChain)
 	const fromTok = lc(intent.fromToken)
 	const toTok = lc(intent.toToken)
 	const dest = lc(intent.destinationAddress)
 
+	if (intent.valueUnpriced && hasUsdLimit(p)) {
+		return { block: 'trade has no USD price, so USD limits cannot be checked' }
+	}
 	if (p.maxTxUsd != null && intent.valueUsd > p.maxTxUsd) {
 		return { block: `tx $${intent.valueUsd.toFixed(2)} exceeds per-tx limit $${p.maxTxUsd}` }
 	}
@@ -139,15 +215,15 @@ function evalStateless(
 	if (p.maxGasUsd != null && intent.gasUsd != null && intent.gasUsd > p.maxGasUsd) {
 		return { block: `gas $${intent.gasUsd} exceeds limit $${p.maxGasUsd}` }
 	}
-	if (chain) {
-		if (p.blockedChains?.map((c) => c.toLowerCase()).includes(chain)) {
-			return { block: `chain ${chain} is blocked` }
-		}
-		if (p.allowedChains && p.allowedChains.length > 0) {
-			if (!p.allowedChains.map((c) => c.toLowerCase()).includes(chain)) {
-				return { block: `chain ${chain} is not in the allowlist` }
-			}
-		}
+	if (p.blockedChains && p.blockedChains.length > 0) {
+		const blocked = p.blockedChains.map(canonicalChain)
+		const hit = chains.find((c) => blocked.includes(c))
+		if (hit) return { block: `chain ${hit} is blocked` }
+	}
+	if (p.allowedChains && p.allowedChains.length > 0) {
+		const allowed = p.allowedChains.map(canonicalChain)
+		const bad = chains.find((c) => !allowed.includes(c))
+		if (bad) return { block: `chain ${bad} is not in the allowlist` }
 	}
 	const tokens = [fromTok, toTok].filter((t): t is string => t != null)
 	if (p.blockedTokens && p.blockedTokens.length > 0) {
@@ -287,7 +363,7 @@ const usageFor = (p: Policy, u: { org: CapUsage; agent: CapUsage }): CapUsage =>
 export const PolicyServiceLive = Layer.succeed(
 	PolicyService,
 	PolicyService.of({
-		evaluate: (intent) =>
+		evaluate: (intent, { countAllow = true } = {}) =>
 			Effect.gen(function* () {
 				const db = yield* requireDb
 
@@ -299,10 +375,6 @@ export const PolicyServiceLive = Layer.succeed(
 					return { decision: 'allow' as PolicyVerdict }
 				}
 				const orgId = intent.organizationId ?? null
-				// Stable per-scope key for the cap-check advisory lock below — orgId
-				// when present, else the agent id (org-less per-agent grants still need
-				// serialized cap reads).
-				const lockKey = orgId ?? `agent:${intent.agentId}`
 
 				const log = (
 					result: PolicyDecisionResult,
@@ -371,33 +443,14 @@ export const PolicyServiceLive = Layer.succeed(
 					})
 				}
 
-				// 2. Load enabled policies scoped to this org (applying to all agents
-				//    or narrowed to this one) OR, when there's no org, to org-less
-				//    per-agent policy rows for this agent. Lowest priority first. An
-				//    org query must still pin organizationId = orgId and must NOT match
-				//    org-less rows for other tenants — org-less rows only surface on the
-				//    no-org (bare agent-token) branch.
+				// 2. Load the enabled policies that govern this intent (see
+				//    governingRows). Lowest priority first.
 				const rows = yield* Effect.tryPromise({
 					try: () =>
 						db
 							.select()
 							.from(policies)
-							.where(
-								and(
-									eq(policies.enabled, true),
-									orgId
-										? and(
-												eq(policies.organizationId, orgId),
-												intent.agentId
-													? or(isNull(policies.agentId), eq(policies.agentId, intent.agentId))
-													: isNull(policies.agentId),
-											)
-										: and(
-												isNull(policies.organizationId),
-												eq(policies.agentId, intent.agentId as string),
-											),
-								),
-							)
+							.where(and(eq(policies.enabled, true), governingRows(orgId, intent.agentId)))
 							.orderBy(policies.priority),
 					catch: (e) => new DatabaseError({ message: `policy query failed: ${e}`, cause: e }),
 				})
@@ -406,7 +459,8 @@ export const PolicyServiceLive = Layer.succeed(
 				const activeRows = rows.filter((p) => !p.expiresAt || p.expiresAt.getTime() > Date.now())
 
 				if (activeRows.length === 0) {
-					return yield* log({ decision: 'allow', reason: 'no active policies configured' })
+					const verdict: PolicyDecisionResult = { decision: 'allow', reason: 'no active policies configured' }
+					return countAllow ? yield* log(verdict) : verdict
 				}
 
 				// 3. Stateless evaluation — first BLOCK wins; remember any approval.
@@ -431,7 +485,7 @@ export const PolicyServiceLive = Layer.succeed(
 				//    swapTransactions in a later pass for exact spend.
 				//
 				// The cap read + the decision-log insert below run inside ONE DB
-				// transaction, serialized by the SAME per-org pg_advisory_xact_lock
+				// transaction, serialized by the SAME advisory locks (lockCapScope)
 				// reserveApprovalAllowance() takes. Without this, a plain execute
 				// hitting this cap-check-then-insert path concurrently with an
 				// approval resubmit's reservation could each read a cap sum that
@@ -452,7 +506,7 @@ export const PolicyServiceLive = Layer.succeed(
 				const capChecked = yield* Effect.tryPromise({
 					try: () =>
 						db.transaction(async (tx) => {
-							await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${lockKey})::bigint)`)
+							await lockCapScope(tx, orgId, intent.agentId)
 
 							let verdict: PolicyDecisionResult = pendingApproval ?? { decision: 'allow' }
 
@@ -491,6 +545,7 @@ export const PolicyServiceLive = Layer.succeed(
 							}
 
 							computedVerdict = verdict
+							if (verdict.decision === 'allow' && !countAllow) return verdict
 
 							const inserted = await tx
 								.insert(policyDecisions)
@@ -527,34 +582,26 @@ export const PolicyServiceLive = Layer.succeed(
 		reserveApprovalAllowance: (intent, approvalId) =>
 			Effect.gen(function* () {
 				const db = yield* requireDb
-				const orgId = intent.organizationId
-				if (!orgId) {
+				const orgId = intent.organizationId ?? null
+				if (!orgId && !intent.agentId) {
 					return yield* Effect.fail(
-						new DatabaseError({ message: 'reserveApprovalAllowance requires an organizationId' }),
+						new DatabaseError({ message: 'reserveApprovalAllowance requires an organizationId or agentId' }),
 					)
 				}
 
 				return yield* Effect.tryPromise({
 					try: () =>
 						db.transaction(async (tx) => {
-							// Serialize concurrent reservations for the same org so the cap
+							// Serialize concurrent reservations for the same scope so the cap
 							// read below can never race another reservation's read — the tx
 							// that loses the lock blocks until the winner commits (or rolls
 							// back), then re-reads sums that already include it.
-							await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${orgId})::bigint)`)
+							await lockCapScope(tx, orgId, intent.agentId)
 
 							const rows = await tx
 								.select()
 								.from(policies)
-								.where(
-									and(
-										eq(policies.organizationId, orgId),
-										eq(policies.enabled, true),
-										intent.agentId
-											? or(isNull(policies.agentId), eq(policies.agentId, intent.agentId))
-											: isNull(policies.agentId),
-									),
-								)
+								.where(and(eq(policies.enabled, true), governingRows(orgId, intent.agentId)))
 								.orderBy(policies.priority)
 
 							const now = Date.now()

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -54,8 +57,28 @@ async def _coinbase_get(path: str, params: dict | None = None) -> list | dict:
         return response.json()
 
 
+# Chains whose native coin *is* ETH. Native ETH on Base/Arbitrum/Optimism is the
+# same asset as on mainnet, so the desk keeps the CEX-grade Coinbase ETH-USD
+# candles instead of hunting for a per-chain pool (which failed and blanked
+# the chart the moment a trader switched chains).
+def _eth_native_chains() -> set:
+    chains = {"ethereum", "eth"}
+    try:
+        from bot.config.chains import CHAINS
+
+        for name, cfg in CHAINS.items():
+            if str(getattr(cfg, "native_token", "")).upper() == "ETH":
+                chains.add(str(name).lower())
+    except Exception:
+        chains.update({"arbitrum", "base", "optimism", "linea", "zksync", "scroll", "blast"})
+    return chains
+
+
+ETH_NATIVE_CHAINS = _eth_native_chains()
+
+
 def _is_eth_usdc_chart(pair: str, chain: str) -> bool:
-    return chain.lower() == "ethereum" and pair.lower() in ETH_NATIVE_ADDRESSES
+    return chain.lower() in ETH_NATIVE_CHAINS and pair.lower() in ETH_NATIVE_ADDRESSES
 
 
 # --- Per-token charts via GeckoTerminal pool OHLCV (any token, not just ETH/USDC) ---
@@ -1476,6 +1499,7 @@ class PerpsExecuteBody(BaseModel):
     limitPrice: Optional[float] = None  # required when orderType == "limit"
     tpPrice: Optional[float] = None  # market only
     slPrice: Optional[float] = None  # market only
+    idempotencyKey: Optional[str] = None  # see _place_order_once
 
 
 class PerpsCloseBody(BaseModel):
@@ -1505,6 +1529,111 @@ class PredictOrderBody(BaseModel):
     side: str  # "BUY" | "SELL"
     amount: float
     price: float
+    idempotencyKey: Optional[str] = None  # see _place_order_once
+
+
+# ── Client-keyed order placement ──────────────────────────────────────
+
+_ORDER_KEY_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+# Where the user can see whether an unconfirmed order went through. Perps orders and
+# positions are read live from HyperLiquid; prediction positions are only our own rows.
+_ORDER_CHECK = {
+    "perps_order": "Check your orders and positions before trying again.",
+    "predict_order": "The app can't show an unconfirmed order yet, so check your wallet "
+    "on polymarket.com before trying again.",
+}
+
+
+class _OrderNotPlaced(HTTPException):
+    """A 5xx for an order that certainly was not placed, so its key can be reused."""
+
+
+async def _place_order_once(
+    uid: int, intent_type: str, body: BaseModel, place: Callable[[], Awaitable[dict]]
+) -> dict:
+    """Run ``place`` at most once per client ``idempotencyKey``. MONEY-PATH.
+
+    The key is claimed in the database before anything is sent, like withdrawals.
+    A repeat gets the first result, marked ``replayed``; 409 while there is none,
+    or if the order differs. The claim is only given up when the order certainly was
+    not placed: an unknown outcome keeps it, so the key can never send a second order.
+    Without a key the order is placed as is.
+    """
+    key = body.idempotencyKey
+    if key is None:
+        return await place()
+    if not _ORDER_KEY_RE.fullmatch(key):
+        raise HTTPException(
+            status_code=400, detail="idempotencyKey must be 1-128 characters of A-Za-z0-9_.:-"
+        )
+
+    from database.db import get_session, run_in_db
+    from bot.services.execution_store import execution_store
+
+    check = _ORDER_CHECK[intent_type]
+    unconfirmed = f"This order was sent but we could not confirm the result. {check}"
+    terms = json.dumps(body.model_dump(exclude={"idempotencyKey"}), sort_keys=True)
+    fingerprint = hashlib.sha256(terms.encode()).hexdigest()
+
+    def _claim():
+        with get_session() as session:
+            return execution_store.claim_intent(
+                session,
+                # Scoped per order type so these keys never meet swap keys.
+                principal_key=f"user:{uid}:{intent_type}",
+                idempotency_key=key,
+                intent_type=intent_type,
+                fingerprint=fingerprint,
+                user_id=uid,
+            )
+
+    def _complete(response: dict):
+        with get_session() as session:
+            execution_store.complete_intent(session, intent_id=intent_id, response=response)
+
+    def _release():
+        with get_session() as session:
+            execution_store.release_intent(session, intent_id=intent_id)
+
+    async def _settle(write, *args):
+        # The order's own outcome is already decided. If this write fails the
+        # claim simply stays, which can only block a repeat, never send one.
+        try:
+            await run_in_db(write, *args)
+        except Exception as e:
+            logger.error("order claim %s not updated: %s", intent_id, e)
+
+    intent_id, prior = await run_in_db(_claim)
+    if intent_id is None:
+        if prior.get("fingerprint") != fingerprint:
+            raise HTTPException(
+                status_code=409,
+                detail="An order with different details was already submitted with this key. "
+                f"{check}",
+            )
+        if "response" in prior:
+            return {**prior["response"], "replayed": True}
+        raise HTTPException(
+            status_code=409,
+            detail=f"This order was already submitted and has no confirmed result yet. {check}",
+        )
+
+    try:
+        result = await place()
+    except HTTPException as exc:
+        if exc.status_code < 500 or isinstance(exc, _OrderNotPlaced):
+            await _settle(_release)
+            raise
+        raise HTTPException(status_code=502, detail=unconfirmed) from exc
+    except Exception as exc:
+        logger.exception("%s failed with an unknown outcome (claim %s)", intent_type, intent_id)
+        raise HTTPException(status_code=502, detail=unconfirmed) from exc
+
+    if result.get("ok"):
+        await _settle(_complete, result)
+    else:
+        await _settle(_release)
+    return result
 
 
 # ── Perps (HyperLiquid) ───────────────────────────────────────────────
@@ -1737,7 +1866,11 @@ async def terminal_perps_execute(request: Request, body: PerpsExecuteBody):
     perps_service.
     """
     uid = int(_terminal_user(request)["user_id"])
-    from bot.services.perps_service import perps_service
+    return await _place_order_once(uid, "perps_order", body, lambda: _execute_perps(uid, body))
+
+
+async def _execute_perps(uid: int, body: PerpsExecuteBody) -> dict:
+    from bot.services.perps_service import OrderNotPlacedError, perps_service
 
     order_type = (body.orderType or "market").strip().lower()
     if order_type not in ("market", "limit"):
@@ -1791,6 +1924,11 @@ async def terminal_perps_execute(request: Request, body: PerpsExecuteBody):
         raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:
         raise
+    except OrderNotPlacedError as e:
+        logger.error("terminal perps execute failed: %s", e)
+        raise _OrderNotPlaced(
+            status_code=502, detail="Order failed on HyperLiquid. Try again."
+        ) from e
     except Exception as e:
         logger.error("terminal perps execute failed: %s", e)
         raise HTTPException(
@@ -1831,7 +1969,8 @@ async def terminal_perps_close(request: Request, body: PerpsCloseBody):
     except Exception as e:
         logger.error("terminal perps close failed: %s", e)
         raise HTTPException(
-            status_code=502, detail="Order failed on HyperLiquid. Try again."
+            status_code=502,
+            detail="We couldn't confirm the close. Check your position before trying again.",
         ) from e
 
     return {"ok": True, "result": _jsonify(result)}
@@ -1886,11 +2025,19 @@ async def terminal_predict_order(request: Request, body: PredictOrderBody):
     PredictionOrder + PredictionPosition rows like the handler does.
     """
     uid = int(_terminal_user(request)["user_id"])
+    return await _place_order_once(
+        uid, "predict_order", body, lambda: _place_predict_order(uid, body)
+    )
+
+
+async def _place_predict_order(uid: int, body: PredictOrderBody) -> dict:
     from database.db import get_session
+    from bot.services.polymarket_api import ORDER_UNCONFIRMED
     from bot.models.user import Wallet
     from bot.models.predict import PredictionOrder, PredictionPosition
     from bot.services.wallet import WalletService
     from bot.services.polymarket_api import polymarket_client
+    from bot.utils.envelope_crypto import run_key_op
 
     wallet_service = WalletService()
 
@@ -1911,14 +2058,15 @@ async def terminal_predict_order(request: Request, body: PredictOrderBody):
                 detail="You need a default EVM wallet to trade prediction markets.",
             )
         wallet_id = wallet.id
-        try:
-            if wallet.is_turnkey_wallet:
-                private_key = wallet_service.get_backup_private_key(wallet)
-            else:
-                private_key = wallet_service.get_private_key(wallet)
-        except Exception as e:
-            logger.error("terminal predict wallet key resolution failed: %s", e)
-            raise HTTPException(status_code=400, detail="Could not access your wallet key.") from e
+
+    try:
+        if wallet.is_turnkey_wallet:
+            private_key = await run_key_op(wallet_service.get_backup_private_key, wallet)
+        else:
+            private_key = await run_key_op(wallet_service.get_private_key, wallet)
+    except Exception as e:
+        logger.error("terminal predict wallet key resolution failed: %s", e)
+        raise HTTPException(status_code=400, detail="Could not access your wallet key.") from e
 
     if not private_key:
         raise HTTPException(status_code=400, detail="Could not access your wallet key.")
@@ -2009,13 +2157,18 @@ async def terminal_predict_order(request: Request, body: PredictOrderBody):
                         )
                     )
             else:
-                db_order.status = "failed"
+                db_order.status = "unconfirmed" if result.outcome_unknown else "failed"
                 db_order.error_message = result.error
 
+    if result.outcome_unknown and body.idempotencyKey:
+        # _place_order_once keeps the claim and words the reply.
+        raise HTTPException(status_code=502, detail="Polymarket did not confirm the order.")
     return {
         "ok": result.success,
         "orderId": result.order_id,
-        "error": getattr(result, "error", None) or None,
+        "error": (
+            ORDER_UNCONFIRMED if result.outcome_unknown else getattr(result, "error", None) or None
+        ),
     }
 
 
@@ -2266,10 +2419,12 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
         WithdrawalsPausedError,
         PostBroadcastAmbiguous,
         ComplianceBlockedError,
+        ComplianceUnavailableError,
         quantize_to_decimals,
     )
     from bot.models.custodial import TransactionType
     from bot.config.tokens import TOKENS, get_token_address
+    from bot.utils.exceptions import WithdrawalRejected
 
     try:
         amount = _D(body.amount)
@@ -2410,10 +2565,19 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
             user_id=uid, chain=chain, token_symbol=token, amount=amount, operation="add"
         )
         hot_wallet_service.release_claimed_transaction(claimed_tx_id)
+        if isinstance(exc, ComplianceUnavailableError):
+            raise HTTPException(status_code=503, detail=str(exc))
         raise HTTPException(
             status_code=403,
             detail="This withdrawal cannot be completed due to compliance restrictions.",
         )
+    except WithdrawalRejected as exc:
+        # Refused by one of our own checks, before anything was sent: fully undo.
+        hot_wallet_service.update_custodial_balance(
+            user_id=uid, chain=chain, token_symbol=token, amount=amount, operation="add"
+        )
+        hot_wallet_service.release_claimed_transaction(claimed_tx_id)
+        raise HTTPException(status_code=400, detail=str(exc))
     except Exception:
         # Anything else here (RPC URL missing, gas estimate failure, nonce
         # fetch, signing) happens strictly BEFORE the broadcast call — the
@@ -2431,7 +2595,8 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
         )
 
     # Balance was already debited by the reserve step above. Finalize the
-    # claimed idempotency placeholder.
+    # claimed idempotency placeholder (a Solana one stays pending until the
+    # withdraw reconciler has seen its result on-chain).
     hot_wallet_service.finalize_claimed_transaction(
         tx_id=claimed_tx_id, tx_hash=tx_hash, from_address=hot_wallet.address
     )
@@ -2617,26 +2782,13 @@ async def terminal_token_intel(chain: str, token_address: str, request: Request)
     from bot.handlers.intel import _resolve_chain as _intel_resolve_chain
     from bot.services.token_intel import token_intel_service
     from bot.services.token_intel.intel_service import TokenIntelReport
-    from bot.utils.rate_limiter import RateLimitExceeded, UserRateLimiter
     from bot.utils.validators import detect_address_chain
+    from bot.utils.visitor_limit import limit_visitor
 
     # This route is unauthenticated and each cache miss fans out to Blockscout /
-    # DexScreener / RPC, so throttle per client IP to avoid amplifying abuse into
-    # an upstream ban. Same UserRateLimiter pattern as the WhatsApp webhook.
-    limiter = getattr(terminal_token_intel, "_limiter", None)
-    if limiter is None:
-        limiter = UserRateLimiter(max_requests=30, window_seconds=60)
-        terminal_token_intel._limiter = limiter
-    client_ip = request.client.host if request.client else "unknown"
-    try:
-        # NB: check() signals rejection by raising, it does not return False.
-        await limiter.check(client_ip)
-    except RateLimitExceeded as e:
-        raise HTTPException(
-            status_code=429,
-            detail="Rate limit exceeded, try again shortly",
-            headers={"Retry-After": str(max(1, int(getattr(e, "retry_after", 60))))},
-        )
+    # DexScreener / RPC, so throttle per visitor to avoid amplifying abuse into
+    # an upstream ban.
+    await limit_visitor("terminal_token_intel", request, 30)
 
     token_address = (token_address or "").strip()
     resolved_chain = (chain or "").strip()

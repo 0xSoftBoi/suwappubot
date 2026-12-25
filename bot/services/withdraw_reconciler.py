@@ -22,6 +22,8 @@ resolves each one against real chain state:
       * Confirmed/mined -> mark COMPLETED. Never refund.
       * Definitively failed/reverted on-chain -> refund + mark FAILED (no
         value moved, so this is safe).
+      * A Solana transaction that is not on-chain and whose blockhash has
+        expired can never land -> refund + mark FAILED.
       * Not found yet / RPC error / unknown -> leave PENDING; try again next
         cycle. We never refund a row with an unresolved tx_hash purely due to
         age, because doing so risks a double-spend if the tx later confirms.
@@ -30,7 +32,7 @@ Not every withdraw surface is ledger-funded. A row tagged
 SELF_CUSTODY_NO_LEDGER_REFUND in ``notes`` was funded straight from the user's
 OWN on-chain wallet (the WhatsApp custodial_flow withdraw), so no
 reserve_custodial_balance debit stands behind it. Those rows still get
-resolved and still get marked FAILED, but the ledger credit is skipped —
+resolved and (on a definitive revert) marked FAILED, but the ledger credit is skipped —
 crediting one would create balance the user never had reserved.
 
 This mirrors the fee_sweeper / tx_poller background-task pattern already used
@@ -66,9 +68,8 @@ class WithdrawReconciler:
         self._poll_interval = poll_interval_seconds
         self._stale_after = timedelta(minutes=stale_after_minutes)
         self._never_broadcast_after = timedelta(minutes=never_broadcast_after_minutes)
-        # Only ever applied to SELF_CUSTODY_NO_LEDGER_REFUND rows, which have
-        # no ledger credit at stake — see _resolve_one. Generous on purpose: a
-        # transaction still absent from chain after this long cannot be mined.
+        # Escalation threshold only (log at ERROR for manual review) — it never
+        # terminalizes a hashed row; see _resolve_one.
         self._abandon_hashed_after = timedelta(hours=abandon_hashed_after_hours)
         logger.info(
             "Withdraw reconciler initialized (interval=%ss, stale_after=%sm, refund_after=%sm, "
@@ -157,7 +158,7 @@ class WithdrawReconciler:
         if row["tx_hash"]:
             # Every ambiguous send now stamps a deterministic hash onto the
             # placeholder BEFORE broadcasting (see hot_wallet._broadcast_evm_raw_tx
-            # / _send_sol_native / _send_spl_token, plus the request-path
+            # / _sign_and_send_solana, plus the request-path
             # record_pending_tx_hash backstop). So any row that reaches here
             # with a hash is resolved purely via chain lookup — never by age.
             confirmed = await self._check_chain_status(row["chain"], row["tx_hash"])
@@ -178,29 +179,25 @@ class WithdrawReconciler:
                 # to refund.
                 self._refund_and_fail(row)
                 return
-            # Unknown/still pending/RPC error — never refund a row with a
-            # recorded hash purely on age; leave it for the next cycle.
-            #
-            # Exception: a SELF_CUSTODY_NO_LEDGER_REFUND row has no ledger
-            # credit at stake, so the double-spend risk that makes age-based
-            # resolution unsafe does not apply to it. Those rows can otherwise
-            # sit PENDING forever (a definitively-rejected broadcast leaves a
-            # hash for a tx that will never appear on chain), re-queried every
-            # cycle for good. After a long grace period, give up and mark it
-            # FAILED — no funds move either way; this only stops the row and
-            # the RPC churn accumulating without end.
-            if (
-                SELF_CUSTODY_NO_LEDGER_REFUND in (row.get("notes") or "")
-                and age >= self._abandon_hashed_after
-            ):
-                logger.warning(
-                    "Withdraw reconciler abandoning self-custody tx_id=%s (hash %s never "
-                    "appeared on-chain after %s) — marking FAILED, no ledger refund",
+            if await self._can_never_land(row):
+                self._refund_and_fail(row)
+                return
+            # Unknown/still pending/RPC error — never refund OR fail a row with
+            # a recorded hash on age. "Unknown" conflates a still-pending tx, a
+            # provider that has not seen it, and an RPC outage; an Ethereum tx
+            # has no expiry and can mine days later, and the user is blocked
+            # from re-sending while the row is PENDING. Only a definitive
+            # on-chain outcome (receipt status) may terminalize it. Stale rows
+            # are surfaced loudly for manual resolution instead.
+            if age >= self._abandon_hashed_after:
+                logger.error(
+                    "Withdraw reconciler: tx_id=%s hash %s still unresolved after %s — "
+                    "left PENDING (needs manual review; not marking FAILED without "
+                    "definitive chain evidence)",
                     row["id"],
                     row["tx_hash"],
                     age,
                 )
-                self._refund_and_fail(row)
             return
 
         # No tx_hash was ever recorded. With the pre-broadcast stamping above,
@@ -265,6 +262,16 @@ class WithdrawReconciler:
             row["token_symbol"],
         )
 
+    async def _can_never_land(self, row: dict) -> bool:
+        """True if the row's transaction is provably absent and expired. Only Solana
+        transactions expire, and only rows that recorded when can be judged."""
+        if (row["chain"] or "").lower() not in ("solana", "sol"):
+            return False
+        from bot.utils.solana_send import can_never_land, noted_expiry
+
+        expiry = noted_expiry(row.get("notes"))
+        return expiry is not None and await can_never_land(row["tx_hash"], expiry)
+
     async def _check_chain_status(self, chain: str, tx_hash: str) -> Optional[bool]:
         """Returns True if confirmed/mined successfully, False if
         definitively failed/reverted, None if unknown/still pending/error."""
@@ -297,34 +304,33 @@ class WithdrawReconciler:
         return None
 
     async def _check_solana_status(self, signature: str) -> Optional[bool]:
-        from bot.config.settings import settings
+        """Only a finalized result counts: until then the block can still be dropped,
+        and a transaction that failed in it could yet succeed in another one."""
+        from solders.signature import Signature
+        from solders.transaction_status import TransactionConfirmationStatus
 
-        rpc_url = getattr(settings, "solana_rpc_url", None)
-        if not rpc_url:
-            return None
-
-        from solana.rpc.async_api import AsyncClient
-
-        try:
-            async with AsyncClient(rpc_url) as client:
-                resp = await client.get_signature_statuses([signature])
-        except Exception:
-            return None
+        from bot.utils.solana_send import solana_client
 
         try:
-            value = resp.value[0]
-        except (AttributeError, IndexError, TypeError):
+            async with solana_client() as client:
+                # Without the history search a node only knows the last couple of
+                # minutes, and rows are not looked at before they are older than that.
+                resp = await client.get_signature_statuses(
+                    [Signature.from_string(signature)], search_transaction_history=True
+                )
+        except Exception as e:
+            # Type only: HTTP errors carry the RPC URL and its key.
+            logger.warning(
+                "Withdraw reconciler could not read Solana status of %s: %s",
+                signature,
+                type(e).__name__,
+            )
             return None
-        if value is None:
+
+        status = resp.value[0]
+        if status is None or status.confirmation_status != TransactionConfirmationStatus.Finalized:
             return None
-        err = getattr(value, "err", None)
-        if err is not None:
-            return False
-        confirmation_status = getattr(value, "confirmation_status", None)
-        if confirmation_status is not None:
-            # confirmed/finalized with no error -> success
-            return True
-        return None
+        return status.err is None
 
 
 class _ReconciliationServiceGroup:
