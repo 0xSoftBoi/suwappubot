@@ -1889,7 +1889,8 @@ class OrderService:
                     return
 
                 stale = _unresolved_legacy_dca_attempt(session, order)
-                if stale is not None and stale.idempotency_key != idempotency_key:
+                unresolved = stale is not None and stale.idempotency_key != idempotency_key
+                if unresolved:
                     logger.error(
                         "DCA order %d paused: an earlier attempt (swap %s, key %s, status %s) "
                         "is unresolved under a different key format. Refusing to broadcast on "
@@ -1902,8 +1903,10 @@ class OrderService:
                     db_order = session.query(DCAOrder).filter(DCAOrder.id == order.id).first()
                     if db_order:
                         db_order.status = DCAStatus.PAUSED.value
-                    await run_in_db(lambda: self._set_dca_note(order.id, _DCA_NOTE_VERIFY))
-                    return
+
+            if unresolved:
+                await run_in_db(lambda: self._set_dca_note(order.id, _DCA_NOTE_VERIFY))
+                return
 
             swap_tx = await self._swap_engine.execute_swap(
                 quote=quote,

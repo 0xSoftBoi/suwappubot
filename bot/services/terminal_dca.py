@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -218,6 +219,15 @@ def _find_by_key(db: Session, user_id: int, key: str) -> Optional[DCAOrder]:
     )
 
 
+def _lock_user_plans(db: Session, user_id: int) -> None:
+    """Serialize one user's creates and resumes until this session ends.
+
+    The plan cap and the limit check both read other plans, and two parallel
+    requests must not each see the old state.
+    """
+    db.query(User.id).filter(User.id == user_id).with_for_update(key_share=True).first()
+
+
 def create_plan(
     db: Session,
     user_id: int,
@@ -274,9 +284,7 @@ def create_plan(
             raise DCAPlanError("This request was already used for a different plan", 409)
         return order
 
-    # Serialize one user's creates: the plan cap and the limit check both read
-    # other plans, and two parallel requests must not each see the old state.
-    db.query(User.id).filter(User.id == user_id).with_for_update().first()
+    _lock_user_plans(db, user_id)
     existing = replay()
     if existing is not None:
         return existing
@@ -290,7 +298,16 @@ def create_plan(
         )
     open_plans = (
         db.query(DCAOrder)
-        .filter(DCAOrder.user_id == user_id, DCAOrder.status.in_(OPEN_STATUSES))
+        .filter(
+            DCAOrder.user_id == user_id,
+            DCAOrder.status.in_(OPEN_STATUSES),
+            # A plan that made its last buy stays "active" until its next due
+            # time. It is shown as completed, so it must not use up a slot.
+            or_(
+                func.coalesce(DCAOrder.max_executions, 0) == 0,
+                func.coalesce(DCAOrder.executions_completed, 0) < DCAOrder.max_executions,
+            ),
+        )
         .count()
     )
     if open_plans >= MAX_OPEN_PLANS:
@@ -344,6 +361,7 @@ def resume_plan(db: Session, user_id: int, order_id: int) -> DCAOrder:
 
     if not is_enabled():
         raise DCAPlanError(DISABLED_MESSAGE, 403)
+    _lock_user_plans(db, user_id)
     order = get_plan(db, user_id, order_id)
     status = effective_status(order)
     if status == DCAStatus.ACTIVE.value:
