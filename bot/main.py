@@ -79,6 +79,7 @@ from bot.handlers.history import (
     history_callback,
     history_menu_callback,
     history_page_handler,
+    history_stats_handler,
     share_pnl_handler,
     execution_receipt_handler,
 )
@@ -612,6 +613,7 @@ def add_handlers(application: Application) -> None:
     application.add_handler(history_callback)
     application.add_handler(history_menu_callback)
     application.add_handler(history_page_handler)
+    application.add_handler(history_stats_handler)
     application.add_handler(share_pnl_handler)  # "^pnl_share_\d+$" Share PnL button
     application.add_handler(
         execution_receipt_handler
