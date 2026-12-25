@@ -3374,15 +3374,16 @@ async def monitor_heartbeat(request: Request):
     """Receive uptime-probe heartbeats and record them so the dead-man's switch
     (bot/services/health_monitor.py) can notice when probing itself goes quiet.
 
-    Auth is a shared secret passed as ``?token=`` (same convention as
-    ``/internal/railway-webhook`` — external cron schedulers can't send custom
-    auth headers). Fails CLOSED: if the secret isn't configured, every request
-    is rejected so an unconfigured deploy can never be pinged by anyone.
+    Auth is a shared secret in the ``X-Monitor-Token`` header, which keeps it out
+    of request URLs and access logs. ``?token=`` is still accepted for schedulers
+    that can't send custom headers. Fails CLOSED: if the secret isn't configured,
+    every request is rejected so an unconfigured deploy can never be pinged by
+    anyone.
     """
     import hmac
 
     expected = settings.monitor_heartbeat_secret
-    provided = request.query_params.get("token") or ""
+    provided = request.headers.get("x-monitor-token") or request.query_params.get("token") or ""
     # Compare bytes, not str: hmac.compare_digest raises TypeError on non-ASCII
     # strings, so `?token=é` turned an auth failure into an unauthenticated 500
     # (a free error-quota generator, and one that echoes the URL into Sentry).
