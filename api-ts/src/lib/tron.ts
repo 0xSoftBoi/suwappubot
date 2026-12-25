@@ -50,7 +50,7 @@ function decodeTronAddress(addr: string): Buffer | null {
 }
 
 /** A checksum-valid Tron account address. The all-zero account (native TRX) is rejected. */
-export function isTronAddress(addr: unknown): addr is string {
+export function isTronAddress(addr: unknown): boolean {
 	if (typeof addr !== 'string' || addr === TRON_NATIVE_TOKEN_ADDRESS) return false
 	return decodeTronAddress(addr) !== null
 }
