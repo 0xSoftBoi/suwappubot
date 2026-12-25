@@ -24,6 +24,7 @@ from typing import Optional, List
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from web3 import Web3
+from web3.exceptions import TransactionNotFound
 from sqlalchemy.exc import IntegrityError
 import aiohttp
 import base64
@@ -4195,45 +4196,57 @@ class SwapEngine:
                     del self._wallet_locks[k]
             self._wallet_locks[wallet_id] = asyncio.Lock()
 
-        async with self._wallet_locks[wallet_id]:
+        def _check_idempotency():
+            with get_session() as session:
+                existing = (
+                    session.query(SwapTransaction)
+                    .filter(SwapTransaction.idempotency_key == idempotency_key)
+                    .first()
+                )
+                # Retry is permitted ONLY when we can see that nothing
+                # left the wallet: a FAILED or CANCELLED row whose
+                # tx_hash is still NULL. Status alone is not enough —
+                # a FAILED row WITH a tx_hash means the origin leg was
+                # broadcast and may well have mined (tx_poller writes
+                # exactly that for a mined origin with an unsettled
+                # bridge), so retrying it would send the funds twice.
+                #
+                # Everything else, UNKNOWN included, returns the
+                # existing row. Keep this shape a denylist so a status
+                # added later is non-retryable by default, and never
+                # make UNKNOWN retryable: it means "may have
+                # broadcast, outcome unverified".
+                #
+                # Callers must also keep the key stable across retries
+                # (no time bucket), or the lookup misses and this guard
+                # never runs at all.
+                if existing and not (
+                    existing.status
+                    in (
+                        SwapStatus.FAILED.value,
+                        SwapStatus.CANCELLED.value,
+                    )
+                    and existing.tx_hash is None
+                ):
+                    return existing
+                return None
+
+        # A duplicate of an attempt that is still executing (double click, client
+        # retry) must not queue behind it: its row already exists, so answer with
+        # that. Checked again below, under the lock. Automated orders keep waiting:
+        # their next step is chosen from the finished swap's status.
+        wallet_lock = self._wallet_locks[wallet_id]
+        if idempotency_key and not automated and wallet_lock.locked():
+            existing = await run_in_db(_check_idempotency)
+            if existing:
+                return existing
+            # The lookup yielded, so the eviction above may have dropped this lock.
+            # Re-register it, or two swaps could hold different locks for one wallet.
+            wallet_lock = self._wallet_locks.setdefault(wallet_id, wallet_lock)
+
+        async with wallet_lock:
             # Idempotency: if we already created/submitted this attempt, return it
             if idempotency_key:
-
-                def _check_idempotency():
-                    with get_session() as session:
-                        existing = (
-                            session.query(SwapTransaction)
-                            .filter(SwapTransaction.idempotency_key == idempotency_key)
-                            .first()
-                        )
-                        # Retry is permitted ONLY when we can see that nothing
-                        # left the wallet: a FAILED or CANCELLED row whose
-                        # tx_hash is still NULL. Status alone is not enough —
-                        # a FAILED row WITH a tx_hash means the origin leg was
-                        # broadcast and may well have mined (tx_poller writes
-                        # exactly that for a mined origin with an unsettled
-                        # bridge), so retrying it would send the funds twice.
-                        #
-                        # Everything else, UNKNOWN included, returns the
-                        # existing row. Keep this shape a denylist so a status
-                        # added later is non-retryable by default, and never
-                        # make UNKNOWN retryable: it means "may have
-                        # broadcast, outcome unverified".
-                        #
-                        # Callers must also keep the key stable across retries
-                        # (no time bucket), or the lookup misses and this guard
-                        # never runs at all.
-                        if existing and not (
-                            existing.status
-                            in (
-                                SwapStatus.FAILED.value,
-                                SwapStatus.CANCELLED.value,
-                            )
-                            and existing.tx_hash is None
-                        ):
-                            return existing
-                        return None
-
                 existing = await run_in_db(_check_idempotency)
                 if existing:
                     return existing
@@ -8850,15 +8863,41 @@ class SwapEngine:
 
         await run_in_db(_work)
 
-    async def check_status(self, swap_tx: SwapTransaction) -> SwapTransaction:
-        """
-        Check the status of a swap transaction.
+    # Outcomes that are final. A manual refresh may write one of these onto an
+    # open row, and may never replace one.
+    _SETTLED_STATUSES = (
+        SwapStatus.COMPLETED.value,
+        SwapStatus.FAILED.value,
+        SwapStatus.CANCELLED.value,
+    )
 
-        Updates the SwapTransaction record and returns it.
+    async def check_status(
+        self, swap_tx: SwapTransaction, *, user_id: Optional[int] = None
+    ) -> SwapTransaction:
         """
-        if not swap_tx.tx_hash:
+        Look a swap up on chain (or at its bridge) and record a final outcome.
+
+        Pass ``user_id`` (``users.id``) whenever the check runs on behalf of a
+        user: a swap that belongs to someone else raises ``SwapError`` before
+        anything is read from a provider or written. Internal callers that act
+        for the system itself leave it out.
+
+        Only a final outcome is written, and only onto a row that has none.
+        "Not settled yet" is not news: tx_poller owns the in-flight statuses,
+        and overwriting one here could park a row in a status the poller does
+        not select again. A cross-chain Li.Fi swap the poller is still watching
+        is left to it entirely (see ``_poller_settles``).
+        """
+        if user_id is not None and swap_tx.user_id != user_id:
+            raise SwapError("Swap not found")
+
+        if not swap_tx.tx_hash or swap_tx.status in self._SETTLED_STATUSES:
             return swap_tx
 
+        if self._poller_settles(swap_tx):
+            return swap_tx
+
+        known_error = swap_tx.error_message
         if swap_tx.route_provider == "jupiter":
             # Check Solana transaction status
             status = await self._check_solana_tx_status(swap_tx.tx_hash)
@@ -8875,20 +8914,61 @@ class SwapEngine:
                 # Same-chain EVM swap
                 status = await self._check_evm_tx_status(swap_tx)
 
-        # Update database
-        def _update_status():
+        if status not in (SwapStatus.COMPLETED.value, SwapStatus.FAILED.value):
+            return swap_tx
+
+        # Row lock for the same reason as TransactionPoller._apply_status_update:
+        # both can settle the same row, and the first outcome must stand.
+        def _settle() -> Optional[str]:
             with get_session() as session:
-                tx = session.query(SwapTransaction).filter(SwapTransaction.id == swap_tx.id).first()
-                tx.status = status
-                if status == SwapStatus.COMPLETED.value:
-                    from datetime import datetime, timezone
+                tx = (
+                    session.query(SwapTransaction)
+                    .filter(SwapTransaction.id == swap_tx.id)
+                    .with_for_update()
+                    .first()
+                )
+                if not tx:
+                    return None
+                if tx.status not in self._SETTLED_STATUSES:
+                    tx.status = status
+                    if status == SwapStatus.COMPLETED.value:
+                        tx.completed_at = datetime.now(timezone.utc)
+                    elif swap_tx.error_message != known_error:
+                        # The check itself gave a reason (a Li.Fi refund).
+                        tx.error_message = swap_tx.error_message
+                return tx.status
 
-                    tx.completed_at = datetime.now(timezone.utc)
-
-        await run_in_db(_update_status)
-
-        swap_tx.status = status
+        settled = await run_in_db(_settle)
+        if settled:
+            swap_tx.status = settled
         return swap_tx
+
+    @staticmethod
+    def _poller_settles(swap_tx: SwapTransaction) -> bool:
+        """True while tx_poller will settle this cross-chain Li.Fi swap itself.
+
+        The poller's settlement does more than flip a status: it stores the
+        realized amount (or the refund reason), projects the swap into the
+        execution ledger and messages the user, all behind its guard that the
+        row is not settled yet. A refresh that settles the row first makes the
+        poller skip all of that for good, and the poller gets here within
+        seconds anyway.
+
+        Past its age limit the poller no longer selects the row, so a refresh
+        is then the only thing left that can settle it. Mirrors the filter in
+        ``TransactionPoller._check_pending_transactions``.
+        """
+        from bot.services.tx_poller import tx_poller
+
+        if swap_tx.route_provider != "lifi" or swap_tx.from_chain == swap_tx.to_chain:
+            return False
+        created_at = swap_tx.created_at
+        if created_at is None:
+            return False
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        age = datetime.now(timezone.utc) - created_at
+        return age < timedelta(hours=tx_poller._max_age_hours)
 
     async def _check_solana_tx_status(self, tx_hash: str) -> str:
         """Check Solana transaction status."""
@@ -8950,7 +9030,7 @@ class SwapEngine:
             return SwapStatus.PENDING.value
         except Exception as e:
             logger.error(f"TRON status check failed for {tx_hash}: {e}")
-            return SwapStatus.FAILED.value
+            return SwapStatus.PENDING.value
 
     async def _check_evm_tx_status(self, swap_tx: SwapTransaction) -> str:
         """Check EVM transaction status."""
@@ -8958,9 +9038,7 @@ class SwapEngine:
             web3 = self.wallet_service._get_web3(swap_tx.from_chain)
             # web3.py normalizes a bare hex string itself (verified live: both
             # spellings return the same receipt), so this is defensive rather
-            # than a live break. It matters because the bare `except Exception`
-            # below returns FAILED -- any future raise on a malformed hash
-            # would mark a real, mined swap as failed.
+            # than a live break.
             receipt = await asyncio.to_thread(
                 lambda: web3.eth.get_transaction_receipt(rpc_tx_hash(swap_tx.tx_hash))
             )
@@ -8975,9 +9053,15 @@ class SwapEngine:
         except (ConnectionError, TimeoutError, OSError) as e:
             logger.debug(f"EVM status check transient error for {swap_tx.tx_hash}: {e}")
             return SwapStatus.PENDING.value
+        except TransactionNotFound:
+            # web3 raises this instead of returning None while a transaction
+            # has no receipt yet, so it means "not mined", not "failed".
+            return SwapStatus.PENDING.value
         except Exception as e:
+            # Only a receipt with status 0 proves a revert. A check that could
+            # not run proves nothing.
             logger.error(f"EVM status check failed for {swap_tx.tx_hash}: {e}")
-            return SwapStatus.FAILED.value
+            return SwapStatus.PENDING.value
 
     async def _check_lifi_status(self, swap_tx: SwapTransaction) -> str:
         """Check cross-chain swap status via Li.Fi."""
@@ -8989,6 +9073,15 @@ class SwapEngine:
                 from_chain=swap_tx.from_chain,
                 to_chain=swap_tx.to_chain,
             )
+
+            if status.status == "DONE" and (status.substatus or "").upper() == "REFUNDED":
+                # The funds came back on the origin chain, so this swap did not
+                # complete. Same verdict and reason as tx_poller; check_status
+                # stores the reason with the status.
+                from bot.services.tx_poller import TransactionPoller
+
+                swap_tx.error_message = TransactionPoller.LIFI_REFUNDED_REASON
+                return SwapStatus.FAILED.value
 
             if status.status == "DONE":
                 # Update destination tx hash
@@ -9020,7 +9113,7 @@ class SwapEngine:
             return SwapStatus.CONFIRMING.value
         except Exception as e:
             logger.error(f"Li.Fi status check failed for {swap_tx.tx_hash}: {e}")
-            return SwapStatus.FAILED.value
+            return SwapStatus.CONFIRMING.value
 
     async def _check_0x_cross_chain_status(self, swap_tx: SwapTransaction) -> str:
         """Check a 0x Cross-Chain route through destination settlement."""
@@ -9093,7 +9186,10 @@ class SwapEngine:
         """0x's status API errored or returned an unrecognized status.
 
         A reverted origin tx is a definitive FAILED regardless of what the
-        status API said. Otherwise this is a read-only, time-based check
+        status API said. A receipt that is mined, missing or unreadable is not
+        evidence of failure, so the swap stays CONFIRMING: tx_poller applies
+        the time bound to those, with a reason that says where the funds are,
+        which this path cannot. Otherwise this is a read-only, time-based check
         against the row's created_at -- NOT a consecutive-poll counter. This
         method backs the *manual* refresh path (user-triggered "check
         status"), so it must be side-effect-free with respect to the
@@ -9105,8 +9201,11 @@ class SwapEngine:
             origin_receipt_status = await self._check_evm_tx_status(swap_tx)
             if origin_receipt_status == SwapStatus.FAILED.value:
                 return SwapStatus.FAILED.value
+            if origin_receipt_status in (SwapStatus.PENDING.value, SwapStatus.COMPLETED.value):
+                return SwapStatus.CONFIRMING.value
         except Exception as receipt_err:
             logger.debug(f"0x Cross-Chain origin receipt fallback failed: {receipt_err}")
+            return SwapStatus.CONFIRMING.value
 
         created_at = swap_tx.created_at
         if created_at is None:

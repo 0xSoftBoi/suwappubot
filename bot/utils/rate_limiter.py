@@ -115,6 +115,9 @@ class APIRateLimiter:
         return await limiter.wait_and_acquire()
 
 
+_MAX_TRACKED_KEYS = 10_000
+
+
 class UserRateLimiter:
     """Per-user rate limiter for bot commands."""
 
@@ -134,6 +137,7 @@ class UserRateLimiter:
         self.window_seconds = window_seconds
         # Key can be Telegram ID (int), WhatsApp number (str), etc.
         self._user_requests: Dict[Hashable, list] = defaultdict(list)
+        self._next_sweep = datetime.min.replace(tzinfo=timezone.utc)
         self._lock = asyncio.Lock()
 
     async def check(self, user_id: Hashable) -> bool:
@@ -149,6 +153,16 @@ class UserRateLimiter:
         async with self._lock:
             now = datetime.now(timezone.utc)
             cutoff = now - timedelta(seconds=self.window_seconds)
+
+            # Forget callers with nothing left in the window, so a limiter keyed by
+            # IP address does not grow for as long as the process lives. At most once
+            # per window: a flood of live keys must not trigger a full scan per call.
+            if len(self._user_requests) > _MAX_TRACKED_KEYS and now >= self._next_sweep:
+                self._next_sweep = now + timedelta(seconds=self.window_seconds)
+                for key in [
+                    k for k, seen in self._user_requests.items() if not seen or seen[-1] <= cutoff
+                ]:
+                    del self._user_requests[key]
 
             # Clean old requests
             self._user_requests[user_id] = [
