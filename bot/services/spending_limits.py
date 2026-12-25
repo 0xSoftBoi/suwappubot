@@ -28,6 +28,10 @@ DEFAULT_PER_SWAP_LIMIT_USD = 5000.0
 DEFAULT_DAILY_LIMIT_USD = 50000.0
 DEFAULT_2FA_THRESHOLD_USD = 1000.0
 
+# SpendEvent.kind for custodial withdrawals. For these rows ``swap_id`` holds the
+# CustodialTransaction id, so an undone withdrawal can release its own record.
+WITHDRAWAL_SPEND_KIND = "withdrawal"
+
 
 @dataclass
 class UserLimits:
@@ -65,16 +69,31 @@ class SpendingLimitService:
                 ),
             )
 
-    def get_spent_usd(self, user_id: int, hours: float = 24.0) -> float:
-        """Total recorded USD outflow for the trailing window."""
+    def get_spent_usd(self, user_id: int, hours: float = 24.0, session=None) -> float:
+        """Total recorded USD outflow for the trailing window.
+
+        Pass ``session`` to read inside a transaction the caller already owns.
+        """
+        if session is None:
+            with get_session() as owned:
+                return self.get_spent_usd(user_id, hours, session=owned)
         cutoff = datetime.utcnow() - timedelta(hours=hours)
-        with get_session() as session:
-            total = (
-                session.query(func.coalesce(func.sum(SpendEvent.amount_usd), 0.0))
-                .filter(SpendEvent.user_id == user_id, SpendEvent.created_at >= cutoff)
-                .scalar()
-            )
-            return float(total or 0.0)
+        total = (
+            session.query(func.coalesce(func.sum(SpendEvent.amount_usd), 0.0))
+            .filter(SpendEvent.user_id == user_id, SpendEvent.created_at >= cutoff)
+            .scalar()
+        )
+        return float(total or 0.0)
+
+    def release_withdrawal(self, tx_id: int, session=None) -> None:
+        """Drop the spend record of a custodial withdrawal that was undone, so
+        money that never left does not use up the user's limit."""
+        if session is None:
+            with get_session() as owned:
+                return self.release_withdrawal(tx_id, session=owned)
+        session.query(SpendEvent).filter(
+            SpendEvent.kind == WITHDRAWAL_SPEND_KIND, SpendEvent.swap_id == tx_id
+        ).delete(synchronize_session=False)
 
     def check(self, user_id: int, amount_usd: float) -> Tuple[bool, Optional[str]]:
         """Return (allowed, reason). Reason is a user-facing message when blocked."""

@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import re
 import time
 from dataclasses import asdict
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 
@@ -2160,6 +2162,134 @@ def _withdraw_enabled() -> bool:
     )
 
 
+def _send_enabled() -> bool:
+    """TERMINAL_SEND_ENABLED: whether THIS web flow is switched on at all. Off by
+    default, and checked in addition to the shared kill-switch above."""
+    from bot.config.settings import settings
+
+    return bool(settings.terminal_send_enabled)
+
+
+_ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
+# Plain decimal notation only: no sign, exponent, NaN or Infinity.
+_AMOUNT_RE = re.compile(r"^(?:\d{1,30}(?:\.\d{0,36})?|\.\d{1,36})$")
+# One send at a time per network in this process, from the "is the hot wallet
+# free" check through broadcast, because they all sign with the same nonce.
+_send_locks: dict[str, asyncio.Lock] = {}
+# A send that hasn't started within this many seconds is dropped. Shorter than
+# the 60s proxy timeout, so the browser still hears the answer.
+_SEND_START_DEADLINE = 45.0
+
+
+class _SendAsset(NamedTuple):
+    chain: str  # canonical chain name, as stored in the custodial ledger
+    token_address: Optional[str]  # None for the network's native coin
+    decimals: int
+
+
+def _resolve_send_asset(chain: str, token: str) -> Optional[_SendAsset]:
+    """The on-chain asset behind a ledger balance, or None if this flow can't send it.
+
+    Fails closed: a symbol with no known contract on the chain is only treated as
+    the native coin when it IS that chain's native coin, and decimals are resolved
+    per chain (BSC stablecoins have 18, not 6). EVM networks only: that is all the
+    withdraw reconciler can settle reliably and all that deposits credit.
+    """
+    from bot.config.chains import ChainType, get_chain_by_name
+    from bot.config.tokens import TOKENS, get_token_address, get_token_decimals
+
+    if token != token.upper():  # the send route looks balances up by upper-case symbol
+        return None
+    cfg = get_chain_by_name(chain or "")
+    if cfg is None or cfg.chain_type != ChainType.EVM or cfg.is_testnet:
+        return None
+    token_cfg = TOKENS.get(token)
+    address = get_token_address(token, cfg.name) if token_cfg else None
+    if address and address != _ZERO_ADDRESS:
+        if token_cfg.transfer_gated or not _valid_withdraw_address(cfg.name, address):
+            return None
+        return _SendAsset(cfg.name, address, get_token_decimals(token, cfg.name))
+    if token == cfg.native_token and cfg.native_decimals == 18:
+        return _SendAsset(cfg.name, None, 18)
+    return None
+
+
+def _exact_amount(value: Decimal, decimals: Optional[int] = None) -> str:
+    """Plain-notation string of a ledger amount, rounded DOWN to what the token
+    can represent on-chain when ``decimals`` is given."""
+    from decimal import ROUND_DOWN, localcontext
+
+    with localcontext() as ctx:
+        ctx.prec = 100
+        if decimals is not None:
+            value = value.quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_DOWN)
+        text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _send_error(
+    http_status: int, code: str, message: str, field: Optional[str] = None, **extra
+) -> HTTPException:
+    """A send outcome the server is certain about. The client treats an error that
+    carries a ``code`` as final, and any other 5xx/timeout as "still checking"."""
+    detail = {"code": code, "message": message, **extra}
+    if field:
+        detail["field"] = field
+    return HTTPException(status_code=http_status, detail=detail)
+
+
+def _two_factor_limit(uid: int) -> Optional[float]:
+    """USD amount from which this user's sends need a 2FA code, or None."""
+    from bot.services.spending_limits import spending_limit_service
+    from bot.services.twofa import twofa_service
+
+    if not twofa_service.is_2fa_enabled(uid):
+        return None
+    return spending_limit_service.effective_2fa_threshold(uid)
+
+
+def _send_status(uid: int) -> dict:
+    """What the send form needs to know up front. The POST re-checks all of it."""
+    from bot.services.hot_wallet import hot_wallet_service
+    from bot.services.spending_limits import spending_limit_service
+
+    status: dict = {"enabled": False, "reason": None, "recent": []}
+    try:
+        # Listed even while sending is off, so an earlier send stays visible.
+        status["recent"] = hot_wallet_service.recent_withdrawals(uid)
+        if not _send_enabled():
+            status["reason"] = "off"
+        elif not _withdraw_enabled():
+            status["reason"] = "paused"
+        else:
+            limits = spending_limit_service.get_limits(uid)
+            status.update(
+                perSendLimitUsd=limits.per_swap_usd,
+                dailyLimitUsd=limits.daily_usd,
+                dailyRemainingUsd=max(
+                    0.0, limits.daily_usd - spending_limit_service.get_spent_usd(uid)
+                ),
+                twoFactorFromUsd=_two_factor_limit(uid),
+                unresolved=hot_wallet_service.has_unresolved_withdrawal(uid),
+                enabled=True,
+            )
+    except Exception:
+        logger.exception("terminal send status unavailable for user %s", uid)
+        status["enabled"] = False
+        status["reason"] = "unavailable"
+    return status
+
+
+async def _send_prices(symbols: list[str]) -> dict:
+    """Best-effort USD prices for display. Never delays the wallet view for long."""
+    from bot.services.price_service import price_service
+
+    try:
+        return await asyncio.wait_for(price_service.get_prices(symbols), timeout=3.0)
+    except Exception:
+        return {}
+
+
 @router.get("/wallet/summary")
 async def terminal_wallet_summary(request: Request):
     """Custodial wallet overview for the signed-in user: this user's OWN deposit
@@ -2179,14 +2309,35 @@ async def terminal_wallet_summary(request: Request):
 
     evm = await hot_wallet_service.get_or_create_user_deposit_wallet(uid, "evm")
     balances_raw = hot_wallet_service.get_all_custodial_balances(uid) or {}
+    send = _send_status(uid)
 
     balances = []
     for chain, tokens in balances_raw.items():
         for token_symbol, amt in (tokens or {}).items():
             value = _to_float(amt) or 0.0
             if value > 0:
-                balances.append({"chain": chain, "token": token_symbol, "amount": value})
+                asset = _resolve_send_asset(chain, token_symbol)
+                # The exact sendable string. `amount` stays a number for display
+                # callers; money math must use `amountText`.
+                text = _exact_amount(amt, asset.decimals if asset else None)
+                balances.append(
+                    {
+                        "chain": chain,
+                        "token": token_symbol,
+                        "amount": value,
+                        "amountText": text,
+                        "decimals": asset.decimals if asset else None,
+                        "tokenAddress": asset.token_address if asset else None,
+                        "sendable": asset is not None and text != "0",
+                        "priceUsd": None,
+                    }
+                )
     balances.sort(key=lambda b: b["amount"], reverse=True)
+
+    if send["enabled"] and any(b["sendable"] for b in balances):
+        prices = await _send_prices(sorted({b["token"] for b in balances if b["sendable"]}))
+        for b in balances:
+            b["priceUsd"] = _to_float(prices.get(b["token"].upper()))
 
     # Tell the client exactly what will be credited, so the UI can state it
     # instead of implying that anything sent to the address shows up. Only
@@ -2199,6 +2350,7 @@ async def terminal_wallet_summary(request: Request):
         "solanaDepositAddress": None,
         "balances": balances,
         "withdrawEnabled": _withdraw_enabled(),
+        "send": send,
         "creditableTokens": creditable,
         "creditableChains": sorted(ALLOWLIST.keys()),
         "depositConfirmations": CONFIRMATIONS,
@@ -2223,219 +2375,368 @@ class WalletWithdrawBody(BaseModel):
     idempotency_key: Optional[str] = None
 
 
+def _require_send_proof(request: Request) -> int:
+    """User id of a session that proved control of a wallet, passkey or Telegram
+    account. Same rule as api-ts's trusted-spend gate, enforced here as well."""
+    from api.authz import PROOF_OF_POSSESSION_SOURCES
+
+    payload = _terminal_user(request)
+    bearer = request.headers.get("Authorization", "").startswith("Bearer ")
+    if not bearer or payload.get("src") not in PROOF_OF_POSSESSION_SOURCES:
+        raise _send_error(
+            403,
+            "proof_required",
+            "Reconnect with a wallet, passkey, or Telegram before sending.",
+        )
+    return int(payload["user_id"])
+
+
+def _check_destination(asset: _SendAsset, to_address: str, own_addresses: list[str]) -> None:
+    """Reject destinations that would lose the money or send it in a circle."""
+    from web3 import Web3
+    from bot.config.tokens import TOKENS
+
+    def bad(message: str) -> HTTPException:
+        return _send_error(400, "invalid_address", message, field="toAddress")
+
+    if not re.fullmatch(r"0x[0-9a-fA-F]{40}", to_address):
+        raise bad("That address isn't valid for this network.")
+    digits = to_address[2:]
+    mixed_case = digits != digits.lower() and digits != digits.upper()
+    # Rootstock salts its checksums with the chain id, so EIP-55 doesn't apply.
+    if mixed_case and asset.chain != "rootstock" and not Web3.is_checksum_address(to_address):
+        raise bad("That address has a typo: its checksum doesn't match. Copy it again.")
+
+    lowered = to_address.lower()
+    if lowered == _ZERO_ADDRESS:
+        raise bad("That's the zero address. Anything sent there is lost.")
+    if lowered in {a.lower() for a in own_addresses if a}:
+        raise bad("That's your Suwappu deposit address. Enter an outside address.")
+    contracts = {(cfg.addresses.get(asset.chain) or "").lower() for cfg in TOKENS.values()}
+    if lowered in contracts or lowered == (asset.token_address or "").lower():
+        raise bad("That's a token contract, not a wallet. Tokens sent there are lost.")
+
+
+def _duplicate_send_error(existing, asset: _SendAsset, token: str, amount: Decimal, to: str):
+    """409 for a key we already hold: report what happened to that send."""
+    same = existing is None or (
+        existing.chain == asset.chain
+        and existing.token_symbol == token
+        and Decimal(existing.amount) == amount
+        and (existing.to_address or "").lower() == to.lower()
+    )
+    if not same:
+        return _send_error(
+            409, "key_reused", "Start this send again. Nothing new was sent.", status=None
+        )
+    from bot.utils.tx_hash import canonical_tx_hash
+
+    return _send_error(
+        409,
+        "duplicate",
+        "This send was already submitted.",
+        txHash=canonical_tx_hash(existing.tx_hash, asset.chain) if existing else None,
+        status=existing.status if existing else None,
+    )
+
+
+def _hot_wallet_problem(
+    asset: _SendAsset, hot_address: str, to: str, amount: Decimal, mined: set[int]
+):
+    """Blocking RPC check, before anything is debited. Returns an error or None.
+
+    A send that is still in the mempool means the next one would be signed with
+    the same nonce and one of the two would vanish, so wait for it instead. The
+    node's own count can miss it, so our recent PENDING sends must have a receipt
+    too; the ids that do are added to ``mined``.
+    """
+    from web3 import Web3
+    from web3.exceptions import TransactionNotFound
+    from bot.services.hot_wallet import hot_wallet_service
+
+    web3 = hot_wallet_service._get_web3(asset.chain)
+    sender = Web3.to_checksum_address(hot_address)
+    busy = _send_error(
+        503, "busy", "This network is busy right now. Nothing was sent. Try again in a minute."
+    )
+    if web3.eth.get_transaction_count(sender, "pending") > web3.eth.get_transaction_count(sender):
+        return busy
+    for tx_id, tx_hash in hot_wallet_service.pending_hot_wallet_sends(
+        asset.chain, hot_address
+    ).items():
+        if not tx_hash:
+            return busy
+        try:
+            web3.eth.get_transaction_receipt(tx_hash)
+        except TransactionNotFound:
+            return busy
+        mined.add(tx_id)
+    if asset.token_address is None:
+        # Native sends use a fixed 21,000 gas, which a contract can't be paid with.
+        if len(web3.eth.get_code(Web3.to_checksum_address(to))) > 0:
+            return _send_error(
+                400,
+                "invalid_address",
+                "That address is a smart contract, which can't receive this coin from here.",
+                field="toAddress",
+            )
+        needed = int(amount * 10**18) + 2 * 21000 * web3.eth.gas_price
+        if web3.eth.get_balance(sender) < needed:
+            logger.error("terminal send: hot wallet short of native coin on %s", asset.chain)
+            return _send_error(
+                503, "unavailable", "Sending this coin is unavailable right now. Nothing was sent."
+            )
+    return None
+
+
 @router.post("/wallet/withdraw")
 async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
-    """Withdraw a custodial balance to an external address.
+    """Send a custodial balance to an outside address. [MONEY-PATH]
 
-    Order of operations is deliberately: validate -> ATOMIC RESERVE (debit) ->
-    on-chain send -> record. The reserve is a single conditional UPDATE
-    (hot_wallet_service.reserve_custodial_balance) that only succeeds if the
-    balance covers the amount, so two concurrent withdraws can no longer both
-    pass a check and both send (TOCTOU close). If the on-chain send fails, the
-    reserved amount is refunded (operation="add") so a failed/reverted send
-    never leaves the user debited.
+    Order: flags -> proof -> replayed key? -> validate -> sanctions -> price and
+    per-send/2FA limits -> ONE transaction that claims the key, counts the spend
+    against the 24h limit and debits the balance -> on-chain send.
+
+    Everything up to that transaction changes nothing. After it there are exactly
+    three endings: broadcast (the row stays PENDING until the withdraw reconciler
+    sees a receipt, and is refunded if it reverted), never broadcast (undone in
+    one transaction), or unknown (left alone for the reconciler; answered 202).
     """
     if not _withdraw_enabled():
-        raise HTTPException(
-            status_code=503, detail="Withdrawals are temporarily paused. Please try again shortly."
-        )
-    uid = int(_terminal_user(request)["user_id"])
-    chain = (body.chain or "").strip()
+        raise _send_error(503, "paused", "Sending is paused right now. Your balance is unchanged.")
+    if not _send_enabled():
+        raise _send_error(503, "send_disabled", "Sending from the terminal isn't available yet.")
+    uid = _require_send_proof(request)
+    started = time.monotonic()
     token = (body.token or "").strip().upper()
     to_address = (body.toAddress or "").strip()
-    idempotency_key = (body.idempotency_key or "").strip() or None
 
     # Idempotency is MANDATORY for withdrawals — an optional key makes the
     # whole replay defense opt-in. We never generate one server-side on the
     # caller's behalf; that would defeat dedupe (a naive client retry would
     # just get a fresh key each time).
-    if not idempotency_key:
-        raise HTTPException(
-            status_code=400,
-            detail="idempotency_key is required for withdrawals.",
-        )
+    idempotency_key = (body.idempotency_key or "").strip()
+    if not idempotency_key or len(idempotency_key) > 128:
+        raise _send_error(400, "invalid_request", "idempotency_key is required for sends.")
 
-    if not _valid_withdraw_address(chain, to_address):
-        raise HTTPException(
-            status_code=400, detail="That destination address isn't valid for this network."
-        )
-
-    from decimal import Decimal as _D, InvalidOperation
     from bot.services.hot_wallet import (
         hot_wallet_service,
-        WithdrawalsPausedError,
-        PostBroadcastAmbiguous,
         ComplianceBlockedError,
-        quantize_to_decimals,
+        PostBroadcastAmbiguous,
+        WithdrawalRefused,
+        WithdrawalsPausedError,
+        _assert_recipient_compliant,
     )
-    from bot.models.custodial import TransactionType
-    from bot.config.tokens import TOKENS, get_token_address
+    from bot.services.spending_limits import spending_limit_service
+    from bot.utils.tx_hash import canonical_tx_hash
 
-    try:
-        amount = _D(body.amount)
-    except (InvalidOperation, ValueError, TypeError):
-        raise HTTPException(status_code=400, detail="Enter a valid amount.")
-    if not (amount and amount > 0):
-        raise HTTPException(status_code=400, detail="Enter an amount greater than zero.")
+    asset = _resolve_send_asset(body.chain.strip(), token)
+    if asset is None:
+        raise _send_error(
+            400, "invalid_token", f"{token} on this network can't be sent from here.", field="token"
+        )
 
-    chain_type = "solana" if chain.lower() in ("solana", "sol") else "evm"
-    hot_wallet = hot_wallet_service.get_deposit_wallet(chain_type)
-    if not hot_wallet:
-        raise HTTPException(status_code=503, detail="Withdrawals are temporarily unavailable.")
-
-    token_address = get_token_address(token, chain)
-    memo = body.memo or ""
-    token_cfg = TOKENS.get(token) if token_address else None
-    is_native = not (
-        token_address and token_address != "0x0000000000000000000000000000000000000000"
-    )
-    if not is_native and not token_cfg:
-        raise HTTPException(status_code=400, detail=f"Unknown token {token}.")
-    # Native decimals: 9 for Solana lamports, 18 for EVM wei.
-    decimals = token_cfg.decimals if token_cfg else (9 if chain_type == "solana" else 18)
-    # Quantize BEFORE both the ledger debit and the on-chain int conversion so
-    # the two always agree exactly (no dust asymmetry from flooring only on
-    # the on-chain side).
-    amount = quantize_to_decimals(amount, decimals)
+    amount_text = (body.amount or "").strip()
+    if not _AMOUNT_RE.match(amount_text):
+        raise _send_error(400, "invalid_amount", "Enter a valid amount.", field="amount")
+    amount = Decimal(amount_text)
     if amount <= 0:
-        raise HTTPException(status_code=400, detail="Enter an amount greater than zero.")
-
-    # Idempotency claim: atomically insert a PENDING placeholder guarded by the
-    # unique index on (user_id, idempotency_key). This closes the TOCTOU that a
-    # plain "check then later insert" would have — only one concurrent request
-    # with the same key (for this user) can win the claim; the loser is
-    # short-circuited immediately instead of proceeding to reserve/send.
-    claimed_tx_id = hot_wallet_service.claim_idempotency_key(
-        idempotency_key=idempotency_key,
-        user_id=uid,
-        tx_type=TransactionType.WITHDRAWAL,
-        chain=chain,
-        token_symbol=token,
-        amount=amount,
-        to_address=to_address,
-    )
-    if claimed_tx_id is None:
-        existing = hot_wallet_service.get_transaction_by_idempotency_key(uid, idempotency_key)
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "message": "This withdrawal was already submitted.",
-                "txHash": existing.tx_hash if existing else None,
-                "status": existing.status if existing else None,
-            },
+        raise _send_error(
+            400, "invalid_amount", "Enter an amount greater than zero.", field="amount"
         )
-
-    # Reserve: atomically debit before any on-chain action is taken.
-    reserved = hot_wallet_service.reserve_custodial_balance(
-        user_id=uid, chain=chain, token_symbol=token, amount=amount
-    )
-    if not reserved:
-        # Never broadcast — safe to release the idempotency claim entirely.
-        hot_wallet_service.release_claimed_transaction(claimed_tx_id)
-        balance = hot_wallet_service.get_custodial_balance(uid, chain, token)
-        raise HTTPException(
-            status_code=400,
-            detail=f"Insufficient balance — you have {_to_float(balance)} {token} on {chain}.",
+    # Refuse extra digits instead of rounding: the user reviewed an exact amount.
+    # 28 significant digits is Decimal's default precision in the shared send code.
+    exact = Decimal(_exact_amount(amount, asset.decimals))
+    if exact != amount or len(exact.as_tuple().digits) > 28:
+        raise _send_error(
+            400,
+            "invalid_amount",
+            f"{token} on this network has at most {asset.decimals} decimal places.",
+            field="amount",
         )
+    amount = exact
+
+    # Answer a replay from the record first, so a retry is never told "limit
+    # reached" or "price unavailable" about a send that already went out.
+    existing = hot_wallet_service.get_transaction_by_idempotency_key(uid, idempotency_key)
+    if existing is not None:
+        raise _duplicate_send_error(existing, asset, token, amount, to_address)
+
+    hot_wallet = hot_wallet_service.get_deposit_wallet("evm")
+    if not hot_wallet:
+        raise _send_error(503, "unavailable", "Sending is unavailable right now.")
+    own = hot_wallet_service.get_user_deposit_wallet(uid, "evm")
+    _check_destination(asset, to_address, [hot_wallet.address, own.address if own else ""])
+
+    compliance_error = _send_error(
+        403, "compliance", "This send can't be completed due to compliance restrictions."
+    )
+    try:
+        # send_token/send_native_token screen again right before signing.
+        _assert_recipient_compliant(to_address, asset.chain, asset.token_address)
+    except ComplianceBlockedError as exc:
+        logger.warning("terminal send blocked by compliance for user %s: %s", uid, exc)
+        raise compliance_error
 
     try:
-        if not is_native:
-            tx_hash = await hot_wallet_service.send_token(
-                wallet=hot_wallet,
-                chain_name=chain,
-                token_address=token_address,
-                to_address=to_address,
-                amount=amount,
-                decimals=token_cfg.decimals,
-                memo=memo,
-                claimed_tx_id=claimed_tx_id,
-            )
-        else:
-            tx_hash = await hot_wallet_service.send_native_token(
-                wallet=hot_wallet,
-                chain_name=chain,
-                to_address=to_address,
-                amount=amount,
-                claimed_tx_id=claimed_tx_id,
-            )
-    except PostBroadcastAmbiguous as exc:
-        # DO NOT refund and DO NOT release the idempotency placeholder here.
-        # The node call failed/threw AFTER the tx may already have been
-        # accepted and propagated (timeout, dropped response, "already
-        # known", transient 5xx) — we genuinely don't know if funds moved.
-        # Refunding now (or releasing the key so a retry re-sends) risks a
-        # double-spend in the user's favor if the original tx actually lands.
-        # Leave the reservation debited and the placeholder PENDING; the
-        # withdraw reconciler resolves it against real chain state.
-        #
-        # The deterministic hash is normally already stamped pre-broadcast
-        # (see hot_wallet._broadcast_evm_raw_tx / _send_sol_native /
-        # _send_spl_token), but record it again here from the exception as an
-        # explicit, idempotent backstop so it is never silently dropped.
-        hot_wallet_service.record_pending_tx_hash(claimed_tx_id, exc.tx_hash)
-        logger.exception(
-            "terminal withdraw broadcast ambiguous for user %s (tx_id=%s, tx_hash=%s) — left PENDING for reconciler",
-            uid,
-            claimed_tx_id,
-            exc.tx_hash,
+        amount_usd = await asyncio.wait_for(
+            spending_limit_service.usd_value(token, float(amount)), timeout=10.0
         )
-        raise HTTPException(
-            status_code=202,
-            detail=(
-                "Your withdrawal was submitted but we couldn't confirm it reached the network. "
-                "We're checking — it will either complete or be refunded automatically; no action needed."
-            ),
-        )
-    except HTTPException as exc:
-        # Failed before broadcast (e.g. unknown token) — safe to fully undo.
-        hot_wallet_service.update_custodial_balance(
-            user_id=uid, chain=chain, token_symbol=token, amount=amount, operation="add"
-        )
-        hot_wallet_service.release_claimed_transaction(claimed_tx_id)
-        raise exc
-    except WithdrawalsPausedError as exc:
-        # Kill-switch check happens before any node call — safe to fully undo.
-        hot_wallet_service.update_custodial_balance(
-            user_id=uid, chain=chain, token_symbol=token, amount=amount, operation="add"
-        )
-        hot_wallet_service.release_claimed_transaction(claimed_tx_id)
-        raise HTTPException(status_code=503, detail=str(exc))
-    except ComplianceBlockedError as exc:
-        # Sanctions screening happens before any node call — safe to fully
-        # undo. Surface a clear 403 instead of the generic 502 the catch-all
-        # below returns, so the caller (and the user) know this is a
-        # compliance block, not a transient on-chain/RPC failure.
-        logger.warning("terminal withdraw blocked by compliance for user %s: %s", uid, exc)
-        hot_wallet_service.update_custodial_balance(
-            user_id=uid, chain=chain, token_symbol=token, amount=amount, operation="add"
-        )
-        hot_wallet_service.release_claimed_transaction(claimed_tx_id)
-        raise HTTPException(
-            status_code=403,
-            detail="This withdrawal cannot be completed due to compliance restrictions.",
-        )
-    except Exception:
-        # Anything else here (RPC URL missing, gas estimate failure, nonce
-        # fetch, signing) happens strictly BEFORE the broadcast call — the
-        # broadcast call itself is wrapped and raises PostBroadcastAmbiguous
-        # instead of a bare Exception, so reaching this branch means nothing
-        # was ever sent to the network. Safe to fully undo.
-        logger.exception("terminal withdraw send failed for user %s", uid)
-        hot_wallet_service.update_custodial_balance(
-            user_id=uid, chain=chain, token_symbol=token, amount=amount, operation="add"
-        )
-        hot_wallet_service.release_claimed_transaction(claimed_tx_id)
-        raise HTTPException(
-            status_code=502,
-            detail="The withdrawal couldn't be submitted on-chain. Your balance is unchanged.",
+    except asyncio.TimeoutError:
+        amount_usd = None
+    # Fail closed: with no price we can't tell whether this is within the limits.
+    if amount_usd is None or not math.isfinite(amount_usd) or amount_usd <= 0:
+        raise _send_error(
+            503,
+            "price_unavailable",
+            f"We can't get a price for {token} right now, so we can't check your limits. "
+            "Nothing was sent.",
         )
 
-    # Balance was already debited by the reserve step above. Finalize the
-    # claimed idempotency placeholder.
-    hot_wallet_service.finalize_claimed_transaction(
-        tx_id=claimed_tx_id, tx_hash=tx_hash, from_address=hot_wallet.address
+    limits = spending_limit_service.get_limits(uid)
+    if amount_usd > limits.per_swap_usd:
+        raise _send_error(
+            400,
+            "per_send_limit",
+            f"This is over your limit of ${limits.per_swap_usd:,.2f} per transaction. You can "
+            "change it in the Telegram bot under /set → Limits.",
+            field="amount",
+        )
+    two_factor_from = _two_factor_limit(uid)
+    if two_factor_from is not None and amount_usd >= two_factor_from:
+        raise _send_error(
+            403,
+            "two_factor_required",
+            f"Sends of ${two_factor_from:,.2f} or more need your 2FA code, which the terminal "
+            "can't ask for yet. Use the Suwappu Telegram bot for this one.",
+            field="amount",
+        )
+
+    mined: set[int] = set()
+    async with _send_locks.setdefault(asset.chain, asyncio.Lock()):
+        try:
+            problem = await asyncio.to_thread(
+                _hot_wallet_problem, asset, hot_wallet.address, to_address, amount, mined
+            )
+        except Exception:
+            logger.exception("terminal send: network check failed on %s", asset.chain)
+            problem = _send_error(
+                503, "unavailable", "We can't reach this network right now. Nothing was sent."
+            )
+        if problem is None and time.monotonic() - started > _SEND_START_DEADLINE:
+            # The client may already have been told that nothing was sent.
+            problem = _send_error(
+                503, "busy", "This took too long to start. Nothing was sent. Try again."
+            )
+        if problem is not None:
+            raise problem
+
+        try:
+            tx_id = hot_wallet_service.open_limited_withdrawal(
+                user_id=uid,
+                idempotency_key=idempotency_key,
+                chain=asset.chain,
+                token_symbol=token,
+                amount=amount,
+                to_address=to_address,
+                from_address=hot_wallet.address,
+                amount_usd=amount_usd,
+                daily_limit_usd=limits.daily_usd,
+                mined_tx_ids=mined,
+            )
+        except WithdrawalRefused as exc:
+            raise _send_error(
+                {"unresolved": 409, "busy": 503}.get(exc.code, 400),
+                exc.code,
+                str(exc),
+                field="amount" if exc.code in ("daily_limit", "insufficient_balance") else None,
+            )
+        if tx_id is None:
+            existing = hot_wallet_service.get_transaction_by_idempotency_key(uid, idempotency_key)
+            raise _duplicate_send_error(existing, asset, token, amount, to_address)
+
+        # From here on the balance is debited. `failure` is only ever set when
+        # nothing was broadcast; an unknown outcome never refunds.
+        failure: Optional[HTTPException] = None
+        tx_hash: Optional[str] = None
+        confirmed_broadcast = False
+        try:
+            if asset.token_address:
+                tx_hash = await hot_wallet_service.send_token(
+                    wallet=hot_wallet,
+                    chain_name=asset.chain,
+                    token_address=asset.token_address,
+                    to_address=to_address,
+                    amount=amount,
+                    decimals=asset.decimals,
+                    memo=body.memo or "",
+                    claimed_tx_id=tx_id,
+                    estimate_as_sender=True,
+                )
+            else:
+                tx_hash = await hot_wallet_service.send_native_token(
+                    wallet=hot_wallet,
+                    chain_name=asset.chain,
+                    to_address=to_address,
+                    amount=amount,
+                    claimed_tx_id=tx_id,
+                )
+            confirmed_broadcast = True
+        except PostBroadcastAmbiguous as exc:
+            # The node may or may not have accepted it. Do NOT refund and do NOT
+            # free the key: the reconciler settles it against the chain.
+            tx_hash = exc.tx_hash
+            logger.exception("terminal send ambiguous for user %s (tx_id=%s)", uid, tx_id)
+        except WithdrawalsPausedError:
+            failure = _send_error(
+                503, "paused", "Sending is paused right now. Your balance is unchanged."
+            )
+        except ComplianceBlockedError as exc:
+            logger.warning("terminal send blocked by compliance for user %s: %s", uid, exc)
+            failure = compliance_error
+        except Exception:
+            # Broadcast errors arrive as PostBroadcastAmbiguous, so anything else
+            # (RPC, gas estimate, signing) happened before the network saw it.
+            logger.exception("terminal send failed before broadcast for user %s", uid)
+            failure = _send_error(
+                502, "send_failed", "This send didn't go through. Your balance is unchanged."
+            )
+
+        if failure is not None:
+            try:
+                undone = hot_wallet_service.undo_limited_withdrawal(tx_id)
+            except Exception:
+                logger.exception("terminal send undo failed for user %s (tx_id=%s)", uid, tx_id)
+                undone = False
+            if undone:
+                raise failure
+            # Couldn't undo: still debited and PENDING, so the reconciler refunds
+            # it. Fall through and say we're checking, not that nothing changed.
+        elif tx_hash:
+            try:
+                # Normally stamped before broadcast already; idempotent backstop.
+                hot_wallet_service.record_pending_tx_hash(tx_id, tx_hash)
+            except Exception:
+                logger.exception("terminal send: could not record hash for tx_id=%s", tx_id)
+
+    if confirmed_broadcast:
+        return {
+            "ok": True,
+            "status": "submitted",
+            "txHash": canonical_tx_hash(tx_hash, asset.chain),
+        }
+    return JSONResponse(
+        status_code=202,
+        content={
+            "ok": False,
+            "status": "checking",
+            "txHash": canonical_tx_hash(tx_hash, asset.chain) if tx_hash else None,
+            "message": (
+                "Your send was submitted, but we couldn't confirm it reached the network yet. "
+                "We're checking. Don't send it again: it will either complete or be refunded."
+            ),
+        },
     )
-    return {"ok": True, "txHash": tx_hash, "status": "submitted"}
 
 
 # === Token Intel (Bubblemaps-style dev tracking) ===
