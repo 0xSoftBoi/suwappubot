@@ -119,6 +119,8 @@ source of truth.
 
 Protocol/economics work can exist without being production execution authority.
 
+- Deployed testnet addresses, bot swap fees, referral commissions:
+  [reference/contracts.md](reference/contracts.md)
 - Protocol contracts: [`../contracts/`](../contracts/) and
   [`../contracts/MAINNET_READINESS.md`](../contracts/MAINNET_READINESS.md)
 - Economics/rewards: [`economics/`](economics/) · [`rewards/`](rewards/)
