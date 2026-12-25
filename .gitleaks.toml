@@ -12,8 +12,8 @@ description = "Suwappu agent API key"
 regex = '''\bsuwappu_sk_[A-Za-z0-9_-]{43}(?:[^A-Za-z0-9_-]|$)'''
 keywords = ["suwappu_sk_"]
 
-# Tests and docs are full of made-up keys, so the four rules below, which guess from
-# context, skip them. Rules for known token formats still apply there.
+# Tests and docs are full of made-up keys, so the three rules below skip them. Rules
+# for known token formats still apply there.
 [[rules]]
 id = "generic-api-key"
 [[rules.allowlists]]
@@ -25,13 +25,16 @@ id = "curl-auth-header"
 paths = ['''(^|/)(tests|__tests__)/''', '''^(gitbook|docs)/''', '''^showcase/public/llms-full\.txt$''', '''^api-ts/openapi-agent\.json$''']
 
 [[rules]]
-id = "stripe-access-token"
+id = "jwt"
 [[rules.allowlists]]
 paths = ['''(^|/)(tests|__tests__)/''', '''^(gitbook|docs)/''', '''^showcase/public/llms-full\.txt$''', '''^api-ts/openapi-agent\.json$''']
 
+# Stripe: only test-mode keys are fine there. A live key is refused everywhere.
 [[rules]]
-id = "jwt"
+id = "stripe-access-token"
 [[rules.allowlists]]
+condition = "AND"
+regexes = ['''^(sk|rk)_test_''']
 paths = ['''(^|/)(tests|__tests__)/''', '''^(gitbook|docs)/''', '''^showcase/public/llms-full\.txt$''', '''^api-ts/openapi-agent\.json$''']
 
 [[allowlists]]
