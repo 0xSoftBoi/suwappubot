@@ -73,10 +73,11 @@ policies are stored and readable but not yet enforced on any live path. This
 is flagged here rather than asserted as working — verify against the current
 `agent.ts` source before relying on it.
 
-`orgId` for the REST routes comes from `apiKeyCtx.orgId` (org API key auth).
-For MCP `execute_swap` it comes from `agent.organizationId` (the agent's own
-`agents.organization_id`, set independently of any API key) — see
-`routes/mcp.ts::handleExecuteSwap`.
+`orgId` for the REST swap routes comes from `apiKeyCtx.orgId` (org API key
+auth), else from `agent.organizationId` (the agent's own
+`agents.organization_id`, set independently of any API key). MCP `execute_swap`
+uses `agent.organizationId` — see `routes/mcp.ts::handleExecuteSwap`. With org
+context the org's rows apply together with the agent's own org-less rows.
 
 ## 3. Approval lifecycle
 
@@ -101,11 +102,11 @@ window and is per-process) into `approval_requests`
 ```
 
 Solana quotes carry no USD value of their own, so the gate prices the input
-mint (`solanaMintUsdValue`, tokens in the `SOLANA_TOKENS` registry). A trade it
-cannot price is blocked when a policy with a USD limit applies, and is otherwise
-unaffected. The approval record is not priced (`termsFromSolanaQuote` hard-codes
-`valueUsd=0`), so the gate refuses Solana `require_approval` outright with a
-`403` rather than creating an unpriced approval.
+mint (`solanaMintUsdValue`, `SOLANA_TOKENS` entries that have a price-feed id).
+A trade it cannot price is blocked when a policy with a USD limit applies, and is
+otherwise unaffected. The approval record is not priced (`termsFromSolanaQuote`
+hard-codes `valueUsd=0`), so the gate refuses Solana `require_approval` outright
+with a `403` rather than creating an unpriced approval.
 
 **Owner resolution (`ApprovalService.create()`,
 `api-ts/src/services/ApprovalService.ts`)** — the human who may later

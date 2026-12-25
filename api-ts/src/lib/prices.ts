@@ -16,9 +16,11 @@ export const COINGECKO_IDS: Record<string, string> = {
 	usdt: 'tether', btc: 'bitcoin', dai: 'dai', wbtc: 'wrapped-bitcoin',
 	arb: 'arbitrum', op: 'optimism', avax: 'avalanche-2', matic: 'matic-network',
 	weth: 'weth', bonk: 'bonk', jup: 'jupiter-exchange-solana', ray: 'raydium',
-	// Rest of the SOLANA_TOKENS registry, so solanaMintUsdValue() can price every token in it.
-	wif: 'dogwifcoin', pyth: 'pyth-network', jto: 'jito-governance-token',
-	orca: 'orca', mnde: 'marinade', msol: 'msol', jitosol: 'jito-staked-sol',
+	// More of the SOLANA_TOKENS registry, for solanaMintUsdValue(). Each id was matched to the token's MINT in a
+	// public list (solana-labs token-list, cosmos/chain-registry, wormhole-token-list): an id of another real coin
+	// would price a trade wrongly, and spend limits rely on that price. JTO is left out because no list confirmed
+	// its id, so a JTO trade counts as unpriced and any USD limit blocks it.
+	wif: 'dogwifcoin', pyth: 'pyth-network', orca: 'orca', mnde: 'marinade', msol: 'msol', jitosol: 'jito-staked-sol',
 	// Bank non-USD stablecoins. Contract addresses in services/bank/assets.ts were checked against CoinGecko's
 	// per-chain platform maps for each id (EURC eth/base/sol, BRZ polygon/base, MXNB arbitrum, XSGD eth/polygon).
 	eurc: 'euro-coin', brz: 'brz', mxnb: 'mxnb', xsgd: 'xsgd',
@@ -127,9 +129,9 @@ export async function fetchTokenPrices(symbols: string[]): Promise<Record<string
 
 /**
  * MONEY-PATH. USD value of a raw amount of a Solana mint, for the swap policy
- * gate (Jupiter quotes carry no USD value). Only mints in SOLANA_TOKENS are
- * priced. Returns null, never 0, when there is no price: callers must treat null
- * as "unpriced" so that USD limits fail closed.
+ * gate (Jupiter quotes carry no USD value). Only mints in SOLANA_TOKENS with an
+ * id in COINGECKO_IDS are priced. Returns null, never 0, when there is no price:
+ * callers must treat null as "unpriced" so that USD limits fail closed.
  */
 export async function solanaMintUsdValue(
 	mint: string | null | undefined,

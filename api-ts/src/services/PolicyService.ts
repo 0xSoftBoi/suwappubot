@@ -127,6 +127,24 @@ const hasUsdLimit = (p: Policy): boolean =>
 	(p.approvalMode !== 'autonomous' && p.requireApprovalAboveUsd != null)
 
 /**
+ * Policy rows that govern an intent: the org's rows (org-wide or narrowed to
+ * this agent) when there is org context, plus ALWAYS the agent's own org-less
+ * rows. A row can only restrict, so adding the agent's rows to an org request
+ * never loosens the org's; leaving them out would drop an org-linked agent's own
+ * limits. Org-less rows are pinned to this agentId, so no other tenant's row matches.
+ */
+const governingRows = (orgId: string | null, agentId: string | null | undefined) =>
+	or(
+		orgId
+			? and(
+					eq(policies.organizationId, orgId),
+					agentId ? or(isNull(policies.agentId), eq(policies.agentId, agentId)) : isNull(policies.agentId),
+				)
+			: undefined,
+		agentId ? and(isNull(policies.organizationId), eq(policies.agentId, agentId)) : undefined,
+	)
+
+/**
  * Evaluate the per-transaction (stateless) rules of a single policy.
  * Returns a block reason, an approval reason, or null (passes).
  */
@@ -387,33 +405,14 @@ export const PolicyServiceLive = Layer.succeed(
 					})
 				}
 
-				// 2. Load enabled policies scoped to this org (applying to all agents
-				//    or narrowed to this one) OR, when there's no org, to org-less
-				//    per-agent policy rows for this agent. Lowest priority first. An
-				//    org query must still pin organizationId = orgId and must NOT match
-				//    org-less rows for other tenants — org-less rows only surface on the
-				//    no-org (bare agent-token) branch.
+				// 2. Load the enabled policies that govern this intent (see
+				//    governingRows). Lowest priority first.
 				const rows = yield* Effect.tryPromise({
 					try: () =>
 						db
 							.select()
 							.from(policies)
-							.where(
-								and(
-									eq(policies.enabled, true),
-									orgId
-										? and(
-												eq(policies.organizationId, orgId),
-												intent.agentId
-													? or(isNull(policies.agentId), eq(policies.agentId, intent.agentId))
-													: isNull(policies.agentId),
-											)
-										: and(
-												isNull(policies.organizationId),
-												eq(policies.agentId, intent.agentId as string),
-											),
-								),
-							)
+							.where(and(eq(policies.enabled, true), governingRows(orgId, intent.agentId)))
 							.orderBy(policies.priority),
 					catch: (e) => new DatabaseError({ message: `policy query failed: ${e}`, cause: e }),
 				})
@@ -562,15 +561,7 @@ export const PolicyServiceLive = Layer.succeed(
 							const rows = await tx
 								.select()
 								.from(policies)
-								.where(
-									and(
-										eq(policies.organizationId, orgId),
-										eq(policies.enabled, true),
-										intent.agentId
-											? or(isNull(policies.agentId), eq(policies.agentId, intent.agentId))
-											: isNull(policies.agentId),
-									),
-								)
+								.where(and(eq(policies.enabled, true), governingRows(orgId, intent.agentId)))
 								.orderBy(policies.priority)
 
 							const now = Date.now()

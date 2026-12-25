@@ -2095,7 +2095,7 @@ agentRoutes.post('/swap', async (c) => {
 	// re-run PolicyService.evaluate() — a valid approval only satisfies a
 	// require_approval verdict; a block (incl. kill switches) still 403s.
 	if (approval_id) {
-		const orgId = apiKeyCtx?.orgId ?? null
+		const orgId = apiKeyCtx?.orgId ?? agent.organizationId ?? null
 
 		const outcome = await resolveApprovalResubmit(c, agent, agentIdentifier, orgId, approval_id, wallet_address)
 		if (outcome.kind === 'response') return outcome.response
@@ -2181,15 +2181,16 @@ agentRoutes.post('/swap', async (c) => {
 		// --- Institutional policy gate ---
 		// Evaluate the trade intent against the org's policy rules + this agent's
 		// spend profile + kill switches BEFORE returning a signable tx. Org context
-		// comes from the API-key auth (apiKeyAuth sets orgId); plain agent-token
-		// requests are un-orged and pass through (PolicyService allows when no org).
+		// comes from the API key when one is used, else from the agent's own org link
+		// (agents.organizationId, as in MCP execute_swap); an agent with neither is
+		// checked against its own org-less policy rows only.
 		// Enforcement is hard for Suwappu-issued-key / custodial flows; advisory for
 		// a self-signing EOA that could bypass this API entirely. Shared with
 		// POST /swap/execute — see enforcePolicyGateForFreshQuote.
 		const gateResponse = await enforcePolicyGateForFreshQuote(
 			c,
 			agentIdentifier,
-			apiKeyCtx?.orgId ?? null,
+			apiKeyCtx?.orgId ?? agent.organizationId ?? null,
 			quote,
 			!!cached.isSolana,
 			wallet_address,
@@ -3300,7 +3301,7 @@ agentRoutes.post('/swap/execute', async (c) => {
 	const agent = c.get('agent')
 	const agentIdentifier = agentIdentifierOf(agent)
 	const apiKeyCtx = c.get('apiKeyAuth') as { orgId: string } | undefined
-	const orgId = apiKeyCtx?.orgId ?? null
+	const orgId = apiKeyCtx?.orgId ?? agent.organizationId ?? null
 
 	let body: unknown
 	try {
