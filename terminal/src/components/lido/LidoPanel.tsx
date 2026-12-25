@@ -99,7 +99,9 @@ export function LidoPanel() {
 
             <div className={`grid gap-3 ${isMobile ? 'grid-cols-2' : 'grid-cols-4'}`}>
               <div className="rounded border border-terminal-border p-3">
-                <div className="text-[10px] uppercase tracking-wide text-terminal-text-muted">TVL</div>
+                <div className="text-[10px] uppercase tracking-wide text-terminal-text-muted">
+                  stETH market cap
+                </div>
                 <div className="tnum mt-1 text-lg text-terminal-text">
                   {compactUsd(stats?.marketCapUsd ?? null)}
                 </div>

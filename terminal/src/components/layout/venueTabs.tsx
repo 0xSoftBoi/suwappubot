@@ -18,7 +18,7 @@ export const VENUE_TABS: VenueTabConfig[] = [
   {
     id: 'lido',
     label: 'Lido',
-    hint: 'Lido staking TVL & APR',
+    hint: 'Lido stETH market cap & APR',
     icon: '🌊',
     Panel: lazy(() => import('../lido/LidoPanel').then((m) => ({ default: m.LidoPanel }))),
   },
