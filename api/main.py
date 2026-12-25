@@ -77,6 +77,7 @@ from bot.services.health_monitor import health_monitor  # noqa: E402
 from bot.services.approval_notifier import approval_notifier  # noqa: E402
 from bot.services.webhook_dispatcher import webhook_dispatcher  # noqa: E402
 from bot.services.balance_refresher import balance_refresher  # noqa: E402
+from bot.services.portfolio_snapshotter import portfolio_snapshotter  # noqa: E402
 from bot.services.perps_monitor import perps_monitor  # noqa: E402
 from bot.services.hl_ecosystem_monitor import hl_ecosystem_monitor  # noqa: E402
 from bot.services.hl_ws_alerts import hl_ws_alerts  # noqa: E402
@@ -686,6 +687,9 @@ async def _start_db_dependents(app: FastAPI, rt: _Runtime) -> None:
         await asyncio.sleep(2)
         await balance_refresher.start()
         await asyncio.sleep(2)
+        # Terminal portfolio chart. Values the balances balance_refresher reads.
+        await portfolio_snapshotter.start()
+        await asyncio.sleep(2)
         # Agent control-plane approval notifier: DMs the owning Telegram user
         # for pending api-ts approval_requests rows (gated on
         # AGENT_APPROVALS_ENABLED, no-op otherwise).
@@ -853,6 +857,7 @@ async def _shutdown(rt: _Runtime) -> None:
             logger.warning(f"Ledger reconciler stop failed: {e}")
         await health_monitor.stop()
         await balance_refresher.stop()
+        await portfolio_snapshotter.stop()
         await approval_notifier.stop()
         await webhook_dispatcher.stop()
         await execution_scorer.stop()

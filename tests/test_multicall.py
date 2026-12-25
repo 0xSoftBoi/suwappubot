@@ -153,16 +153,16 @@ async def test_wallet_falls_back_to_per_token_path(monkeypatch):
 
     ws = WalletService()
 
-    async def boom(chain_name, chain, address):
+    async def boom(chain_name, chain, address, **kwargs):
         raise RuntimeError("no multicall3 on this chain")
 
     per_token_calls = []
 
-    async def fake_native(chain_name, address):
+    async def fake_native(chain_name, address, **kwargs):
         per_token_calls.append(("native", chain_name))
         return 1.5
 
-    async def fake_token(chain_name, token_symbol, address):
+    async def fake_token(chain_name, token_symbol, address, **kwargs):
         per_token_calls.append((token_symbol, chain_name))
         return 2.5
 
@@ -184,12 +184,13 @@ async def test_wallet_falls_back_to_per_token_path(monkeypatch):
 @pytest.mark.asyncio
 async def test_wallet_uses_multicall_when_it_succeeds(monkeypatch):
     """wallet.py: when multicall works, per-token path is NOT used."""
+    from bot.services.balance_readings import ChainReading
     from bot.services.wallet import WalletService
 
     ws = WalletService()
 
-    async def fake_multicall(chain_name, chain, address):
-        return chain_name, {"USDC": 12.34}
+    async def fake_multicall(chain_name, chain, address, **kwargs):
+        return ChainReading(0.0, {"USDC": 12.34}, [])
 
     async def fail_per_token(*args, **kwargs):
         raise AssertionError("per-token path should not run when multicall succeeds")

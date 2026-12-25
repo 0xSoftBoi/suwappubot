@@ -49,6 +49,9 @@ TOKEN_TO_COINGECKO = {
     "SHIB": "shiba-inu",
 }
 
+# Assumed to be worth exactly $1, so they are never fetched.
+USD_PEGGED = ("USDT", "USDC", "DAI", "BUSD", "TUSD", "PYUSD", "USDP", "FDUSD")
+
 
 class PriceService:
     """Service for fetching token prices."""
@@ -75,7 +78,7 @@ class PriceService:
             return cached_price
 
         # Stablecoins - assume $1
-        if token.upper() in ["USDT", "USDC", "DAI", "BUSD", "TUSD", "PYUSD", "USDP", "FDUSD"]:
+        if token.upper() in USD_PEGGED:
             await price_cache.set(cache_key, 1.0)
             return 1.0
 
@@ -105,7 +108,7 @@ class PriceService:
 
             if cached_price is not None:
                 results[token_upper] = cached_price
-            elif token_upper in ["USDT", "USDC", "DAI", "BUSD", "TUSD", "PYUSD", "USDP", "FDUSD"]:
+            elif token_upper in USD_PEGGED:
                 results[token_upper] = 1.0
                 await price_cache.set(cache_key, 1.0)
             else:
@@ -130,6 +133,13 @@ class PriceService:
                         results[token] = None
 
         return results
+
+    async def fetch_prices_by_id(self, coingecko_ids: list[str]) -> dict[str, float]:
+        """USD prices keyed by CoinGecko id, uncached. Empty when the provider fails."""
+        try:
+            return await self._fetch_multiple_prices(coingecko_ids)
+        except Exception:
+            return {}
 
     @async_retry(max_attempts=3, delay=1.0)
     @track_time(MetricNames.API_COINGECKO)

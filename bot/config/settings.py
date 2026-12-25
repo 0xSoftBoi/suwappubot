@@ -38,6 +38,14 @@ class Settings(BaseSettings):
         ),
     )
 
+    portfolio_snapshot_interval_seconds: int = Field(
+        default=3600,
+        description=(
+            "How often the background worker records each user's total wallet value for the "
+            "terminal's portfolio chart. Set 0 to turn snapshots off."
+        ),
+    )
+
     # Service-split knobs (env: ENABLE_BACKGROUND_SERVICES / RUN_TELEGRAM_BOT)
     enable_background_services: bool = Field(
         default=True,
