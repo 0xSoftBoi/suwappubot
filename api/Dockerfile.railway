@@ -69,6 +69,10 @@ WORKDIR /app
 COPY --chown=botuser:botuser api/ /app/api/
 COPY --chown=botuser:botuser bot/ /app/bot/
 COPY --chown=botuser:botuser database/ /app/database/
+# The worker's nightly ledger reconciler imports the replay engine from scripts/replay
+# (bot/services/ledger_reconciler.py); without it every run fails with
+# "No module named 'scripts'". scripts/ has no __init__.py, so it imports as a namespace package.
+COPY --chown=botuser:botuser scripts/replay/ /app/scripts/replay/
 
 # Writable dir for the Telegram bot's PicklePersistence (api/main.py writes data/bot_persistence.pickle).
 # /app is root-owned, so the non-root botuser needs this pre-created and owned.

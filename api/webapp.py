@@ -14,7 +14,7 @@ import re
 import time
 import uuid
 from urllib.parse import parse_qs, unquote
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional, Dict, List, Any, Literal
 
@@ -30,6 +30,7 @@ from bot.config.chains import CHAINS, ChainType
 from bot.config.tokens import TOKENS, NATIVE_TOKEN_ADDRESS, get_token_by_symbol, get_token_decimals
 from bot.config.settings import settings
 from bot.utils.tx_hash import canonical_tx_hash, tx_hash_variants
+from bot.utils.visitor_limit import limit_visitor, visitor_ip
 from bot.models.user import User, Wallet
 from bot.models.swap import SwapTransaction
 from bot.models.support import SupportTicket, TicketKind, TicketStatus
@@ -780,11 +781,18 @@ def _token_symbol_for_address(chain: str, address_or_symbol: str) -> str:
     value = address_or_symbol.strip()
     if value.upper() in TOKENS:
         return value.upper()
-    if value.lower() in {
-        "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-        "0x0000000000000000000000000000000000000000",
-    }:
-        return "ETH"
+    if _is_native_token_address(value):
+        # The placeholder means "this chain's own coin", not ETH. Only a chain
+        # whose coin the registry lists at a native address qualifies: Polygon's
+        # is registered as the ERC-20 style 0x…1010, which the swap engine would
+        # try to approve like a token.
+        for symbol, token in TOKENS.items():
+            if _is_native_token_address(token.addresses.get(chain.lower()) or ""):
+                return symbol
+        raise HTTPException(
+            status_code=400,
+            detail=f"{chain.title()}'s own coin can't be swapped here yet. Choose another token.",
+        )
 
     for symbol, token in TOKENS.items():
         token_address = token.addresses.get(chain.lower())
@@ -831,6 +839,45 @@ def _human_min_received(quote) -> str:
         return format(round(human, 12).normalize(), "f")
     except Exception:
         return raw_min
+
+
+def _iso_utc(dt: datetime) -> str:
+    """Serialize a server timestamp with an explicit UTC offset.
+
+    `datetime.utcnow().isoformat()` yields a *naive* string ("...T11:25:49").
+    Browsers parse a naive ISO string as LOCAL time, so every client east of
+    UTC saw quotes/sessions as already expired the instant they arrived.
+    """
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _plain_amount(value) -> str:
+    """Render a token amount as a plain decimal string — never `4.2e-05`."""
+    try:
+        d = Decimal(str(value))
+    except Exception:
+        return str(value)
+    if not d.is_finite():
+        return str(value)
+    text = format(d, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _quote_expires_at(quote) -> str:
+    """When this quote stops being executable, as the engine judges it.
+
+    The engine measures freshness from the quote's own creation time. A quote
+    replayed from its cache is already some seconds old, so counting from "now"
+    told the user they had longer than they did.
+    """
+    created = getattr(quote, "timestamp", None) or datetime.now(timezone.utc)
+    return _iso_utc(
+        created + timedelta(seconds=getattr(quote, "expires_in", None) or _QUOTE_TTL_SECONDS)
+    )
 
 
 def _webapp_swap_token(symbol: str, chain: str) -> WebAppSwapToken:
@@ -1150,7 +1197,7 @@ def _tracked_wallet_response(wallet) -> Dict[str, Any]:
         "address": wallet.address,
         "label": wallet.label,
         "chain": wallet.chain,
-        "addedAt": wallet.created_at.isoformat() if wallet.created_at else "",
+        "addedAt": _iso_utc(wallet.created_at) if wallet.created_at else "",
     }
 
 
@@ -1178,7 +1225,7 @@ def _twitter_account_response(account) -> Dict[str, Any]:
         "handle": account.handle,
         "displayName": account.display_name,
         "avatarColor": account.avatar_color,
-        "addedAt": account.created_at.isoformat() if account.created_at else "",
+        "addedAt": _iso_utc(account.created_at) if account.created_at else "",
     }
 
 
@@ -1395,7 +1442,7 @@ def _public_trader_trade(trade) -> Dict[str, Any]:
         "toChain": trade.to_chain,
         "amountUsd": float(trade.amount_usd or 0),
         "pnlUsd": float(trade.pnl_usd or 0),
-        "timestamp": trade.created_at.isoformat() if trade.created_at else "",
+        "timestamp": _iso_utc(trade.created_at) if trade.created_at else "",
     }
 
 
@@ -1409,8 +1456,8 @@ def _alert_response(alert) -> Dict[str, Any]:
         "targetValue": float(alert.target_price or alert.percent_threshold or 0),
         "currentPrice": alert.triggered_price,
         "status": status,
-        "createdAt": alert.created_at.isoformat() if alert.created_at else "",
-        "triggeredAt": alert.triggered_at.isoformat() if alert.triggered_at else None,
+        "createdAt": _iso_utc(alert.created_at) if alert.created_at else "",
+        "triggeredAt": _iso_utc(alert.triggered_at) if alert.triggered_at else None,
     }
 
 
@@ -1454,8 +1501,8 @@ def _dca_order_response(order) -> Dict[str, Any]:
         "totalOrders": int(order.max_executions or 0),
         "completedOrders": int(order.executions_completed or 0),
         "status": order.status,
-        "nextExecution": order.next_execution_at.isoformat() if order.next_execution_at else None,
-        "createdAt": order.created_at.isoformat() if order.created_at else "",
+        "nextExecution": _iso_utc(order.next_execution_at) if order.next_execution_at else None,
+        "createdAt": _iso_utc(order.created_at) if order.created_at else "",
     }
 
 
@@ -1472,10 +1519,10 @@ def _limit_order_response(order) -> Dict[str, Any]:
         "triggerPrice": float(order.trigger_price or 0),
         "executionPrice": order.execution_price,
         "slippage": float(order.slippage or 0),
-        "expiresAt": order.expires_at.isoformat() if order.expires_at else None,
-        "executedAt": order.executed_at.isoformat() if order.executed_at else None,
+        "expiresAt": _iso_utc(order.expires_at) if order.expires_at else None,
+        "executedAt": _iso_utc(order.executed_at) if order.executed_at else None,
         "txHash": order.tx_hash,
-        "createdAt": order.created_at.isoformat() if order.created_at else "",
+        "createdAt": _iso_utc(order.created_at) if order.created_at else "",
     }
 
 
@@ -1648,7 +1695,7 @@ async def submit_enterprise_lead(payload: EnterpriseLeadRequest):
 
 
 @router.post("/mobile-waitlist", response_model=MobileWaitlistResponse)
-async def submit_mobile_waitlist(payload: MobileWaitlistRequest):
+async def submit_mobile_waitlist(payload: MobileWaitlistRequest, request: Request):
     """Capture a mobile-app (iOS/Android + Suwappu Card by Rain) waitlist signup
     from the marketing site.
 
@@ -1657,6 +1704,8 @@ async def submit_mobile_waitlist(payload: MobileWaitlistRequest):
     the support group, and Linear within its poll interval. Returns
     ``{ok: true, id}`` on success.
     """
+    await limit_visitor("mobile_waitlist", request, 10, network_max=30)
+
     # Honeypot: bots fill the hidden "website" field; humans never see it.
     if (payload.website or "").strip():
         # Pretend success so the bot doesn't retry, but persist nothing.
@@ -1752,36 +1801,13 @@ async def submit_mobile_waitlist(payload: MobileWaitlistRequest):
 # ---------------------------------------------------------------------------
 
 
-async def _waitlist_rate_limit(
-    endpoint_func, request: Request, max_requests: int, window_seconds: int
-):
-    """Per-IP rate limit for a waitlist route. Same UserRateLimiter pattern as
-    terminal_token_intel (api/routes/terminal.py) — lazy-inits one limiter
-    per endpoint function and keys it by client IP."""
-    from bot.utils.rate_limiter import RateLimitExceeded, UserRateLimiter
-
-    limiter = getattr(endpoint_func, "_limiter", None)
-    if limiter is None:
-        limiter = UserRateLimiter(max_requests=max_requests, window_seconds=window_seconds)
-        endpoint_func._limiter = limiter
-    client_ip = request.client.host if request.client else "unknown"
-    try:
-        await limiter.check(client_ip)
-    except RateLimitExceeded as e:
-        raise HTTPException(
-            status_code=429,
-            detail="Rate limit exceeded, try again shortly",
-            headers={"Retry-After": str(max(1, int(getattr(e, "retry_after", 60))))},
-        )
-
-
 @router.get("/waitlist/availability", response_model=WaitlistAvailabilityResponse)
 async def waitlist_availability(request: Request, handle: str = Query(...)):
     """Live handle-availability check for the reservation waitlist's keystroke
     debounce. Public, no auth. Rate-limited per IP (called on every keystroke,
     must respond fast) — see contract at /webapp/waitlist/availability."""
-    # 60/min per IP: generous enough for keystroke debounce, still bounds abuse.
-    await _waitlist_rate_limit(waitlist_availability, request, 60, 60)
+    # 60/min per visitor: generous enough for keystroke debounce, still bounds abuse.
+    await limit_visitor("waitlist_availability", request, 60)
 
     from bot.models.waitlist import WaitlistSignup
     from bot.services.waitlist_service import normalize_handle, validate_handle_format
@@ -1812,7 +1838,7 @@ async def waitlist_reserve(payload: WaitlistReserveRequest, request: Request):
     honeypot (same pattern as /mobile-waitlist): a non-empty value returns a
     fake success and persists nothing.
     """
-    await _waitlist_rate_limit(waitlist_reserve, request, 10, 60)
+    await limit_visitor("waitlist_reserve", request, 10, network_max=30)
 
     if (payload.website or "").strip():
         return WaitlistReserveResponse(ok=True)
@@ -1842,8 +1868,7 @@ async def waitlist_reserve(payload: WaitlistReserveRequest, request: Request):
     attribution_json = (
         json.dumps(payload.attribution) if isinstance(payload.attribution, dict) else None
     )
-    client_ip = request.client.host if request.client else None
-    ip_hash_val = hash_ip(client_ip)
+    ip_hash_val = hash_ip(visitor_ip(request))
 
     try:
         with get_session() as session:
@@ -1928,7 +1953,7 @@ async def waitlist_status(request: Request, code: str = Query(...)):
 
     Public, no auth. Never exposes email/telegram/attribution/ip_hash.
     """
-    await _waitlist_rate_limit(waitlist_status, request, 30, 60)
+    await limit_visitor("waitlist_status", request, 30)
 
     from bot.models.waitlist import WaitlistSignup
     from bot.services.waitlist_service import (
@@ -1967,7 +1992,7 @@ async def waitlist_status(request: Request, code: str = Query(...)):
 async def waitlist_leaderboard(request: Request, limit: int = Query(10)):
     """Public referral leaderboard. Only ever exposes rank/handle/referral_count
     — never email, telegram, or attribution."""
-    await _waitlist_rate_limit(waitlist_leaderboard, request, 30, 60)
+    await limit_visitor("waitlist_leaderboard", request, 30)
 
     from bot.services.waitlist_service import get_leaderboard, get_total_signups
 
@@ -2147,7 +2172,7 @@ def _dex_pair_to_pool(pair: Dict[str, Any]) -> Dict[str, Any]:
         "name": pair.get("pairAddress")
         or f"{base_token.get('symbol', 'UNKNOWN')}/{quote_token.get('symbol', 'UNKNOWN')}",
         "address": pair.get("pairAddress") or "",
-        "createdAt": datetime.utcfromtimestamp(created_at / 1000).isoformat() if created_at else "",
+        "createdAt": _iso_utc(datetime.utcfromtimestamp(created_at / 1000)) if created_at else "",
         "baseToken": {
             "symbol": base_token.get("symbol") or "UNKNOWN",
             "address": base_token.get("address") or "",
@@ -2722,7 +2747,7 @@ async def get_terminal_copy_trades(
             "amount": float(trade.copy_amount_usd or 0),
             "pnl": float(trade.pnl_usd or 0),
             "status": trade.status,
-            "timestamp": trade.created_at.isoformat() if trade.created_at else "",
+            "timestamp": _iso_utc(trade.created_at) if trade.created_at else "",
         }
         for trade in trades
     ]
@@ -3452,7 +3477,7 @@ async def get_my_portfolio(
     user = db.query(User).filter(User.telegram_id == tg_user.id).first()
     if not user:
         return WebAppPortfolio(
-            totalUsdValue=0.0, tokens=[], lastUpdated=datetime.utcnow().isoformat()
+            totalUsdValue=0.0, tokens=[], lastUpdated=_iso_utc(datetime.utcnow())
         )
 
     # Get all active wallets
@@ -3530,7 +3555,7 @@ async def get_my_portfolio(
                                 name=symbol,
                                 address=address,
                                 chain=chain_name,
-                                balance=str(balance),
+                                balance=_plain_amount(balance),
                                 usdValue=usd_value,
                                 decimals=decimals,
                             )
@@ -3540,7 +3565,7 @@ async def get_my_portfolio(
             continue
 
     return WebAppPortfolio(
-        totalUsdValue=total_usd, tokens=tokens, lastUpdated=datetime.utcnow().isoformat()
+        totalUsdValue=total_usd, tokens=tokens, lastUpdated=_iso_utc(datetime.utcnow())
     )
 
 
@@ -3574,7 +3599,7 @@ async def get_terminal_portfolio(
             continue
 
     return WebAppPortfolio(
-        totalUsdValue=total_usd, tokens=tokens, lastUpdated=datetime.utcnow().isoformat()
+        totalUsdValue=total_usd, tokens=tokens, lastUpdated=_iso_utc(datetime.utcnow())
     )
 
 
@@ -4056,11 +4081,30 @@ def _bridge_transfer_response(db, transfer) -> WebAppBridgeTransferResponse:
         sourceTxHash=transfer.source_tx_hash,
         destinationTxHash=transfer.destination_tx_hash,
         depositAddress=transfer.deposit_address,
-        startedAt=(transfer.created_at.isoformat() if transfer.created_at else ""),
-        updatedAt=(transfer.updated_at.isoformat() if transfer.updated_at else ""),
+        startedAt=(_iso_utc(transfer.created_at) if transfer.created_at else ""),
+        updatedAt=(_iso_utc(transfer.updated_at) if transfer.updated_at else ""),
         estimatedTime=transfer.estimated_time or 0,
         statusDetail=detail,
     )
+
+
+_SWAP_ENGINE = None
+
+
+def _swap_engine():
+    """Process-wide SwapEngine, like the Telegram handlers use.
+
+    The engine's in-flight quote de-duplication and per-wallet locks only work
+    when callers share one instance.
+    """
+    global _SWAP_ENGINE
+    from bot.services.swap_engine import SwapEngine
+
+    # Rebuild if the class was swapped (tests monkeypatch it), so an instance of
+    # the previous class never leaks across.
+    if _SWAP_ENGINE is None or type(_SWAP_ENGINE) is not SwapEngine:
+        _SWAP_ENGINE = SwapEngine()
+    return _SWAP_ENGINE
 
 
 @router.post("/swap/quote", response_model=WebAppSwapQuoteResponse)
@@ -4072,7 +4116,7 @@ async def create_terminal_swap_quote(
     """
     Create a live swap quote for the terminal.
     """
-    from bot.services.swap_engine import SwapEngine, SwapError
+    from bot.services.swap_engine import SwapError
 
     try:
         amount = float(body.amount)
@@ -4094,7 +4138,7 @@ async def create_terminal_swap_quote(
             from_address = wallet.address
 
     try:
-        quote = await SwapEngine().get_quote(
+        quote = await _swap_engine().get_quote(
             from_chain=body.fromChain,
             to_chain=body.toChain,
             from_token=from_symbol,
@@ -4124,10 +4168,6 @@ async def create_terminal_swap_quote(
 
     from_token = _webapp_swap_token(from_symbol, body.fromChain)
     to_token = _webapp_swap_token(to_symbol, body.toChain)
-    expires_at = datetime.utcnow() + timedelta(
-        seconds=getattr(quote, "expires_in", _QUOTE_TTL_SECONDS)
-    )
-
     # Real USD values (was: `float(quote.to_amount_human)` — a TOKEN amount
     # reported as if it were USD, e.g. quoting 1000 PEPE would have shown
     # "$1000"). Priced via the same cached price service used for balances/
@@ -4159,18 +4199,18 @@ async def create_terminal_swap_quote(
         id=quote_id,
         fromToken=from_token,
         toToken=to_token,
-        fromAmount=str(quote.from_amount_human),
-        toAmount=str(quote.to_amount_human),
+        fromAmount=_plain_amount(quote.from_amount_human),
+        toAmount=_plain_amount(quote.to_amount_human),
         fromAmountUsd=from_amount_usd,
         toAmountUsd=to_amount_usd,
         exchangeRate=float(quote.exchange_rate),
         priceImpact=float(quote.price_impact),
-        estimatedGas=str(quote.gas_cost_usd),
+        estimatedGas=_plain_amount(quote.gas_cost_usd),
         gasUsd=float(quote.gas_cost_usd),
         route=quote.provider,
         priceImprovementUsd=getattr(quote, "price_improvement_usd", None),
         runnerUpProvider=getattr(quote, "runner_up_provider", None),
-        expiresAt=expires_at.isoformat(),
+        expiresAt=_quote_expires_at(quote),
         minReceived=_human_min_received(quote),
         slippage=body.slippage or 0.5,
         estimatedDuration=quote.estimated_time,
@@ -4186,7 +4226,7 @@ async def execute_terminal_swap(
     """
     Execute a previously created terminal quote for the authenticated user.
     """
-    from bot.services.swap_engine import SwapEngine, SwapError
+    from bot.services.swap_engine import SwapError
 
     user_id = require_proof_of_possession(auth_payload)
 
@@ -4222,10 +4262,16 @@ async def execute_terminal_swap(
         )
     _require_server_signing_wallet(wallet)
 
+    # execute_swap can wait a long time for this wallet's lock and then for the
+    # chain. Give the pooled connection back first: the engine opens its own
+    # short sessions, and nothing below reads from this one.
+    signing_wallet_id = wallet.id
+    db.close()
+
     try:
-        swap = await SwapEngine().execute_swap(
+        swap = await _swap_engine().execute_swap(
             quote=quote,
-            wallet_id=wallet.id,
+            wallet_id=signing_wallet_id,
             user_id=user_id,
             idempotency_key=body.quoteId,
         )
@@ -4264,7 +4310,7 @@ async def build_terminal_swap(
     client-side; the server never holds the key. Returns the unsigned swap tx plus
     an optional ERC-20 approval tx. Pair with POST /swap/record after broadcast.
     """
-    from bot.services.swap_engine import SwapEngine, SwapError
+    from bot.services.swap_engine import SwapError
 
     try:
         amount = float(body.amount)
@@ -4288,7 +4334,7 @@ async def build_terminal_swap(
             tier = _SOLANA_PRIORITY_TIERS.get(
                 (body.priority or "normal").lower(), _SOLANA_PRIORITY_TIERS["normal"]
             )
-            quote, payload = await SwapEngine().build_external_solana_swap(
+            quote, payload = await _swap_engine().build_external_solana_swap(
                 from_token=from_symbol,
                 to_token=to_symbol,
                 amount=amount,
@@ -4303,7 +4349,7 @@ async def build_terminal_swap(
                 ),
             )
         else:
-            quote, payload = await SwapEngine().build_external_evm_swap(
+            quote, payload = await _swap_engine().build_external_evm_swap(
                 from_chain=body.fromChain,
                 to_chain=body.toChain,
                 from_token=from_symbol,
@@ -4331,23 +4377,19 @@ async def build_terminal_swap(
         "to_symbol": to_symbol,
     }
 
-    expires_at = datetime.utcnow() + timedelta(
-        seconds=getattr(quote, "expires_in", _QUOTE_TTL_SECONDS)
-    )
-
     common = dict(
         quoteId=quote_id,
         fromToken=_webapp_swap_token(from_symbol, body.fromChain),
         toToken=_webapp_swap_token(to_symbol, body.toChain),
-        fromAmount=str(quote.from_amount_human),
-        toAmount=str(quote.to_amount_human),
+        fromAmount=_plain_amount(quote.from_amount_human),
+        toAmount=_plain_amount(quote.to_amount_human),
         minReceived=_human_min_received(quote),
         priceImpact=float(quote.price_impact),
         gasUsd=float(quote.gas_cost_usd),
         route=quote.provider,
         priceImprovementUsd=getattr(quote, "price_improvement_usd", None),
         runnerUpProvider=getattr(quote, "runner_up_provider", None),
-        expiresAt=expires_at.isoformat(),
+        expiresAt=_quote_expires_at(quote),
     )
 
     if is_solana:
@@ -4564,8 +4606,8 @@ async def get_terminal_swaps(
             txHash=swap.tx_hash,
             bridgeTxHash=swap.bridge_tx_hash,
             destinationTxHash=swap.destination_tx_hash,
-            createdAt=swap.created_at.isoformat() if swap.created_at else "",
-            completedAt=swap.completed_at.isoformat() if swap.completed_at else None,
+            createdAt=_iso_utc(swap.created_at) if swap.created_at else "",
+            completedAt=_iso_utc(swap.completed_at) if swap.completed_at else None,
             errorMessage=swap.error_message,
         )
         for swap in swaps
@@ -4612,8 +4654,8 @@ async def get_my_swaps(
             txHash=swap.tx_hash,
             bridgeTxHash=swap.bridge_tx_hash,
             destinationTxHash=swap.destination_tx_hash,
-            createdAt=swap.created_at.isoformat() if swap.created_at else "",
-            completedAt=swap.completed_at.isoformat() if swap.completed_at else None,
+            createdAt=_iso_utc(swap.created_at) if swap.created_at else "",
+            completedAt=_iso_utc(swap.completed_at) if swap.completed_at else None,
             errorMessage=swap.error_message,
         )
         for swap in swaps
@@ -4664,8 +4706,8 @@ async def get_my_swap_detail(
         txHash=swap.tx_hash,
         bridgeTxHash=swap.bridge_tx_hash,
         destinationTxHash=swap.destination_tx_hash,
-        createdAt=swap.created_at.isoformat() if swap.created_at else "",
-        completedAt=swap.completed_at.isoformat() if swap.completed_at else None,
+        createdAt=_iso_utc(swap.created_at) if swap.created_at else "",
+        completedAt=_iso_utc(swap.completed_at) if swap.completed_at else None,
         errorMessage=swap.error_message,
     )
 
@@ -4716,7 +4758,7 @@ async def get_my_wallets(
         LinkedWallet(
             address=wallet.address,
             chainType=wallet.chain_type or "evm",
-            linkedAt=wallet.created_at.isoformat() if wallet.created_at else "",
+            linkedAt=_iso_utc(wallet.created_at) if wallet.created_at else "",
             provider=wallet.wallet_provider or "local",
             name=wallet.name,
         )
@@ -4957,8 +4999,8 @@ def _battle_response(battle) -> WebAppBattleEntry:
         status=battle.status,
         outcome=battle.outcome,
         pnl_usd=float(battle.pnl_usd) if battle.pnl_usd is not None else None,
-        expiry_at=battle.expiry_at.isoformat() if battle.expiry_at else "",
-        created_at=battle.created_at.isoformat() if battle.created_at else "",
+        expiry_at=_iso_utc(battle.expiry_at) if battle.expiry_at else "",
+        created_at=_iso_utc(battle.created_at) if battle.created_at else "",
     )
 
 
@@ -5241,7 +5283,7 @@ def _ticket_to_webapp(ticket: SupportTicket) -> Dict:
         "message": ticket.message,
         "category": ticket.category,
         "adminReply": ticket.admin_reply,
-        "createdAt": ticket.created_at.isoformat() if ticket.created_at else None,
+        "createdAt": _iso_utc(ticket.created_at) if ticket.created_at else None,
     }
 
 

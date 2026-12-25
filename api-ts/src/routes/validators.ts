@@ -44,18 +44,36 @@ const walletAddressSchema = z.union([evmAddressSchema, solanaAddressSchema], {
 	error: 'Invalid wallet address: expected a 0x EVM address or a base58 Solana address',
 })
 
-/** Positive token amount with an upper cap to prevent accidental whole-portfolio swaps. */
-const tokenAmountSchema = z
+/** A plain decimal, optionally with an exponent. The routes read amounts with
+ * parseFloat, which stops at the first bad character: "1,000" would swap 1. */
+const DECIMAL_AMOUNT_RE = /^\s*(\d+\.?\d*|\.\d+)(e[+-]?\d+)?\s*$/i
+
+const positiveAmountSchema = z
 	.string()
 	.min(1, 'amount is required')
-	.refine((v) => {
-		const n = parseFloat(v)
-		return !isNaN(n) && n > 0
-	}, 'amount must be a positive number')
 	.refine(
-		(v) => parseFloat(v) <= MAX_SWAP_AMOUNT,
-		`amount must not exceed ${MAX_SWAP_AMOUNT.toLocaleString()} units`,
+		(v) => DECIMAL_AMOUNT_RE.test(v) && parseFloat(v) > 0,
+		'amount must be a positive number without separators or units, e.g. "1000.5"',
 	)
+
+/** Positive token amount with an upper cap to prevent accidental whole-portfolio swaps. */
+const tokenAmountSchema = positiveAmountSchema.refine(
+	(v) => parseFloat(v) <= MAX_SWAP_AMOUNT,
+	`amount must not exceed ${MAX_SWAP_AMOUNT.toLocaleString()} units`,
+)
+
+/** Largest slippage tolerance any quote accepts, as a fraction (0.5 = 50%). */
+const MAX_SLIPPAGE = 0.5
+
+/**
+ * Slippage from a query string, as a fraction. Absent -> `fallback`; anything
+ * that is not a number in (0, MAX_SLIPPAGE] -> null, which the caller must refuse.
+ */
+export function parseSlippageParam(value: string | undefined, fallback: number): number | null {
+	if (!value) return fallback
+	const n = Number(value)
+	return n > 0 && n <= MAX_SLIPPAGE ? n : null
+}
 
 // ---------------------------------------------------------------------------
 // Exported schemas
@@ -117,6 +135,12 @@ export const QuoteRequestSchema = z.object({
 	to_wallet_address: walletAddressSchema.optional(),
 	slippage: z.number().min(0).max(0.5).optional(),
 })
+
+/**
+ * What the MCP get_quote tool enforces. The per-swap unit cap is left off: MCP
+ * never applied it, and a normal trade in a low-priced token can exceed it.
+ */
+export const McpGetQuoteSchema = QuoteRequestSchema.extend({ amount: positiveAmountSchema })
 
 /**
  * POST /v1/agent/swap/simulate — same shape as QuoteRequestSchema, plus an
@@ -188,6 +212,52 @@ export const CreatePolicySchema = z.object({
 			.optional(),
 	}),
 })
+
+const policyList = (max: number) => z.array(z.string().trim().min(1).max(100)).min(1).max(max).optional()
+const usdLimit = () => z.number().finite().positive().max(1_000_000_000).optional()
+
+/**
+ * POST /v1/agent/policies body: a spend policy on the calling agent. Every field
+ * maps 1:1 onto a `policies` column (db/schema/policies.ts) that PolicyService
+ * evaluates. Strict, so a misspelled limit is refused instead of ignored.
+ */
+export const CreateSpendPolicySchema = z
+	.strictObject({
+		name: z.string().trim().min(1).max(120),
+		// Per transaction.
+		max_tx_usd: usdLimit(),
+		max_slippage_bps: z.number().int().min(0).max(10_000).optional(),
+		max_gas_usd: usdLimit(),
+		// Rolling totals: daily = trailing 24h, session = trailing hour.
+		daily_cap_usd: usdLimit(),
+		session_cap_usd: usdLimit(),
+		max_tx_per_hour: z.number().int().positive().max(1_000_000).optional(),
+		allowed_chains: policyList(50),
+		blocked_chains: policyList(50),
+		allowed_tokens: policyList(200),
+		blocked_tokens: policyList(200),
+		allowed_contracts: policyList(100),
+		destination_allowlist: policyList(100),
+		// Human approval. 'above_limit' (default) needs require_approval_above_usd.
+		approval_mode: z.enum(['always_ask', 'above_limit', 'autonomous']).optional(),
+		require_approval_above_usd: z.number().finite().min(0).max(1_000_000_000).optional(),
+		expires_at: z.string().datetime({ offset: true }).optional(),
+		priority: z.number().int().min(0).max(1000).optional(),
+		replaces: z.array(z.string().uuid()).max(20).optional(),
+	})
+	.refine(
+		({ name, priority, replaces, expires_at, approval_mode, ...limits }) =>
+			approval_mode === 'always_ask' || Object.values(limits).some((v) => v !== undefined),
+		'At least one limit must be set',
+	)
+	.refine((p) => p.require_approval_above_usd === undefined || (p.approval_mode ?? 'above_limit') === 'above_limit', {
+		message: "require_approval_above_usd only applies when approval_mode is 'above_limit'",
+		path: ['require_approval_above_usd'],
+	})
+	.refine((p) => !p.expires_at || Date.parse(p.expires_at) > Date.now(), {
+		message: 'expires_at must be in the future',
+		path: ['expires_at'],
+	})
 
 /** POST /v1/agent/wallets body. Defaults to 'evm' so bodyless calls keep working. */
 export const CreateWalletSchema = z.object({
@@ -381,4 +451,30 @@ export const McpGetSwapHistorySchema = z.object({
 
 export const McpListWalletPoliciesSchema = z.object({
 	wallet_address: walletAddressSchema.optional(),
+})
+
+/** list_chains and perps_markets take no arguments. */
+export const McpNoArgsSchema = z.object({})
+
+export const McpListTokensSchema = z.object({
+	chain: z.string().optional(),
+	search: z.string().optional(),
+})
+
+export const McpGetTempoTokensSchema = z.object({
+	search: z.string().optional(),
+})
+
+/** `limit` is unbounded here because the handler clamps it instead of rejecting it. */
+export const McpBrowseMppDirectorySchema = z.object({
+	category: z.string().optional(),
+	limit: z.coerce.number().optional(),
+})
+
+/** The MCP execute_swap tool, not ExecuteSwapSchema (POST /swap/execute, approval resubmit). */
+export const McpExecuteSwapSchema = z.object({
+	quote_id: z.string(),
+	wallet_address: z.string(),
+	// Only echoed back, so a numeric key is fine.
+	idempotency_key: z.coerce.string().optional(),
 })

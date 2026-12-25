@@ -303,7 +303,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     # Process referral code if present and user is new
     referral_message = ""
     if referral_code and is_new_user:
-        success, msg = referral_service.process_referral(user_id, referral_code)
+        try:
+            success, _ = referral_service.process_referral(user_id, referral_code)
+        except Exception as e:
+            # A referral that cannot be saved must not stop a new user from joining.
+            logger.error(f"Referral not recorded for new user {user_id}: {e}")
+            success = False
         if success:
             # Referee-side welcome bonus: a one-time XP grant so joining via a
             # friend is actually rewarding for the new user (not just the

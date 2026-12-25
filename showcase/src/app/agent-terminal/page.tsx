@@ -37,7 +37,7 @@ const TOOLS = [
   {
     name: 'compile_mandate_to_policy',
     kind: 'completes',
-    body: 'Compiles the negotiated envelope into Suwappu wallet spending-policy payloads, the request bodies that create real Turnkey policies gating managed execution. Honest notes say what did not survive the compile.',
+    body: 'Compiles the negotiated envelope into one spend policy. You install it from the mandate panel, and the Suwappu API checks it before it builds a swap for your agent. Honest notes say what stays a desk rule.',
   },
   {
     name: 'navigate_desk',
@@ -135,7 +135,7 @@ const STEPS = [
   {
     n: '05',
     title: 'You approve, then you sign',
-    body: 'Approval unlocks the handoff tool, which opens Terminal or the bot with the trade pre-filled. This page never holds a key or signs a transaction.',
+    body: 'Approval unlocks the handoff tool, which opens Terminal or the bot with the trade pre-filled. This page never holds a signing key or signs a transaction. Install the mandate from its panel and the API checks your caps, slippage and chains before it builds a swap for your agent.',
   },
   {
     n: '06',

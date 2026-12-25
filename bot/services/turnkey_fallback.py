@@ -2,6 +2,7 @@
 Fallback signing service with circuit breaker for Turnkey outages.
 
 When Turnkey is down, signs transactions locally using KMS-encrypted backup keys.
+When Turnkey answers and refuses, that is final: the backup key is not used.
 """
 
 import logging
@@ -9,6 +10,7 @@ import time
 from enum import Enum
 from typing import Optional
 
+from bot.services.turnkey_client import is_turnkey_refusal
 from bot.services.turnkey_client import TurnkeyAPIError
 
 
@@ -129,7 +131,7 @@ async def sign_evm_with_fallback(wallet_service, wallet, transaction: dict) -> s
     """
     Sign an EVM transaction with Turnkey fallback.
 
-    Tries Turnkey first; on failure, falls back to local signing using backup key.
+    Tries Turnkey first; on an outage, falls back to local signing using backup key.
     """
     from bot.config.settings import settings
     from bot.services.wallet import InvalidTransactionError
@@ -154,6 +156,10 @@ async def sign_evm_with_fallback(wallet_service, wallet, transaction: dict) -> s
         # Turnkey misconfiguration (ValueError from the client) still falls back.
         raise
     except (TurnkeyAPIError, Exception) as e:
+        if is_turnkey_refusal(e):
+            # A refusal is an answer, not an outage: no backup key, no breaker trip.
+            logger.warning(f"Turnkey refused EVM signing: {e}")
+            raise
         get_circuit_breaker().record_failure()
         logger.warning(f"Turnkey EVM signing failed, trying backup: {e}")
         if wallet.encrypted_private_key and wallet.encrypted_private_key != "turnkey_managed":
@@ -179,6 +185,10 @@ async def sign_typed_data_with_fallback(wallet_service, wallet, typed_data: dict
         get_circuit_breaker().record_success()
         return result
     except (TurnkeyAPIError, Exception) as e:
+        if is_turnkey_refusal(e):
+            # A refusal is an answer, not an outage: no backup key, no breaker trip.
+            logger.warning(f"Turnkey refused typed data signing: {e}")
+            raise
         get_circuit_breaker().record_failure()
         logger.warning(f"Turnkey typed data signing failed, trying backup: {e}")
         if wallet.encrypted_private_key and wallet.encrypted_private_key != "turnkey_managed":
@@ -204,6 +214,10 @@ async def sign_solana_with_fallback(wallet_service, wallet, transaction_bytes: b
         get_circuit_breaker().record_success()
         return result
     except (TurnkeyAPIError, Exception) as e:
+        if is_turnkey_refusal(e):
+            # A refusal is an answer, not an outage: no backup key, no breaker trip.
+            logger.warning(f"Turnkey refused Solana signing: {e}")
+            raise
         get_circuit_breaker().record_failure()
         logger.warning(f"Turnkey Solana signing failed, trying backup: {e}")
         if wallet.encrypted_private_key and wallet.encrypted_private_key != "turnkey_managed":

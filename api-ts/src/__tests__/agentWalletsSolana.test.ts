@@ -58,6 +58,7 @@ const turnkeyLayer = Layer.succeed(
 					: { address: EVM_WALLET, subOrgId: 'suborg-evm', walletId: 'wk-evm' },
 			)
 		},
+		verifyAgentWallet: () => Effect.void,
 	} as any,
 )
 const testLayer = Layer.mergeAll(envLayer, agentLayer, turnkeyLayer)

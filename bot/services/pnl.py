@@ -335,10 +335,14 @@ class PnLService:
                 "tier": stats.tier,
             }
 
-    async def get_swap_pnl_data(self, swap_id: int) -> Optional[Dict]:
-        """Get P&L data for a specific swap (ROI since trade)."""
+    async def get_swap_pnl_data(self, swap_id: int, user_id: int) -> Optional[Dict]:
+        """Get P&L data for one of ``user_id``'s swaps (ROI since trade)."""
         with get_session() as session:
-            swap = session.query(SwapTransaction).filter(SwapTransaction.id == swap_id).first()
+            swap = (
+                session.query(SwapTransaction)
+                .filter(SwapTransaction.id == swap_id, SwapTransaction.user_id == user_id)
+                .first()
+            )
             if swap and swap.status == SwapStatus.UNKNOWN.value:
                 logger.warning(
                     f"PnL attribution skipped for swap {swap_id}: status is UNKNOWN "

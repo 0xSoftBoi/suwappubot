@@ -18,6 +18,9 @@ from typing import Callable, Optional, TypeVar
 
 from web3 import Web3
 
+from bot.services.evm_broadcast import broadcast_signed_tx, unconfirmed_message
+from bot.services.hot_wallet import PostBroadcastAmbiguous
+
 T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
@@ -122,7 +125,14 @@ class SavingsError(Exception):
 
 
 class _SentTx(Exception):
-    """A raw tx was broadcast but a follow-up step failed — never retry elsewhere."""
+    """A raw tx was, or may have been, broadcast — never retry elsewhere.
+
+    ``tx_hash`` is the transaction whose outcome is not known, when there is one.
+    """
+
+    def __init__(self, message: str, tx_hash: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.tx_hash = tx_hash
 
 
 class SavingsService:
@@ -220,13 +230,18 @@ class SavingsService:
         tx["gas"] = int(web3.eth.estimate_gas(tx) * 1.2)
 
         raw = self._sign_transaction(wallet, tx)
-        tx_hash = web3.eth.send_raw_transaction(raw)
-        # Point of no return: the tx is broadcast. Any failure after this must
-        # surface as _SentTx so the failover loop never re-sends elsewhere.
+        # Point of no return: once a broadcast was attempted without a clear
+        # refusal, failure must surface as _SentTx so _failover never re-signs.
+        try:
+            tx_hash = broadcast_signed_tx(web3, raw, "base")
+        except PostBroadcastAmbiguous as e:
+            raise _SentTx(str(e), e.tx_hash) from e
         try:
             receipt = web3.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
         except Exception as e:
-            raise _SentTx(f"receipt wait failed for {tx_hash.hex()}: {e}") from e
+            raise _SentTx(
+                f"receipt wait failed for {tx_hash.hex()}: {e}", Web3.to_hex(tx_hash)
+            ) from e
         if receipt.get("status") != 1:
             raise SavingsError("Transaction failed on-chain. No funds were moved.")
         return tx_hash.hex()
@@ -337,10 +352,7 @@ class SavingsService:
         except _SentTx as e:
             # Tx was broadcast; treat optimistically but tell the user to check.
             logger.error(f"savings deposit post-send failure: {e}")
-            raise SavingsError(
-                "Your deposit was submitted but confirmation timed out. "
-                "Check your wallet on basescan before retrying."
-            )
+            raise SavingsError(unconfirmed_message("deposit", e.tx_hash)) from e
         except Exception as e:
             logger.error(f"savings deposit failed: {e}", exc_info=True)
             raise SavingsError(
@@ -385,10 +397,7 @@ class SavingsService:
             raise
         except _SentTx as e:
             logger.error(f"savings withdraw post-send failure: {e}")
-            raise SavingsError(
-                "Your withdrawal was submitted but confirmation timed out. "
-                "Check your wallet on basescan before retrying."
-            )
+            raise SavingsError(unconfirmed_message("withdrawal", e.tx_hash)) from e
         except Exception as e:
             logger.error(f"savings withdraw failed: {e}", exc_info=True)
             raise SavingsError(
