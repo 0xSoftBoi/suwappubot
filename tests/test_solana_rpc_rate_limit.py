@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -37,7 +38,7 @@ def _solana_endpoints(monkeypatch, helius_key: str):
 
 def test_helius_is_registered_as_a_paid_solana_endpoint(monkeypatch):
     eps = _solana_endpoints(monkeypatch, "test-key-123")
-    helius = [e for e in eps if "helius-rpc.com" in e.url]
+    helius = [e for e in eps if urlsplit(e.url).hostname == "mainnet.helius-rpc.com"]
     assert helius, "Helius key is set but produced no Solana endpoint"
     assert helius[0].tier is RPCTier.PAID
     assert "api-key=test-key-123" in helius[0].url
@@ -46,7 +47,7 @@ def test_helius_is_registered_as_a_paid_solana_endpoint(monkeypatch):
 def test_no_helius_key_leaves_solana_on_public_endpoints(monkeypatch):
     """Absent a key, behaviour is unchanged — no crash, no empty pool."""
     eps = _solana_endpoints(monkeypatch, "")
-    assert not [e for e in eps if "helius-rpc.com" in e.url]
+    assert not [e for e in eps if urlsplit(e.url).hostname == "mainnet.helius-rpc.com"]
     assert eps, "Solana must still have its public fallbacks"
 
 
