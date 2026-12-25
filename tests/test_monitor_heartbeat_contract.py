@@ -32,7 +32,9 @@ class _Capture(BaseHTTPRequestHandler):
     received: list = []
 
     def do_POST(self):  # noqa: N802 — BaseHTTPRequestHandler API
-        _Capture.received.append({"path": self.path, "method": "POST"})
+        _Capture.received.append(
+            {"path": self.path, "method": "POST", "token": self.headers.get("X-Monitor-Token")}
+        )
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b'{"status":"ok"}')
@@ -68,8 +70,10 @@ def test_probe_emits_request_the_endpoint_accepts(capture_server, monkeypatch):
 
     params = parse_qs(urlparse(req["path"]).query)
 
-    # The three things the endpoint reads.
-    assert params["token"] == ["s3cr3t-token"]
+    # The three things the endpoint reads. The token travels in the header only, so
+    # it cannot reach an access log through the URL.
+    assert req["token"] == "s3cr3t-token"
+    assert "token" not in params
     assert params["source"] == ["github-actions"]
     assert params["ok"] == ["1"]
 

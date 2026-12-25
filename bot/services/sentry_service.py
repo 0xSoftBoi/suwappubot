@@ -11,6 +11,8 @@ import logging
 import re
 from typing import Any, Optional
 
+from bot.utils.logging_setup import redact_log_text
+
 logger = logging.getLogger(__name__)
 
 # Case-insensitive substrings. If a dict key CONTAINS any of these, its value
@@ -132,7 +134,9 @@ def _scrub_text(text: str) -> str:
     text = _CREDENTIALED_URL.sub(_redact_url, text)
     for pattern in _SECRET_VALUE_PATTERNS:
         text = pattern.sub(REDACTED, text)
-    return text
+    # Log records (uvicorn's access lines included) become Sentry breadcrumbs from
+    # the raw message, before our log formatter has redacted it.
+    return redact_log_text(text)
 
 
 def _scrub_value(value: Any, depth: int = 0) -> Any:
