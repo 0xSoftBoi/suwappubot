@@ -2,6 +2,11 @@
 
 Notable changes to the Suwappu agent API, SDK, and docs. Dates are in UTC. Breaking changes are called out explicitly; the API is versioned under `/v1/agent`.
 
+## 2026-12-25
+
+- **Tron in the agent API.** `tron` is now a source or destination chain for cross-chain quotes and unsigned swaps (TRX, USDT, USDC) on REST and MCP. Send `to_wallet_address` for the recipient. Managed execution and same-chain Tron swaps are not available and return `CHAIN_UNSUPPORTED`.
+- **Quotes without a recipient are price only.** When the two chains use different address formats and no recipient is known, the quote returns `recipient_required: true` and no `transaction`.
+
 ## 2026-06-18
 
 - **Docs rebuilt for agents.** Every documentation page is now available as clean Markdown (append `.md` to any URL, or send `Accept: text/markdown`), with `llms.txt` and `llms-full.txt` indexes advertised via response headers.

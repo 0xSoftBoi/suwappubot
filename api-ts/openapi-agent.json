@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Suwappu Agent API",
-    "description": "Cross-chain DEX API for AI agents. Swap tokens across 18 chains via structured endpoints.\n\n## Errors\nErrors come in two envelope shapes:\n\n1. **Handler / validation errors** — `{ \"success\": false, \"error\": \"...\", \"message\": \"...\", \"fields\": {...} }`. Returned for validation failures (400), forbidden wallet ownership (403), and not-found resources (404) raised inside route handlers.\n2. **Gateway errors** — `{ \"error\": \"...\", \"requestId\": \"...\", \"timestamp\": \"...\" }`. Returned by the global error handler for auth failures (401), rate limiting (429), and unhandled errors (500).\n\nThe `Error` component schema is permissive and covers both shapes; the per-operation examples show the exact body for that case.\n\n## Rate limits\nAuthenticated endpoints are rate-limited per agent by tier (sliding 60s window): `free` = 30 req/min, `agent` = 100 req/min, `pro` = 500 req/min. Public endpoints are rate-limited per client IP. On 429 the response includes `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers.",
+    "description": "Cross-chain DEX API for AI agents. Swap tokens across 19 chains via structured endpoints.\n\n## Errors\nErrors come in two envelope shapes:\n\n1. **Handler / validation errors** — `{ \"success\": false, \"error\": \"...\", \"message\": \"...\", \"fields\": {...} }`. Returned for validation failures (400), forbidden wallet ownership (403), and not-found resources (404) raised inside route handlers.\n2. **Gateway errors** — `{ \"error\": \"...\", \"requestId\": \"...\", \"timestamp\": \"...\" }`. Returned by the global error handler for auth failures (401), rate limiting (429), and unhandled errors (500).\n\nThe `Error` component schema is permissive and covers both shapes; the per-operation examples show the exact body for that case.\n\n## Rate limits\nAuthenticated endpoints are rate-limited per agent by tier (sliding 60s window): `free` = 30 req/min, `agent` = 100 req/min, `pro` = 500 req/min. Public endpoints are rate-limited per client IP. On 429 the response includes `Retry-After`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` headers.",
     "version": "0.5.0",
     "contact": {
       "name": "Suwappu",
@@ -99,7 +99,7 @@
       "get": {
         "summary": "List supported chains",
         "operationId": "listChains",
-        "description": "List all supported chains (EVM, Solana, Sui, TON). Public endpoint, no auth required.",
+        "description": "List all supported chains (EVM, Solana, Tron, Sui, TON). Public endpoint, no auth required.",
         "security": [],
         "responses": {
           "200": {
@@ -139,9 +139,16 @@
                       "name": "Solana",
                       "native_token": "SOL",
                       "type": "solana"
+                    },
+                    {
+                      "id": "tron",
+                      "key": "tron",
+                      "name": "Tron",
+                      "native_token": "TRX",
+                      "type": "tron"
                     }
                   ],
-                  "note": "Use chain key (e.g., \"base\", \"solana\") in requests. Solana uses Jupiter, EVM chains use Li.Fi."
+                  "note": "Use chain key (e.g., \"base\", \"solana\") in requests. Solana uses Jupiter, EVM chains use Li.Fi, Tron is cross-chain only via Li.Fi."
                 }
               }
             }
@@ -430,7 +437,7 @@
       "post": {
         "summary": "Get a swap quote",
         "operationId": "getQuote",
-        "description": "Get a swap quote (EVM via Li.Fi, Solana via Jupiter). Returns a `quote_id` valid for 60 seconds, usable with POST /swap or POST /swap/execute. Authenticated and rate-limited by tier; may be metered (x402) when metering is enabled.",
+        "description": "Get a swap quote (EVM via Li.Fi, Solana via Jupiter, Tron cross-chain only via Li.Fi). Returns a `quote_id` valid for 60 seconds, usable with POST /swap or POST /swap/execute. Authenticated and rate-limited by tier; may be metered (x402) when metering is enabled. Swaps to or from Tron need `wallet_address` (sender) and `to_wallet_address` (recipient) to return a transaction.",
         "requestBody": {
           "required": true,
           "content": {
@@ -522,7 +529,7 @@
       "post": {
         "summary": "Get unsigned swap transaction",
         "operationId": "getSwapTransaction",
-        "description": "Build an unsigned transaction from a cached `quote_id`. The `wallet_address` must be the agent's own managed wallet. Authenticated and rate-limited by tier; may be metered (x402).",
+        "description": "Build an unsigned transaction from a cached `quote_id`. The `wallet_address` must be the one the quote was requested with. For a Tron source, sign `transaction.tron_transaction` and broadcast it before `transaction_expires_at`. Authenticated and rate-limited by tier; may be metered (x402).",
         "requestBody": {
           "required": true,
           "content": {
@@ -717,7 +724,7 @@
       "post": {
         "summary": "Execute managed swap via server-side signing",
         "operationId": "executeSwap",
-        "description": "Execute a swap from a cached `quote_id` using the agent's managed (Turnkey) wallet. The agent must have created a wallet via POST /wallets first. Authenticated and rate-limited by tier; may be metered (x402). Optionally pass an `Idempotency-Key` header (scoped internally to `agent_{agent_id}_{key}`) so a client-side retry after a timeout is deduped against the same underlying swap instead of re-deriving a key from `quote_id` alone.",
+        "description": "Execute a swap from a cached `quote_id` using the agent's managed (Turnkey) wallet. The agent must have created a wallet via POST /wallets first. Authenticated and rate-limited by tier; may be metered (x402). Optionally pass an `Idempotency-Key` header (scoped internally to `agent_{agent_id}_{key}`) so a client-side retry after a timeout is deduped against the same underlying swap instead of re-deriving a key from `quote_id` alone. Not available for swaps to or from Tron: returns 400 `CHAIN_UNSUPPORTED` before anything is signed.",
         "parameters": [
           {
             "name": "Idempotency-Key",
@@ -1072,7 +1079,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "Optional chain filter (e.g. base, solana). Omit for all chains."
+            "description": "Optional chain filter (e.g. base, solana). Omit for all chains. Tron is not available here (400 `CHAIN_UNSUPPORTED`)."
           }
         ],
         "responses": {
@@ -1223,7 +1230,7 @@
             "schema": {
               "type": "string"
             },
-            "description": "Filter by chain (e.g. base, solana). Omit for all chains."
+            "description": "Filter by chain (e.g. base, solana, tron). Omit for all chains."
           },
           {
             "name": "search",
@@ -1276,7 +1283,8 @@
                     "ethereum",
                     "base",
                     "arbitrum",
-                    "solana"
+                    "solana",
+                    "tron"
                   ]
                 }
               }
@@ -3792,6 +3800,7 @@
             "enum": [
               "evm",
               "solana",
+              "tron",
               "move",
               "ton"
             ],
@@ -4014,10 +4023,13 @@
               {
                 "type": "string",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]{32,44}$"
+              },
+              {
+                "type": "string",
+                "pattern": "^T[1-9A-HJ-NP-Za-km-z]{33}$"
               }
             ],
-            "pattern": "^0x[0-9a-fA-F]{40}$",
-            "description": "EVM address (0x + 40 hex). Must not be the zero address. When provided, the response includes executable transaction data."
+            "description": "Sender on the source chain: EVM (0x + 40 hex, not the zero address), Solana (base58) or Tron (T..., valid checksum). When provided, the response includes executable transaction data."
           },
           "to_wallet_address": {
             "anyOf": [
@@ -4028,8 +4040,13 @@
               {
                 "type": "string",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]{32,44}$"
+              },
+              {
+                "type": "string",
+                "pattern": "^T[1-9A-HJ-NP-Za-km-z]{33}$"
               }
-            ]
+            ],
+            "description": "Recipient on the destination chain. Defaults to wallet_address when both chains use the same address format, otherwise to the agent's managed wallet there. There are no managed Tron wallets, so a swap to Tron needs it; without a recipient the quote is price only."
           },
           "slippage": {
             "type": "number",
@@ -4046,7 +4063,7 @@
       },
       "Quote": {
         "type": "object",
-        "description": "Quote response. EVM (Li.Fi) and Solana (Jupiter) quotes share most fields; EVM quotes add chain ids and gas/bridge estimates, Solana quotes add `dex: Jupiter` and `requires_wallet`.",
+        "description": "Quote response. EVM (Li.Fi) and Solana (Jupiter) quotes share most fields; EVM quotes add chain ids and gas/bridge estimates, Solana quotes add `dex: Jupiter` and `requires_wallet`. Quotes with a Tron leg also use Li.Fi; `chain_type` is the source chain family.",
         "properties": {
           "success": {
             "type": "boolean"
@@ -4081,7 +4098,8 @@
             "type": "string",
             "enum": [
               "evm",
-              "solana"
+              "solana",
+              "tron"
             ]
           },
           "from_token": {
@@ -4149,9 +4167,50 @@
             "type": "string",
             "description": "Present for Solana quotes."
           },
+          "to_wallet_address": {
+            "type": "string",
+            "nullable": true,
+            "description": "Recipient, when the two chains use different address formats. Null when none is known."
+          },
+          "recipient_required": {
+            "type": "boolean",
+            "description": "True when the quote is price only because no recipient is known. Request it again with to_wallet_address."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "transaction_expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "Tron source only: the network rejects the transaction after this time."
+          },
+          "transaction_unavailable": {
+            "type": "string",
+            "description": "Tron source only: why no transaction could be built."
+          },
+          "approval_required": {
+            "type": "object",
+            "description": "Tron source paying with a TRC-20 token: the allowance the route needs.",
+            "properties": {
+              "token": {
+                "type": "string"
+              },
+              "spender": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "string",
+                "description": "Base units."
+              }
+            }
+          },
           "transaction": {
             "type": "object",
-            "description": "Present only when wallet_address was supplied (EVM).",
+            "description": "Present only when wallet_address was supplied and a recipient is known. For a Tron source it has the shape described in SwapTransaction.",
             "properties": {
               "to": {
                 "type": "string"
@@ -4195,7 +4254,7 @@
           "wallet_address": {
             "type": "string",
             "minLength": 1,
-            "description": "Must be the agent's own managed wallet.",
+            "description": "Address that will sign. Must match the wallet_address the quote was requested with.",
             "example": "0x742d35Cc6634C0532925a3b844Bc454e4438f44e"
           },
           "slippage": {
@@ -4215,7 +4274,7 @@
       },
       "SwapTransaction": {
         "type": "object",
-        "description": "Unsigned transaction ready for signing. EVM returns a `transaction` object with calldata; Solana returns a base64 serialized transaction.",
+        "description": "Unsigned transaction ready for signing. EVM returns a `transaction` object with calldata; Solana returns a base64 serialized transaction. Tron returns `transaction.tron_transaction`, the object TronWeb signs.",
         "properties": {
           "success": {
             "type": "boolean"
@@ -4236,7 +4295,8 @@
             "type": "string",
             "enum": [
               "evm",
-              "solana"
+              "solana",
+              "tron"
             ]
           },
           "chain": {
@@ -4275,7 +4335,8 @@
                 "type": "string"
               },
               "value": {
-                "type": "string"
+                "type": "string",
+                "description": "Native value. Wei on EVM, SUN on Tron (1 TRX = 1,000,000 SUN)."
               },
               "data": {
                 "type": "string"
@@ -4291,7 +4352,7 @@
               },
               "type": {
                 "type": "string",
-                "description": "\"solana\" for Solana transactions."
+                "description": "\"solana\" or \"tron\"; absent for EVM."
               },
               "serialized_transaction": {
                 "type": "string",
@@ -4300,6 +4361,14 @@
               "last_valid_block_height": {
                 "type": "integer",
                 "description": "Solana."
+              },
+              "fee_limit": {
+                "type": "string",
+                "description": "Tron: the most TRX that can be burned, in SUN, hex."
+              },
+              "tron_transaction": {
+                "type": "object",
+                "description": "Tron: the unsigned transaction (visible, txID, raw_data, raw_data_hex). Sign it unmodified."
               }
             }
           },
@@ -4307,6 +4376,32 @@
             "type": "array",
             "items": {
               "type": "string"
+            }
+          },
+          "to_wallet_address": {
+            "type": "string",
+            "description": "Present when a leg is on Tron: who gets paid on the destination chain."
+          },
+          "transaction_expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "Tron source only: the network rejects the transaction after this time."
+          },
+          "approval_required": {
+            "type": "object",
+            "description": "Tron source paying with a TRC-20 token: the allowance the route needs.",
+            "properties": {
+              "token": {
+                "type": "string"
+              },
+              "spender": {
+                "type": "string"
+              },
+              "amount": {
+                "type": "string",
+                "description": "Base units."
+              }
             }
           }
         }
@@ -4365,7 +4460,8 @@
             "type": "string",
             "enum": [
               "evm",
-              "solana"
+              "solana",
+              "tron"
             ]
           },
           "expected_output": {
@@ -4716,7 +4812,7 @@
             "type": "string"
           },
           "chain_id": {
-            "description": "Numeric for EVM, \"solana\" for Solana."
+            "description": "Numeric for EVM, a string key (\"solana\", \"tron\") otherwise."
           },
           "tokens": {
             "type": "array",
@@ -5623,10 +5719,13 @@
               {
                 "type": "string",
                 "pattern": "^[1-9A-HJ-NP-Za-km-z]{32,44}$"
+              },
+              {
+                "type": "string",
+                "pattern": "^T[1-9A-HJ-NP-Za-km-z]{33}$"
               }
             ],
-            "pattern": "^0x[0-9a-fA-F]{40}$",
-            "description": "EVM address (0x + 40 hex). Must not be the zero address. Strongly recommended — without it, balance/allowance/gas/eth_call checks are skipped (reported as warn/unavailable)."
+            "description": "Sender on the source chain: EVM (0x + 40 hex, not the zero address), Solana (base58) or Tron (T..., valid checksum). Strongly recommended — without it, balance/allowance/gas/eth_call checks are skipped (reported as warn/unavailable)."
           },
           "slippage": {
             "type": "number",

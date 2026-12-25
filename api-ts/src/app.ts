@@ -397,11 +397,11 @@ export function createApp(config: AppConfig) {
 		// MCP surface) so this line can't silently drift out of sync when a new tool
 		// is added — a hand-written list here previously went stale.
 		const mcpToolNames = MCP_ADVERTISED_TOOLS.map((t) => t.name).join(', ')
-		// Distinct EVM chain ids plus Solana, Sui and TON (matches GET /v1/agent/chains).
-		const agentApiChainCount = new Set(Object.values(CHAINS).map((c) => c.id)).size + 3
+		// Distinct EVM chain ids plus Solana, Tron, Sui and TON (matches GET /v1/agent/chains).
+		const agentApiChainCount = new Set(Object.values(CHAINS).map((c) => c.id)).size + 4
 		return c.text(`# Suwappu API
 
-> Cross-chain DEX API for AI agents. Best-price swaps, HyperLiquid perps, Polymarket and Morpho reads. ${agentApiChainCount} chains on the Agent API (EVM + Solana, Sui, TON); ${MCP_ADVERTISED_TOOLS.length} MCP tools.
+> Cross-chain DEX API for AI agents. Best-price swaps, HyperLiquid perps, Polymarket and Morpho reads. ${agentApiChainCount} chains on the Agent API (EVM + Solana, Tron, Sui, TON); ${MCP_ADVERTISED_TOOLS.length} MCP tools.
 
 ## Base URL
 https://api.suwappu.bot/v1/agent
@@ -476,7 +476,7 @@ or subscribe via POST /billing/subscribe for unmetered access.
 - OpenAPI: GET https://api.suwappu.bot/v1/agent/openapi
 
 ## Chains
-Ethereum (1), Optimism (10), BSC (56), Polygon (137), Arbitrum (42161), Base (8453), Avalanche (43114), Fantom (250), Linea (59144), Mantle (5000), Gnosis (100), Scroll (534352), Solana, Sui, TON
+Ethereum (1), Optimism (10), BSC (56), Polygon (137), Arbitrum (42161), Base (8453), Avalanche (43114), Fantom (250), Linea (59144), Mantle (5000), Gnosis (100), Scroll (534352), Solana, Tron (cross-chain only), Sui, TON
 
 ## Response Format
 {"success": true, ...data} or {"success": false, "error": "message"}

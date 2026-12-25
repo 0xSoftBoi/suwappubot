@@ -335,6 +335,11 @@ export interface GetQuoteArgs {
   amount: string | number;
   /** Bind the quote to the sender used for simulation or self-custody preparation. */
   walletAddress?: string;
+  /**
+   * Recipient on the destination chain. Required for a signable swap when the two
+   * chains use different address formats, e.g. EVM to Tron or Tron to Solana.
+   */
+  toWalletAddress?: string;
   slippage?: number;
 }
 
@@ -471,7 +476,7 @@ export interface SwapSimulation {
   /** True only when the server's safety-critical preflight checks allow execution. */
   wouldExecute: boolean;
   quoteId: string;
-  chainType: "evm" | "solana";
+  chainType: "evm" | "solana" | "tron";
   expectedOutput: {
     token: string;
     amount: string;

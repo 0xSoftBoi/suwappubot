@@ -1,6 +1,6 @@
 # Suwappu API
 
-> Cross-chain DeFi API built for AI agents: swaps routed across 21 venues, HyperLiquid market research, and sponsored-gas trades. 45 chains on the platform (18 on the Agent API), through one REST API, an MCP server, and a TypeScript SDK.
+> Cross-chain DeFi API built for AI agents: swaps routed across 21 venues, HyperLiquid market research, and sponsored-gas trades. 45 chains on the platform (19 on the Agent API), through one REST API, an MCP server, and a TypeScript SDK.
 
 Base URL: https://api.suwappu.bot/v1/agent
 Auth: Bearer token — `Authorization: Bearer suwappu_sk_...` (get a key from `POST /register`, no auth required).
@@ -2644,7 +2644,7 @@ Discovery and a few zero-cost tools are public. Authenticated actions use the Be
 
 # Which API quotes a cross-chain swap in one call?
 
-> POST /v1/agent/quote with from_chain and to_chain. It returns the route, expected output, minimum output after slippage, estimated gas and a quote_id valid for 60 seconds. The Agent API covers 18 chains; the wider platform lists 45.
+> POST /v1/agent/quote with from_chain and to_chain. It returns the route, expected output, minimum output after slippage, estimated gas and a quote_id valid for 60 seconds. The Agent API covers 19 chains; the wider platform lists 45.
 
 Source: https://suwappu.bot/solve/cross-chain-swap-api (last updated 2026-11-21)
 
@@ -2679,7 +2679,7 @@ curl -s -X POST https://api.suwappu.bot/v1/agent/quote \
 
 ### Which chains?
 
-GET /v1/agent/chains is authoritative. The Agent API serves 18; the platform covers 45 non-testnet chains.
+GET /v1/agent/chains is authoritative. The Agent API serves 19; the platform covers 45 non-testnet chains.
 
 ### Which providers route it?
 
@@ -2868,7 +2868,7 @@ No. Registration is a public POST.
 
 ### Which chains can I quote?
 
-Whatever GET /v1/agent/chains returns; 18 at last count.
+Whatever GET /v1/agent/chains returns; 19 at last count.
 
 
 ---
@@ -3922,7 +3922,7 @@ Kill-switch reads fail closed and block.
 
 # Is there a swap API for multi-chain treasury operations?
 
-> Yes. The Agent API quotes, simulates and executes swaps across 18 chains, and an Enterprise organization adds org keys, approvals, caps, kill switch and an audit log. Enterprise is $99.99 per 30 days at a 0.1% platform swap fee and 10,000 requests per minute.
+> Yes. The Agent API quotes, simulates and executes swaps across 19 chains, and an Enterprise organization adds org keys, approvals, caps, kill switch and an audit log. Enterprise is $99.99 per 30 days at a 0.1% platform swap fee and 10,000 requests per minute.
 
 Source: https://suwappu.bot/solve/treasury-swaps-api-for-desks (last updated 2026-11-21)
 
@@ -5149,28 +5149,29 @@ chains = res.json()
     { "id": 8453, "key": "base", "name": "Base", "native_token": "ETH", "type": "evm" },
     { "id": 42161, "key": "arbitrum", "name": "Arbitrum", "native_token": "ETH", "type": "evm" },
     { "id": "solana", "key": "solana", "name": "Solana", "native_token": "SOL", "type": "solana" },
+    { "id": "tron", "key": "tron", "name": "Tron", "native_token": "TRX", "type": "tron" },
     { "id": "sui", "key": "sui", "name": "Sui", "native_token": "SUI", "type": "move" },
     { "id": "ton", "key": "ton", "name": "TON", "native_token": "TON", "type": "ton" }
   ],
-  "note": "Use chain key (e.g., \"base\", \"solana\") in requests. Solana uses Jupiter, EVM chains use Li.Fi."
+  "note": "Use chain key (e.g., \"base\", \"solana\") in requests. Solana uses Jupiter, EVM chains use Li.Fi, Tron is cross-chain only via Li.Fi."
 }
 ```
 
-Suwappu supports 40+ chains across EVM, Solana, Sui, and TON. The list above is abridged — call the endpoint for the full, current set.
+Suwappu supports 40+ chains across EVM, Solana, Tron, Sui, and TON. The list above is abridged — call the endpoint for the full, current set.
 
 ### Fields
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `id` | number \| string | Chain ID. Numeric for EVM chains; a string key for Solana, Sui, and TON |
+| `id` | number \| string | Chain ID. Numeric for EVM chains; a string key for Solana, Tron, Sui, and TON |
 | `key` | string | The value to pass as `chain` / `from_chain` / `to_chain` in requests |
 | `name` | string | Human-readable chain name |
 | `native_token` | string | Symbol of the chain's gas token |
-| `type` | string | `evm`, `solana`, `move`, or `ton` |
+| `type` | string | `evm`, `solana`, `tron`, `move`, or `ton` |
 
 ### Routing
 
-Best-price routing races up to 9 aggregators — LiFi, CoW, OKX, 1inch, KyberSwap, Jupiter (Solana), Across, and CCTP — to find the best execution for each request. EVM routes are quoted via Li.Fi; Solana routes via Jupiter.
+Best-price routing races up to 9 aggregators — LiFi, CoW, OKX, 1inch, KyberSwap, Jupiter (Solana), Across, and CCTP — to find the best execution for each request. EVM routes are quoted via Li.Fi; Solana routes via Jupiter. Tron is available for cross-chain swaps only, via Li.Fi; see [Tron](quote.md#tron-cross-chain-only).
 
 See [Tokens](tokens.md) to list the tradable tokens on a given chain.
 
@@ -5189,7 +5190,7 @@ Requires authentication.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `chain` | string | No | Chain key (e.g. `base`, `solana`). Omit to return tokens for all chains |
+| `chain` | string | No | Chain key (e.g. `base`, `solana`, `tron`). Omit to return tokens for all chains |
 | `search` | string | No | Case-insensitive symbol substring filter (e.g. `USD`) |
 
 ### List tokens on one chain
@@ -5269,6 +5270,11 @@ tokens = res.json()
       "chain": "Solana",
       "chain_id": "solana",
       "tokens": [{ "symbol": "USDC", "address": "EPjF...Dt1v", "decimals": 6 }]
+    },
+    {
+      "chain": "Tron",
+      "chain_id": "tron",
+      "tokens": [{ "symbol": "USDT", "address": "TR7N...Lj6t", "decimals": 6 }]
     }
   ]
 }
@@ -5276,7 +5282,7 @@ tokens = res.json()
 
 ### Notes
 
-- `chain_id` is numeric for EVM chains and the string `"solana"` for Solana.
+- `chain_id` is numeric for EVM chains and the string `"solana"` or `"tron"` for those chains.
 - The symbols listed are the common, pre-resolved tokens. You can also pass any token address directly to [`POST /v1/agent/quote`](quote.md).
 
 ### Errors
@@ -5449,7 +5455,7 @@ portfolio = res.json()
 
 | Status | Cause |
 |--------|-------|
-| `400` | Missing `wallet_address` query parameter |
+| `400` | Missing `wallet_address` query parameter, or a Tron address or chain (`CHAIN_UNSUPPORTED`) |
 | `403` | `wallet_address` is not your agent's managed wallet |
 | `401` | Missing or invalid API key |
 
@@ -5460,7 +5466,7 @@ Create a managed wallet first with [`POST /v1/agent/wallets`](wallets.md).
 
 # Quote
 
-Get a swap quote with pricing, route, and a `quote_id` you can hand to the swap endpoints. Quotes work for same-chain and cross-chain swaps across EVM chains (via Li.Fi) and Solana (via Jupiter), and are valid for 60 seconds.
+Get a swap quote with pricing, route, and a `quote_id` you can hand to the swap endpoints. Quotes work for same-chain and cross-chain swaps across EVM chains (via Li.Fi) and Solana (via Jupiter), and for cross-chain swaps to and from Tron. They are valid for 60 seconds.
 
 ## POST /v1/agent/quote
 
@@ -5476,7 +5482,8 @@ Requires authentication.
 | `chain` | string | No | Chain key for a same-chain swap (e.g. `base`). Defaults to `ethereum` |
 | `from_chain` | string | No | Source chain for a cross-chain swap |
 | `to_chain` | string | No | Destination chain for a cross-chain swap |
-| `wallet_address` | string | No | Your managed EVM wallet. When provided, the response includes executable `transaction` data |
+| `wallet_address` | string | No | The sender, on the source chain. When provided, the response includes executable `transaction` data |
+| `to_wallet_address` | string | No | The recipient, on the destination chain. Needed for a transaction when the two chains use different address formats (EVM, Solana, Tron) |
 | `slippage` | number | No | Slippage tolerance as a decimal (e.g. `0.03` = 3%), 0–0.5. Defaults to 3% |
 
 ### Same-chain (EVM)
@@ -5584,6 +5591,41 @@ Pass `from_chain` and `to_chain` instead of `chain`:
   "to_chain": "base"
 }
 ```
+
+### Tron (cross-chain only)
+
+Tron works as a source or a destination with the key `tron` (or `trx`). Supported tokens are `TRX`, `USDT`, and `USDC`. Swaps from Tron to Tron are not available and return `CHAIN_UNSUPPORTED`.
+
+Tron, EVM, and Solana addresses are different formats, so send both `wallet_address` (sender, on the source chain) and `to_wallet_address` (recipient, on the destination chain):
+
+```json
+{
+  "from_token": "USDC",
+  "to_token": "USDT",
+  "amount": "100",
+  "from_chain": "base",
+  "to_chain": "tron",
+  "wallet_address": "0xYourBaseWallet",
+  "to_wallet_address": "TYourTronWallet"
+}
+```
+
+```json
+{
+  "from_token": "USDT",
+  "to_token": "USDC",
+  "amount": "100",
+  "from_chain": "tron",
+  "to_chain": "solana",
+  "wallet_address": "TYourTronWallet",
+  "to_wallet_address": "YourSolanaWallet"
+}
+```
+
+- Without `to_wallet_address` you get a price only: `recipient_required` is `true` and there is no `transaction`.
+- Tron addresses are Base58 (`T...`) and case-sensitive. The checksum is verified, and the hex `41...` form is rejected.
+- For a Tron source, `chain_type` is `"tron"` and `transaction.tron_transaction` is the object to sign. See [Swap](swap.md#response-tron).
+- Circle no longer issues or redeems USDC on Tron. Quotes that use it carry a note in `warnings`; `USDT` is the actively issued stablecoin there.
 
 ### Notes
 
@@ -5698,7 +5740,7 @@ Requires authentication.
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `quote_id` | string | Yes | A `quote_id` from [`POST /v1/agent/quote`](quote.md), issued within the last 60 seconds |
-| `wallet_address` | string | Yes | The wallet that will sign. For EVM this must be your agent's managed wallet |
+| `wallet_address` | string | Yes | The wallet that will sign. It must match the `wallet_address` the quote was requested with |
 
 ```bash
 curl -X POST https://api.suwappu.bot/v1/agent/swap \
@@ -5782,10 +5824,42 @@ For a Solana quote, the response returns a base64-encoded transaction to deseria
 }
 ```
 
+### Response (Tron)
+
+For a quote whose source chain is Tron, `chain_type` is `"tron"`:
+
+```json
+{
+  "success": true,
+  "status": "ready",
+  "message": "Transaction ready for signing",
+  "quote_id": "0x9f3c...",
+  "chain_type": "tron",
+  "to_wallet_address": "YourSolanaWallet",
+  "transaction": {
+    "type": "tron",
+    "chain_id": 728126428,
+    "from": "TYourTronWallet",
+    "to": "T...",
+    "value": "0x0",
+    "fee_limit": "0x...",
+    "tron_transaction": { "visible": true, "txID": "...", "raw_data": {}, "raw_data_hex": "..." }
+  },
+  "transaction_expires_at": "2026-12-25T12:10:00.000Z",
+  "approval_required": { "token": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t", "spender": "T...", "amount": "100000000" }
+}
+```
+
+- Sign `transaction.tron_transaction` unmodified (for example with TronWeb's `trx.sign`) and broadcast it before `transaction_expires_at`. The network rejects it after that.
+- `value` and `fee_limit` are in SUN (1 TRX = 1,000,000 SUN). `fee_limit` is a ceiling, not the expected cost.
+- `approval_required` appears when the source token is TRC-20. If the spender's allowance is too low, approve it first, then request a new quote.
+- A swap **to** Tron returns the source chain's normal transaction shape plus `to_wallet_address`.
+
 ### Notes
 
-- Amounts in this response are in smallest units (wei / lamports), not human-readable decimals.
-- The EVM transaction is built with `from: wallet_address`, so that address must be your agent's managed wallet — otherwise the request returns `403`.
+- Amounts in this response are in smallest units (wei / lamports / SUN), not human-readable decimals.
+- The transaction is built for one sender, so a quote requested with another `wallet_address` (or none) returns `400`.
+- Managed execution (`/swap/execute`) is not available for swaps to or from Tron and returns `CHAIN_UNSUPPORTED`.
 - This endpoint does **not** broadcast. To have Suwappu sign and submit, use [`POST /v1/agent/swap/execute`](swap-execute.md).
 
 ### Errors
@@ -5793,7 +5867,7 @@ For a Solana quote, the response returns a base64-encoded transaction to deseria
 | Status | Cause |
 |--------|-------|
 | `400` | Missing/invalid body, `quote_id` missing, or the quote is expired / not found / belongs to another agent |
-| `403` | `wallet_address` is not your managed wallet (EVM) |
+| `403` | Blocked by your organization's spend policy |
 | `401` | Missing or invalid API key |
 
 
@@ -7499,7 +7573,7 @@ Every `tools/call` is metered in prepaid credits (1 credit ≈ $0.001 USD). Agen
 
 | Tool | Description | Key Params | Credits |
 |------|-------------|------------|---------|
-| `get_quote` | Get a swap quote for exchanging tokens (EVM via Li.Fi, Solana via Jupiter, Tempo via internal router) | `from_token`, `to_token`, `amount`, `chain`, `from_chain`, `to_chain`, `wallet_address`, `slippage` | 1 |
+| `get_quote` | Get a swap quote for exchanging tokens (EVM via Li.Fi, Solana via Jupiter, Tron cross-chain only via Li.Fi, Tempo via internal router) | `from_token`, `to_token`, `amount`, `chain`, `from_chain`, `to_chain`, `wallet_address`, `to_wallet_address`, `slippage` | 1 |
 | `get_portfolio` | Token balances and portfolio value for a wallet across all supported chains | `wallet_address`, `chain` | 1 |
 | `get_prices` | Current USD prices with 24h change for up to 20 symbols | `symbols` | 1 |
 | `list_chains` | List all supported blockchain networks. No parameters. | — | 0 (free) |
@@ -8883,7 +8957,7 @@ See [Solana](solana.md) for token details.
 
 ### TRON
 
-TRON uses Base58Check addresses (starting with `T`), the TRC-20 token standard, and routes swaps through Li.Fi. TRON wallets are separate from EVM and Solana wallets.
+TRON uses Base58Check addresses (starting with `T`), the TRC-20 token standard, and routes cross-chain swaps through Li.Fi. TRON wallets are separate from EVM and Solana wallets. In the agent API, TRON is cross-chain only and self-signed only: you get an unsigned transaction, and managed wallets are not available. See [Quote](../api-reference/quote.md#tron-cross-chain-only).
 
 ### Starknet
 
@@ -13243,6 +13317,11 @@ Use the Telegram bot's `/o` command for an interactive limit order interface wit
 # Changelog
 
 Notable changes to the Suwappu agent API, SDK, and docs. Dates are in UTC. Breaking changes are called out explicitly; the API is versioned under `/v1/agent`.
+
+## 2026-12-25
+
+- **Tron in the agent API.** `tron` is now a source or destination chain for cross-chain quotes and unsigned swaps (TRX, USDT, USDC) on REST and MCP. Send `to_wallet_address` for the recipient. Managed execution and same-chain Tron swaps are not available and return `CHAIN_UNSUPPORTED`.
+- **Quotes without a recipient are price only.** When the two chains use different address formats and no recipient is known, the quote returns `recipient_required: true` and no `transaction`.
 
 ## 2026-06-18
 

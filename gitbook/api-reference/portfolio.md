@@ -75,7 +75,7 @@ portfolio = res.json()
 
 | Status | Cause |
 |--------|-------|
-| `400` | Missing `wallet_address` query parameter |
+| `400` | Missing `wallet_address` query parameter, or a Tron address or chain (`CHAIN_UNSUPPORTED`) |
 | `403` | `wallet_address` is not your agent's managed wallet |
 | `401` | Missing or invalid API key |
 

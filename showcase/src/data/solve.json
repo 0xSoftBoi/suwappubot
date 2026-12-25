@@ -338,9 +338,9 @@
       "asker": "both",
       "intent": "commercial",
       "title": "Cross-chain swap API: one quote endpoint",
-      "metaDescription": "One POST /v1/agent/quote prices same-chain and cross-chain swaps on 18 Agent API chains. Returns route, min output and a 60-second quote_id.",
+      "metaDescription": "One POST /v1/agent/quote prices same-chain and cross-chain swaps on 19 Agent API chains. Returns route, min output and a 60-second quote_id.",
       "h1": "Which API quotes a cross-chain swap in one call?",
-      "answer": "POST /v1/agent/quote with from_chain and to_chain. It returns the route, expected output, minimum output after slippage, estimated gas and a quote_id valid for 60 seconds. The Agent API covers 18 chains; the wider platform lists 45.",
+      "answer": "POST /v1/agent/quote with from_chain and to_chain. It returns the route, expected output, minimum output after slippage, estimated gas and a quote_id valid for 60 seconds. The Agent API covers 19 chains; the wider platform lists 45.",
       "problem": "Cross-chain means stitching a bridge, a DEX and gas estimates across vendors, then guessing what the user actually receives.",
       "steps": [
         {
@@ -408,7 +408,7 @@
       "faq": [
         {
           "q": "Which chains?",
-          "a": "GET /v1/agent/chains is authoritative. The Agent API serves 18; the platform covers 45 non-testnet chains."
+          "a": "GET /v1/agent/chains is authoritative. The Agent API serves 19; the platform covers 45 non-testnet chains."
         },
         {
           "q": "Which providers route it?",
@@ -652,7 +652,7 @@
       "asker": "both",
       "intent": "transactional",
       "title": "Free swap quote API without a signup",
-      "metaDescription": "Register in one call and quote swaps on 18 chains. Free tier is 30 requests per minute. Quotes move no funds. Starter credits cover first calls.",
+      "metaDescription": "Register in one call and quote swaps on 19 chains. Free tier is 30 requests per minute. Quotes move no funds. Starter credits cover first calls.",
       "h1": "Is there a swap quote API I can call without signing up?",
       "answer": "Yes. POST /v1/agent/register returns a key with no form or card. The free tier allows 30 requests per minute, and registration grants 100 starter credits where eligible. GET /chains and GET /tokens are free. Quotes cost 1 credit when metering is on.",
       "problem": "You want to see real routes and prices before deciding to build. Most providers want an email, a dashboard and a plan first.",
@@ -734,7 +734,7 @@
         },
         {
           "q": "Which chains can I quote?",
-          "a": "Whatever GET /v1/agent/chains returns; 18 at last count."
+          "a": "Whatever GET /v1/agent/chains returns; 19 at last count."
         }
       ],
       "related": [
@@ -2753,9 +2753,9 @@
       "asker": "human",
       "intent": "commercial",
       "title": "A swap API for multi-chain treasury ops",
-      "metaDescription": "Quote, simulate and execute across 18 Agent API chains, with org keys, approvals and an audit log. Enterprise is $99.99 per 30 days. Talk to the team.",
+      "metaDescription": "Quote, simulate and execute across 19 Agent API chains, with org keys, approvals and an audit log. Enterprise is $99.99 per 30 days. Talk to the team.",
       "h1": "Is there a swap API for multi-chain treasury operations?",
-      "answer": "Yes. The Agent API quotes, simulates and executes swaps across 18 chains, and an Enterprise organization adds org keys, approvals, caps, kill switch and an audit log. Enterprise is $99.99 per 30 days at a 0.1% platform swap fee and 10,000 requests per minute.",
+      "answer": "Yes. The Agent API quotes, simulates and executes swaps across 19 chains, and an Enterprise organization adds org keys, approvals, caps, kill switch and an audit log. Enterprise is $99.99 per 30 days at a 0.1% platform swap fee and 10,000 requests per minute.",
       "problem": "Treasury moves need predictable pricing, a record, and a way to stop. Consumer swap UIs offer none of them.",
       "steps": [
         {

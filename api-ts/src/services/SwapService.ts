@@ -17,6 +17,7 @@ import { getTransactionReceipt, txPresence } from '../config/chains'
 const SUBMITTED_DROP_AFTER_MS = 10 * 60 * 1000
 import { AGENT_FEE_FRACTION_EVM, DEFAULT_FEE_WALLET_EVM } from '../config/constants'
 import { type AgentFeeMetadata, getPlatformFeeFractionEvm } from '../lib/feeDiscount'
+import { chainFamilyOf, sameAddress } from '../lib/chainFamily'
 import { EnvService } from '../config/EnvService'
 // HACKATHON (Tokyo 2026): Uniswap Trading API comparison quote for the route
 // race. Opt-in only (UNISWAP_COMPARISON_ENABLED, default off); see
@@ -113,6 +114,8 @@ export interface TransactionRequest {
 	value: string
 	gasPrice?: string
 	gasLimit?: string
+	/** Tron source only: { tronTransaction, contractType }. See lib/tron.ts. */
+	customData?: unknown
 }
 
 // Full quote response
@@ -585,6 +588,18 @@ export const SwapServiceLive = Layer.succeed(SwapService, {
 			const uniswapFiber = yield* Effect.fork(uniswapEffect)
 
 			const response = yield* lifiEffect
+
+			// Tron legs pay a recipient that differs from the sender by design, so the
+			// later sender==recipient check cannot catch a wrong one. Check it here, once.
+			const toFamily = chainFamilyOf(toChainId)
+			if (
+				(toFamily === 'tron' || chainFamilyOf(fromChainId) === 'tron') &&
+				!sameAddress(response.action?.toAddress, params.toAddress || params.fromAddress, toFamily)
+			) {
+				return yield* Effect.fail(
+					new ValidationError({ message: 'The route provider returned a different recipient than requested. Request a new quote.' }),
+				)
+			}
 
 			// Calculate derived values
 			const fromAmountNum =

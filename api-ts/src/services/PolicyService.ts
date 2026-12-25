@@ -5,6 +5,7 @@ import type { DbClient } from '../db/client'
 import { approvalRequests } from '../db/schema/approvals'
 import { DatabaseError } from '../errors'
 import { logger } from '../lib/logger'
+import { isTronChain } from '../lib/tron'
 import {
 	type Policy,
 	policies,
@@ -113,6 +114,11 @@ export class PolicyService extends Context.Tag('PolicyService')<
 const lc = (s: string | null | undefined): string | null =>
 	s == null ? null : s.toLowerCase()
 
+/** Lowercased chain; every spelling of Tron ('trx', 728126428) reads as 'tron' so a rule on any of them applies. */
+function policyChain(chain: string): string {
+	return isTronChain(chain) ? 'tron' : chain.toLowerCase()
+}
+
 /**
  * Evaluate the per-transaction (stateless) rules of a single policy.
  * Returns a block reason, an approval reason, or null (passes).
@@ -121,7 +127,7 @@ function evalStateless(
 	p: Policy,
 	intent: PolicyIntent,
 ): { block?: string; approval?: string } {
-	const chain = lc(intent.chain)
+	const chain = intent.chain ? policyChain(intent.chain) : null
 	const fromTok = lc(intent.fromToken)
 	const toTok = lc(intent.toToken)
 	const dest = lc(intent.destinationAddress)
@@ -140,11 +146,11 @@ function evalStateless(
 		return { block: `gas $${intent.gasUsd} exceeds limit $${p.maxGasUsd}` }
 	}
 	if (chain) {
-		if (p.blockedChains?.map((c) => c.toLowerCase()).includes(chain)) {
+		if (p.blockedChains?.map(policyChain).includes(chain)) {
 			return { block: `chain ${chain} is blocked` }
 		}
 		if (p.allowedChains && p.allowedChains.length > 0) {
-			if (!p.allowedChains.map((c) => c.toLowerCase()).includes(chain)) {
+			if (!p.allowedChains.map(policyChain).includes(chain)) {
 				return { block: `chain ${chain} is not in the allowlist` }
 			}
 		}
