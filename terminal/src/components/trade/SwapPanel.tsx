@@ -4,6 +4,7 @@ import { TokenSafetyStrip } from './TokenSafetyStrip'
 import { TokenInput } from '../swap/TokenInput'
 import { QuoteComparison } from '../swap/QuoteComparison'
 import { SlippageControl } from '../swap/SlippageControl'
+import { SwapTracker } from '../swap/SwapTracker'
 import { LimitOrderPanel } from './LimitOrderPanel'
 import { DCAPanel } from './DCAPanel'
 import { useSwapQuote } from '../../hooks/useSwapQuote'
@@ -18,11 +19,11 @@ import { usePersistentState } from '../../lib/persist'
 import {
   telegramErrorHaptic,
   telegramSelectionHaptic,
-  telegramSuccessHaptic,
   telegramTapHaptic,
 } from '../../lib/telegramHaptics'
 import { swapExecutionStageLabel } from '../../lib/swapExecutionStage'
-import { useQuery } from '@tanstack/react-query'
+import { beginSwapRun, type SwapIntent } from '../../lib/swapTracker'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { SwapToken, SwapQuoteRequest, SolanaPriorityTier } from '../../types/api'
 import { getSolanaPriorityFees } from '../../lib/helius'
 import toast from 'react-hot-toast'
@@ -50,6 +51,7 @@ export function SwapPanel() {
   } = useAuth()
   const { side, setSide, pendingSwapAmount, setPendingSwapAmount } = useTrading()
   const { selectedPair, setSelectedPair } = usePair()
+  const queryClient = useQueryClient()
   const [activeTab, setActiveTab] = useState<OrderTab>('swap')
   const [amount, setAmount] = useState('')
   const [slippage, setSlippage] = usePersistentState('slippage', 0.5)
@@ -247,26 +249,8 @@ export function SwapPanel() {
         return
       }
 
-      const onSuccess = (result: { txHash: string; status: string; success: boolean }) => {
-        // A wallet tx hash proves submission, not settlement. Stay neutral
-        // unless the authoritative record explicitly says completed.
-        if (result.success && result.status === 'completed') {
-          telegramSuccessHaptic()
-          toast.success(`Swap completed — ${result.txHash.slice(0, 10)}…`)
-        } else if (!result.success || result.status === 'failed') {
-          telegramErrorHaptic()
-          toast.error(`Swap ${result.status} — ${result.txHash.slice(0, 10)}…`)
-        } else {
-          toast(`Swap submitted — ${result.txHash.slice(0, 10)}…`, { icon: '↗' })
-        }
-        setAmount('')
-      }
-      const onError = (err: unknown) => {
-        // Mutation errors can include an outcome-ambiguous transport failure after
-        // broadcast. Keep the tactile signal neutral; only authoritative failed
-        // states below use Telegram's error notification haptic.
-        toast.error(swapErrorCopy(err, 'Wallet rejected or swap failed'))
-      }
+      beginSwapRun(swapIntent(fromToken, toToken, 'external'))
+      const onSuccess = () => setAmount('')
 
       if (tokenIsSolana) {
         executeSolanaSwap(
@@ -283,7 +267,7 @@ export function SwapPanel() {
                 ? Math.round(liveMicroPerCu)
                 : undefined,
           },
-          { onSuccess, onError }
+          { onSuccess }
         )
         return
       }
@@ -297,36 +281,43 @@ export function SwapPanel() {
           amount,
           slippage,
         },
-        { onSuccess, onError }
+        { onSuccess }
       )
       return
     }
 
-    if (!quote) return
-    executeSwap(
-      { quoteId: quote.id },
-      {
-        onSuccess: (result) => {
-          const message = `Swap ${result.status}: ${result.swap.fromAmount} ${result.swap.fromToken} → ${result.swap.expectedToAmount} ${result.swap.toToken}`
-          if (result.success && result.status === 'completed') {
-            telegramSuccessHaptic()
-            toast.success(message)
-          } else if (!result.success || result.status === 'failed') {
-            telegramErrorHaptic()
-            toast.error(message)
-          } else {
-            // signed/submitted are authoritative progress states, not a fill.
-            toast(message, { icon: '↗' })
-          }
-          setAmount('')
-        },
-        onError: (err: unknown) => {
-          // A lost response does not prove the swap failed. The visible error copy
-          // can guide recovery without a tactile signal that invites a duplicate tap.
-          toast.error(swapErrorCopy(err))
-        },
-      }
-    )
+    if (!quote || !fromToken || !toToken) return
+    beginSwapRun(swapIntent(fromToken, toToken, 'managed'))
+    executeSwap({ quoteId: quote.id }, { onSuccess: () => setAmount('') })
+  }
+
+  // What the tracker needs to describe this swap, and to set the form back up.
+  const swapIntent = (
+    from: SwapToken,
+    to: SwapToken,
+    custody: SwapIntent['custody'],
+  ): SwapIntent => ({
+    custody,
+    side,
+    fromToken: from,
+    toToken: to,
+    amount,
+    quotedAmount: quote?.toAmount ?? null,
+    estimatedSeconds: quote?.estimatedDuration ?? null,
+  })
+
+  // Retrying never re-sends the old swap: it restores the form and drops every
+  // cached quote, so the next one is priced now and needs a new tap.
+  const retryWithFreshQuote = (intent: SwapIntent | null) => {
+    if (intent) {
+      const { side: intentSide, fromToken: from, toToken: to } = intent
+      setSide(intentSide)
+      setSelectedPair(
+        intentSide === 'buy' ? { base: to, quote: from } : { base: from, quote: to },
+      )
+      setAmount(intent.amount)
+    }
+    void queryClient.resetQueries({ queryKey: ['swap-quote'] })
   }
 
   const refreshExpiredQuote = () => {
@@ -517,6 +508,9 @@ export function SwapPanel() {
           {swapErrorCopy(quoteError, 'Failed to get quote — check the amount and try again.')}
         </div>
       )}
+
+      {/* The submitted swap, next to the button that sent it */}
+      <SwapTracker onRetry={retryWithFreshQuote} describeError={swapErrorCopy} />
 
       {/* Execute button (or connect/sign-in when not authenticated). Buy =
           up-fill, Sell = down-fill, dark ink text (AA-safe on both). */}

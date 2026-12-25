@@ -107,6 +107,7 @@ const TERMINAL_ALERT_DELETE_ROUTE = /^\/webapp\/alerts\/\d+$/
 const TERMINAL_WALLET_TRACKER_DELETE_ROUTE = /^\/webapp\/wallet-tracker\/wallets\/[^/]+$/
 const TERMINAL_TWEET_DELETE_ROUTE = /^\/webapp\/tweets\/accounts\/[^/]+$/
 const TERMINAL_LIMIT_ORDER_CANCEL_ROUTE = /^\/webapp\/me\/limit-orders\/(\d+)$/
+const TERMINAL_SWAP_STATUS_ROUTE = /^\/webapp\/swaps\/\d+$/
 const TERMINAL_DCA_CONTROL_ROUTE = /^\/webapp\/dca\/orders\/(\d+)\/(pause|cancel)$/
 const TERMINAL_SWAP_POST_ROUTES = new Set([
 	'/webapp/swap/quote',
@@ -155,6 +156,7 @@ export function isTerminalWebappProxyAllowed(method: string, path: string): bool
 	const methodPath = `${normalizedMethod} ${path}`
 	if (TERMINAL_WEBAPP_EXACT_ROUTES.has(methodPath)) return true
 	if (normalizedMethod === 'GET' && TERMINAL_COPY_TRADER_ROUTE.test(path)) return true
+	if (normalizedMethod === 'GET' && TERMINAL_SWAP_STATUS_ROUTE.test(path)) return true
 	if (normalizedMethod === 'DELETE' && TERMINAL_ALERT_DELETE_ROUTE.test(path)) return true
 	if (normalizedMethod === 'DELETE' && TERMINAL_WALLET_TRACKER_DELETE_ROUTE.test(path)) return true
 	if (normalizedMethod === 'DELETE' && TERMINAL_TWEET_DELETE_ROUTE.test(path)) return true

@@ -17,6 +17,7 @@ import type {
   SwapRecordRequest,
   SwapRecordResult,
   TerminalSwap,
+  TerminalSwapDetail,
   CopilotResponse,
   PasskeyAuthInitResponse,
   PasskeyAuthCompleteResponse,
@@ -162,6 +163,8 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
       detail: (res.status === 401 && friendly) || body.detail || body.message || friendly || res.statusText,
       status: res.status,
       ...(Number.isFinite(retryAfter) ? { retryAfter } : {}),
+      // A failed /swap/execute names the swap row it created, if any.
+      ...(typeof body.swapId === 'number' ? { swapId: body.swapId } : {}),
     }
   }
   return res.json()
@@ -437,6 +440,11 @@ export const api = {
   // users can't reach the Telegram-only /users/me/swaps, so this is the parallel.
   getSwaps(limit = 25) {
     return request<TerminalSwap[]>(`/webapp/swaps?limit=${limit}`)
+  },
+
+  // Live status of one of the session user's swaps; 404 for anyone else's.
+  getSwap(swapId: string) {
+    return request<TerminalSwapDetail>(`/webapp/swaps/${encodeURIComponent(swapId)}`)
   },
 
   // Submit a Phantom-signed Solana tx to the Jito block engine (MEV-protected

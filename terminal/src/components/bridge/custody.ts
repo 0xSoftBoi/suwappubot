@@ -173,6 +173,7 @@ const CHAIN_LABELS: Record<string, string> = {
   avalanche: "Avalanche",
   plasma: "Plasma",
   hyperevm: "HyperEVM",
+  bsc: "BSC",
 };
 
 export function chainLabel(chain: string): string {
@@ -193,6 +194,9 @@ const EXPLORERS: Record<string, string> = {
   avalanche: "https://snowtrace.io",
   plasma: "https://plasmascan.to",
   hyperevm: "https://hyperevmscan.io",
+  // Not bridge chains, but the swap tracker links its hashes from this map too.
+  bsc: "https://bscscan.com",
+  solana: "https://solscan.io",
 };
 
 export function explorerTxUrl(chain: string, txHash: string): string | null {

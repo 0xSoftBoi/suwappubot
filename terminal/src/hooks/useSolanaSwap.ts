@@ -1,8 +1,16 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { VersionedTransaction } from '@solana/web3.js'
 import { getPhantom } from '../lib/phantom'
 import { api } from '../lib/api'
+import {
+  claimSwapRun,
+  failSwapRun,
+  setSwapRunId,
+  setSwapRunQuote,
+  setSwapRunStage,
+  updateSwapRun,
+} from '../lib/swapTracker'
 import type { SwapExecutionStage } from '../lib/swapExecutionStage'
 import type { SwapBuildResult, SwapRecordResult, SolanaPriorityTier } from '../types/api'
 
@@ -38,15 +46,24 @@ function bytesToBase64(bytes: Uint8Array): string {
 export function useSolanaSwap() {
   const queryClient = useQueryClient()
   const [stage, setStage] = useState<SwapExecutionStage | null>(null)
+  // Which followed swap this mutation reports to (see lib/swapTracker).
+  const trackedRun = useRef(0)
 
   const mutation = useMutation<SolanaSwapResult, unknown, SolanaSwapParams>({
     mutationFn: async (params) => {
+      const run = claimSwapRun()
+      trackedRun.current = run
+      const goTo = (next: SwapExecutionStage) => {
+        setStage(next)
+        setSwapRunStage(run, next)
+      }
+
       const provider = getPhantom()
       if (!provider) {
         throw { detail: 'Phantom wallet not found. Install the Phantom extension.', status: 0 }
       }
       if (!provider.publicKey) {
-        setStage('connecting-wallet')
+        goTo('connecting-wallet')
         await provider.connect()
       }
       const address = provider.publicKey?.toString()
@@ -54,7 +71,7 @@ export function useSolanaSwap() {
         throw { detail: 'Connect your Phantom wallet first.', status: 0 }
       }
 
-      setStage('building')
+      goTo('building')
       const build = await api.buildSwap({
         fromToken: params.fromToken,
         toToken: params.toToken,
@@ -69,6 +86,7 @@ export function useSolanaSwap() {
       if (!build.swapTransaction) {
         throw { detail: 'No transaction to sign.', status: 0 }
       }
+      setSwapRunQuote(run, build.toAmount)
 
       const tx = VersionedTransaction.deserialize(base64ToBytes(build.swapTransaction))
 
@@ -77,29 +95,35 @@ export function useSolanaSwap() {
       // off through Jito, not a normal RPC). Otherwise let Phantom broadcast.
       let signature: string
       if (build.jito) {
-        setStage('signing-swap')
+        goTo('signing-swap')
         const signed = await provider.signTransaction(tx)
-        setStage('submitting-swap')
+        goTo('submitting-swap')
         const res = await api.submitJitoSwap(bytesToBase64(signed.serialize()))
         signature = res.signature
       } else {
         // Phantom exposes signing + broadcast as one observable await here.
-        setStage('signing-and-submitting-swap')
+        goTo('signing-and-submitting-swap')
         ;({ signature } = await provider.signAndSendTransaction(tx))
       }
 
       // Record for history; never lose the signature on a record failure.
-      setStage('recording-submission')
+      goTo('recording-submission')
+      updateSwapRun(run, { txHash: signature })
       try {
         const record = await api.recordSwap({ quoteId: build.quoteId, txHash: signature })
+        setSwapRunId(run, record.swapId)
         return { ...record, build }
       } catch {
+        updateSwapRun(run, { unrecorded: true })
         return { success: true, swapId: 0, status: 'pending', txHash: signature, build }
       }
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['portfolio'] })
       queryClient.invalidateQueries({ queryKey: ['swap-history'] })
+    },
+    onError: (err) => {
+      failSwapRun(trackedRun.current, err)
     },
     onSettled: () => {
       setStage(null)

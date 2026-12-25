@@ -191,6 +191,30 @@ export interface TerminalSwap {
   errorMessage?: string
 }
 
+/** One swap from GET /webapp/swaps/{id}. Amounts are human-scaled. */
+export interface TerminalSwapDetail {
+  id: string
+  fromChain: string
+  toChain: string
+  fromToken: string
+  toToken: string
+  /** Null when the server can't scale the token's amount. */
+  fromAmount: string | null
+  /** Quoted output, not what arrived. */
+  toAmount: string | null
+  /** What arrived, when a provider reported it. Null means not observed. */
+  receivedAmount: string | null
+  /** False when `completed` proves only the source leg of a cross-chain route. */
+  arrivalTracked: boolean
+  status: string
+  txHash: string | null
+  destinationTxHash: string | null
+  createdAt: string
+  completedAt: string | null
+  errorMessage: string | null
+  errorCategory: string | null
+}
+
 export interface CopilotResponse {
   type: 'text' | 'quote' | 'portfolio' | 'error'
   content: string

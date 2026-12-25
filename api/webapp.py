@@ -41,6 +41,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/webapp", tags=["WebApp"])
 _terminal_quote_cache: Dict[str, Dict[str, Any]] = {}
 _QUOTE_TTL_SECONDS = 45
+# A build for an external wallet is only ever read back by /swap/record, after
+# the user has signed (often an approval first). Dropping it with the quotes
+# lost the record of a swap that was already broadcast. It cannot be executed:
+# /swap/execute refuses an entry with no wallet binding.
+_EXTERNAL_RECORD_TTL_SECONDS = 30 * 60
 # user_id -> (expires_at_monotonic, activities list)
 _terminal_activity_cache: Dict[int, tuple] = {}
 _ACTIVITY_TTL_SECONDS = 30
@@ -371,6 +376,24 @@ class WebAppSwap(BaseModel):
     createdAt: str
     completedAt: Optional[str] = None
     errorMessage: Optional[str] = None
+
+
+class WebAppSwapDetail(WebAppSwap):
+    """One swap, as the terminal's progress tracker reads it.
+
+    Amounts are human-scaled, and null when the token's decimals are unknown.
+    Timestamps carry an explicit UTC marker so elapsed time is right in every
+    browser time zone.
+    """
+
+    fromAmount: Optional[str] = None
+    # What actually landed, when a provider reported it. Null means "not
+    # observed", never zero; `toAmount` is the quoted output.
+    receivedAmount: Optional[str] = None
+    # False when `completed` on a cross-chain route only proves the source leg
+    # (tx_poller has no destination check for that provider).
+    arrivalTracked: bool = True
+    errorCategory: Optional[str] = None
 
 
 class WebAppBridgeRoutesRequest(BaseModel):
@@ -792,7 +815,8 @@ def _cleanup_terminal_quote_cache() -> None:
     expired = [
         quote_id
         for quote_id, entry in _terminal_quote_cache.items()
-        if now - entry["created_at"] > _QUOTE_TTL_SECONDS
+        if now - entry["created_at"]
+        > (_EXTERNAL_RECORD_TTL_SECONDS if entry.get("external") else _QUOTE_TTL_SECONDS)
     ]
     for quote_id in expired:
         _terminal_quote_cache.pop(quote_id, None)
@@ -817,6 +841,68 @@ def _token_symbol_for_address(chain: str, address_or_symbol: str) -> str:
         status_code=400,
         detail=f"Unsupported token {address_or_symbol} on {chain}",
     )
+
+
+def _human_swap_amount(raw: Optional[str], token: str, chain: str) -> Optional[str]:
+    """Scale a base-unit amount stored on a swap row, or None when unknowable.
+
+    ``get_token_decimals`` falls back to 18 for a token it does not know, which
+    would print a wrong amount, so an unrecognised token returns None instead.
+    """
+    value = str(raw or "").strip()
+    if not value:
+        return None
+    if "." in value:
+        return value  # already human-scaled by the provider
+    try:
+        symbol = _token_symbol_for_address(chain, token)
+        decimals = get_token_decimals(symbol, chain)
+        # String constructor: exact, where division would round to 28 digits.
+        scaled = format(Decimal(f"{int(value)}e-{decimals}"), "f")
+    except (HTTPException, ArithmeticError, ValueError):
+        return None
+    return scaled.rstrip("0").rstrip(".") if "." in scaled else scaled
+
+
+def _plain_decimal(value: Optional[str]) -> Optional[str]:
+    """A stored amount without an exponent: ``str(3e-05)`` is what /swap/record saves."""
+    try:
+        return format(Decimal(str(value)), "f") if value is not None else None
+    except ArithmeticError:
+        return None
+
+
+def _utc_iso(value: Optional[datetime]) -> Optional[str]:
+    """ISO timestamp with an explicit zone. Swap rows store naive UTC."""
+    if value is None:
+        return None
+    return value.isoformat() if value.tzinfo else f"{value.isoformat()}Z"
+
+
+def _terminal_swap_error(
+    db: Session, user_id: int, quote_id: str, status_code: int, detail: str
+) -> JSONResponse:
+    """Execution error that also names the swap row, when one was created.
+
+    An error does not prove nothing was sent: the engine keeps such a row as
+    UNKNOWN. With the id, the client can follow the recorded outcome instead of
+    guessing from the message.
+    """
+    content: Dict[str, Any] = {"detail": detail}
+    try:
+        row = (
+            db.query(SwapTransaction.id)
+            .filter(
+                SwapTransaction.idempotency_key == quote_id,
+                SwapTransaction.user_id == user_id,
+            )
+            .first()
+        )
+        if row:
+            content["swapId"] = row[0]
+    except Exception as exc:  # the lookup must not replace the real error
+        logger.warning(f"Swap id lookup after execution error failed: {exc}")
+    return JSONResponse(status_code=status_code, content=content)
 
 
 def _human_min_received(quote) -> str:
@@ -4257,9 +4343,9 @@ async def execute_terminal_swap(
             idempotency_key=body.quoteId,
         )
     except SwapError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        return _terminal_swap_error(db, user_id, body.quoteId, 400, str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Swap execution failed: {exc}")
+        return _terminal_swap_error(db, user_id, body.quoteId, 502, f"Swap execution failed: {exc}")
 
     return WebAppSwapExecuteResponse(
         success=True,
@@ -4597,6 +4683,66 @@ async def get_terminal_swaps(
         )
         for swap in swaps
     ]
+
+
+@router.get("/swaps/{swap_id}", response_model=WebAppSwapDetail)
+async def get_terminal_swap(
+    swap_id: str,
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    """
+    One swap of the authenticated terminal/web user, for live progress.
+
+    Read-only: tx_poller owns status changes, this only reports them. A swap
+    that belongs to someone else is a 404, the same as one that does not exist.
+    """
+    user_id = _require_terminal_user(auth_payload)
+
+    # Column is a 32-bit integer; a longer id cannot exist.
+    if not re.fullmatch(r"[0-9]{1,10}", swap_id) or int(swap_id) > 2_147_483_647:
+        raise HTTPException(status_code=404, detail="Swap not found")
+
+    swap = (
+        db.query(SwapTransaction)
+        .filter(SwapTransaction.id == int(swap_id), SwapTransaction.user_id == user_id)
+        .first()
+    )
+    if not swap:
+        raise HTTPException(status_code=404, detail="Swap not found")
+
+    # /swap/record stores human amounts; SwapEngine.execute_swap stores base units.
+    client_recorded = (swap.idempotency_key or "").startswith("ext:")
+    from_amount, to_amount = (_plain_decimal(a) for a in (swap.from_amount, swap.to_amount))
+    if not client_recorded:
+        from_amount = _human_swap_amount(from_amount, swap.from_token, swap.from_chain)
+        to_amount = _human_swap_amount(to_amount, swap.to_token, swap.to_chain)
+
+    return WebAppSwapDetail(
+        id=str(swap.id),
+        fromChain=swap.from_chain,
+        toChain=swap.to_chain,
+        fromToken=swap.from_token,
+        toToken=swap.to_token,
+        fromAmount=from_amount,
+        toAmount=to_amount,
+        fromAmountUsd=swap.from_amount_usd,
+        toAmountUsd=swap.to_amount_usd,
+        receivedAmount=_human_swap_amount(swap.realized_to_amount, swap.to_token, swap.to_chain),
+        # Mirrors the routing in tx_poller._check_tx_status_dict: only these
+        # providers are checked through to the destination chain.
+        arrivalTracked=(
+            swap.from_chain == swap.to_chain or swap.route_provider in ("lifi", "0x_crosschain")
+        ),
+        status=swap.status,
+        txHash=swap.tx_hash,
+        bridgeTxHash=swap.bridge_tx_hash,
+        destinationTxHash=swap.destination_tx_hash,
+        createdAt=_utc_iso(swap.created_at) or "",
+        completedAt=_utc_iso(swap.completed_at),
+        errorMessage=swap.error_message,
+        errorCategory=swap.error_category,
+    )
 
 
 @router.get("/users/me/swaps", response_model=List[WebAppSwap])
