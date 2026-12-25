@@ -8,6 +8,11 @@ type Submission = {
   targetValue: number
 }
 
+const tokens = [
+  { symbol: 'ETH', price: 3985.22 },
+  { symbol: 'SOL', price: null },
+]
+
 function SummerBreezeAlertBoard({
   isLoading,
   initialSubmission,
@@ -32,7 +37,7 @@ function SummerBreezeAlertBoard({
 
       <div className="relative grid gap-4 lg:grid-cols-[1fr_280px]">
         <section className="rounded-[28px] border border-[#E7DCC8] bg-white/96 p-4 shadow-[0_10px_30px_rgba(67,43,28,0.05)]">
-          <CreateAlertForm isLoading={isLoading} onSubmit={setLastSubmission} />
+          <CreateAlertForm tokens={tokens} isLoading={isLoading} onSubmit={setLastSubmission} />
         </section>
         <section className="rounded-[28px] border border-[#E7DCC8] bg-[#FFF9F0] p-4 shadow-[0_10px_30px_rgba(67,43,28,0.04)]">
           <h3 className="mb-2 text-sm font-semibold text-[#302219]">Submission state</h3>

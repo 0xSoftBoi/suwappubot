@@ -78,6 +78,11 @@ const watchlistRows: Array<{
   },
 ];
 
+const alertTokens = [
+  { symbol: "ETH", price: 3985.22 },
+  { symbol: "SOL", price: 182.5 },
+];
+
 const alertSeeds: Alert[] = [
   {
     id: "alert-eth-1",
@@ -86,7 +91,6 @@ const alertSeeds: Alert[] = [
     chain: "ethereum",
     alertType: "price_above",
     targetValue: 4200,
-    currentPrice: 3985.22,
     status: "active",
     createdAt: new Date().toISOString(),
   },
@@ -95,9 +99,9 @@ const alertSeeds: Alert[] = [
     tokenSymbol: "SOL",
     tokenAddress: "So11111111111111111111111111111111111111112",
     chain: "solana",
-    alertType: "volume_spike",
-    targetValue: 2500000,
-    currentPrice: 182.5,
+    alertType: "price_above",
+    targetValue: 180,
+    triggeredPrice: 182.5,
     status: "triggered",
     createdAt: new Date().toISOString(),
   },
@@ -108,7 +112,6 @@ const alertSeeds: Alert[] = [
     chain: "base",
     alertType: "price_below",
     targetValue: 64000,
-    currentPrice: 66240,
     status: "inactive",
     createdAt: new Date().toISOString(),
   },
@@ -300,8 +303,9 @@ function AlertAtelierBoard() {
       description="Creation and review now sit in the same organism, with live submissions dropping straight into the active board."
     >
       <div className="grid gap-4 xl:grid-cols-[1.05fr_1.35fr]">
-        <SurfaceCard title="Create alert" meta="Price and volume">
+        <SurfaceCard title="Create alert" meta="Price targets">
           <CreateAlertForm
+            tokens={alertTokens}
             isLoading={false}
             onSubmit={(submission) => {
               setAlerts((current) => [
@@ -312,7 +316,6 @@ function AlertAtelierBoard() {
                   chain: "ethereum",
                   alertType: submission.alertType,
                   targetValue: submission.targetValue,
-                  currentPrice: undefined,
                   status: "active",
                   createdAt: new Date().toISOString(),
                 },
@@ -392,6 +395,7 @@ function OperatorBoard() {
 
         <SurfaceCard title="Alert flow" meta={`${alerts.length} queued`}>
           <CreateAlertForm
+            tokens={alertTokens}
             isLoading={false}
             onSubmit={(submission) => {
               setAlerts((current) => [
@@ -402,7 +406,6 @@ function OperatorBoard() {
                   chain: "ethereum",
                   alertType: submission.alertType,
                   targetValue: submission.targetValue,
-                  currentPrice: undefined,
                   status: "active",
                   createdAt: new Date().toISOString(),
                 },
@@ -504,6 +507,7 @@ function SignalConservatoryBoard() {
 
           <SurfaceCard title="Create alert" meta="Trigger design">
             <CreateAlertForm
+              tokens={alertTokens}
               isLoading={false}
               onSubmit={(submission) => {
                 setAlerts((current) => [
@@ -514,7 +518,6 @@ function SignalConservatoryBoard() {
                     chain: "ethereum",
                     alertType: submission.alertType,
                     targetValue: submission.targetValue,
-                    currentPrice: undefined,
                     status: "active",
                     createdAt: new Date().toISOString(),
                   },
