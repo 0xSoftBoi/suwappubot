@@ -47,9 +47,6 @@ def normalize_database_url(database_url: str) -> str:
 engine = None
 SessionLocal = None
 DATABASE_AVAILABLE = False  # Flag for degraded mode
-# Arbitrary, app-wide constant for the lock around table creation.
-SCHEMA_LOCK_KEY = 0x5C4E3A01
-SCHEMA_LOCK_SECONDS = 45
 
 
 def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -> bool:
@@ -339,16 +336,15 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
         # `limit_orders` with an incompatible schema (no wallet_id). api-ts now owns
         # `limit_orders_ts`, so drop an empty, wrong-shaped `limit_orders` and let create_all
         # rebuild the SQLAlchemy schema.
-        with _schema_lock(engine):
-            _reconcile_cross_orm_tables(engine)
+        _reconcile_cross_orm_tables(engine)
 
-            # Create all tables
-            Base.metadata.create_all(bind=engine)
-            logger.info("✓ Database tables created/verified")
+        # Create all tables
+        Base.metadata.create_all(bind=engine)
+        logger.info("✓ Database tables created/verified")
 
-            # Lightweight schema migrations (no Alembic)
-            _ensure_schema(engine)
-            logger.info("✓ Database schema migrations complete")
+        # Lightweight schema migrations (no Alembic)
+        _ensure_schema(engine)
+        logger.info("✓ Database schema migrations complete")
 
     except Exception as e:
         logger.error(f"Failed to create database tables: {e}")
@@ -356,40 +352,6 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
 
     DATABASE_AVAILABLE = True
     return True
-
-
-@contextmanager
-def _schema_lock(db_engine) -> Generator[None, None, None]:
-    """One process at a time creates tables.
-
-    python-api and python-worker start together. Both see a new table as missing, one
-    CREATE fails, and that process would then run without a database. A process that
-    can't get the lock in time goes on without it, as all of them used to.
-    """
-    if db_engine.dialect.name != "postgresql":
-        yield
-        return
-    connection = None
-    try:
-        # Polled, in autocommit: a transaction or a waiting statement would hold a
-        # snapshot, and CREATE INDEX CONCURRENTLY in the other process waits for those.
-        connection = db_engine.connect().execution_options(isolation_level="AUTOCOMMIT")
-        give_up = time.monotonic() + SCHEMA_LOCK_SECONDS
-        while not connection.execute(
-            text("SELECT pg_try_advisory_lock(:key)"), {"key": SCHEMA_LOCK_KEY}
-        ).scalar():
-            if time.monotonic() > give_up:
-                logger.warning("Creating tables without the schema lock: another process has it")
-                break
-            time.sleep(0.5)
-    except Exception as e:
-        logger.warning(f"Creating tables without the schema lock: {type(e).__name__}")
-    try:
-        yield
-    finally:
-        if connection is not None:
-            connection.invalidate()  # Ends the session, which releases the lock.
-            connection.close()
 
 
 def _reconcile_cross_orm_tables(db_engine) -> None:
