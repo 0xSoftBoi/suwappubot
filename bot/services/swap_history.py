@@ -97,6 +97,7 @@ _LEDGER_COLUMNS = (
     SwapTransaction.to_token,
     SwapTransaction.to_amount,
     SwapTransaction.to_amount_usd,
+    SwapTransaction.realized_to_amount,
     SwapTransaction.realized_to_amount_usd,
     SwapTransaction.idempotency_key,
     SwapTransaction.created_at,
@@ -157,6 +158,17 @@ def human_amount(
     return None if decimals is None else value.scaleb(-decimals)
 
 
+def _output(row: Any) -> Tuple[Any, bool]:
+    """(amount, already in human units) of what the swap paid out.
+
+    The settled amount, always base units, when a provider reported one. Using the
+    quote instead would leave units that never arrived holding part of the cost.
+    """
+    if _number(row.realized_to_amount) is not None:
+        return row.realized_to_amount, False
+    return row.to_amount, _stored_in_human_units(row)
+
+
 def _trusted_usd(
     stored: Any, amount: Optional[Decimal], symbol: str, created_at: Optional[datetime]
 ) -> Optional[float]:
@@ -187,7 +199,8 @@ def value_swap(row: Any) -> SwapValue:
     """
     human = _stored_in_human_units(row)
     amount_in = human_amount(row.from_amount, row.from_token, row.from_chain, human)
-    amount_out = human_amount(row.to_amount, row.to_token, row.to_chain, human)
+    out, out_is_human = _output(row)
+    amount_out = human_amount(out, row.to_token, row.to_chain, out_is_human)
 
     exact_in = _number(amount_in) if _is_dollar_stable(row.from_token) else None
     exact_out = _number(row.realized_to_amount_usd) or (
@@ -253,7 +266,8 @@ def replay_pnl(rows: Iterable[Any]) -> Dict[int, SwapPnl]:
         human = _stored_in_human_units(row)
         usd = value_swap(row).usd
         sold = _quantity(row.from_amount, row.from_token, row.from_chain, human)
-        bought = _quantity(row.to_amount, row.to_token, row.to_chain, human)
+        out, out_is_human = _output(row)
+        bought = _quantity(out, row.to_token, row.to_chain, out_is_human)
 
         pnl = _sell(holdings, row, sold, usd, human)
         if row.status != SwapStatus.COMPLETED.value:
@@ -263,7 +277,7 @@ def replay_pnl(rows: Iterable[Any]) -> Dict[int, SwapPnl]:
         results[row.id] = pnl
 
         if bought > 0:
-            key = _ledger_key(row.to_token, row.to_chain, human)
+            key = _ledger_key(row.to_token, row.to_chain, out_is_human)
             holding = holdings.setdefault(key, _Holding())
             holding.qty += bought
             holding.cost_usd += usd or 0.0

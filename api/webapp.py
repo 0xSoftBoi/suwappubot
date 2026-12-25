@@ -4530,6 +4530,10 @@ def _swap_history_filters(
 ):
     from bot.services.swap_history import SwapFilters
 
+    if "\x00" in f"{chain}{token}" or any(
+        d and not 1 < d.year < 9999 for d in (created_from, created_before)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid filter")
     if created_from and created_before:
         if bool(created_from.tzinfo) != bool(created_before.tzinfo):
             raise HTTPException(status_code=400, detail="Use the same time zone for both dates")
