@@ -62,6 +62,7 @@ from bot.services.spending_limits import spending_limit_service
 from bot.services.twofa import twofa_service
 from bot.services.wallet import WalletService, _zeroize_str
 from bot.utils.rate_limiter import swap_limiter, enforce_rate_limit_for_update
+from bot.utils.telegram_safe import show_progress
 from bot.utils.tos_utils import enforce_tos
 from bot.utils.validators import validate_address
 from database.db import get_session
@@ -1100,7 +1101,7 @@ async def _run_bulk_pay(
         context.user_data.clear()
         return ConversationHandler.END
 
-    await edit(f"Sending to {len(pending)} recipient(s)… please wait.")
+    await show_progress(edit, f"Sending to {len(pending)} recipient(s)… please wait.")
 
     try:
         if chain_type == "evm":

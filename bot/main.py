@@ -392,6 +392,13 @@ _LATE_TAP_MESSAGE = (
     "If you were confirming a swap or a transfer, check /hx first."
 )
 
+# The handler stopped at an edit of a deleted message. That can be before or after it moved money.
+_GONE_MARKER = "message to edit not found"
+_GONE_MESSAGE = (
+    "That message was deleted, so I could not show the result there. "
+    "If you were confirming a swap or a transfer, check /hx before you try again."
+)
+
 
 async def error_handler(update: Update, context) -> None:
     """Handle errors with user-friendly messages."""
@@ -405,7 +412,12 @@ async def error_handler(update: Update, context) -> None:
         return
 
     if _is_benign_telegram_error(context.error):
-        logger.debug(f"Ignoring benign Telegram error: {context.error}")
+        logger.warning(f"Ignoring benign Telegram error: {context.error}")
+        if _GONE_MARKER in str(context.error).lower() and update and update.effective_chat:
+            try:
+                await update.effective_chat.send_message(_GONE_MESSAGE)
+            except Exception as reply_err:
+                logger.warning(f"Could not tell the user their message is gone: {reply_err}")
         return
 
     logger.error(f"Exception while handling an update: {context.error}")
