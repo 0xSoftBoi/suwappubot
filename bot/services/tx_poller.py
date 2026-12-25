@@ -1037,12 +1037,14 @@ class TransactionPoller:
                 if new_status == SwapStatus.FAILED.value and tx_dict.get("error_message") in (
                     self.BRIDGE_UNSETTLED_TIMEOUT_REASON,
                     self.LIFI_REFUNDED_REASON,
+                    self.SOLANA_EXPIRED_REASON,
                 ):
                     # Set by _handle_zerox_status_unresolved / the
                     # bridge_pending wall-clock bound (a mined origin receipt
-                    # with no bridge settlement, NOT a revert), or by the
+                    # with no bridge settlement, NOT a revert), by the
                     # Li.Fi DONE/REFUNDED branch (funds returned on the
-                    # origin chain).
+                    # origin chain), or by _check_tx_status_dict for a Solana
+                    # transaction that expired without landing.
                     tx.error_message = tx_dict["error_message"]
 
                 # MONEY-PATH invariant: authoritative legacy status, realized
@@ -1158,7 +1160,14 @@ class TransactionPoller:
             )
             return status, None
         elif chain.chain_type == ChainType.SOLANA:
+            from bot.services import swap_nonce
+
             status = await self._check_solana_tx(tx_hash)
+            if status == SwapStatus.SUBMITTED.value and await swap_nonce.solana_never_landed(
+                tx_hash, tx_dict.get("route_data")
+            ):
+                tx_dict["error_message"] = self.SOLANA_EXPIRED_REASON
+                status = SwapStatus.FAILED.value
             return status, None
         elif chain.chain_type == ChainType.STARKNET:
             status = await self._check_starknet_tx(tx_hash)
@@ -1303,6 +1312,13 @@ class TransactionPoller:
     NONCE_UNSPENT_REASON = (
         "Broadcast outcome was never observed, and the sending wallet's nonce was "
         "never used on-chain — this swap did not execute and no funds moved."
+    )
+
+    # Written on Solana rows whose transaction ran out of time to land and is
+    # proven absent from the chain. See swap_nonce.solana_never_landed.
+    SOLANA_EXPIRED_REASON = (
+        "The transaction expired before it was included on-chain. "
+        "This swap did not execute and no funds moved."
     )
 
     # Ceiling on hashless rows resolved per pass. Each one costs an

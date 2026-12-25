@@ -142,6 +142,7 @@ question and deliberately not answered here.
 import asyncio
 import contextlib
 import contextvars
+import json
 import logging
 from typing import Optional, Union
 
@@ -492,9 +493,52 @@ async def record_intended_hash(
         )
 
 
+async def record_solana_expiry(signature: str, last_valid_block_height: int) -> None:
+    """Record until which block height a Solana transaction can land, BEFORE sending.
+
+    Solana has no nonce to ask about, but a transaction can only be included up to
+    the last valid block height of its blockhash. That height is what lets
+    ``solana_never_landed`` settle a transaction that was dropped silently.
+    Stored in ``route_data`` under the signature it belongs to, so a retry's row
+    can never be judged by an earlier attempt's height.
+
+    Never raises, for the same reason `record_intended_nonce` does not.
+    """
+    swap_id = _active_swap.get()
+    if swap_id is None or not last_valid_block_height:
+        return
+
+    def _work():
+        with get_db_session() as session:
+            db_tx = session.query(SwapTransaction).filter(SwapTransaction.id == swap_id).first()
+            if not db_tx:
+                return
+            try:
+                data = json.loads(db_tx.route_data or "{}")
+            except (TypeError, ValueError):
+                data = {}
+            data["solana_expiry"] = {
+                "signature": signature,
+                "last_valid_block_height": int(last_valid_block_height),
+            }
+            db_tx.route_data = json.dumps(data)
+
+    try:
+        await run_in_db(_work)
+    except Exception as e:
+        logger.warning(
+            "Could not record Solana expiry for swap %s (continuing to broadcast): %s", swap_id, e
+        )
+
+
 # ---------------------------------------------------------------------------
 # Resolution (post-hoc, from the chain)
 # ---------------------------------------------------------------------------
+
+# Blocks past the last valid height before absence is believed, so that a node
+# whose signature index trails its ledger is not mistaken for proof.
+_SOLANA_EXPIRY_MARGIN = 150
+_SOLANA_EXPIRY_ENDPOINTS = 4
 
 
 async def _rpc(rpc_url: str, method: str, params: list):
@@ -519,6 +563,41 @@ async def _rpc(rpc_url: str, method: str, params: list):
     except Exception as e:
         logger.debug("RPC %s failed against %s: %s", method, rpc_url, e)
         return None
+
+
+async def solana_never_landed(signature: str, route_data: Optional[str]) -> bool:
+    """True when a Solana transaction is proven never to have landed, and never can.
+
+    The proof is: the finalized chain is past the last block that could have
+    included it (see ``record_solana_expiry``), and the signature is not in the
+    node's history. Two endpoints must agree when there are two, and one that has
+    the signature settles it the other way. False means "not proven".
+    """
+    try:
+        expiry = json.loads(route_data or "{}").get("solana_expiry") or {}
+        if expiry.get("signature") != signature:
+            return False
+        last_valid = int(expiry["last_valid_block_height"])
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return False
+
+    urls = rpc_manager.get_all_urls("solana")[:_SOLANA_EXPIRY_ENDPOINTS]
+    absent = 0
+    for url in urls:
+        # The height first: absence only counts if it was read after expiry.
+        height = await _rpc(url, "getBlockHeight", [{"commitment": "finalized"}])
+        if not isinstance(height, int) or height <= last_valid + _SOLANA_EXPIRY_MARGIN:
+            continue
+        reply = await _rpc(
+            url, "getSignatureStatuses", [[signature], {"searchTransactionHistory": True}]
+        )
+        statuses = reply.get("value") if isinstance(reply, dict) else None
+        if not isinstance(statuses, list) or len(statuses) != 1:
+            continue
+        if statuses[0] is not None:
+            return False
+        absent += 1
+    return absent >= max(1, min(2, len(urls)))
 
 
 async def _nonce_count(rpc_url: str, sender: str, block: str) -> Optional[int]:

@@ -83,6 +83,7 @@ from bot.services.swap_nonce import (
     exit_swap_nonce_scope,
     record_intended_hash,
     record_intended_nonce,
+    record_solana_expiry,
 )
 
 logger = logging.getLogger(__name__)
@@ -5648,19 +5649,28 @@ class SwapEngine:
         tx_bytes = base64.b64decode(swap_tx.swap_transaction)
         signed_tx = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
 
-        return await self._send_signed_solana_tx(signed_tx, via_jito=mev_tip is not None)
+        return await self._send_signed_solana_tx(
+            signed_tx,
+            via_jito=mev_tip is not None,
+            last_valid_block_height=swap_tx.last_valid_block_height,
+        )
 
-    async def _send_signed_solana_tx(self, signed_tx: bytes, via_jito: bool = False) -> str:
+    async def _send_signed_solana_tx(
+        self, signed_tx: bytes, via_jito: bool = False, last_valid_block_height: int = 0
+    ) -> str:
         """Broadcast a signed Solana transaction and return its signature.
 
         With ``via_jito`` it goes to the Jito block engine first and to a normal RPC
         only if it has not landed within a few seconds. Both sends carry the same
-        bytes, so the same signature: the swap can execute at most once.
+        bytes, so the same signature: the swap can execute at most once. Jito drops a
+        bundle silently, so ``last_valid_block_height`` is stored for the tx poller,
+        which can then tell "never landed" from "not landed yet".
         """
         signed_b64 = base64.b64encode(signed_tx).decode()
         jito_signature = ""  # set while Jito may hold the transaction
         if via_jito:
             jito_signature = str(VersionedTransaction.from_bytes(signed_tx).signatures[0])
+            await record_solana_expiry(jito_signature, last_valid_block_height)
             bundle_id = ""
             try:
                 bundle_id, _ = await self.jito.submit_swap_bundle(signed_b64)
@@ -5675,8 +5685,8 @@ class SwapEngine:
                 logger.warning(f"Jito bundle {bundle_id} did not land in time; sending via RPC")
             except Exception as e:
                 logger.warning(f"Jito submission failed, sending via RPC: {e}")
-                if isinstance(e, JitoError) and not bundle_id:
-                    jito_signature = ""  # rejected outright, so only the RPC send counts
+                if isinstance(e, JitoError) and e.data and not bundle_id:
+                    jito_signature = ""  # refused outright, so only the RPC send counts
 
         payload = {
             "jsonrpc": "2.0",
@@ -5689,15 +5699,17 @@ class SwapEngine:
             async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
                 result = await resp.json()
             if "error" in result:
+                if "already been processed" in str(result["error"]).lower():
+                    # These very bytes are on-chain. The poller reads how they ended.
+                    return str(VersionedTransaction.from_bytes(signed_tx).signatures[0])
                 raise SwapError(f"Transaction failed: {result['error']}")
             return result["result"]
         except Exception as e:
             if not jito_signature:
                 raise
-            # Jito may hold these bytes: they may have landed after the last poll (the
-            # RPC then answers "already processed") or may still land. A plain failure
-            # reads as safe to retry, so report the outcome as unknown instead; the tx
-            # poller settles it from the signature.
+            # Jito may hold these bytes, so they may still land. A plain failure reads
+            # as safe to retry, so report the outcome as unknown instead; the tx poller
+            # settles it from the signature, or as failed once it can no longer land.
             raise SwapBroadcastUnknown(jito_signature, f"RPC send after Jito: {e}") from e
 
     async def _execute_cow_swap(self, quote: SwapQuote, wallet_data: dict) -> str:
@@ -5912,7 +5924,9 @@ class SwapEngine:
 
         tx_bytes = base64.b64decode(swap_tx.swap_transaction)
         signed_tx = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
-        return await self._send_signed_solana_tx(signed_tx, via_jito=True)
+        return await self._send_signed_solana_tx(
+            signed_tx, via_jito=True, last_valid_block_height=swap_tx.last_valid_block_height
+        )
 
     async def _execute_ccip_swap(self, quote: SwapQuote, wallet_data: dict) -> str:
         """Execute a cross-chain transfer via Chainlink CCIP."""
