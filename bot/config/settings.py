@@ -826,8 +826,11 @@ class Settings(BaseSettings):
     # HyperLiquid real-time WebSocket alert feed (fills / liquidations / funding / whales).
     # Connects to wss://api.hyperliquid.xyz/ws and pushes Telegram alerts. OFF by default.
     hl_ws_alerts_enabled: bool = Field(
-        default=True,
-        description="Enable the HyperLiquid WebSocket alert feed (per-user fills/liquidations/funding).",
+        default=False,
+        description=(
+            "Enable the HyperLiquid WebSocket alert feed (per-user fills/liquidations/funding). "
+            "Off by default: every partial fill is its own DM, with no per-user opt-out."
+        ),
     )
     hl_whale_alerts_enabled: bool = Field(
         default=False,

@@ -199,7 +199,12 @@ class HLWebSocketAlerts:
             return
         if channel == "userFills":
             await self._on_user_fills(data)
-        elif channel == "userEvents":
+        elif channel in ("user", "userEvents"):
+            # HyperLiquid delivers the `userEvents` subscription on channel
+            # "user" (see ws_msg_to_identifier in hyperliquid-python-sdk).
+            # NOTE: those frames carry no top-level `user`, so _user_for cannot
+            # route them while one socket serves several addresses. Resolve that
+            # before relying on liquidation/funding alerts from this feed.
             await self._on_user_events(data)
         elif channel == "trades":
             await self._on_trades(data)
