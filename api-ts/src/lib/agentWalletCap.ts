@@ -80,14 +80,16 @@ function classify(p: StoredPolicy): 'ignore' | 'spending' {
 
 /**
  * Native amount of an EVM-style transactionRequest. {evm:false} when the shape
- * is not an EVM tx (no object, no `to`/`value`, or non-EVM fields such as Tron
- * `call_value`) so callers can fail closed when a cap exists, never read it as 0.
+ * is not an EVM tx (no object, no 0x `to`, no `value`, or non-EVM fields such as
+ * Tron `call_value`) so callers can fail closed when a cap exists, never read it as 0.
  */
 export function evmNativeValue(txRequest: unknown): { evm: true; value: unknown } | { evm: false } {
 	if (!txRequest || typeof txRequest !== 'object') return { evm: false }
 	const t = txRequest as Record<string, unknown>
 	if ('call_value' in t || 'callValue' in t || 'raw_data' in t) return { evm: false }
-	if (typeof t.to !== 'string' || t.value === undefined || t.value === null) return { evm: false }
+	// LI.FI gives Tron transactions the same field names, with a Base58 `to` and a
+	// `value` in SUN. A wei cap says nothing about SUN, so only a 0x `to` counts.
+	if (typeof t.to !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(t.to) || t.value === undefined || t.value === null) return { evm: false }
 	return { evm: true, value: t.value }
 }
 

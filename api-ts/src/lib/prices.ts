@@ -14,7 +14,7 @@ export const COINGECKO_IDS: Record<string, string> = {
 	eth: 'ethereum', sol: 'solana', bnb: 'binancecoin', usdc: 'usd-coin',
 	usdt: 'tether', btc: 'bitcoin', dai: 'dai', wbtc: 'wrapped-bitcoin',
 	arb: 'arbitrum', op: 'optimism', avax: 'avalanche-2', matic: 'matic-network',
-	weth: 'weth', bonk: 'bonk', jup: 'jupiter-exchange-solana', ray: 'raydium',
+	trx: 'tron', weth: 'weth', bonk: 'bonk', jup: 'jupiter-exchange-solana', ray: 'raydium',
 	// Bank non-USD stablecoins. Contract addresses in services/bank/assets.ts were checked against CoinGecko's
 	// per-chain platform maps for each id (EURC eth/base/sol, BRZ polygon/base, MXNB arbitrum, XSGD eth/polygon).
 	eurc: 'euro-coin', brz: 'brz', mxnb: 'mxnb', xsgd: 'xsgd',

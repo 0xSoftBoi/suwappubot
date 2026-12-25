@@ -14,6 +14,7 @@
 
 import { fallback, http, keccak256, type Hex, type Transport } from 'viem'
 import { logger } from '../lib/logger'
+import { TRON_LIFI_CHAIN_ID, tronExplorerTxUrl } from '../lib/tron'
 import { rpcTxHash } from '../lib/txHash'
 
 const alchemyKey = process.env.ALCHEMY_API_KEY || ''
@@ -379,6 +380,7 @@ export function getRpcFallbackUrl(chainId: number): string | null {
 // Ethereum's explorer — a wrong-chain tx link is worse than no link. Callers
 // must handle the null case and omit the link rather than guess.
 export function getExplorerUrl(chainId: number, txHash: string): string | null {
+	if (chainId === TRON_LIFI_CHAIN_ID) return tronExplorerTxUrl(txHash)
 	const base = EXPLORER_URLS[chainId]
 	if (!base) return null
 	return `${base}/tx/${txHash}`

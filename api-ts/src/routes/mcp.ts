@@ -13,7 +13,7 @@ import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { and, desc, eq } from 'drizzle-orm'
 import { Effect, Either, Option } from 'effect'
-import { AgentService, AgentTrustService, TokenService, SwapService, BalanceService, JupiterService, TurnkeyService, CHAINS, COMMON_TOKENS, TEMPO_TOKEN_DECIMALS, SOLANA_TOKENS, type QuoteParams } from '../services'
+import { AgentService, AgentTrustService, TokenService, SwapService, BalanceService, JupiterService, TurnkeyService, CHAINS, COMMON_TOKENS, TEMPO_TOKEN_DECIMALS, SOLANA_TOKENS, TRON_TOKENS, type QuoteParams } from '../services'
 import { isStarknet } from '../config/chains'
 import { BANK_TOOL_SPECS, TOOLS, TOOL_ANNOTATIONS, TOOLS_WITH_ANNOTATIONS as ALL_TOOLS_WITH_ANNOTATIONS, TOOLS_WITH_OUTPUT_SCHEMA } from './mcpTools'
 import { bankAgentRoutes } from './bank'
@@ -25,7 +25,12 @@ import { runEffectEither } from '../runtime'
 import { ValidationError } from '../errors'
 import { agentBearerAuth, scanValueObserveOnly } from '../middleware'
 import { type AgentErrorCode } from '../lib/agentError'
-import { checkEvmWalletOwnership, enforcePolicyGateForFreshQuote, agentIdentifierOf, quoteBoundToWallet } from './agent'
+import {
+	checkEvmWalletOwnership, enforcePolicyGateForFreshQuote, agentIdentifierOf, classifyQuoteRoute, quoteBoundToWallet,
+	quoteRecipientFields, quoteTransactionFields, resolveQuoteAddresses,
+} from './agent'
+import { chainFamilyOf, quoteFamilies, quoteTouchesTron, tronQuoteProblem, tronSwapBindingProblem, tronTokenWarnings } from '../lib/chainFamily'
+import { isTronAddress, isTronChain, TRON_LIFI_CHAIN_ID } from '../lib/tron'
 import type { Context } from 'hono'
 import { decodePaymentResponseHeader, encodePaymentSignatureHeader } from '@x402/core/http'
 import { extractPaymentFromMeta, MCP_PAYMENT_RESPONSE_META_KEY } from '@x402/mcp'
@@ -468,6 +473,9 @@ function guardWalletOwnership(
 	address: string,
 	opts?: { chain?: string; label?: string },
 ): { isError: true; content: { type: 'text'; text: string }[] } | null {
+	if (isTronChain(opts?.chain) || isTronAddress(address)) {
+		return { isError: true, content: [{ type: 'text', text: 'Tron wallets are not supported for managed-wallet reads (managed wallets exist on EVM chains and Solana only)' }] }
+	}
 	if ((opts?.chain ? isSolanaChain(opts.chain) : false) || looksLikeSolanaAddress(address)) {
 		return { isError: true, content: [{ type: 'text', text: SOLANA_UNSUPPORTED_MSG }] }
 	}
@@ -644,9 +652,9 @@ export function buildSignUrl(p: {
 }
 
 async function handleGetQuote(args: Record<string, unknown>, agent: Agent | undefined) {
-	const { from_token, to_token, amount, chain, from_chain, to_chain, wallet_address, slippage } = args as {
+	const { from_token, to_token, amount, chain, from_chain, to_chain, wallet_address, to_wallet_address, slippage } = args as {
 		from_token: string; to_token: string; amount: string; chain?: string
-		from_chain?: string; to_chain?: string; wallet_address?: string; slippage?: number
+		from_chain?: string; to_chain?: string; wallet_address?: string; to_wallet_address?: string; slippage?: number
 	}
 
 	const chainKey = (from_chain || chain || 'ethereum') as string
@@ -656,7 +664,14 @@ async function handleGetQuote(args: Record<string, unknown>, agent: Agent | unde
 		return { isError: true, content: [{ type: 'text', text: 'Starknet transactions are handled by the bot backend' }] }
 	}
 
-	if (isSolanaChain(chainKey)) {
+	const tronProblem = tronQuoteProblem({
+		fromChain: chainKey, toChain: to_chain || chain || 'ethereum',
+		walletAddress: wallet_address, toWalletAddress: to_wallet_address,
+	})
+	if (tronProblem) return { isError: true, content: [{ type: 'text', text: tronProblem.message }] }
+
+	// Jupiter is same-chain only; a Solana source with another destination goes through Li.Fi below.
+	if (classifyQuoteRoute(chainKey, to_chain) === 'jupiter') {
 		const result = await runEffectEither(
 			Effect.gen(function* () {
 				const jupiterService = yield* JupiterService
@@ -769,13 +784,25 @@ async function handleGetQuote(args: Record<string, unknown>, agent: Agent | unde
 			if (isNaN(amountNum) || amountNum <= 0) return yield* Effect.fail(new ValidationError({ message: 'Invalid amount' }))
 			const wei = BigInt(Math.floor(amountNum * Math.pow(10, fromInfo.decimals))).toString()
 
+			const { fromAddress, toAddress } = resolveQuoteAddresses({
+				fromIsSolana: srcInfo.key === 'solana', toIsSolana: dstInfo.key === 'solana',
+				fromIsTron: srcInfo.key === 'tron', toIsTron: dstInfo.key === 'tron',
+				walletAddress: wallet_address, toWalletAddress: to_wallet_address,
+				agentMetadata: (agent?.metadata as Record<string, unknown> | null) ?? null,
+			})
+
 			const quote = yield* swapService.getQuote({
 				fromChain: srcInfo.id, toChain: dstInfo.id,
 				fromToken: fromInfo.address, toToken: toInfo.address,
-				fromAmount: wei, fromAddress: wallet_address as string || '0x0000000000000000000000000000000000000001',
+				fromAmount: wei, fromAddress, toAddress,
 				slippage: slippage || 0.03, order: 'RECOMMENDED', integrator: 'suwappu-openclaw',
 				agent,
 			} as QuoteParams).pipe(Effect.mapError((e) => new ValidationError({ message: e.message })))
+
+			const warnings = tronTokenWarnings([
+				{ family: chainFamilyOf(srcInfo.key), symbol: fromInfo.symbol },
+				{ family: chainFamilyOf(dstInfo.key), symbol: toInfo.symbol },
+			])
 
 			if (agent) cacheAgentQuote(quote.quoteId, quote, agent.id, false, {
 				fromDecimals: fromInfo.decimals,
@@ -785,7 +812,7 @@ async function handleGetQuote(args: Record<string, unknown>, agent: Agent | unde
 
 			return {
 				quote_id: quote.quoteId,
-				from_chain: srcInfo.name, to_chain: dstInfo.name, chain_type: 'evm',
+				from_chain: srcInfo.name, to_chain: dstInfo.name, chain_type: srcInfo.key === 'tron' ? 'tron' : 'evm',
 				from_token: fromInfo.symbol, to_token: toInfo.symbol,
 				amount_in: amount, amount_out: outHuman.toFixed(6),
 				exchange_rate: quote.exchangeRate, gas_usd: quote.estimatedGasUsd,
@@ -794,12 +821,9 @@ async function handleGetQuote(args: Record<string, unknown>, agent: Agent | unde
 				// canonical key, and a defaulted bridge (from_chain only) never yields a
 				// same-chain link.
 				sign_url: buildSignUrl({ fromToken: from_token, toToken: to_token, amount, chain: srcInfo.key, toChain: dstInfo.key, fromAddress: fromInfo.address, toAddress: toInfo.address }),
-				...(wallet_address ? {
-					transaction: {
-						to: quote.transactionRequest.to, value: quote.transactionRequest.value,
-						data: quote.transactionRequest.data, chain_id: quote.transactionRequest.chainId,
-					},
-				} : {}),
+				...quoteRecipientFields(srcInfo.key, dstInfo.key, toAddress),
+				...(warnings.length > 0 ? { warnings } : {}),
+				...quoteTransactionFields(quote, wallet_address, toAddress),
 			}
 		})
 	)
@@ -852,7 +876,11 @@ function handleListChains() {
 	const evmChains = Object.values(CHAINS)
 		.filter((c, i, self) => i === self.findIndex((ch) => ch.id === c.id))
 		.map((c) => ({ id: c.id, key: c.key, name: c.name, native_token: c.nativeToken, type: 'evm' }))
-	const chains = [...evmChains, { id: 'solana', key: 'solana', name: 'Solana', native_token: 'SOL', type: 'solana' }]
+	const chains = [
+		...evmChains,
+		{ id: 'solana', key: 'solana', name: 'Solana', native_token: 'SOL', type: 'solana' },
+		{ id: 'tron', key: 'tron', name: 'Tron', native_token: 'TRX', type: 'tron' },
+	]
 	return { content: [{ type: 'text', text: JSON.stringify({ chains }) }] }
 }
 
@@ -866,6 +894,12 @@ function handleListTokens(args: Record<string, unknown>) {
 		return { content: [{ type: 'text', text: JSON.stringify({ chain: 'Solana', tokens }) }] }
 	}
 
+	if (chain && isTronChain(chain)) {
+		let tokens = Object.entries(TRON_TOKENS).map(([s, i]) => ({ symbol: s, address: i.address, decimals: i.decimals }))
+		if (searchUp) tokens = tokens.filter((t) => t.symbol.includes(searchUp))
+		return { content: [{ type: 'text', text: JSON.stringify({ chain: 'Tron', tokens }) }] }
+	}
+
 	if (chain) {
 		const info = CHAINS[chain.toLowerCase()]
 		if (!info) return { isError: true, content: [{ type: 'text', text: `Unknown chain: ${chain}` }] }
@@ -876,6 +910,7 @@ function handleListTokens(args: Record<string, unknown>) {
 	const chainList = [
 		...Object.values(CHAINS).filter((c, i, s) => i === s.findIndex((ch) => ch.id === c.id)).map((c) => c.name),
 		'Solana',
+		'Tron',
 	]
 	return { content: [{ type: 'text', text: JSON.stringify({ available_chains: chainList, hint: 'Pass chain parameter for token list' }) }] }
 }
@@ -1042,6 +1077,13 @@ async function handleExecuteSwap(args: Record<string, unknown>, agent: Agent, c:
 		return { isError: true, content: [{ type: 'text', text: 'Quote expired or not found. Get a new quote first.' }] }
 
 	const quote = cached.quote
+	const touchesTron = !cached.isSolana && quoteTouchesTron(quote)
+
+	// Refuse a Tron-leg quote that cannot be signed before the gate can write any row for it.
+	if (touchesTron) {
+		const problem = tronSwapBindingProblem(quote, wallet_address)
+		if (problem) return { isError: true, content: [{ type: 'text', text: problem.message }] }
+	}
 
 	// --- Institutional policy gate ---
 	// Evaluate the trade intent against org policy rules + this agent's spend
@@ -1079,10 +1121,30 @@ async function handleExecuteSwap(args: Record<string, unknown>, agent: Agent, c:
 		}) }] }
 	}
 
+	const sourceFamily = touchesTron ? quoteFamilies(quote).from : 'evm'
+	if (sourceFamily === 'tron') {
+		const fields = quoteTransactionFields(quote, wallet_address, quote._rawQuote.action.toAddress)
+		if (!fields.transaction) return { isError: true, content: [{ type: 'text', text: String(fields.transaction_unavailable) }] }
+		return { content: [{ type: 'text', text: JSON.stringify({
+			status: 'ready', chain_type: 'tron', to_wallet_address: quote._rawQuote.action.toAddress,
+			...fields,
+			...(idempotency_key ? { idempotency_key } : {}),
+			instructions: 'Approve approval_required.spender first if the TRC-20 allowance is too low. Sign transaction.tron_transaction unmodified and broadcast it to Tron before transaction_expires_at',
+		}) }] }
+	}
+	if (sourceFamily === 'solana') {
+		return { content: [{ type: 'text', text: JSON.stringify({
+			status: 'ready', chain: 'solana', chain_type: 'solana', to_wallet_address: quote._rawQuote.action.toAddress,
+			transaction: { type: 'solana', serialized_transaction: quote.transactionRequest.data },
+			...(idempotency_key ? { idempotency_key } : {}),
+			instructions: 'Deserialize base64 transaction, sign with Solana wallet, submit to RPC',
+		}) }] }
+	}
+
 	// The unsigned tx must have been built for wallet_address as sender AND
 	// recipient — a quote made without a wallet targets the placeholder 0x...0001,
 	// so signing it would send the output to an unrecoverable address.
-	if (!quoteBoundToWallet(quote, wallet_address)) {
+	if (!touchesTron && !quoteBoundToWallet(quote, wallet_address)) {
 		return {
 			isError: true,
 			content: [{ type: 'text', text: 'This quote was not built for wallet_address. Get a new quote with wallet_address set, then call execute_swap with the new quote_id.' }],
@@ -1446,7 +1508,7 @@ async function handleSimulateSwap(args: Record<string, unknown>, agent: Agent) {
 		const report = await buildEvmSimulationReport({
 			quoteId: quote_id, fromAddress: wallet_address,
 			fromTokenSymbol: quote.fromToken.symbol, fromTokenAddress: quote.fromToken.address,
-			toTokenSymbol: quote.toToken.symbol, chainId: quote.transactionRequest.chainId,
+			toTokenSymbol: quote.toToken.symbol, chainId: quoteFamilies(quote).from === 'tron' ? TRON_LIFI_CHAIN_ID : quote.transactionRequest.chainId,
 			fromAmount: quote.fromAmount, toAmount: quote.toAmount, toAmountMin: quote.toAmountMin,
 			toAmountUsd: quote.toAmountUsd,
 			priceImpactPct: Number.isFinite(parseFloat(quote.priceImpact)) ? parseFloat(quote.priceImpact) : null,
@@ -1469,7 +1531,14 @@ async function handleSimulateSwap(args: Record<string, unknown>, agent: Agent) {
 		return { isError: true, content: [{ type: 'text', text: 'Starknet transactions are handled by the bot backend' }] }
 	}
 
-	if (isSolanaChain(chainKey)) {
+	const tronProblem = tronQuoteProblem({
+		fromChain: chainKey, toChain: to_chain || chain || 'ethereum',
+		walletAddress: wallet_address,
+	})
+	if (tronProblem) return { isError: true, content: [{ type: 'text', text: tronProblem.message }] }
+
+	// Jupiter is same-chain only; a Solana source with another destination goes through Li.Fi below.
+	if (classifyQuoteRoute(chainKey, to_chain) === 'jupiter') {
 		const result = await runEffectEither(
 			Effect.gen(function* () {
 				const jupiterService = yield* JupiterService
@@ -1529,10 +1598,17 @@ async function handleSimulateSwap(args: Record<string, unknown>, agent: Agent) {
 			if (isNaN(amountNum) || amountNum <= 0) return yield* Effect.fail(new ValidationError({ message: 'Invalid amount' }))
 			const wei = BigInt(Math.floor(amountNum * Math.pow(10, fromInfo.decimals))).toString()
 
+			const { fromAddress, toAddress } = resolveQuoteAddresses({
+				fromIsSolana: srcInfo.key === 'solana', toIsSolana: dstInfo.key === 'solana',
+				fromIsTron: srcInfo.key === 'tron', toIsTron: dstInfo.key === 'tron',
+				walletAddress: wallet_address, toWalletAddress: undefined,
+				agentMetadata: (agent.metadata as Record<string, unknown> | null) ?? null,
+			})
+
 			const quote = yield* swapService.getQuote({
 				fromChain: srcInfo.id, toChain: dstInfo.id,
 				fromToken: fromInfo.address, toToken: toInfo.address,
-				fromAmount: wei, fromAddress: wallet_address || '0x0000000000000000000000000000000000000001',
+				fromAmount: wei, fromAddress, toAddress,
 				slippage: slippage || 0.03, order: 'RECOMMENDED', integrator: 'suwappu-openclaw',
 				agent,
 			} as QuoteParams).pipe(Effect.mapError((e) => (e instanceof ValidationError ? e : new ValidationError({ message: e.message }))))
@@ -1550,7 +1626,7 @@ async function handleSimulateSwap(args: Record<string, unknown>, agent: Agent) {
 	const report = await buildEvmSimulationReport({
 		quoteId: quote.quoteId, fromAddress: wallet_address,
 		fromTokenSymbol: quote.fromToken.symbol, fromTokenAddress: quote.fromToken.address,
-		toTokenSymbol: quote.toToken.symbol, chainId: quote.transactionRequest.chainId,
+		toTokenSymbol: quote.toToken.symbol, chainId: quoteFamilies(quote).from === 'tron' ? TRON_LIFI_CHAIN_ID : quote.transactionRequest.chainId,
 		fromAmount: quote.fromAmount, toAmount: quote.toAmount, toAmountMin: quote.toAmountMin,
 		toAmountUsd: quote.toAmountUsd,
 		priceImpactPct: Number.isFinite(parseFloat(quote.priceImpact)) ? parseFloat(quote.priceImpact) : null,
@@ -1574,6 +1650,7 @@ const RESOURCES = [
 	{ uri: 'suwappu://openapi.json', name: 'OpenAPI Specification', description: 'OpenAPI 3.1 spec for the full Suwappu agent REST API.', mimeType: 'application/json' },
 	{ uri: 'suwappu://chains', name: 'Supported Chains', description: 'All blockchain networks Suwappu can swap across.', mimeType: 'application/json' },
 	{ uri: 'suwappu://tokens/solana', name: 'Solana Token List', description: 'Curated SPL token list (symbol, mint address, decimals).', mimeType: 'application/json' },
+	{ uri: 'suwappu://tokens/tron', name: 'Tron Token List', description: 'Tokens quotable on Tron (symbol, Base58 address, decimals).', mimeType: 'application/json' },
 	{ uri: 'suwappu://tokens/tempo', name: 'Tempo TIP-20 Token List', description: 'TIP-20 stablecoins on Tempo mainnet (chain 4217).', mimeType: 'application/json' },
 ] as const
 
@@ -1591,6 +1668,9 @@ function readResource(uri: string): { contents: Array<{ uri: string; mimeType: s
 				chain: 'Solana',
 				tokens: Object.entries(SOLANA_TOKENS).map(([s, i]) => ({ symbol: s, address: i.address, decimals: i.decimals })),
 			})
+			break
+		case 'suwappu://tokens/tron':
+			text = handleListTokens({ chain: 'tron' }).content[0].text
 			break
 		case 'suwappu://tokens/tempo':
 			text = handleGetTempoTokens({}).content[0].text

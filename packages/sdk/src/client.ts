@@ -96,7 +96,7 @@ import { BankNamespace } from "./bank.js";
 export const DEFAULT_BASE_URL = "https://api.suwappu.bot";
 
 function simulationChainType(value: unknown): SwapSimulation["chainType"] {
-  if (value === "evm" || value === "solana") return value;
+  if (value === "evm" || value === "solana" || value === "tron") return value;
   throw new Error(`Invalid swap simulation chain_type: ${String(value)}`);
 }
 
@@ -294,6 +294,7 @@ export class Suwappu {
         from_chain: args.fromChain,
         to_chain: args.toChain,
         wallet_address: args.walletAddress,
+        to_wallet_address: args.toWalletAddress,
         slippage: args.slippage,
       },
     });

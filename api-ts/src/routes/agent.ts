@@ -56,6 +56,20 @@ import { findActiveSessionDelegation, parseSignedDelegation } from '../lib/agent
 import { buildRedeemSwapTx, delegationExpiry, SessionDelegationError } from '../lib/sessionDelegation'
 import type { AgentSessionDelegation } from '../db/schema/agentSessionDelegations'
 import { cacheAgentQuote, getCachedQuote } from '../lib/quoteCache'
+import {
+	type ChainFamily,
+	chainFamilyOf,
+	isQuotePlaceholder,
+	managedTronProblem,
+	QUOTE_PLACEHOLDERS,
+	quoteFamilies,
+	type QuoteProblem,
+	quoteTouchesTron,
+	tronQuoteProblem,
+	tronSwapBindingProblem,
+	tronTokenWarnings,
+} from '../lib/chainFamily'
+import { buildTronUnsignedTx, isTronAddress, isTronChain, TRON_EXPLORER_TX_BASE, TRON_LIFI_CHAIN_ID } from '../lib/tron'
 import { fetchTokenPrices, SUPPORTED_PRICE_SYMBOLS } from '../lib/prices'
 import { buildEvmSimulationReport, buildSolanaSimulationReport } from '../lib/swapSimulation'
 import { verifyAuditChain, writeAuditLog } from '../services/audit'
@@ -81,6 +95,8 @@ import {
 	SwapService,
 	type SwapQuote,
 	TokenService,
+	TRON_CHAIN_INFO,
+	TRON_TOKENS,
 	TurnkeyService,
 } from '../services'
 import { assertUrlSafeForFetch, safeFetch } from './ssrfGuard'
@@ -337,12 +353,6 @@ export function classifyQuoteRoute(
 	return fromIsSolana && toIsSolana ? 'jupiter' : 'lifi'
 }
 
-// Quote-only address placeholders: Li.Fi validates the address format per
-// chain, so each leg needs a well-formed address for its own chain. The real
-// wallet addresses replace these at execution time.
-const EVM_QUOTE_PLACEHOLDER = '0x0000000000000000000000000000000000000001'
-const SOLANA_QUOTE_PLACEHOLDER = '11111111111111111111111111111111' // system program: valid base58, never a real user
-
 /**
  * Resolve the fromAddress/toAddress pair for a Li.Fi quote.
  *
@@ -350,32 +360,77 @@ const SOLANA_QUOTE_PLACEHOLDER = '11111111111111111111111111111111' // system pr
  * - toWalletAddress: explicit destination override.
  * - agentMetadata: consulted for a managed wallet on the destination chain
  *   when the legs live on different address families — one wallet_address
- *   cannot serve both EVM and Solana.
+ *   cannot serve both EVM and Solana. There are no managed Tron wallets, so a
+ *   Tron destination without toWalletAddress always gets the placeholder.
  *
  * Exported for unit tests.
  */
 export function resolveQuoteAddresses(opts: {
 	fromIsSolana: boolean
 	toIsSolana: boolean
+	fromIsTron?: boolean
+	toIsTron?: boolean
 	walletAddress: string | undefined
 	toWalletAddress: string | undefined
 	agentMetadata: Record<string, unknown> | null
 }): { fromAddress: string; toAddress: string } {
-	const fromAddress =
-		opts.walletAddress || (opts.fromIsSolana ? SOLANA_QUOTE_PLACEHOLDER : EVM_QUOTE_PLACEHOLDER)
+	const from: ChainFamily = opts.fromIsTron ? 'tron' : opts.fromIsSolana ? 'solana' : 'evm'
+	const to: ChainFamily = opts.toIsTron ? 'tron' : opts.toIsSolana ? 'solana' : 'evm'
+	const fromAddress = opts.walletAddress || QUOTE_PLACEHOLDERS[from]
 	if (opts.toWalletAddress) return { fromAddress, toAddress: opts.toWalletAddress }
 	// Same address family: legacy same-address default.
-	if (opts.fromIsSolana === opts.toIsSolana) return { fromAddress, toAddress: fromAddress }
-	const managed = opts.toIsSolana
-		? opts.agentMetadata?.wallet_address_solana
-		: opts.agentMetadata?.wallet_address
-	const toAddress =
-		typeof managed === 'string' && managed
-			? managed
-			: opts.toIsSolana
-				? SOLANA_QUOTE_PLACEHOLDER
-				: EVM_QUOTE_PLACEHOLDER
-	return { fromAddress, toAddress }
+	if (from === to) return { fromAddress, toAddress: fromAddress }
+	const managed =
+		to === 'tron'
+			? undefined
+			: to === 'solana'
+				? opts.agentMetadata?.wallet_address_solana
+				: opts.agentMetadata?.wallet_address
+	return { fromAddress, toAddress: typeof managed === 'string' && managed ? managed : QUOTE_PLACEHOLDERS[to] }
+}
+
+/** Send a QuoteProblem in the standard agent error envelope. */
+function problemResponse(c: Context, p: QuoteProblem) {
+	return agentError(c, 400, p.code, p.message, p.hint ? { hint: p.hint } : undefined)
+}
+
+/** Recipient fields for a cross-family quote. Without a real recipient there is nothing safe to sign. */
+export function quoteRecipientFields(fromChain: string, toChain: string, toAddress: string) {
+	if (chainFamilyOf(fromChain) === chainFamilyOf(toChain)) return {}
+	if (!isQuotePlaceholder(toAddress)) return { to_wallet_address: toAddress }
+	return {
+		to_wallet_address: null,
+		recipient_required: true,
+		note: 'Price only. The two chains use different address formats, so request the quote again with to_wallet_address to get a transaction.',
+	}
+}
+
+/**
+ * The unsigned `transaction` of a Li.Fi quote as POST /quote returns it: absent
+ * when there is no sender or no real recipient, and Tron-shaped for a Tron source.
+ */
+export function quoteTransactionFields(
+	quote: SwapQuote,
+	walletAddress: string | undefined,
+	toAddress: string,
+): Record<string, unknown> {
+	if (!walletAddress || isQuotePlaceholder(toAddress)) return {}
+	const tx = quote.transactionRequest
+	if (quoteFamilies(quote).from === 'tron') {
+		const built = buildTronUnsignedTx(tx, walletAddress)
+		if (!built.ok) return { transaction_unavailable: built.message }
+		return { transaction: built.transaction, transaction_expires_at: built.expiresAt, ...tronApprovalField(quote) }
+	}
+	return {
+		transaction: { to: tx.to, value: tx.value, data: tx.data, chain_id: tx.chainId, gas_limit: tx.gasLimit },
+	}
+}
+
+/** TRC-20 sources need an allowance for the route's contract before the swap can be broadcast. */
+function tronApprovalField(quote: SwapQuote): Record<string, unknown> {
+	const spender = quote._rawQuote?.estimate?.approvalAddress
+	if (!spender || quote.fromToken.address === TRON_CHAIN_INFO.nativeTokenAddress) return {}
+	return { approval_required: { token: quote.fromToken.address, spender, amount: quote.fromAmount } }
 }
 
 // ===========================================
@@ -589,7 +644,7 @@ agentRoutes.get('/chains', async (c) => {
 			type: 'evm',
 		}))
 
-	// Add Solana, Sui, TON
+	// Add Solana, Tron, Sui, TON
 	const chains = [
 		...evmChains,
 		{
@@ -598,6 +653,13 @@ agentRoutes.get('/chains', async (c) => {
 			name: 'Solana',
 			native_token: 'SOL',
 			type: 'solana',
+		},
+		{
+			id: 'tron',
+			key: 'tron',
+			name: 'Tron',
+			native_token: 'TRX',
+			type: 'tron',
 		},
 		{
 			id: 'sui',
@@ -618,7 +680,7 @@ agentRoutes.get('/chains', async (c) => {
 	return c.json({
 		success: true,
 		chains,
-		note: 'Use chain key (e.g., "base", "solana") in requests. Solana uses Jupiter, EVM chains use Li.Fi.',
+		note: 'Use chain key (e.g., "base", "solana") in requests. Solana uses Jupiter, EVM chains use Li.Fi, Tron is cross-chain only via Li.Fi.',
 	})
 })
 
@@ -957,6 +1019,14 @@ agentRoutes.post('/quote', async (c) => {
 		)
 	}
 
+	const tronProblem = tronQuoteProblem({
+		fromChain: chainKey,
+		toChain: to_chain || chain || 'ethereum',
+		walletAddress: wallet_address,
+		toWalletAddress: to_wallet_address,
+	})
+	if (tronProblem) return problemResponse(c, tronProblem)
+
 	// Check if this is a Solana swap
 	if (classifyQuoteRoute(chainKey, to_chain) === 'jupiter') {
 		// Use Jupiter for Solana
@@ -1082,7 +1152,7 @@ agentRoutes.post('/quote', async (c) => {
 				return yield* Effect.fail(
 					new ValidationError({
 						message: `Unknown chain: ${sourceChain}`,
-						fields: { chain: `Supported: ${Object.keys(CHAINS).join(', ')}, solana` },
+						fields: { chain: `Supported: ${Object.keys(CHAINS).join(', ')}, solana, tron` },
 					}),
 				)
 			}
@@ -1091,7 +1161,7 @@ agentRoutes.post('/quote', async (c) => {
 				return yield* Effect.fail(
 					new ValidationError({
 						message: `Unknown chain: ${destChain}`,
-						fields: { chain: `Supported: ${Object.keys(CHAINS).join(', ')}, solana` },
+						fields: { chain: `Supported: ${Object.keys(CHAINS).join(', ')}, solana, tron` },
 					}),
 				)
 			}
@@ -1125,6 +1195,8 @@ agentRoutes.post('/quote', async (c) => {
 			const { fromAddress, toAddress } = resolveQuoteAddresses({
 				fromIsSolana: sourceChainInfo.key === 'solana',
 				toIsSolana: destChainInfo.key === 'solana',
+				fromIsTron: sourceChainInfo.key === 'tron',
+				toIsTron: destChainInfo.key === 'tron',
 				walletAddress: wallet_address,
 				toWalletAddress: to_wallet_address,
 				agentMetadata: (agent.metadata as Record<string, unknown> | null) ?? null,
@@ -1168,13 +1240,18 @@ agentRoutes.post('/quote', async (c) => {
 			const toAmountHuman = parseFloat(quote.toAmount) / 10 ** toTokenInfo.decimals
 			const toAmountMinHuman = parseFloat(quote.toAmountMin) / 10 ** toTokenInfo.decimals
 
+			const warnings = tronTokenWarnings([
+				{ family: chainFamilyOf(sourceChainInfo.key), symbol: fromTokenInfo.symbol },
+				{ family: chainFamilyOf(destChainInfo.key), symbol: toTokenInfo.symbol },
+			])
+
 			return {
 				quote_id: quote.quoteId,
 				from_chain: sourceChainInfo.name,
 				from_chain_id: sourceChainInfo.id,
 				to_chain: destChainInfo.name,
 				to_chain_id: destChainInfo.id,
-				chain_type: 'evm',
+				chain_type: sourceChainInfo.key === 'tron' ? 'tron' : 'evm',
 				from_token: {
 					symbol: fromTokenInfo.symbol,
 					address: fromTokenInfo.address,
@@ -1197,16 +1274,10 @@ agentRoutes.post('/quote', async (c) => {
 				estimated_time_seconds: quote.estimatedDuration,
 				expires_in_seconds: 60,
 				dex: 'Li.Fi',
+				...quoteRecipientFields(sourceChainInfo.key, destChainInfo.key, toAddress),
+				...(warnings.length > 0 ? { warnings } : {}),
 				// Transaction data for execution
-				transaction: wallet_address
-					? {
-							to: quote.transactionRequest.to,
-							value: quote.transactionRequest.value,
-							data: quote.transactionRequest.data,
-							chain_id: quote.transactionRequest.chainId,
-							gas_limit: quote.transactionRequest.gasLimit,
-						}
-					: undefined,
+				...quoteTransactionFields(quote, wallet_address, toAddress),
 			}
 		}),
 	)
@@ -1286,6 +1357,7 @@ async function buildSwapTxResponse(
 	}
 
 	const evmQuote = quote as SwapQuote
+	if (quoteTouchesTron(evmQuote)) return buildTronLegSwapResponse(c, evmQuote, walletAddress, quoteIdForDisplay)
 	// Self-signed swaps: any wallet may receive UNSIGNED tx data — nothing moves
 	// without that wallet's own key, and POST /quote already returns the same tx
 	// for any wallet_address. Managed (server-signed) execution stays behind
@@ -1346,6 +1418,92 @@ async function buildSwapTxResponse(
 			'8453': 'https://basescan.org/tx/',
 			'43114': 'https://snowtrace.io/tx/',
 		},
+	})
+}
+
+/**
+ * MONEY-PATH. "Ready to sign" response for a cross-chain swap with a Tron leg.
+ * The transaction belongs to the SOURCE chain, so its shape follows that chain.
+ * Recipient rules live in tronSwapBindingProblem.
+ */
+function buildTronLegSwapResponse(c: Context, quote: SwapQuote, walletAddress: string, quoteIdForDisplay: string) {
+	const problem = tronSwapBindingProblem(quote, walletAddress)
+	if (problem) return problemResponse(c, problem)
+
+	const tx = quote.transactionRequest
+	const { from } = quoteFamilies(quote)
+	const base = {
+		success: true,
+		status: 'ready',
+		message: 'Transaction ready for signing',
+		quote_id: quoteIdForDisplay,
+		chain_type: from,
+		swap: {
+			from_chain: quote.fromChain,
+			to_chain: quote.toChain,
+			from_token: quote.fromToken.symbol,
+			to_token: quote.toToken.symbol,
+			amount_in: quote.fromAmount,
+			expected_amount_out: quote.toAmount,
+			minimum_amount_out: quote.toAmountMin,
+		},
+		to_wallet_address: quote._rawQuote.action.toAddress,
+	}
+
+	if (from === 'tron') {
+		const built = buildTronUnsignedTx(tx, walletAddress)
+		if (!built.ok) return agentError(c, 502, 'UPSTREAM_ERROR', built.message)
+		const approval = tronApprovalField(quote)
+		return c.json({
+			...base,
+			transaction: built.transaction,
+			transaction_expires_at: built.expiresAt,
+			...approval,
+			instructions: [
+				...(approval.approval_required
+					? ['If the allowance is too low, first approve approval_required.spender for approval_required.amount on the TRC-20 token, then request a new quote']
+					: []),
+				'Sign transaction.tron_transaction with the wallet_address key (e.g. TronWeb trx.sign). Do not modify it',
+				'Broadcast it to the Tron network before transaction_expires_at',
+				'Follow the transaction on the explorer; funds arrive on the destination chain once the bridge completes',
+			].map((s, i) => `${i + 1}. ${s}`),
+			explorer: TRON_EXPLORER_TX_BASE,
+		})
+	}
+
+	if (from === 'solana') {
+		// Li.Fi puts the whole base64 transaction in `data` for a Solana source.
+		if (!tx?.data) return agentError(c, 502, 'UPSTREAM_ERROR', 'The route provider did not return a Solana transaction. Request a new quote.')
+		return c.json({
+			...base,
+			chain: 'solana',
+			transaction: { type: 'solana', serialized_transaction: tx.data },
+			instructions: [
+				'1. Deserialize the base64 transaction',
+				'2. Sign with your Solana wallet',
+				'3. Submit to Solana RPC (sendTransaction)',
+				'4. Funds arrive on Tron once the bridge completes',
+			],
+			explorer: 'https://solscan.io/tx/',
+		})
+	}
+
+	return c.json({
+		...base,
+		transaction: {
+			to: tx.to,
+			from: walletAddress,
+			value: tx.value,
+			data: tx.data,
+			chain_id: tx.chainId,
+			gas_limit: tx.gasLimit,
+			gas_price: tx.gasPrice,
+		},
+		instructions: [
+			'1. Sign this transaction with your wallet',
+			'2. Submit the signed transaction to the chain RPC',
+			'3. Funds arrive on Tron once the bridge completes',
+		],
 	})
 }
 
@@ -1535,7 +1693,7 @@ export async function enforcePolicyGateForFreshQuote(
 		policyIntent = {
 			organizationId: orgId,
 			agentId: agentIdentifier,
-			chain: String(evmQuote.fromChain),
+			chain: quoteFamilies(evmQuote).from === 'tron' ? 'tron' : String(evmQuote.fromChain),
 			fromToken: evmQuote.fromToken?.address ?? null,
 			toToken: evmQuote.toToken?.address ?? null,
 			valueUsd,
@@ -1544,6 +1702,9 @@ export async function enforcePolicyGateForFreshQuote(
 			// operator's allowedContracts allowlist can never match — a configured
 			// control that silently enforces nothing.
 			contractAddress: evmQuote.transactionRequest?.to ?? null,
+			// A Tron leg pays an address other than the sender, so an operator's
+			// destination allowlist has to see it. Every other route pays the sender.
+			...(quoteTouchesTron(evmQuote) ? { destinationAddress: evmQuote._rawQuote?.action?.toAddress ?? null } : {}),
 		}
 	}
 
@@ -1608,6 +1769,29 @@ export async function enforcePolicyGateForFreshQuote(
 					status: 'block',
 					error:
 						'This trade requires org approval, but Solana approvals are not yet supported (no USD pricing at this layer) — blocking rather than silently bypassing USD caps.',
+					reason: reason ?? null,
+				},
+				403,
+			)
+		}
+
+		// The stored terms carry one wallet address, and a Tron route needs two (the
+		// recipient is on another address family). The approver could not see, and the
+		// re-quote could not restore, who gets paid. Refuse until terms carry both.
+		if (quoteTouchesTron(quote as SwapQuote)) {
+			writeAuditLog({
+				userId: 0,
+				orgId,
+				agentId: agentIdentifier,
+				eventType: 'approval.unsupported_chain',
+				details: { chain: 'tron', reason },
+			})
+			return c.json(
+				{
+					success: false,
+					status: 'block',
+					error: 'This trade requires org approval, but approvals are not yet supported for swaps to or from Tron, so it was blocked.',
+					error_code: 'CHAIN_UNSUPPORTED',
 					reason: reason ?? null,
 				},
 				403,
@@ -1797,6 +1981,15 @@ async function resolveApprovalResubmit(
 	}
 
 	const storedTerms = approvalRow.payload as unknown as EconomicTerms
+
+	// No approval is ever created for a Tron leg (see enforcePolicyGateForFreshQuote);
+	// refuse here too, since a re-quote from these terms has no recipient.
+	if (isTronChain(storedTerms.fromChain) || isTronChain(storedTerms.toChain)) {
+		return {
+			kind: 'response',
+			response: agentError(c, 400, 'CHAIN_UNSUPPORTED', 'Approvals are not supported for swaps to or from Tron.'),
+		}
+	}
 
 	// Re-quote server-side from the stored terms — NEVER trust a client-supplied quote here.
 	const requoted = await runEffectEither(
@@ -2173,6 +2366,13 @@ agentRoutes.post('/swap', async (c) => {
 
 		const quote = cached.quote
 
+		// Refuse a Tron-leg quote that cannot be signed before the gate below can
+		// write any audit or approval row for it.
+		if (!cached.isSolana && quoteTouchesTron(quote)) {
+			const bindingProblem = tronSwapBindingProblem(quote, wallet_address)
+			if (bindingProblem) return problemResponse(c, bindingProblem)
+		}
+
 		// --- Institutional policy gate ---
 		// Evaluate the trade intent against the org's policy rules + this agent's
 		// spend profile + kill switches BEFORE returning a signable tx. Org context
@@ -2281,7 +2481,7 @@ agentRoutes.post('/swap/simulate', async (c) => {
 			fromTokenSymbol: quote.fromToken.symbol,
 			fromTokenAddress: quote.fromToken.address,
 			toTokenSymbol: quote.toToken.symbol,
-			chainId: quote.transactionRequest.chainId,
+			chainId: quoteFamilies(quote).from === 'tron' ? TRON_LIFI_CHAIN_ID : quote.transactionRequest.chainId,
 			fromAmount: quote.fromAmount,
 			toAmount: quote.toAmount,
 			toAmountMin: quote.toAmountMin,
@@ -2318,6 +2518,13 @@ agentRoutes.post('/swap/simulate', async (c) => {
 			400,
 		)
 	}
+
+	const tronProblem = tronQuoteProblem({
+		fromChain: chainKey,
+		toChain: to_chain || chain || 'ethereum',
+		walletAddress: wallet_address,
+	})
+	if (tronProblem) return problemResponse(c, tronProblem)
 
 	// Mirror the /quote routing: solana->solana simulates via Jupiter, every
 	// other combination (including EVM<->Solana) via Li.Fi. Routing on the
@@ -2434,6 +2641,8 @@ agentRoutes.post('/swap/simulate', async (c) => {
 			const { fromAddress, toAddress } = resolveQuoteAddresses({
 				fromIsSolana: sourceChainInfo.key === 'solana',
 				toIsSolana: destChainInfo.key === 'solana',
+				fromIsTron: sourceChainInfo.key === 'tron',
+				toIsTron: destChainInfo.key === 'tron',
 				walletAddress: wallet_address,
 				toWalletAddress: undefined,
 				agentMetadata: (agent.metadata as Record<string, unknown> | null) ?? null,
@@ -2478,7 +2687,7 @@ agentRoutes.post('/swap/simulate', async (c) => {
 		fromTokenSymbol: quote.fromToken.symbol,
 		fromTokenAddress: quote.fromToken.address,
 		toTokenSymbol: quote.toToken.symbol,
-		chainId: quote.transactionRequest.chainId,
+		chainId: quoteFamilies(quote).from === 'tron' ? TRON_LIFI_CHAIN_ID : quote.transactionRequest.chainId,
 		fromAmount: quote.fromAmount,
 		toAmount: quote.toAmount,
 		toAmountMin: quote.toAmountMin,
@@ -2574,6 +2783,9 @@ agentRoutes.post('/execute', async (c) => {
 		if (!amount || !fromToken || !toToken) {
 			return agentError(c, 400, 'VALIDATION_ERROR', 'Invalid swap command format')
 		}
+		// These commands name one chain, and Tron has no same-chain route.
+		const tronProblem = tronQuoteProblem({ fromChain: chain || 'ethereum', toChain: chain || 'ethereum' })
+		if (tronProblem) return problemResponse(c, tronProblem)
 
 		// Get a quote
 		const result = await runEffectEither(
@@ -2756,6 +2968,10 @@ agentRoutes.get('/portfolio', async (c) => {
 		return agentError(c, 400, 'VALIDATION_ERROR', 'Missing required query parameter: wallet_address', {
 			hint: 'GET /v1/agent/portfolio?wallet_address=0x...',
 		})
+	}
+
+	if (isTronAddress(walletAddress) || isTronChain(c.req.query('chain'))) {
+		return agentError(c, 400, 'CHAIN_UNSUPPORTED', 'Portfolio is not available on Tron: managed wallets exist on EVM chains and Solana only.')
 	}
 
 	// Only allow an agent to read its own managed wallets' balances — otherwise the
@@ -3310,6 +3526,19 @@ agentRoutes.post('/swap/execute', async (c) => {
 	}
 
 	const { quote_id, approval_id } = parsed.data
+
+	// Tron can never be executed here, so say so before the wallet lookup, the policy
+	// gate, the cap or the signer. Only the agent's own quote is looked at; a missing or
+	// foreign one falls through to the generic QUOTE_NOT_FOUND below.
+	const tronCandidate = quote_id && !approval_id ? getCachedQuote(quote_id) : null
+	const tronProblem =
+		tronCandidate && tronCandidate.agentId === agent.id && !tronCandidate.isSolana
+			? managedTronProblem(tronCandidate.quote)
+			: null
+	if (tronProblem) {
+		await refundSwapExecuteCharge(c, agent, 'managed execution is not supported on Tron')
+		return problemResponse(c, tronProblem)
+	}
 
 	// Check agent has a Turnkey wallet with internal IDs
 	const metadata = (agent.metadata as Record<string, unknown>) || {}
@@ -3978,6 +4207,12 @@ agentRoutes.get('/prices', async (c) => {
 // TOKEN SEARCH / LISTING
 // ===========================================
 
+function tronTokenList(search?: string) {
+	return Object.entries(TRON_TOKENS)
+		.filter(([symbol]) => !search || symbol.includes(search))
+		.map(([symbol, info]) => ({ symbol, address: info.address, decimals: info.decimals }))
+}
+
 // GET /v1/agent/tokens - List available tokens per chain
 agentRoutes.get('/tokens', async (c) => {
 	const chainParam = c.req.query('chain')
@@ -4018,6 +4253,11 @@ agentRoutes.get('/tokens', async (c) => {
 			})
 		}
 
+		// Handle Tron
+		if (isTronChain(lower)) {
+			return c.json({ success: true, chain: 'Tron', chain_id: 'tron', tokens: tronTokenList(searchParam) })
+		}
+
 		// EVM chain
 		const chainInfo = CHAINS[lower]
 		if (!chainInfo) {
@@ -4026,7 +4266,7 @@ agentRoutes.get('/tokens', async (c) => {
 					success: false,
 					error: `Unknown chain: ${chainParam}`,
 					error_code: 'CHAIN_UNSUPPORTED',
-					supported: [...new Set(Object.values(CHAINS).map((c) => c.key)), 'solana'],
+					supported: [...new Set(Object.values(CHAINS).map((c) => c.key)), 'solana', 'tron'],
 				},
 				400,
 			)
@@ -4068,6 +4308,7 @@ agentRoutes.get('/tokens', async (c) => {
 		solanaTokens = solanaTokens.filter((t) => t.symbol.includes(searchParam))
 	}
 	chains.push({ chain: 'Solana', chain_id: 'solana' as any, tokens: solanaTokens })
+	chains.push({ chain: 'Tron', chain_id: 'tron', tokens: tronTokenList(searchParam) })
 
 	return c.json({ success: true, chains })
 })
