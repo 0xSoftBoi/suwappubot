@@ -4195,45 +4195,57 @@ class SwapEngine:
                     del self._wallet_locks[k]
             self._wallet_locks[wallet_id] = asyncio.Lock()
 
-        async with self._wallet_locks[wallet_id]:
+        def _check_idempotency():
+            with get_session() as session:
+                existing = (
+                    session.query(SwapTransaction)
+                    .filter(SwapTransaction.idempotency_key == idempotency_key)
+                    .first()
+                )
+                # Retry is permitted ONLY when we can see that nothing
+                # left the wallet: a FAILED or CANCELLED row whose
+                # tx_hash is still NULL. Status alone is not enough —
+                # a FAILED row WITH a tx_hash means the origin leg was
+                # broadcast and may well have mined (tx_poller writes
+                # exactly that for a mined origin with an unsettled
+                # bridge), so retrying it would send the funds twice.
+                #
+                # Everything else, UNKNOWN included, returns the
+                # existing row. Keep this shape a denylist so a status
+                # added later is non-retryable by default, and never
+                # make UNKNOWN retryable: it means "may have
+                # broadcast, outcome unverified".
+                #
+                # Callers must also keep the key stable across retries
+                # (no time bucket), or the lookup misses and this guard
+                # never runs at all.
+                if existing and not (
+                    existing.status
+                    in (
+                        SwapStatus.FAILED.value,
+                        SwapStatus.CANCELLED.value,
+                    )
+                    and existing.tx_hash is None
+                ):
+                    return existing
+                return None
+
+        # A duplicate of an attempt that is still executing (double click, client
+        # retry) must not queue behind it: its row already exists, so answer with
+        # that. Checked again below, under the lock. Automated orders keep waiting:
+        # their next step is chosen from the finished swap's status.
+        wallet_lock = self._wallet_locks[wallet_id]
+        if idempotency_key and not automated and wallet_lock.locked():
+            existing = await run_in_db(_check_idempotency)
+            if existing:
+                return existing
+            # The lookup yielded, so the eviction above may have dropped this lock.
+            # Re-register it, or two swaps could hold different locks for one wallet.
+            wallet_lock = self._wallet_locks.setdefault(wallet_id, wallet_lock)
+
+        async with wallet_lock:
             # Idempotency: if we already created/submitted this attempt, return it
             if idempotency_key:
-
-                def _check_idempotency():
-                    with get_session() as session:
-                        existing = (
-                            session.query(SwapTransaction)
-                            .filter(SwapTransaction.idempotency_key == idempotency_key)
-                            .first()
-                        )
-                        # Retry is permitted ONLY when we can see that nothing
-                        # left the wallet: a FAILED or CANCELLED row whose
-                        # tx_hash is still NULL. Status alone is not enough —
-                        # a FAILED row WITH a tx_hash means the origin leg was
-                        # broadcast and may well have mined (tx_poller writes
-                        # exactly that for a mined origin with an unsettled
-                        # bridge), so retrying it would send the funds twice.
-                        #
-                        # Everything else, UNKNOWN included, returns the
-                        # existing row. Keep this shape a denylist so a status
-                        # added later is non-retryable by default, and never
-                        # make UNKNOWN retryable: it means "may have
-                        # broadcast, outcome unverified".
-                        #
-                        # Callers must also keep the key stable across retries
-                        # (no time bucket), or the lookup misses and this guard
-                        # never runs at all.
-                        if existing and not (
-                            existing.status
-                            in (
-                                SwapStatus.FAILED.value,
-                                SwapStatus.CANCELLED.value,
-                            )
-                            and existing.tx_hash is None
-                        ):
-                            return existing
-                        return None
-
                 existing = await run_in_db(_check_idempotency)
                 if existing:
                     return existing

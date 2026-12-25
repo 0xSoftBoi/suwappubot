@@ -10,13 +10,15 @@ so the user sees nothing. Use these everywhere dynamic content meets Markdown.
 - ``send_md_safe(update, text, ...)``: render Markdown, falling back to plain
   text on a parse failure. Callback-safe (edits on a button, replies on a
   command) and ignores the benign "message is not modified" refresh error.
+- ``show_progress(edit, text, ...)``: a status edit that never raises, for the
+  steps around a money action.
 """
 
 import logging
 import re
 
 from telegram import Update
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TelegramError
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +28,20 @@ _MD_CONTROL = re.compile(r"[_*`\[\]]")
 def safe_md(s) -> str:
     """Strip Telegram legacy-Markdown control chars from a dynamic string."""
     return _MD_CONTROL.sub("", str(s or ""))
+
+
+async def show_progress(edit, text: str, **kwargs) -> bool:
+    """Edit a status message without ever raising. Returns whether it worked.
+
+    The step that follows moves money the user already confirmed. Telegram refusing
+    an edit (identical text, for one) must not silently cancel it.
+    """
+    try:
+        await edit(text, **kwargs)
+        return True
+    except TelegramError as e:
+        logger.warning(f"Status update not shown: {e}")
+        return False
 
 
 async def send_md_safe(
