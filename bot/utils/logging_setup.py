@@ -36,10 +36,12 @@ _TELEGRAM_TOKEN_RE = re.compile(r"(?<![0-9])[0-9]{6,12}:[A-Za-z0-9_-]{30,}")
 # full request target, so senders that cannot set headers (Railway's deploy webhook,
 # the WhatsApp verification handshake) had theirs copied into the logs. The name is
 # matched in full, so ordinary parameters such as from_token= or token_id= stay
-# readable; a bare token= is always treated as a secret.
+# readable; a bare token= is always treated as a secret. code= is an OAuth login code
+# and init_data= a signed Telegram Mini App session.
 _SECRET_QUERY_PARAM_RE = re.compile(
-    r"([?&](?:token|access_token|(?:hub\.)?verify_token|key|dkey|api[_-]?key"
-    r"|secret|signature|sig|auth)=)[^&\s\"'<>#]+",
+    r"([?&](?:token|access_token|refresh_token|secret_token|(?:hub\.)?verify_token"
+    r"|key|dkey|api[_-]?key|secret|client_secret|password|signature|sig|auth"
+    r"|code|init_?data)=)[^&\s\"'<>#]+",
     re.IGNORECASE,
 )
 
