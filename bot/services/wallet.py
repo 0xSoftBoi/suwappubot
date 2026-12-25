@@ -17,6 +17,7 @@ import base58
 import aiohttp
 
 from bot.config.settings import settings
+from bot.services.balance_readings import ChainReading, save_readings
 from bot.services.rpc_manager import rpc_manager
 from bot.config.chains import CHAINS, ChainType, get_chain_by_name
 from bot.config.tokens import get_token_address, get_token_decimals
@@ -48,6 +49,11 @@ _STARKNET_FAILURE_COOLDOWN_SECONDS = 30.0
 # A cancellation counts as "this endpoint is slow" only if the request had been
 # in flight at least this long (the balance path's per-call budget is 4 s).
 _STARKNET_SLOW_CANCEL_SECONDS = 2.0
+
+# Never-activated TRON addresses whose TRC20 contracts all answered zero. Most users
+# have one, and asking every contract again on each refresh would use up TronGrid's quota.
+_TRON_EMPTY_UNTIL: dict[str, float] = {}
+_TRON_EMPTY_TTL_SECONDS = 300.0
 
 # Solana token program ids — one getTokenAccountsByOwner per program returns
 # every token account the owner has, so a portfolio fetch is 3 RPC calls
@@ -794,12 +800,14 @@ class WalletService:
     # === Balance Checking ===
 
     async def _fetch_evm_chain_multicall(
-        self, chain_name: str, chain, address: str
-    ) -> tuple[str, dict[str, float]]:
+        self, chain_name: str, chain, address: str, retry_failed: bool = True
+    ) -> ChainReading:
         """Fetch native + all token balances for a chain in ONE eth_call via Multicall3.
 
         Raises on failure (chain without Multicall3, RPC error) — caller falls
-        back to the per-token RPC path.
+        back to the per-token RPC path. With retry_failed, each token whose inner
+        call failed is read once more on its own; what still cannot be read is
+        listed in ``unread``.
         """
         from bot.config.tokens import TOKENS, get_token_decimals
         from bot.utils.multicall import multicall_balances, NATIVE_KEY
@@ -827,10 +835,12 @@ class WalletService:
 
         # Native balance (Tempo has no native gas token)
         native_raw = raw.get(NATIVE_KEY)
-        if native_raw is not None and chain_name != "tempo":
-            native_balance = native_raw / (10**chain.native_decimals)
-            if native_balance > 0:
-                chain_balances[chain.native_token] = native_balance
+        unread: list[str] = []
+        if chain_name != "tempo":
+            if native_raw is None:
+                unread.append(chain.native_token)
+            elif native_raw > 0:
+                chain_balances[chain.native_token] = native_raw / (10**chain.native_decimals)
 
         reverted: list[str] = []
         for token_addr in token_addrs:
@@ -847,16 +857,81 @@ class WalletService:
         # sequentially inside the caller's 4s multicall budget, so a chain with a
         # few reverting tokens (ethereum had 3 misconfigured addresses) timed out
         # on every wallet whenever one fallback hit a slow endpoint.
-        if reverted:
+        if reverted and retry_failed:
             fallbacks = await asyncio.gather(
-                *(self.get_evm_token_balance(chain_name, sym, address) for sym in reverted),
-                return_exceptions=True,
+                *(
+                    _balance_or_none(
+                        self.get_evm_token_balance(
+                            chain_name, sym, address, strict=True, max_attempts=1
+                        )
+                    )
+                    for sym in reverted
+                )
             )
             for sym, fallback in zip(reverted, fallbacks):
-                if isinstance(fallback, (int, float)) and fallback > 0:
+                if fallback is None:
+                    unread.append(sym)
+                elif fallback > 0:
                     chain_balances[sym] = fallback
+        else:
+            unread.extend(reverted)
 
-        return chain_name, chain_balances
+        return ChainReading(time.time(), chain_balances, unread)
+
+    async def _read_evm_chain_batched(
+        self, chain_name: str, chain, address: str, timeout: float, retry_failed: bool = True
+    ) -> ChainReading:
+        """_fetch_evm_chain_multicall under the shared RPC limit, reporting endpoint health."""
+        try:
+            async with _balance_rpc_semaphore():
+                t0 = time.monotonic()
+                reading = await asyncio.wait_for(
+                    self._fetch_evm_chain_multicall(
+                        chain_name, chain, address, retry_failed=retry_failed
+                    ),
+                    timeout=timeout,
+                )
+        except asyncio.TimeoutError:
+            url = self._web3_cache_url(chain_name)
+            if url:
+                rpc_manager.report_failure(chain_name, url, "multicall_timeout")
+            self._invalidate_web3(chain_name)
+            logger.info(f"Balance multicall timed out on {chain_name}")
+            raise
+        # Feed the multicall path's outcome back to rpc_manager: it uses
+        # a cached per-chain Web3 that only fails over when the
+        # endpoint's circuit opens, and nothing on this path reported
+        # health — so a slow endpoint stayed selected indefinitely.
+        url = self._web3_cache_url(chain_name)
+        if url:
+            rpc_manager.report_success(chain_name, url, (time.monotonic() - t0) * 1000)
+        return reading
+
+    async def read_chains_once(self, address: str, chain_type: str, chains: set[str]) -> None:
+        """Read the given chains and save what came back (see balance_readings).
+
+        For request handlers: one batched call per EVM chain and nothing more. A
+        chain that fails stays unread instead of being retried token by token.
+        """
+        if chain_type != "evm":
+            # Each of these types has a single chain and reads it in a few calls.
+            await self._fetch_balances_live(address, chain_type)
+            return
+        names = sorted(chains)
+        results = await asyncio.gather(
+            *(
+                self._read_evm_chain_batched(
+                    name, CHAINS[name], address, timeout=4, retry_failed=False
+                )
+                for name in names
+            ),
+            return_exceptions=True,
+        )
+        await save_readings(
+            address,
+            chain_type,
+            {n: r for n, r in zip(names, results) if isinstance(r, ChainReading)},
+        )
 
     async def get_evm_token_balance(
         self,
@@ -864,10 +939,13 @@ class WalletService:
         token_symbol: str,
         address: str,
         strict: bool = False,
+        max_attempts: int = 3,
     ) -> float:
         """Get ERC20 token balance via direct aiohttp JSON-RPC (no executor).
 
-        strict=True raises BalanceUnavailableError instead of returning 0.0.
+        strict=True raises BalanceUnavailableError instead of returning 0.0, and
+        tries up to max_attempts endpoints first. Its subclass NoBalanceError
+        means the chain did answer, and the contract has no balance to give.
         """
         token_address = get_token_address(token_symbol, chain_name)
         if not token_address:
@@ -877,7 +955,9 @@ class WalletService:
 
         # Skip zero/null addresses (native tokens listed as 0x000...0)
         if token_address.replace("0x", "").strip("0") == "":
-            return await self.get_evm_native_balance(chain_name, address, strict=strict)
+            return await self.get_evm_native_balance(
+                chain_name, address, strict=strict, max_attempts=max_attempts
+            )
 
         # ABI-encode balanceOf(address): selector + 32-byte padded address
         selector = "70a08231"
@@ -890,11 +970,15 @@ class WalletService:
                 chain_name,
                 "eth_call",
                 [{"to": checksum_contract, "data": data}, "latest"],
-                max_attempts=3 if strict else 1,
+                max_attempts=max_attempts if strict else 1,
             )
             if not result or not str(result).startswith("0x"):
                 if strict:
                     raise BalanceUnavailableError(f"empty balanceOf result on {chain_name}")
+                return 0.0
+            if result == "0x":
+                if strict:
+                    raise NoBalanceError(f"no {token_symbol} contract on {chain_name}")
                 return 0.0
             balance_raw = int(result, 16)
             decimals = get_token_decimals(token_symbol, chain_name)
@@ -902,12 +986,14 @@ class WalletService:
         except BalanceUnavailableError:
             raise
         except Exception as e:
+            if strict and "revert" in str(e).lower():
+                raise NoBalanceError(f"{token_symbol} balanceOf reverted on {chain_name}") from e
             if strict:
                 raise BalanceUnavailableError(f"{chain_name} RPC unavailable: {e}") from e
             return 0.0
 
     async def get_evm_native_balance(
-        self, chain_name: str, address: str, strict: bool = False
+        self, chain_name: str, address: str, strict: bool = False, max_attempts: int = 3
     ) -> float:
         """Get native token balance (ETH, BNB, etc.) via direct aiohttp JSON-RPC.
 
@@ -934,7 +1020,7 @@ class WalletService:
                 chain_name,
                 "eth_getBalance",
                 [checksum, "latest"],
-                max_attempts=3 if strict else 1,
+                max_attempts=max_attempts if strict else 1,
             )
             if not result or not str(result).startswith("0x"):
                 if strict:
@@ -1004,7 +1090,9 @@ class WalletService:
                 f"fetching SOL for {address[:8]}...",
             )
             lamports = (native.get("result") or {}).get("value")
-            if isinstance(lamports, int) and lamports > 0:
+            if not isinstance(lamports, int):
+                raise ConnectionError("Solana RPC answered without a balance")
+            if lamports > 0:
                 balances["SOL"] = lamports / 1e9
 
             for program_id in SOLANA_TOKEN_PROGRAM_IDS:
@@ -1018,7 +1106,10 @@ class WalletService:
                     },
                     f"fetching token accounts for {address[:8]}...",
                 )
-                for account in (result.get("result") or {}).get("value") or []:
+                accounts = (result.get("result") or {}).get("value")
+                if not isinstance(accounts, list):
+                    raise ConnectionError("Solana RPC answered without token accounts")
+                for account in accounts:
                     try:
                         info = account["account"]["data"]["parsed"]["info"]
                         symbol = mint_to_symbol.get(info.get("mint"))
@@ -1140,6 +1231,82 @@ class WalletService:
             logger.warning(f"Failed to fetch TRC20 token balance for {address[:8]}...: {e}")
             return 0.0
 
+    async def get_tron_all_balances(self, address: str) -> dict[str, float]:
+        """TRX + every configured TRC20 balance from one TronGrid account call.
+
+        Raises ConnectionError on failure so callers don't take it for an empty wallet.
+        """
+        from bot.config.tokens import TOKENS
+
+        rpc_url = rpc_manager.get_rpc_url("tron") or "https://api.trongrid.io"
+        async with self._http_session() as session:
+            async with session.get(f"{rpc_url}/v1/accounts/{address}") as resp:
+                if resp.status != 200:
+                    raise ConnectionError(f"TronGrid HTTP {resp.status}")
+                result = await resp.json()
+        accounts = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(accounts, list) or result.get("success") is False:
+            raise ConnectionError("TronGrid answered without account data")
+
+        if accounts:
+            raw_by_contract = {"native": int(accounts[0].get("balance") or 0)}
+            for entry in accounts[0].get("trc20") or []:
+                raw_by_contract.update({contract: int(raw) for contract, raw in entry.items()})
+        else:
+            # Not activated: it has no TRX, but it can hold TRC20 tokens, because
+            # receiving them does not activate an address. Only the contracts know.
+            if _TRON_EMPTY_UNTIL.get(address, 0.0) > time.monotonic():
+                return {}
+            contracts = [
+                token.addresses["tron"]
+                for token in TOKENS.values()
+                if token.addresses.get("tron", "native") != "native"
+            ]
+            raws = await asyncio.gather(
+                *(self._get_trc20_balance_raw(rpc_url, c, address) for c in contracts)
+            )
+            raw_by_contract = dict(zip(contracts, raws))
+            if any(raws):
+                _TRON_EMPTY_UNTIL.pop(address, None)
+            else:
+                _TRON_EMPTY_UNTIL[address] = time.monotonic() + _TRON_EMPTY_TTL_SECONDS
+        balances: dict[str, float] = {}
+        for symbol, token in TOKENS.items():
+            raw = raw_by_contract.get(token.addresses.get("tron", ""), 0)
+            if raw > 0:
+                balances[symbol] = raw / 10 ** get_token_decimals(symbol, "tron")
+        return balances
+
+    async def _get_trc20_balance_raw(self, rpc_url: str, contract: str, address: str) -> int:
+        """balanceOf(address) on a TRC20 contract, in base units.
+
+        Works for addresses that were never activated. Raises ConnectionError
+        unless the contract answered with a number.
+        """
+        from bot.services.sunswap_api import _tron_address_to_hex
+
+        payload = {
+            "owner_address": "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb",  # zero address: a view call
+            "contract_address": contract,
+            "function_selector": "balanceOf(address)",
+            "parameter": _tron_address_to_hex(address),
+            "visible": True,
+        }
+        async with self._http_session() as session:
+            async with session.post(
+                f"{rpc_url}/wallet/triggerconstantcontract", json=payload
+            ) as resp:
+                if resp.status != 200:
+                    raise ConnectionError(f"TronGrid balanceOf HTTP {resp.status}")
+                data = await resp.json()
+        try:
+            outcome, word = data["result"], data["constant_result"][0]
+            if outcome.get("result") is True and "message" not in outcome and len(word) == 64:
+                return int(word, 16)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            pass
+        raise ConnectionError("TronGrid balanceOf gave no balance")
+
     # === Starknet ===
 
     @staticmethod
@@ -1231,10 +1398,15 @@ class WalletService:
             )
         raise ConnectionError(f"All Starknet RPCs failed for {method}: {last_error}")
 
-    async def get_starknet_token_balance_raw(self, token_symbol: str, address: str) -> int:
+    async def get_starknet_token_balance_raw(
+        self, token_symbol: str, address: str, *, strict: bool = False
+    ) -> int:
         """Get an ERC-20 token balance on Starknet as the integer u256 base units.
 
         Exact (no float round-trip) — use this for any on-chain amount math.
+
+        strict raises ConnectionError for every answer that is not a balance (an
+        RPC error, a malformed result), so it can't be taken for an empty wallet.
         """
         token_address = get_token_address(token_symbol, "starknet")
         if not token_address:
@@ -1252,6 +1424,8 @@ class WalletService:
                     "latest",
                 ],
             )
+            if strict and not (isinstance(result, list) and len(result) == 2):
+                raise ConnectionError(f"Starknet gave no {token_symbol} balance")
             if isinstance(result, dict) and "error" in result:
                 return 0
             if not isinstance(result, list) or not result:
@@ -1263,12 +1437,16 @@ class WalletService:
         except ConnectionError:
             raise  # Let RPC errors propagate to _safe_call
         except Exception as e:
+            if strict:
+                raise ConnectionError(f"Starknet {token_symbol} balance unreadable: {e}") from e
             logger.warning(f"Failed to fetch Starknet {token_symbol} balance: {e}")
             return 0
 
-    async def get_starknet_token_balance(self, token_symbol: str, address: str) -> float:
+    async def get_starknet_token_balance(
+        self, token_symbol: str, address: str, *, strict: bool = False
+    ) -> float:
         """Get an ERC-20 token balance on Starknet via starknet_call balanceOf (float, display)."""
-        raw = await self.get_starknet_token_balance_raw(token_symbol, address)
+        raw = await self.get_starknet_token_balance_raw(token_symbol, address, strict=strict)
         decimals = get_token_decimals(token_symbol, "starknet")
         return raw / (10**decimals)
 
@@ -1646,6 +1824,13 @@ class WalletService:
         GLOBAL_TIMEOUT = 20  # seconds for entire balance fetch
 
         balances: dict[str, dict[str, float]] = {}
+        readings: dict[str, ChainReading] = {}
+
+        def _note_reading(chain_name: str, held: dict[str, float], results: dict) -> None:
+            """Keep a token-by-token read, unless every call in it failed."""
+            unread = [sym for sym, res in results.items() if not isinstance(res, (int, float))]
+            if len(unread) < len(results):
+                readings[chain_name] = ChainReading(time.time(), held, unread)
 
         async def _safe_call(coro, default=0.0, label: str = ""):
             """Wrap an RPC call with a timeout. Returns None on RPC errors (not 0.0)."""
@@ -1716,31 +1901,16 @@ class WalletService:
             """Fetch all balances for a single EVM chain — Multicall3 batch first,
             per-token RPC calls as fallback. Returns (chain_name, None) when this
             read timed out, so the caller doesn't cache the partial result."""
-            t0 = time.monotonic()
             try:
-                async with _balance_rpc_semaphore():
-                    t0 = time.monotonic()
-                    result = await asyncio.wait_for(
-                        self._fetch_evm_chain_multicall(chain_name, chain, address),
-                        timeout=CALL_TIMEOUT,
-                    )
-                # Feed the multicall path's outcome back to rpc_manager: it uses
-                # a cached per-chain Web3 that only fails over when the
-                # endpoint's circuit opens, and nothing on this path reported
-                # health — so a slow endpoint stayed selected indefinitely.
-                url = self._web3_cache_url(chain_name)
-                if url:
-                    rpc_manager.report_success(chain_name, url, (time.monotonic() - t0) * 1000)
-                return result
+                reading = await self._read_evm_chain_batched(
+                    chain_name, chain, address, timeout=CALL_TIMEOUT
+                )
+                readings[chain_name] = reading
+                return chain_name, reading.balances
             except asyncio.TimeoutError:
                 # The chain's endpoint is slow: fanning out one call per token to
                 # it only multiplies load (this is what saturated the worker —
                 # ~94 concurrent calls per wallet). Report nothing for this chain.
-                url = self._web3_cache_url(chain_name)
-                if url:
-                    rpc_manager.report_failure(chain_name, url, "multicall_timeout")
-                self._invalidate_web3(chain_name)
-                logger.info(f"Balance multicall timed out on {chain_name}")
                 return chain_name, None
             except Exception as e:
                 logger.debug(
@@ -1755,7 +1925,14 @@ class WalletService:
 
             # Native balance
             tasks.append(
-                _safe_call(self.get_evm_native_balance(chain_name, address), label=chain_name)
+                _safe_call(
+                    _balance_or_none(
+                        self.get_evm_native_balance(
+                            chain_name, address, strict=True, max_attempts=1
+                        )
+                    ),
+                    label=chain_name,
+                )
             )
             task_keys.append(chain.native_token)
 
@@ -1764,7 +1941,11 @@ class WalletService:
                 if chain_name in token.addresses:
                     tasks.append(
                         _safe_call(
-                            self.get_evm_token_balance(chain_name, token_symbol, address),
+                            _balance_or_none(
+                                self.get_evm_token_balance(
+                                    chain_name, token_symbol, address, strict=True, max_attempts=1
+                                )
+                            ),
                             label=f"{chain_name}:{token_symbol}",
                         )
                     )
@@ -1775,6 +1956,7 @@ class WalletService:
             for key, result in zip(task_keys, results):
                 if isinstance(result, (int, float)) and result > 0:
                     chain_balances[key] = result
+            _note_reading(chain_name, chain_balances, dict(zip(task_keys, results)))
 
             return chain_name, chain_balances
 
@@ -1812,35 +1994,23 @@ class WalletService:
                         )
                         if chain_balances:
                             balances["solana"] = chain_balances
+                        readings["solana"] = ChainReading(time.time(), chain_balances, [])
                     except (ConnectionError, asyncio.TimeoutError) as e:
                         logger.warning(f"Solana balance fetch failed for {address[:8]}...: {e}")
                         # Mark that Solana fetch failed — prevents caching empty as truth
                         balances["_solana_rpc_failed"] = True
 
                 elif chain_type == "tron":
-                    chain_balances: dict[str, float] = {}
-
-                    tasks = []
-                    task_keys = []
-
-                    tasks.append(_safe_call(self.get_tron_native_balance(address)))
-                    task_keys.append("TRX")
-
-                    for token_symbol, token in TOKENS.items():
-                        if "tron" in token.addresses and token.addresses["tron"] != "native":
-                            tasks.append(
-                                _safe_call(self.get_tron_token_balance(token_symbol, address))
-                            )
-                            task_keys.append(token_symbol)
-
-                    results = await asyncio.gather(*tasks, return_exceptions=True)
-
-                    for key, result in zip(task_keys, results):
-                        if isinstance(result, (int, float)) and result > 0:
-                            chain_balances[key] = result
-
-                    if chain_balances:
-                        balances["tron"] = chain_balances
+                    try:
+                        chain_balances = await asyncio.wait_for(
+                            self.get_tron_all_balances(address), timeout=CALL_TIMEOUT
+                        )
+                        if chain_balances:
+                            balances["tron"] = chain_balances
+                        readings["tron"] = ChainReading(time.time(), chain_balances, [])
+                    except Exception as e:
+                        logger.warning(f"Tron balance fetch failed for {address[:8]}...: {e}")
+                        balances["_rpc_failed"] = True
 
                 elif chain_type == "starknet":
                     chain_balances: dict[str, float] = {}
@@ -1851,7 +2021,11 @@ class WalletService:
                     for token_symbol, token in TOKENS.items():
                         if "starknet" in token.addresses:
                             tasks.append(
-                                _safe_call(self.get_starknet_token_balance(token_symbol, address))
+                                _safe_call(
+                                    self.get_starknet_token_balance(
+                                        token_symbol, address, strict=True
+                                    )
+                                )
                             )
                             task_keys.append(token_symbol)
 
@@ -1863,12 +2037,16 @@ class WalletService:
 
                     if chain_balances:
                         balances["starknet"] = chain_balances
+                    if None in results:
+                        balances["_rpc_failed"] = True  # partial: don't cache as truth
+                    _note_reading("starknet", chain_balances, dict(zip(task_keys, results)))
 
         except asyncio.TimeoutError:
             logger.warning(f"Global timeout fetching balances for {address}")
             # Chains still in flight are missing: partial, don't cache as truth.
             balances["_rpc_failed"] = True
 
+        await save_readings(address, chain_type, readings)
         return balances
 
     # === Transaction Signing ===
@@ -2219,6 +2397,24 @@ def _balance_rpc_semaphore() -> asyncio.Semaphore:
 
 class BalanceUnavailableError(Exception):
     """A balance could not be read (RPC failure) — distinct from a zero balance."""
+
+
+class NoBalanceError(BalanceUnavailableError):
+    """The chain answered, but there is no such contract or its balanceOf reverts.
+
+    Pre-trade checks treat it like any unavailable balance. For a portfolio it
+    means the wallet holds nothing there: unlike an outage, waiting won't help.
+    """
+
+
+async def _balance_or_none(balance) -> float | None:
+    """Await a strict balance read. None means it could not be read."""
+    try:
+        return await balance
+    except NoBalanceError:
+        return 0.0
+    except Exception:
+        return None
 
 
 class InvalidTransactionError(ValueError):

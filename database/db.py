@@ -289,6 +289,11 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
         # Token Intel / Dev Tracking — watched deployers + detected new deploys
         from bot.models.intel import DeployerWatch, DeployerWatchHit
 
+        # Terminal portfolio chart (total wallet value over time)
+        from bot.models.portfolio_snapshot import PortfolioValueSnapshot
+
+        _create_table_under_lock(engine, PortfolioValueSnapshot.__table__)
+
         # AEGIS per-user trust adaptation (Phase 2.3 of docs/plans/aegis-fork-extend.md)
         from bot.models.aegis_trust import AegisUserTrust
 
@@ -363,6 +368,30 @@ def _reconcile_cross_orm_tables(db_engine) -> None:
             )
     except Exception as e:
         logger.warning("cross-ORM table reconcile skipped: %s", e)
+
+
+def _create_table_under_lock(db_engine, table) -> None:
+    """Create a new table while other booting services wait for it.
+
+    python-api and python-worker boot together on a deploy. If both let
+    ``create_all`` create a new table, the slower one gets a duplicate-table
+    error and starts without a database. The lock makes it wait and then find
+    the table. Best effort: if this fails, ``create_all`` still creates it.
+    """
+    # A fresh database has no users table to reference yet; create_all does it all.
+    if db_engine.dialect.name != "postgresql" or not inspect(db_engine).has_table("users"):
+        return
+    try:
+        with db_engine.begin() as conn:
+            # Also bounds the wait for the locks that foreign keys need.
+            conn.execute(text("SET LOCAL lock_timeout = '10s'"))
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:name))"),
+                {"name": f"migrate:{table.name}"},
+            )
+            table.create(conn, checkfirst=True)
+    except Exception as e:
+        logger.warning("%s was not created ahead of the other tables: %s", table.name, e)
 
 
 def _ensure_schema(db_engine) -> None:
