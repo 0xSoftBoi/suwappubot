@@ -36,6 +36,7 @@ import {
 	autopilotAdminRoutes,
 	autopilotRoutes,
 	billingRoutes,
+	clobRoutes,
 	createPythonProxyRoutes,
 	createTerminalSwapProxyRoutes,
 	dataRoutes,
@@ -99,6 +100,8 @@ export interface AppConfig {
 	// is mounted (see index.ts — decoded from EnvService at boot).
 	hackathonTrustLayer?: boolean | undefined
 	hackathonArbiter?: boolean | undefined
+	// Simulated order book at /v1/clob. Decided in index.ts; never true in production.
+	clobSim?: boolean | undefined
 }
 
 // Per-request context variables set by middleware (see request-ID middleware below).
@@ -230,6 +233,14 @@ export function createApp(config: AppConfig) {
 		app.use('/hackathon/arbiter/*', bodyLimit({ maxSize: 64 * 1024 }))
 		app.use('/hackathon/arbiter/*', ipRateLimit(120))
 		app.route('/hackathon/arbiter', arbiterRoutes)
+	}
+
+	// Simulated order book for integration work. Unmounted by default and never mounted
+	// in production: it moves no funds and forgets every order on restart.
+	if (config.clobSim) {
+		app.use('/v1/clob/*', bodyLimit({ maxSize: 4 * 1024 }))
+		app.use('/v1/clob/*', ipRateLimit(240))
+		app.route('/v1/clob', clobRoutes)
 	}
 
 	// MONEY-PATH: standalone Terminal's POST swap contract still lives in Python.
