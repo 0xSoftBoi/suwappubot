@@ -104,7 +104,7 @@ export default defineRailway(() => {
   });
   const pythonApi = service("python-api", {
     source: suwappubot2,
-    build: { buildEnvironment: "V3", builder: "DOCKERFILE", dockerfilePath: "api/Dockerfile.railway", watchPatterns: ["/api/**", "/bot/**", "/database/**", "/requirements*.txt", "/pyproject.toml", "/uv.lock", "/railway.python-api.json"] },
+    build: { buildEnvironment: "V3", builder: "DOCKERFILE", dockerfilePath: "api/Dockerfile.railway", watchPatterns: ["/api/**", "/bot/**", "/database/**", "/scripts/replay/**", "/requirements*.txt", "/pyproject.toml", "/uv.lock", "/railway.python-api.json"] },
     replicas: { "us-west2": 1 },
     deploy: { restartPolicyType: "NEVER", sleepApplication: true },
   });

@@ -49,6 +49,10 @@ class StakingService:
                 session.rollback()
                 raise ValueError(f"Insufficient points (need {points_to_burn}) or user not found")
 
+            # No point_transactions row is written for this burn: the ledger
+            # reconciler's replay (scripts/replay) reads token_claims as the spend
+            # event instead. Adding a point_transactions row here would make the
+            # replay count the burn twice.
             claim = TokenClaim(
                 user_id=user_id,
                 wallet_address=wallet_address.lower(),
