@@ -24,6 +24,7 @@ from typing import Optional, List
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from web3 import Web3
+from web3.exceptions import TransactionNotFound
 from sqlalchemy.exc import IntegrityError
 import aiohttp
 import base64
@@ -8850,13 +8851,34 @@ class SwapEngine:
 
         await run_in_db(_work)
 
-    async def check_status(self, swap_tx: SwapTransaction) -> SwapTransaction:
-        """
-        Check the status of a swap transaction.
+    # Outcomes that are final. A manual refresh may write one of these onto an
+    # open row, and may never replace one.
+    _SETTLED_STATUSES = (
+        SwapStatus.COMPLETED.value,
+        SwapStatus.FAILED.value,
+        SwapStatus.CANCELLED.value,
+    )
 
-        Updates the SwapTransaction record and returns it.
+    async def check_status(
+        self, swap_tx: SwapTransaction, *, user_id: Optional[int] = None
+    ) -> SwapTransaction:
         """
-        if not swap_tx.tx_hash:
+        Look a swap up on chain (or at its bridge) and record a final outcome.
+
+        Pass ``user_id`` (``users.id``) whenever the check runs on behalf of a
+        user: a swap that belongs to someone else raises ``SwapError`` before
+        anything is read from a provider or written. Internal callers that act
+        for the system itself leave it out.
+
+        Only a final outcome is written, and only onto a row that has none.
+        "Not settled yet" is not news: tx_poller owns the in-flight statuses,
+        and overwriting one here could park a row in a status the poller does
+        not select again.
+        """
+        if user_id is not None and swap_tx.user_id != user_id:
+            raise SwapError("Swap not found")
+
+        if not swap_tx.tx_hash or swap_tx.status in self._SETTLED_STATUSES:
             return swap_tx
 
         if swap_tx.route_provider == "jupiter":
@@ -8875,19 +8897,30 @@ class SwapEngine:
                 # Same-chain EVM swap
                 status = await self._check_evm_tx_status(swap_tx)
 
-        # Update database
-        def _update_status():
+        if status not in (SwapStatus.COMPLETED.value, SwapStatus.FAILED.value):
+            return swap_tx
+
+        # Row lock for the same reason as TransactionPoller._apply_status_update:
+        # both can settle the same row, and the first outcome must stand.
+        def _settle() -> Optional[str]:
             with get_session() as session:
-                tx = session.query(SwapTransaction).filter(SwapTransaction.id == swap_tx.id).first()
-                tx.status = status
-                if status == SwapStatus.COMPLETED.value:
-                    from datetime import datetime, timezone
+                tx = (
+                    session.query(SwapTransaction)
+                    .filter(SwapTransaction.id == swap_tx.id)
+                    .with_for_update()
+                    .first()
+                )
+                if not tx:
+                    return None
+                if tx.status not in self._SETTLED_STATUSES:
+                    tx.status = status
+                    if status == SwapStatus.COMPLETED.value:
+                        tx.completed_at = datetime.now(timezone.utc)
+                return tx.status
 
-                    tx.completed_at = datetime.now(timezone.utc)
-
-        await run_in_db(_update_status)
-
-        swap_tx.status = status
+        settled = await run_in_db(_settle)
+        if settled:
+            swap_tx.status = settled
         return swap_tx
 
     async def _check_solana_tx_status(self, tx_hash: str) -> str:
@@ -8950,7 +8983,7 @@ class SwapEngine:
             return SwapStatus.PENDING.value
         except Exception as e:
             logger.error(f"TRON status check failed for {tx_hash}: {e}")
-            return SwapStatus.FAILED.value
+            return SwapStatus.PENDING.value
 
     async def _check_evm_tx_status(self, swap_tx: SwapTransaction) -> str:
         """Check EVM transaction status."""
@@ -8958,9 +8991,7 @@ class SwapEngine:
             web3 = self.wallet_service._get_web3(swap_tx.from_chain)
             # web3.py normalizes a bare hex string itself (verified live: both
             # spellings return the same receipt), so this is defensive rather
-            # than a live break. It matters because the bare `except Exception`
-            # below returns FAILED -- any future raise on a malformed hash
-            # would mark a real, mined swap as failed.
+            # than a live break.
             receipt = await asyncio.to_thread(
                 lambda: web3.eth.get_transaction_receipt(rpc_tx_hash(swap_tx.tx_hash))
             )
@@ -8975,9 +9006,15 @@ class SwapEngine:
         except (ConnectionError, TimeoutError, OSError) as e:
             logger.debug(f"EVM status check transient error for {swap_tx.tx_hash}: {e}")
             return SwapStatus.PENDING.value
+        except TransactionNotFound:
+            # web3 raises this instead of returning None while a transaction
+            # has no receipt yet, so it means "not mined", not "failed".
+            return SwapStatus.PENDING.value
         except Exception as e:
+            # Only a receipt with status 0 proves a revert. A check that could
+            # not run proves nothing.
             logger.error(f"EVM status check failed for {swap_tx.tx_hash}: {e}")
-            return SwapStatus.FAILED.value
+            return SwapStatus.PENDING.value
 
     async def _check_lifi_status(self, swap_tx: SwapTransaction) -> str:
         """Check cross-chain swap status via Li.Fi."""
@@ -8989,6 +9026,12 @@ class SwapEngine:
                 from_chain=swap_tx.from_chain,
                 to_chain=swap_tx.to_chain,
             )
+
+            if status.status == "DONE" and (status.substatus or "").upper() == "REFUNDED":
+                # The funds came back on the origin chain, so this swap did not
+                # complete. Leave the row open: tx_poller settles it as FAILED
+                # and stores the refund reason with it.
+                return SwapStatus.CONFIRMING.value
 
             if status.status == "DONE":
                 # Update destination tx hash
@@ -9020,7 +9063,7 @@ class SwapEngine:
             return SwapStatus.CONFIRMING.value
         except Exception as e:
             logger.error(f"Li.Fi status check failed for {swap_tx.tx_hash}: {e}")
-            return SwapStatus.FAILED.value
+            return SwapStatus.CONFIRMING.value
 
     async def _check_0x_cross_chain_status(self, swap_tx: SwapTransaction) -> str:
         """Check a 0x Cross-Chain route through destination settlement."""
