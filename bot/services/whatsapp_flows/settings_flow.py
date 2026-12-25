@@ -3,7 +3,7 @@
 Covers:
   - Slippage (existing, preserved)
   - Notifications toggle (existing, preserved)
-  - Panic Sell toggle (existing, preserved)
+  - Panic Sell toggle (shown as unavailable while the service isn't running)
   - MEV Protection toggle (Pro-gated)
   - Transaction speed preset (slow / normal / fast)
   - Default chain
@@ -52,6 +52,13 @@ def _pro_tiers():
 
 
 # ---- helpers ----------------------------------------------------------------
+
+
+def _panic_sell_running() -> bool:
+    """Whether the service behind the Panic Sell toggle is live (lazy import)."""
+    from bot.services.token_security.rug_service import rug_service
+
+    return rug_service.is_running
 
 
 def _get_or_create_settings(session, user_db_id: int):
@@ -130,7 +137,10 @@ class SettingsFlow(BaseWhatsAppFlow):
 
         slippage_pct = d["slippage_bps"] / 100
         notif_icon = "On" if d["notify"] else "Off"
-        panic_icon = "On" if d["panic"] else "Off"
+        if _panic_sell_running():
+            panic_icon = "On" if d["panic"] else "Off"
+        else:
+            panic_icon = "not active" if d["panic"] else "unavailable"
         mev_icon = "On" if d["mev"] else "Off"
         speed = d["speed"].capitalize()
         chain = d["chain"].capitalize()
@@ -238,6 +248,12 @@ class SettingsFlow(BaseWhatsAppFlow):
             )
 
         elif text == "toggle_panic":
+            if not _panic_sell_running():
+                await self._clear(user_id)
+                return FlowResponse(
+                    "Automatic Panic Sell isn't available right now. "
+                    "Nothing will be sold for you. Your setting was not changed."
+                )
             return await self._toggle_user_settings(
                 user_id, db_uid, "panic_sell_enabled", also_user_field="panic_sell_enabled"
             )
