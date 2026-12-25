@@ -51,6 +51,7 @@ CAT_USER_REJECTED = "user_rejected"
 CAT_NO_ROUTE = "no_route"
 CAT_UNSUPPORTED = "unsupported"
 CAT_ALLOWLIST_GATED = "allowlist_gated"
+CAT_SCREENING_UNAVAILABLE = "screening_unavailable"
 CAT_UNKNOWN = "unknown"
 
 
@@ -230,6 +231,16 @@ _CATEGORY_COPY: dict[str, dict[str, Any]] = {
         "action_payload": {"retry": False},
         "is_fund_loss": False,
     },
+    CAT_SCREENING_UNAVAILABLE: {
+        "title": "Security checks are briefly down",
+        "explanation": (
+            "We couldn't run our sanctions screening, so we didn't start this swap. "
+            "Your funds are safe — nothing was spent."
+        ),
+        "next_action": "Try again in a few minutes.",
+        "action_payload": {"retry": True, "button_text": "🔄 Try again"},
+        "is_fund_loss": False,
+    },
     CAT_UNKNOWN: {
         "title": "We hit a snag completing your swap",
         "explanation": (
@@ -261,6 +272,7 @@ _CODE_TO_CATEGORY: dict[ErrorCode, str] = {
     ErrorCode.PRICE_IMPACT_TOO_HIGH: CAT_SLIPPAGE_EXCEEDED,
     ErrorCode.CHAIN_NOT_SUPPORTED: CAT_UNSUPPORTED,
     ErrorCode.TOKEN_NOT_SUPPORTED: CAT_UNSUPPORTED,
+    ErrorCode.SCREENING_UNAVAILABLE: CAT_SCREENING_UNAVAILABLE,
 }
 
 

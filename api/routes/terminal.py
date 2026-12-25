@@ -2286,6 +2286,7 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
         WithdrawalsPausedError,
         PostBroadcastAmbiguous,
         ComplianceBlockedError,
+        ComplianceUnavailableError,
         quantize_to_decimals,
     )
     from bot.models.custodial import TransactionType
@@ -2430,6 +2431,8 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
             user_id=uid, chain=chain, token_symbol=token, amount=amount, operation="add"
         )
         hot_wallet_service.release_claimed_transaction(claimed_tx_id)
+        if isinstance(exc, ComplianceUnavailableError):
+            raise HTTPException(status_code=503, detail=str(exc))
         raise HTTPException(
             status_code=403,
             detail="This withdrawal cannot be completed due to compliance restrictions.",

@@ -19,8 +19,10 @@ from bot.models.advanced import (
 )
 from bot.models.swap import SwapStatus, SwapTransaction
 from bot.models.favorites import UserSettings
+from bot.services.compliance import compliance_service
 from bot.services.price_service import price_service
 from bot.services.swap_engine import SwapEngine
+from bot.utils.exceptions import ScreeningUnavailableError
 from database.db import get_session, run_in_db
 
 logger = logging.getLogger(__name__)
@@ -875,6 +877,11 @@ class OrderService:
         )
 
         try:
+            # execute_swap would refuse anyway. Asking first saves a provider quote
+            # per order per tick while the sanctions list is down.
+            if compliance_service.screening_unavailable:
+                raise ScreeningUnavailableError()
+
             # 1. Get Wallet
             from bot.services.wallet import WalletService
 
@@ -1052,6 +1059,17 @@ class OrderService:
                         order, reason, needs_verification=needs_verification
                     )
 
+        except ScreeningUnavailableError:
+            # An outage on our side, raised before anything was signed or recorded.
+            # Failing the order would kill a stop-loss for good, so it goes back to
+            # PENDING and the next ticks try again while its price condition holds.
+            requeued = await run_in_db(lambda: self._requeue_limit_order(order.id))
+            logger.warning(
+                "Limit order %d not executed: sanctions screening is unavailable. %s",
+                order.id,
+                "Back to PENDING." if requeued else "Its status had already changed; left alone.",
+            )
+
         except Exception as e:
             logger.error(f"Limit order execution failed for order {order.id}: {e}")
             # Record WHY and tell the user. This path used to write a bare
@@ -1135,6 +1153,31 @@ class OrderService:
                     order.id,
                     notify_exc,
                 )
+
+    @staticmethod
+    def _requeue_limit_order(order_id: int) -> bool:
+        """Put a TRIGGERED limit order back to PENDING. True if it changed.
+
+        Only for an attempt known to have ended before a swap row or a broadcast.
+        Conditional on TRIGGERED, like _fail_limit_order: if another replica's
+        reconciliation pass got here first, its verdict stands.
+        """
+        with get_session() as session:
+            changed = (
+                session.query(LimitOrder)
+                .filter(
+                    LimitOrder.id == order_id,
+                    LimitOrder.status == OrderStatus.TRIGGERED.value,
+                )
+                .update(
+                    {
+                        LimitOrder.status: OrderStatus.PENDING.value,
+                        LimitOrder.execution_price: None,
+                    },
+                    synchronize_session=False,
+                )
+            )
+            return bool(changed)
 
     @staticmethod
     def _complete_limit_order(order_id: int, tx_hash: Optional[str]):
