@@ -20,6 +20,7 @@ from bot.config.settings import settings
 from bot.services.rpc_manager import rpc_manager
 from bot.utils.tx_hash import canonical_tx_hash, rpc_tx_hash, tx_hash_variants
 from bot.services.across_api import AcrossAPI
+from bot.services.layerzero_api import LayerZeroAPI
 from bot.services.lifi_api import LiFiAPI
 from bot.services.zerox_api import ZeroXAPI, ZEROX_CHAIN_IDS
 from bot.services.legacy_swap_execution_adapter import project_legacy_swap
@@ -53,6 +54,7 @@ class TransactionPoller:
         self._lifi = LiFiAPI()
         self._zerox = ZeroXAPI()
         self._across = AcrossAPI()
+        self._layerzero = LayerZeroAPI()
         # Active Solana websocket watchers keyed by tx id (avoid duplicate subscriptions)
         self._ws_watchers: dict[int, asyncio.Task] = {}
         logger.info(f"Transaction poller initialized (interval: {poll_interval}s)")
@@ -170,14 +172,17 @@ class TransactionPoller:
                         # bridge leg to settle), and the poller itself never
                         # writes CONFIRMING on that path.
                         #
-                        # Across: deposit status, with the same cross-chain
-                        # predicate as its route.
+                        # Across: deposit status, and Stargate/USDT0:
+                        # LayerZero message status, each with the same
+                        # cross-chain predicate as its route.
                         and_(
                             SwapTransaction.status == SwapStatus.CONFIRMING.value,
                             or_(
                                 SwapTransaction.route_provider == "0x_crosschain",
                                 and_(
-                                    SwapTransaction.route_provider.in_(["lifi", "across"]),
+                                    SwapTransaction.route_provider.in_(
+                                        ["lifi", "across", *self._LAYERZERO_PROVIDERS]
+                                    ),
                                     SwapTransaction.from_chain != SwapTransaction.to_chain,
                                 ),
                             ),
@@ -1153,15 +1158,21 @@ class TransactionPoller:
         ):
             return await self._check_across_status_dict(tx_dict)
 
+        if (
+            tx_dict.get("route_provider") in self._LAYERZERO_PROVIDERS
+            and tx_dict["from_chain"] != tx_dict["to_chain"]
+        ):
+            return await self._check_layerzero_status_dict(tx_dict)
+
         if chain.chain_type == ChainType.EVM:
             rpc_url = rpc_manager.get_rpc_url(chain.name)
             # The "stay CONFIRMING on a mined origin receipt" refusal below
             # only applies to providers with their own destination-fill check
-            # (0x Cross-Chain and Across, both routed away above). So a mined
-            # receipt here completes the row -- the legacy behavior for
-            # bridges like CCTP or LayerZero that have no such check and would
-            # otherwise get stuck in CONFIRMING forever (the poller only
-            # re-queries CONFIRMING rows for providers it can check).
+            # (0x Cross-Chain, Across and LayerZero, all routed away above). So
+            # a mined receipt here completes the row -- the legacy behavior for
+            # bridges like CCTP that have no such check and would otherwise get
+            # stuck in CONFIRMING forever (the poller only re-queries
+            # CONFIRMING rows for providers it can check).
             status = await self._check_evm_tx(
                 tx_hash, rpc_url, provider=tx_dict.get("route_provider")
             )
@@ -1321,17 +1332,59 @@ class TransactionPoller:
         except Exception as e:
             logger.error(f"Across status check error: {type(e).__name__}: {e}")
 
-        # No verdict from Across. The origin receipt can still prove a revert,
-        # but a mined one only means CONFIRMING (see _check_evm_tx). A row that
-        # is already CONFIRMING has a mined origin and nothing more to learn.
+        return await self._bridge_status_without_verdict(tx_dict), None
+
+    async def _bridge_status_without_verdict(self, tx_dict: dict) -> Optional[str]:
+        """Status of a bridge row whose provider gave no verdict this pass.
+
+        The origin receipt can still prove a revert, but a mined one only means
+        CONFIRMING (see _check_evm_tx). A row that is already CONFIRMING has a
+        mined origin and nothing more to learn.
+        """
         if tx_dict.get("status") == SwapStatus.CONFIRMING.value:
-            return SwapStatus.CONFIRMING.value, None
-        status = await self._check_evm_tx(
+            return SwapStatus.CONFIRMING.value
+        return await self._check_evm_tx(
             tx_dict["tx_hash"],
             rpc_manager.get_rpc_url(tx_dict["from_chain"]),
-            provider="across",
+            provider=tx_dict["route_provider"],
         )
-        return status, None
+
+    # Both send one LayerZero message from the origin transaction: Stargate V2
+    # pools ("layerzero") and the USDT0 OFT.
+    _LAYERZERO_PROVIDERS = frozenset({"layerzero", "usdt0"})
+
+    async def _check_layerzero_status_dict(
+        self, tx_dict: dict
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Check a Stargate or USDT0 bridge through its LayerZero message.
+
+        Same rules as _check_across_status_dict: only LayerZero's own answer
+        completes the row after the origin transaction mines, and an
+        unreachable API leaves it pending until it ages out of the poll window.
+
+        LayerZero has no refund. A message that failed or is blocked on the
+        destination leaves the funds in the bridge, usually for a later retry,
+        so no message status is reported as FAILED: that notice tells the user
+        the funds are still in their wallet and offers a retry.
+        """
+        try:
+            result = await asyncio.wait_for(
+                self._layerzero.get_transaction_status(tx_dict["tx_hash"]),
+                timeout=10,
+            )
+            if result.status == "DELIVERED":
+                return SwapStatus.COMPLETED.value, result.dst_tx_hash
+            if result.status != "NOT_FOUND":
+                if result.status not in ("INFLIGHT", "CONFIRMING"):
+                    logger.warning(
+                        f"LayerZero message for tx {tx_dict.get('id')} is "
+                        f"{result.status}: not delivered, may need manual recovery"
+                    )
+                return SwapStatus.CONFIRMING.value, None
+        except Exception as e:
+            logger.error(f"LayerZero status check error: {type(e).__name__}: {e}")
+
+        return await self._bridge_status_without_verdict(tx_dict), None
 
     # A consecutive-poll counter is too aggressive and irreversible -- a
     # short 0x API blip could burn through it in minutes at the poller's
@@ -1617,7 +1670,7 @@ class TransactionPoller:
     # provider (including ones with no dedicated cross-chain status check,
     # e.g. "cctp") keeps the legacy behavior of completing on a mined
     # receipt, since there is no other path that will ever resolve them.
-    _PROVIDERS_WITH_DEST_FILL_CHECK = frozenset({"0x_crosschain", "across"})
+    _PROVIDERS_WITH_DEST_FILL_CHECK = frozenset({"0x_crosschain", "across"}) | _LAYERZERO_PROVIDERS
 
     async def _check_evm_tx(
         self, tx_hash: str, rpc_url: str, provider: Optional[str] = None

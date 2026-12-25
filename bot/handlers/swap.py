@@ -1557,7 +1557,7 @@ async def _run_confirmed_swap(edit, context: ContextTypes.DEFAULT_TYPE) -> int:
         total_points = 0
 
         for swap_tx in swap_results:
-            if swap_tx.status == SwapStatus.SUBMITTED.value:
+            if swap_tx.status in (SwapStatus.SUBMITTED.value, SwapStatus.CONFIRMING.value):
                 num_success += 1
                 fee_amount = swap_data.get("fee_amount", 0)
                 fee_percentage = swap_data.get("fee_percentage", 1.0)

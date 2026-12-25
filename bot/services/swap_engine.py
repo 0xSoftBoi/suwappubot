@@ -8859,8 +8859,11 @@ class SwapEngine:
         if not swap_tx.tx_hash:
             return swap_tx
 
-        if swap_tx.route_provider == "across" and swap_tx.from_chain != swap_tx.to_chain:
-            return await self._refresh_across_status(swap_tx)
+        if (
+            swap_tx.route_provider in ("across", "layerzero", "usdt0")
+            and swap_tx.from_chain != swap_tx.to_chain
+        ):
+            return await self._refresh_bridge_status(swap_tx)
 
         if swap_tx.route_provider == "jupiter":
             # Check Solana transaction status
@@ -8893,12 +8896,13 @@ class SwapEngine:
         swap_tx.status = status
         return swap_tx
 
-    async def _refresh_across_status(self, swap_tx: SwapTransaction) -> SwapTransaction:
-        """Manual refresh for an Across bridge, using the poller's own check and writer.
+    async def _refresh_bridge_status(self, swap_tx: SwapTransaction) -> SwapTransaction:
+        """Manual refresh for a direct bridge, using the poller's own check and writer.
 
-        Li.Fi does not know Across deposits, so its status API must not decide
-        this row. Only a final outcome is written; "still bridging" and "could
-        not check" leave the row as the poller last recorded it.
+        Li.Fi does not know Across, Stargate or USDT0 transfers that it did not
+        send, so its status API must not decide this row. Only a final outcome is
+        written; "still bridging" and "could not check" leave the row as the
+        poller last recorded it.
         """
         from bot.services.tx_poller import tx_poller
 
@@ -8922,7 +8926,7 @@ class SwapEngine:
                 "error_message",
             )
         }
-        status, dest_tx_hash = await tx_poller._check_across_status_dict(tx_dict)
+        status, dest_tx_hash = await tx_poller._check_tx_status_dict(tx_dict)
         if status not in final:
             return swap_tx
         await tx_poller._apply_status_update(tx_dict, status, dest_tx_hash)

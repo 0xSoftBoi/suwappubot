@@ -880,7 +880,11 @@ class CopyService:
                 return []
             if swap.idempotency_key and swap.idempotency_key.startswith("copy_"):
                 return []
-            if swap.status not in [SwapStatus.SUBMITTED.value, SwapStatus.COMPLETED.value]:
+            if swap.status not in [
+                SwapStatus.SUBMITTED.value,
+                SwapStatus.CONFIRMING.value,
+                SwapStatus.COMPLETED.value,
+            ]:
                 return []
             try:
                 amount_usd = float(swap.from_amount_usd or 0)
@@ -1172,6 +1176,7 @@ class CopyService:
             # counters and points for a swap that may never have landed.
             if not swap_tx or swap_tx.status not in (
                 SwapStatus.SUBMITTED.value,
+                SwapStatus.CONFIRMING.value,
                 SwapStatus.COMPLETED.value,
             ):
                 observed = swap_tx.status if swap_tx else "no record"

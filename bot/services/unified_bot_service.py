@@ -230,7 +230,9 @@ class UnifiedBotService:
             lines = ["📜 *Recent History*\n"]
             for s in swaps:
                 status = (
-                    "✅" if s.status == "completed" else "⏳" if s.status == "pending" else "❌"
+                    "✅"
+                    if s.status == "completed"
+                    else "⏳" if s.status in ("pending", "submitted", "confirming") else "❌"
                 )
                 lines.append(
                     f"{status} `{s.created_at.strftime('%m/%d')}` {s.from_token} → {s.to_token}"

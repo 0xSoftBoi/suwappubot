@@ -68,7 +68,7 @@ export interface SwapExecuteResult {
 
 export interface SwapStatusResponse {
   id: number
-  status: 'pending' | 'signed' | 'submitted' | 'completed' | 'failed'
+  status: 'pending' | 'signed' | 'submitted' | 'confirming' | 'completed' | 'failed'
   fromChain: string
   toChain: string
   fromToken: string
