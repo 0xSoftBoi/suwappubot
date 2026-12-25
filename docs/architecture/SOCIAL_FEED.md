@@ -41,7 +41,8 @@ touch the swap engine, the transaction poller or any RPC.
 | `swap.corrected` | The realized output arrived later. Same `rootId`, higher `revision` |
 | `swap.retracted` | The swap did not complete after all. Drop the card |
 | `token.momentum` | Three or more sharing traders bought one token within an hour. Hidden again if one of them stops sharing |
-| `actor.withdrawn` | A trader stopped sharing. Drop their cards with a lower cursor |
+| `actor.withdrawn` | A trader stopped sharing, or is no longer shown to this viewer. Drop their cards with a lower cursor |
+| `card.removed` | An operator hid the card with this `rootId`. Drop it. No actor, no reason |
 
 Rows are never updated. `idempotency_key` is unique, so retries and a second
 worker cannot create a second card. Writers hold a Postgres advisory lock, which
@@ -67,14 +68,15 @@ token relevance 0.10, trade size 0.10, minus a safety penalty and a penalty for
 each further card by the same trader. Size can never outweigh the rest, and a
 hidden size counts as average. The order is fixed on the first page and kept for
 the scroll, but consent and mutes are checked again on every page. `explain=true`
-returns each part.
+returns each part except the safety penalty.
 
 Each card has:
 
 - `action`: whether it can be traded, and why not. `market` names a chain and a
   token only. It never carries the original route, amount or calldata.
 - `risk`: a link to `GET /webapp/social/events/{id}/risk`. The best result is
-  `no_warnings`. There is no "safe".
+  `no_warnings`. There is no "safe". `notices` lists neutral remarks about activity
+  in the feed as `{code, text}`.
 
 `PUT` and `DELETE /webapp/social/follows/{traderId}` follow and unfollow on the
 feed (`social_follows`). A follow never starts copying and never reads or writes
@@ -88,3 +90,19 @@ The terminal reaches these routes through the explicit allowlist in
 
 New readers must go through `visibility.visible_events` and
 `ViewerScope.allows`, and pass rows through `drop_thin_momentum`. Querying the table directly skips consent.
+
+## Safety
+
+Blocks, reports, moderation, the kill switch and the gates for comments and live
+video are in [SOCIAL_SAFETY.md](SOCIAL_SAFETY.md). For anyone writing a reader:
+
+- `load_viewer_scope` includes blocks in both directions. After `allows`, pass the
+  payload through `ViewerScope.redact`, which removes a blocked trader's name from
+  somebody else's copied trade.
+- Suspended traders and hidden cards are already left out of `visible_events`,
+  `public_buyers` and `related_profiles`.
+- Use `sharing_trader` to look up a trader by public id for a viewer. It gives the
+  same answer for private, not sharing, suspended and blocked. Answers that differ
+  between those tell a person that they were blocked.
+- `require_feed` applies the kill switch by method and path. A new route that lets
+  people protect themselves has to be added to the exceptions in `switch.py`.

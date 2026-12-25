@@ -11,7 +11,9 @@ from sqlalchemy.orm import Session
 
 from bot.models.copy_trading import TraderProfile
 from bot.models.social_feed import SocialPreference
-from bot.services.social_feed.serialize import public_name
+from bot.services.social_feed import names
+from bot.services.social_feed.serialize import iso, public_name
+from bot.services.social_feed.visibility import suspension_until
 
 
 class InvalidPublicName(Exception):
@@ -43,12 +45,17 @@ def sharing_state(session: Session, user_id: int) -> dict:
     pref = session.get(SocialPreference, user_id)
     profile = session.query(TraderProfile).filter(TraderProfile.user_id == user_id).first()
     is_public = bool(profile and profile.is_public)
+    is_suspended, until = suspension_until(session, user_id)
     return {
         "shareTrades": bool(pref and pref.share_trades and is_public),
         "showAmounts": bool(pref and pref.show_amounts),
         "profilePublic": is_public,
         "traderId": str(profile.id) if profile else None,
         "publicName": pref.public_name if pref else None,
+        # An operator took this trader off the feed. Nothing is published, whatever
+        # the switch says, and the person is told so.
+        "suspended": is_suspended,
+        "suspendedUntil": iso(until),
     }
 
 
@@ -101,6 +108,9 @@ def set_sharing(
 
     if public_name is not None:
         pref.public_name = clean_public_name(public_name)
+        names.claim(session, user_id, pref.public_name)
+    elif share_trades is True and pref.public_name:
+        names.claim(session, user_id, pref.public_name)
     if show_amounts is not None:
         pref.show_amounts = show_amounts
 

@@ -904,6 +904,12 @@ from api.routes.social_feed import router as social_feed_router  # noqa: E402
 
 app.include_router(social_feed_router)
 
+from api.routes.social_safety import admin_router as social_admin_router  # noqa: E402
+from api.routes.social_safety import router as social_safety_router  # noqa: E402
+
+app.include_router(social_safety_router)
+app.include_router(social_admin_router)
+
 try:
     from api.routes.internal import router as internal_router
 

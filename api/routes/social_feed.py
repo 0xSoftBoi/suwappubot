@@ -20,7 +20,7 @@ from api.authz import require_proof_of_possession
 from bot.config.settings import settings
 from bot.config.tokens import get_token_address
 from bot.models.social_feed import SocialSignal
-from bot.services.social_feed import feed, preferences, stream
+from bot.services.social_feed import feed, gates, names, preferences, stream, switch
 from bot.services.social_feed.serialize import iso
 from bot.services.social_feed.visibility import (
     MUTE_TOKEN,
@@ -37,11 +37,18 @@ router = APIRouter(prefix="/webapp/social", tags=["social-feed"])
 MAX_CURSOR = 2**63 - 1
 
 
-def require_feed() -> None:
+def require_enabled() -> None:
     if not settings.SOCIAL_FEED_ENABLED:
         raise HTTPException(status_code=404, detail="Not found")
     if not db_module.DATABASE_AVAILABLE:
         raise HTTPException(status_code=503, detail="The feed is temporarily unavailable")
+
+
+async def require_feed(request: Request, _enabled: None = Depends(require_enabled)) -> None:
+    """The feature is on, and the operator switch lets this request through."""
+    refused = switch.refusal(await switch.switch_now(), request.method, request.url.path)
+    if refused:
+        raise HTTPException(status_code=503, detail=refused, headers={"Retry-After": "60"})
 
 
 def current_session(request: Request, _enabled: None = Depends(require_feed)) -> dict:
@@ -74,7 +81,23 @@ def parse_cursor(raw: Optional[str]) -> Optional[int]:
 @router.get("/config")
 async def social_config() -> dict:
     """Which social features this deployment has switched on. Safe to call signed out."""
-    return {"feed": bool(settings.SOCIAL_FEED_ENABLED)}
+    if not settings.SOCIAL_FEED_ENABLED or not db_module.DATABASE_AVAILABLE:
+        return {
+            "feed": bool(settings.SOCIAL_FEED_ENABLED),
+            "readOnly": False,
+            "comments": False,
+            "live": False,
+        }
+
+    def _features() -> dict[str, bool]:
+        with get_session() as session:
+            return gates.enabled_features(session)
+
+    state = await switch.switch_now()
+    features = (
+        await run_in_db(_features) if state.mode == "on" else dict.fromkeys(gates.FEATURES, False)
+    )
+    return {"feed": state.mode != "off", "readOnly": state.mode == "read_only", **features}
 
 
 class SharingUpdate(BaseModel):
@@ -106,6 +129,11 @@ async def update_sharing(
     # does, so switching off works from any session.
     if body.shareTrades or body.showAmounts or body.makeProfilePublic:
         require_proof_of_possession(payload)
+    # The switch lets this route through so that people can always stop sharing.
+    if (body.shareTrades or body.showAmounts or body.makeProfilePublic or body.publicName) and (
+        await switch.switch_now()
+    ).mode != "on":
+        raise HTTPException(status_code=503, detail="The feed is read-only for now")
 
     def _write() -> dict:
         with get_session() as session:
@@ -123,6 +151,10 @@ async def update_sharing(
     except preferences.InvalidPublicName as exc:
         raise HTTPException(
             status_code=422, detail="Use 2 to 30 letters, numbers or spaces for your public name"
+        ) from exc
+    except names.PublicNameUnavailable as exc:
+        raise HTTPException(
+            status_code=409, detail="That name isn't available. Choose another one"
         ) from exc
     except preferences.ProfileNotPublic as exc:
         raise HTTPException(
@@ -228,11 +260,15 @@ async def get_event_risk(event_id: str, user_id: int = Depends(current_user_id))
 async def _set_follow(trader_id: int, user_id: int, follow: bool) -> dict:
     def _write() -> dict:
         with get_session() as session:
-            trader_user = feed.trader_user_id(session, trader_id, require_public=follow)
-            if trader_user is None:
-                raise HTTPException(status_code=404, detail="Trader not found")
+            trader_user = feed.trader_user_id(session, trader_id, require_public=False)
             if trader_user == user_id:
                 raise HTTPException(status_code=400, detail="You can't follow yourself")
+            if follow:
+                # One answer for a trader who is private, not sharing, suspended or
+                # who blocked the caller, so the caller cannot tell which it is.
+                trader_user = feed.followable_user_id(session, user_id, trader_id)
+            if trader_user is None:
+                raise HTTPException(status_code=404, detail="Trader not found")
             return feed.set_follow(session, user_id, trader_user, follow)
 
     try:

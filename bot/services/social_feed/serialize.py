@@ -13,7 +13,14 @@ from sqlalchemy.orm import Session
 
 from bot.models.copy_trading import TraderProfile
 from bot.models.social_feed import SocialPreference, SocialTradeEvent
-from bot.services.social_feed.visibility import ACTOR_WITHDRAWN, TOKEN_MOMENTUM
+from bot.services.social_feed.visibility import (
+    ACTOR_SUSPENDED,
+    ACTOR_WITHDRAWN,
+    CARD_REMOVED,
+    TOKEN_MOMENTUM,
+    VIEWER_WITHDRAWN,
+    suspended,
+)
 
 # A win rate over a handful of trades is noise, so it is withheld until then.
 MIN_TRADES_FOR_WIN_RATE = 10
@@ -58,6 +65,7 @@ def related_profiles(session: Session, events: list[SocialTradeEvent]) -> Relate
             TraderProfile.user_id.in_(ids),
             TraderProfile.is_public.is_(True),
             SocialPreference.share_trades.is_(True),
+            ~suspended(TraderProfile.user_id),
         )
         .all()
     )
@@ -83,7 +91,10 @@ def serialize_event(
         "copiedFrom": None,
         "momentum": None,
     }
-    if event.event_type == ACTOR_WITHDRAWN:
+    if event.event_type == CARD_REMOVED:
+        return base
+    if event.event_type in (ACTOR_WITHDRAWN, ACTOR_SUSPENDED, VIEWER_WITHDRAWN):
+        base["type"] = ACTOR_WITHDRAWN
         base["actor"] = {"traderId": str(profile.id)} if profile else None
         return base
 
