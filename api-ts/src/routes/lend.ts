@@ -13,6 +13,8 @@ type AgentContext = {
 
 const lendRoutes = new Hono<AgentContext>()
 
+const MARKET_ID = /^0x[0-9a-fA-F]{64}$/
+
 function parseChainId(value: string | undefined): number | null {
 	const chainId = Number(value ?? '8453')
 	return Number.isInteger(chainId) && chainId > 0 ? chainId : null
@@ -43,6 +45,9 @@ lendRoutes.get('/markets', async (c) => {
 // GET /v1/agent/lend/market/:id — market details
 lendRoutes.get('/market/:id', async (c) => {
 	const id = c.req.param('id')
+	if (!MARKET_ID.test(id)) {
+		return c.json({ error: 'Validation Error', message: 'id must be a Morpho market id (0x followed by 64 hex characters)' }, 400)
+	}
 	const chainId = parseChainId(c.req.query('chainId'))
 	if (chainId === null) {
 		return c.json({ error: 'Validation Error', message: 'chainId must be a positive integer' }, 400)

@@ -66,7 +66,7 @@ Read one market by Morpho market ID. Market identity is chain-scoped, so pass th
 | `chainId` | query | positive integer | No | EVM chain ID; defaults to `8453` (Base) |
 
 ```bash
-curl "https://api.suwappu.bot/v1/agent/lend/market/0xabc123?chainId=8453"
+curl "https://api.suwappu.bot/v1/agent/lend/market/$MARKET_ID?chainId=8453"
 ```
 
 The response is the market object itself, not a `{ "market": ... }` wrapper:

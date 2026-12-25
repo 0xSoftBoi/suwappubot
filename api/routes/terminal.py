@@ -2603,6 +2603,10 @@ async def terminal_devwatch_delete(request: Request, watch_id: int):
     return {"ok": True}
 
 
+_TOKEN_ADDRESS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9:._-]{0,199}")
+_CHAIN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _-]{0,39}")
+
+
 @router.get("/intel/{chain}/{token_address}")
 async def terminal_token_intel(chain: str, token_address: str, request: Request):
     """Full TokenIntelReport for a token, serialized via dataclasses.asdict.
@@ -2640,6 +2644,15 @@ async def terminal_token_intel(chain: str, token_address: str, request: Request)
 
     token_address = (token_address or "").strip()
     resolved_chain = (chain or "").strip()
+
+    # Both values end up in upstream URLs, so refuse anything that is not shaped
+    # like an address (hex, base58, NEAR account, Move "0x..::module::Type").
+    if (
+        not _TOKEN_ADDRESS_RE.fullmatch(token_address)
+        or ".." in token_address
+        or not _CHAIN_NAME_RE.fullmatch(resolved_chain)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid chain or token address")
 
     if resolved_chain.lower() == "auto":
         is_valid, chain_family = detect_address_chain(token_address)

@@ -2951,7 +2951,7 @@
                 "example": {
                   "markets": [
                     {
-                      "id": "0xmarket1",
+                      "id": "0xab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
                       "loanToken": "USDC",
                       "collateralToken": "WETH",
                       "lltv": 0.86,
@@ -2992,7 +2992,7 @@
             "schema": {
               "type": "string"
             },
-            "example": "0xmarket1"
+            "example": "0xab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34"
           },
           {
             "name": "chainId",
@@ -3014,7 +3014,7 @@
                   "$ref": "#/components/schemas/LendingMarketDetail"
                 },
                 "example": {
-                  "id": "0xmarket1",
+                  "id": "0xab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34ab12cd34",
                   "loanToken": "USDC",
                   "collateralToken": "WETH",
                   "lltv": 0.86,
@@ -3032,6 +3032,16 @@
                   "oracle": "0xOracleAddress00000000000000000000000000",
                   "irm": "0xIrmAddress0000000000000000000000000000000",
                   "createdAt": "2025-03-01T00:00:00.000Z"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The id is not a Morpho market id, or chainId is not a positive integer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             }

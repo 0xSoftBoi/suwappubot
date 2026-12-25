@@ -941,6 +941,9 @@ publicSwapRoutes.get('/status/:swapId', flexAuth(), async (c) => {
 
 // ─── Passkey Auth Endpoint ───
 
+/** Header names produced by Turnkey's API-key and WebAuthn stampers. */
+const TURNKEY_STAMP_HEADERS = new Set(['x-stamp', 'x-stamp-webauthn'])
+
 /**
  * POST /public/swap/auth
  * Authenticate a passkey user from the showcase site.
@@ -1001,6 +1004,11 @@ publicSwapRoutes.post('/auth', ipRateLimit(), async (c) => {
 			},
 			401,
 		)
+	}
+
+	// The caller names this header, so accept only the two that Turnkey's stampers produce.
+	if (typeof stampHeaderName !== 'string' || !TURNKEY_STAMP_HEADERS.has(stampHeaderName.toLowerCase())) {
+		return c.json({ error: 'stampHeaderName must be X-Stamp or X-Stamp-Webauthn' }, 400)
 	}
 
 	const result = await runEffectEither(

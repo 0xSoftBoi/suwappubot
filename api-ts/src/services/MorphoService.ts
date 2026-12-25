@@ -1,4 +1,5 @@
 import { Context, Effect, Layer } from 'effect'
+import { NotFoundError } from '../errors'
 
 export interface LendingMarketWarning {
 	type: string
@@ -182,12 +183,16 @@ async function getMarketImpl(id: string, chainId = 8453): Promise<LendingMarketD
 		}
 	}`
 
+	const notFound = () => new NotFoundError({ resource: 'market', message: `Market ${id} not found on chain ${chainId}` })
 	const data = await queryMorpho<{ marketById?: MorphoMarketDetailNode | null }>(query, {
 		marketId: id,
 		chainId,
+	}).catch((e: unknown) => {
+		// Morpho can report an unknown market as a GraphQL error instead of null. Match only that message, so real upstream faults stay errors.
+		throw e instanceof Error && /GraphQL error: No results matching/i.test(e.message) ? notFound() : e
 	})
 	const market = data.marketById
-	if (!market) throw new Error(`Market ${id} not found on chain ${chainId}`)
+	if (!market) throw notFound()
 
 	return {
 		...toLendingMarket(market, market.chain?.id ?? chainId),

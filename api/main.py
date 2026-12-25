@@ -34,6 +34,8 @@ from fastapi import (  # noqa: E402
     Cookie,
 )  # noqa: E402
 from fastapi.security.api_key import APIKeyHeader  # noqa: E402
+from fastapi.encoders import jsonable_encoder  # noqa: E402
+from fastapi.exceptions import RequestValidationError  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import PlainTextResponse, JSONResponse, RedirectResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
@@ -807,6 +809,28 @@ app.add_middleware(
         "X-Telegram-Init-Data",
     ],
 )
+
+
+# --- Validation errors ---
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError):
+    """FastAPI's usual 422, even when the rejected input cannot be written as JSON.
+
+    The default handler echoes the bad value back. NaN, lone surrogates, raw bytes
+    and very deep nesting cannot be serialized, so a bad request became a 500.
+    """
+    try:
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
+    except (ValueError, RecursionError):
+        detail = [
+            {
+                "type": e.get("type"),
+                "loc": [p if isinstance(p, int) else ascii(p)[1:-1] for p in e.get("loc", [])],
+                "msg": "Invalid value",
+            }
+            for e in exc.errors()
+        ]
+        return JSONResponse(status_code=422, content={"detail": detail})
 
 
 # --- Request ID Middleware ---
@@ -2540,20 +2564,6 @@ async def passkey_auth_complete(
         walletAddress=wallet_address,
         expiresAt=expires_at,
     )
-
-
-@app.get("/.well-known/ai-plugin.json", tags=["Discovery"], include_in_schema=False)
-async def get_plugin_manifest():
-    """Standard OpenAI plugin discovery path."""
-    with open("api/ai-plugin.json", "r") as f:
-        return json.load(f)
-
-
-@app.get("/agent-card.json", tags=["Discovery"])
-async def get_agent_card():
-    """Returns the A2A Agent Card for decentralized discovery."""
-    with open("api/agent-card.json", "r") as f:
-        return json.load(f)
 
 
 @app.get("/tools", tags=["Agents"], summary="Agent tool discovery")
