@@ -63,7 +63,7 @@ _wallet_pnl_cache_lock = threading.RLock()
 
 AUTO_COPY_PAUSED_MESSAGE = (
     "Auto-copy from this trader is paused after repeated failures. Exits are still "
-    "copied. Open /following and select the trader to resume."
+    "copied within your limits. Open /following and select the trader to resume."
 )
 
 # Symbols are all a copy row stores. Names missing from TOKENS are listed here so
@@ -82,17 +82,42 @@ _STABLE_SYMBOLS = {symbol.upper() for symbol, token in TOKENS.items() if token.i
 _BASE_SYMBOLS = {chain.native_token.upper() for chain in CHAINS.values()} | {"POL"}
 _BASE_SYMBOLS |= {f"W{symbol}" for symbol in _BASE_SYMBOLS}
 
+# Copies that bought something, or may have.
+_SENT_COPY_STATUSES = ("copied", "executing", "outcome_unknown")
 
-def is_exit_trade(from_token: str, to_token: str) -> bool:
-    """True when a trade steps down in risk: token -> chain asset -> stablecoin."""
 
-    def risk(symbol: str) -> int:
-        symbol = symbol.upper()
-        if symbol in _STABLE_SYMBOLS:
-            return 0
-        return 1 if symbol in _BASE_SYMBOLS else 2
+def _symbol_risk(symbol: str) -> int:
+    symbol = symbol.upper()
+    if symbol in _STABLE_SYMBOLS:
+        return 0
+    return 1 if symbol in _BASE_SYMBOLS else 2
 
-    return risk(to_token) < risk(from_token)
+
+def is_exit_trade(session: Session, copy_trade: CopyTrade) -> bool:
+    """True when this copy closes a position instead of opening one.
+
+    Either it steps down in risk (token -> chain asset -> stablecoin), or it sells
+    a token this follow bought earlier, whatever it is sold into. The second rule
+    leaves out chain assets and stablecoins: they fund entries, so one past sale
+    into USDC would otherwise make every later buy look like an exit.
+    """
+    from_risk = _symbol_risk(copy_trade.from_token)
+    if _symbol_risk(copy_trade.to_token) < from_risk:
+        return True
+    if from_risk < 2:
+        return False
+    return (
+        session.query(CopyTrade.id)
+        .filter(
+            CopyTrade.follow_id == copy_trade.follow_id,
+            CopyTrade.id < copy_trade.id,
+            CopyTrade.status.in_(_SENT_COPY_STATUSES),
+            func.upper(CopyTrade.to_token) == copy_trade.from_token.upper(),
+            func.lower(CopyTrade.to_chain) == copy_trade.from_chain.lower(),
+        )
+        .first()
+        is not None
+    )
 
 
 def is_auto_copy_paused(follow: CopyFollow) -> bool:
@@ -1251,6 +1276,7 @@ class CopyService:
             # counters and points for a swap that may never have landed.
             if not swap_tx or swap_tx.status not in (
                 SwapStatus.SUBMITTED.value,
+                SwapStatus.CONFIRMING.value,
                 SwapStatus.COMPLETED.value,
             ):
                 observed = swap_tx.status if swap_tx else "no record"
@@ -1279,8 +1305,6 @@ class CopyService:
                     follow.daily_copied_usd += copy_amount
                     follow.total_copied_trades += 1
                     follow.total_copied_volume += copy_amount
-                    if not is_exit_trade(copy_trade.from_token, copy_trade.to_token):
-                        follow.consecutive_failures = 0
 
                 trader_id = copy_trade.trader_id
                 trader_profile = (
@@ -1352,7 +1376,7 @@ class CopyService:
         session: Session, follow: CopyFollow, copy_trade: CopyTrade
     ) -> Optional[str]:
         """Why an automatic copy must wait, or None. Exits are never held back."""
-        if is_exit_trade(copy_trade.from_token, copy_trade.to_token):
+        if is_exit_trade(session, copy_trade):
             return None
         if is_auto_copy_paused(follow):
             return AUTO_COPY_PAUSED_MESSAGE
@@ -1364,13 +1388,13 @@ class CopyService:
                 .filter(
                     CopyTrade.follow_id == follow.id,
                     CopyTrade.id != copy_trade.id,
-                    CopyTrade.status.in_(["executing", "copied", "outcome_unknown"]),
+                    CopyTrade.status.in_(_SENT_COPY_STATUSES),
                     CopyTrade.copied_at >= datetime.utcnow() - timedelta(seconds=cooldown),
                 )
                 .all()
             )
             # Only entries start the cooldown, so an exit never delays the next buy.
-            if any(not is_exit_trade(trade.from_token, trade.to_token) for trade in recent):
+            if any(not is_exit_trade(session, trade) for trade in recent):
                 return f"Skipped: less than {cooldown}s since the last copied entry"
         return None
 
@@ -1386,7 +1410,7 @@ class CopyService:
         try:
             with get_session() as session:
                 copy_trade = session.query(CopyTrade).filter(CopyTrade.id == copy_trade_id).first()
-                if not copy_trade or is_exit_trade(copy_trade.from_token, copy_trade.to_token):
+                if not copy_trade or is_exit_trade(session, copy_trade):
                     return ""
                 follow = (
                     session.query(CopyFollow)
@@ -1410,6 +1434,53 @@ class CopyService:
         except Exception as exc:
             logger.error("Could not record failure of copy trade %s: %s", copy_trade_id, exc)
             return ""
+
+    def record_copy_settlement(self, swap_id: int) -> None:
+        """Feed the final on-chain result of an automatic copy to the breaker.
+
+        Called when a swap reaches completed or failed. Being submitted proves
+        nothing, so only a completed entry clears the failure count, and one that
+        reverted counts as a failure. Never raises: it runs after the swap's own
+        status is committed and must not disturb that.
+        """
+        try:
+            with get_session() as session:
+                swap = session.query(SwapTransaction).filter(SwapTransaction.id == swap_id).first()
+                # Written by execute_copy as copy_<copy trade id>_<copier id>. Used
+                # instead of copy_swap_id, which is only saved after the submit returns.
+                parts = (swap.idempotency_key or "").split("_") if swap else []
+                if len(parts) != 3 or parts[0] != "copy":
+                    return
+                copy_trade = (
+                    session.query(CopyTrade)
+                    .filter(CopyTrade.id == int(parts[1]))
+                    .with_for_update()
+                    .first()
+                )
+                if not copy_trade or is_exit_trade(session, copy_trade):
+                    return
+                follow = (
+                    session.query(CopyFollow)
+                    .filter(CopyFollow.id == copy_trade.follow_id)
+                    .with_for_update()
+                    .first()
+                )
+                if not follow or follow.copy_mode != "auto":
+                    return
+                if swap.status == SwapStatus.COMPLETED.value:
+                    follow.consecutive_failures = 0
+                    return
+                # "copied" means the submit looked fine, so this failure is news.
+                # Every other outcome was counted when execute_copy saw it.
+                if swap.status != SwapStatus.FAILED.value or copy_trade.status != "copied":
+                    return
+                if copy_trade.failure_reason:
+                    return
+                copy_trade.failure_reason = "Copy swap failed after it was submitted"
+                copy_trade_id = copy_trade.id
+            self._record_auto_copy_failure(copy_trade_id)
+        except Exception as exc:
+            logger.error("Could not record settlement of copy swap %s: %s", swap_id, exc)
 
     @staticmethod
     def _mark_copy_failed(copy_trade_id: int, reason: str) -> None:

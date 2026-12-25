@@ -92,7 +92,7 @@ export function FollowingList() {
               </div>
               {trader.autoCopyPaused && (
                 <div className="text-[10px] text-terminal-warn">
-                  Paused after repeated failures. Exits still copy. Resume from /following in the Telegram bot.
+                  Paused after repeated failures. Exits still copy within your limits. Resume from /following in the Telegram bot.
                 </div>
               )}
             </div>

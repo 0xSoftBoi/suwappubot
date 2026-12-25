@@ -167,7 +167,7 @@ async def view_trader_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     auto_paused = bool(follow and follow["auto_paused"])
     if auto_paused:
         msg += (
-            "\n⏸ *Auto-copy paused* after repeated failures. Exits are still copied. "
+            "\n⏸ *Auto-copy paused* after repeated failures. Exits are still copied within your limits. "
             "Check your wallet balance, then resume.\n"
         )
 

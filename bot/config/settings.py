@@ -772,8 +772,10 @@ class Settings(BaseSettings):
         description="Default MetaMorpho USDC earn vault on Base (Steakhouse USDC)",
     )
 
-    # Automatic copy trading guards (bot/services/copy_service.py). Per follow,
-    # entries only: a copied exit is never delayed or blocked. 0 disables a guard.
+    # Automatic copy trading guards (bot/services/copy_service.py). Per follow and
+    # for entries only: neither guard holds back a copied exit. The follow's own
+    # limits (daily, per trade, chains, minimum size) still apply to exits.
+    # 0 disables a guard.
     copy_breaker_max_failures: int = Field(
         default=3,
         ge=0,
