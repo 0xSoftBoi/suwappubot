@@ -32,7 +32,7 @@ import { extractPaymentFromMeta, MCP_PAYMENT_RESPONSE_META_KEY } from '@x402/mcp
 import { chargeAgentForCall, costForTool, refundChargedCall, setX402Headers } from '../middleware/x402Payment'
 import { resolveRequestIp } from '../middleware/ipRateLimit'
 import { EnvService } from '../config/EnvService'
-import { cacheAgentQuote, getCachedQuote } from '../lib/quoteCache'
+import { cacheAgentQuote, deleteCachedQuote, getCachedQuote } from '../lib/quoteCache'
 import { buildEvmSimulationReport, buildSolanaSimulationReport } from '../lib/swapSimulation'
 import { fetchTokenPrices, SUPPORTED_PRICE_SYMBOLS } from '../lib/prices'
 import { parseMppDirectoryResponse } from '../lib/mppDirectory'
@@ -1024,7 +1024,8 @@ async function policyGateResponseToMcpEnvelope(
 	return { isError: true, content: [{ type: 'text', text: JSON.stringify(body) }] }
 }
 
-async function handleExecuteSwap(args: Record<string, unknown>, agent: Agent, c: Context) {
+// Exported for src/__tests__/mcpExecuteSwapConsume.test.ts.
+export async function handleExecuteSwap(args: Record<string, unknown>, agent: Agent, c: Context) {
 	// idempotency_key is accepted for parity with POST /v1/agent/swap/execute, but this
 	// tool only returns an unsigned transaction for client-side signing (no backend
 	// execute call to dedupe here) — it is echoed back so callers can carry it through
@@ -1070,7 +1071,13 @@ async function handleExecuteSwap(args: Record<string, unknown>, agent: Agent, c:
 				}).pipe(Effect.mapError((e) => new ValidationError({ message: e.message })))
 			})
 		)
+		// A failed build keeps the quote, so a transient Jupiter error can be retried.
 		if (Either.isLeft(result)) return { isError: true, content: [{ type: 'text', text: result.left.message }] }
+		// MONEY-PATH: one quote yields one signable transaction. Left in the cache, a
+		// repeat call within the TTL returned the same trade again (an agent that
+		// retries would sign it twice) and counted it against spend caps each time.
+		// The REST approval path re-quotes from stored terms and never needs this id.
+		deleteCachedQuote(quote_id)
 		return { content: [{ type: 'text', text: JSON.stringify({
 			status: 'ready', chain: 'solana',
 			transaction: { type: 'solana', serialized_transaction: result.right.swapTransaction, last_valid_block_height: result.right.lastValidBlockHeight },
@@ -1088,7 +1095,13 @@ async function handleExecuteSwap(args: Record<string, unknown>, agent: Agent, c:
 			content: [{ type: 'text', text: 'This quote was not built for wallet_address. Get a new quote with wallet_address set, then call execute_swap with the new quote_id.' }],
 		}
 	}
-	return { content: [{ type: 'text', text: JSON.stringify({
+	if (!quote.transactionRequest) {
+		return {
+			isError: true,
+			content: [{ type: 'text', text: 'This quote carries no transaction data. Get a new quote with wallet_address set, then call execute_swap with the new quote_id.' }],
+		}
+	}
+	const prepared = { content: [{ type: 'text', text: JSON.stringify({
 		status: 'ready', chain_type: 'evm',
 		transaction: {
 			to: quote.transactionRequest.to, from: wallet_address,
@@ -1098,6 +1111,9 @@ async function handleExecuteSwap(args: Record<string, unknown>, agent: Agent, c:
 		...(idempotency_key ? { idempotency_key } : {}),
 		instructions: 'Sign transaction with wallet and submit to chain RPC',
 	}) }] }
+	// Single use, as in the Solana branch above; only after the response is built.
+	deleteCachedQuote(quote_id)
+	return prepared
 }
 
 // Mirrors GET /v1/agent/swap/status/:swapId (src/routes/agent.ts)
