@@ -6504,7 +6504,7 @@ Requires authentication.
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `command` | string | Yes | The natural-language instruction, up to 500 chars |
-| `wallet_address` | string | No | Your managed EVM wallet. When provided, swap commands return executable `transaction` data |
+| `wallet_address` | string | No | Your managed EVM wallet. When provided, swap commands return executable `transaction` data and are checked against your agent's spend policies first |
 
 ```bash
 curl -X POST https://api.suwappu.bot/v1/agent/execute \
@@ -6565,6 +6565,8 @@ result = res.json()
 
 A swap command produces a quote (and a `transaction` when `wallet_address` is supplied). Sign and submit it yourself, or take the `quote_id` to [`POST /v1/agent/swap/execute`](swap-execute.md) for managed execution.
 
+This route checks your agent's hourly and daily policy limits but does not use them up. Managed execution checks again and counts the trade.
+
 ### Supported commands
 
 | Pattern | Example | Result |
@@ -6578,6 +6580,7 @@ An unrecognized command returns `action: "unknown"` with the list of supported c
 ### Notes
 
 - If `wallet_address` is provided it must be your agent's own managed wallet, or the request returns `403`.
+- With `wallet_address`, a swap goes through the same policy check as [`POST /v1/agent/swap`](swap.md). If a policy asks for approval, the response is `202` with an `approval_id`; once approved, send that `approval_id` to `POST /v1/agent/swap` or `POST /v1/agent/swap/execute`. If the check stops the swap, credits charged for the call are returned.
 - The `chain` defaults to `ethereum` when not specified in the command.
 - For precise, structured swaps, prefer [`POST /v1/agent/quote`](quote.md) over natural language.
 
@@ -6585,9 +6588,10 @@ An unrecognized command returns `action: "unknown"` with the list of supported c
 
 | Status | Cause |
 |--------|-------|
-| `400` | Invalid JSON, empty/oversized command, or unparseable swap format |
-| `403` | `wallet_address` is not your managed wallet |
+| `400` | Invalid JSON, empty/oversized command, unparseable swap format, or a trade that cannot be priced in USD |
+| `403` | `wallet_address` is not your managed wallet, or a spend policy blocked the trade |
 | `401` | Missing or invalid API key |
+| `503` | The spend-policy check is temporarily unavailable. No transaction was returned; retry shortly |
 
 
 ---

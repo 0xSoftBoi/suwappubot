@@ -133,6 +133,8 @@ async function checkEnsv2Cap(input: TrustGateInput, env: Env): Promise<string | 
 	const rpcUrl = env.SEPOLIA_RPC_URL
 	const agentName = resolveAgentName(input.agentIdentifier, env)
 	if (!rpcUrl || !agentName) return null
+	// The onchain policy always carries a USD cap, so an unpriced trade cannot pass it.
+	if (input.policyIntent.valueUnpriced) return `trade has no USD price, so the ENSv2 cap on ${agentName} cannot be checked`
 	try {
 		const { blockReason } = await resolveAndCheckPolicy(rpcUrl, agentName, {
 			valueUsd: input.policyIntent.valueUsd,
