@@ -14,12 +14,16 @@ const SPREAD_MS = 15_000
  */
 export function useSocialSwitch(store: SocialFeedStore, current: FeedSwitch) {
   const client = useQueryClient()
-  const readOnly = useSocialConfig()?.readOnly === true
+  const config = useSocialConfig()
+  const readOnly = config?.readOnly === true
+  const openedOff = config?.installed === true && config.feed === false
   const [checking, setChecking] = useState(false)
 
   useEffect(() => {
-    if (readOnly && store.getState().switch === 'on') store.setSwitch('read_only')
-  }, [store, readOnly])
+    if (store.getState().switch !== 'on') return
+    if (openedOff) store.setSwitch('off')
+    else if (readOnly) store.setSwitch('read_only')
+  }, [store, openedOff, readOnly])
 
   const check = useCallback(async () => {
     setChecking(true)

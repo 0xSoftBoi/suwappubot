@@ -50,14 +50,22 @@ export interface SocialEvent {
   momentum: { token: string; chain: string; traderCount: number; windowMinutes: number } | null
 }
 
-/** What the feeds return: an event plus everything needed to act on it. */
-export interface SocialCard extends SocialEvent {
-  action: {
+export interface SocialAction {
+  eligible: boolean
+  reasonCode: string | null
+  reason: string | null
+  market: { chain: string; token: string } | null
+  paper?: {
     eligible: boolean
     reasonCode: string | null
     reason: string | null
-    market: { chain: string; token: string } | null
+    requiresAcknowledgement: boolean
   }
+}
+
+/** What the feeds return: an event plus everything needed to act on it. */
+export interface SocialCard extends SocialEvent {
+  action: SocialAction
   /** `notices` are neutral remarks about activity in the feed, in the API's own words. */
   risk: { status: string; href: string; notices?: { code: string; text: string }[] }
 }
@@ -75,6 +83,8 @@ export interface CardRisk {
   flags: { label: string; level: 'danger' | 'warn' | 'ok' }[]
   sources: string[]
   checkedAt: string | null
+  /** The action of the card that was asked about, now that the warnings are known. */
+  action?: SocialAction
 }
 
 export interface SharingState {
@@ -87,6 +97,8 @@ export interface SharingState {
   suspended?: boolean
   /** Null while suspended means that no end is set. */
   suspendedUntil?: string | null
+  /** False while trades signed in the person's own wallet are left out. */
+  sharesWebWalletTrades?: boolean
 }
 
 export interface SharingUpdate {
@@ -115,6 +127,9 @@ export interface SocialConfig {
   notifications?: boolean
   paper?: boolean
   metrics?: boolean
+  /** True while an operator has the feed turned off, unlike `feed`. */
+  installed?: boolean
+  paperCopyUsd?: number
 }
 
 const BASE = '/webapp/social'

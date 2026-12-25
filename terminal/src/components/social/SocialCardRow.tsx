@@ -1,6 +1,7 @@
 import { memo, useEffect, useId, useRef, useState } from 'react'
 import { useCardRisk } from '../../hooks/useSocialFeed'
 import type { SocialCard } from '../../lib/socialApi'
+import { actionAfterRisk } from '../../lib/socialPaper'
 import { CardNotices } from './CardNotices'
 import { chainLabel, describeCard, formatUsd, timeAgo } from './format'
 import { RiskChip, riskState } from './RiskChip'
@@ -82,6 +83,7 @@ function TradeLine({ card, onTrader }: { card: SocialCard; onTrader: (traderId: 
 
 export interface CardHandlers {
   onTrade: (card: SocialCard) => void
+  onPaper: (card: SocialCard) => void
   onTrader: (traderId: string) => void
   onFollow: (card: SocialCard) => void
   onMore: (card: SocialCard) => void
@@ -92,18 +94,24 @@ export const SocialCardRow = memo(function SocialCardRow({
   compact,
   now,
   opening,
+  paper = false,
   handlers,
 }: {
   card: SocialCard
   compact: boolean
   now: number
   opening: boolean
+  /** Paper trading is switched on. */
+  paper?: boolean
   handlers: CardHandlers
 }) {
   const [ref, seen] = useSeen()
-  const risk = riskState(useCardRisk(card, seen))
+  const check = useCardRisk(card, seen)
+  const risk = riskState(check)
   const reasonId = useId()
-  const { actor, action, momentum } = card
+  const { actor, momentum } = card
+  const action = actionAfterRisk(card, check.data)
+  const practice = paper ? action.paper : undefined
   const token = card.trade?.token ?? momentum?.token ?? ''
   const touch = compact ? 'min-h-11' : ''
   const age = timeAgo(card.occurredAt, now)
@@ -115,8 +123,12 @@ export const SocialCardRow = memo(function SocialCardRow({
       data-card={card.rootId}
       className={`grid gap-x-3 px-3 ${
         compact
-          ? 'grid-cols-[minmax(0,1fr)_auto] gap-y-1 pb-3 pt-1.5'
-          : 'terminal-row grid-cols-[15rem_minmax(0,1fr)_8.5rem_8rem_2rem] items-center py-2'
+          ? `${practice ? 'grid-cols-2' : 'grid-cols-[minmax(0,1fr)_auto]'} gap-y-1 pb-3 pt-1.5`
+          : `terminal-row items-center py-2 ${
+              practice
+                ? 'grid-cols-[12rem_minmax(0,1fr)_8.5rem_6.5rem_7.5rem_2rem]'
+                : 'grid-cols-[15rem_minmax(0,1fr)_8.5rem_8rem_2rem]'
+            }`
       }`}
     >
       {/* On the desk these two are cells of the row's grid, with the menu last. */}
@@ -207,9 +219,22 @@ export const SocialCardRow = memo(function SocialCardRow({
             {action.reason}
           </p>
         )}
+        {practice && !practice.eligible && practice.reason && (
+          <p
+            id={`${reasonId}-paper`}
+            className={
+              // The same words twice help nobody, but the button still points at them.
+              practice.reason === action.reason
+                ? 'sr-only'
+                : 'mt-0.5 text-[11px] text-terminal-text-secondary'
+            }
+          >
+            {practice.reason}
+          </p>
+        )}
       </div>
 
-      <div className={compact ? 'self-center' : ''}>
+      <div className={!compact ? '' : practice ? 'col-span-2' : 'self-center'}>
         {risk === 'high' || risk === 'caution' ? (
           <button
             type="button"
@@ -225,6 +250,25 @@ export const SocialCardRow = memo(function SocialCardRow({
         )}
       </div>
 
+      {practice && (
+        <button
+          type="button"
+          disabled={!practice.eligible}
+          aria-label={`Paper trade ${token}`}
+          aria-haspopup="dialog"
+          aria-describedby={!practice.eligible && practice.reason ? `${reasonId}-paper` : undefined}
+          onClick={() => handlers.onPaper(card)}
+          className={`truncate rounded-lg border border-dashed border-terminal-text-muted px-2 font-medium text-terminal-text-secondary transition-colors ${
+            compact ? 'min-h-11 text-[13px]' : 'w-full py-1.5 text-xs'
+          } ${
+            practice.eligible
+              ? 'hover:border-terminal-text-secondary hover:text-terminal-text'
+              : 'cursor-not-allowed opacity-60'
+          }`}
+        >
+          Paper trade
+        </button>
+      )}
       <button
         type="button"
         disabled={!action.eligible}
@@ -233,13 +277,13 @@ export const SocialCardRow = memo(function SocialCardRow({
         aria-describedby={!action.eligible && action.reason ? reasonId : undefined}
         onClick={() => handlers.onTrade(card)}
         className={`truncate rounded-lg border px-3 font-semibold transition-colors ${
-          compact ? 'min-h-11 min-w-[7.5rem] max-w-[11rem] text-[13px]' : 'w-full py-1.5 text-xs'
+          !compact
+            ? 'w-full py-1.5 text-xs'
+            : `min-h-11 text-[13px] ${practice ? '' : 'min-w-[7.5rem] max-w-[11rem]'}`
         } ${
           !action.eligible
             ? 'cursor-not-allowed border-terminal-border text-terminal-text-secondary opacity-60'
-            : risk === 'high'
-              ? 'border-bear/40 text-terminal-text hover:bg-bear-dim'
-              : 'border-sakura-500/40 bg-sakura-500/10 text-sakura-400 hover:bg-sakura-500/20'
+            : 'border-sakura-500/40 bg-sakura-500/10 text-sakura-400 hover:bg-sakura-500/20'
         }`}
       >
         {opening ? 'Opening…' : `Trade ${token}`}

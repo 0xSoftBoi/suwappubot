@@ -175,6 +175,12 @@ export function SharingSettings({ paused = false }: { paused?: boolean }) {
             : 'Off. Only trades you start after turning this on are shared.'
         }
       />
+      {data.sharesWebWalletTrades === false && (
+        <p className="text-xs leading-relaxed text-terminal-text-secondary">
+          Trades you sign in your own wallet aren&apos;t shared yet, because Suwappu can&apos;t check
+          them. Trades from your Suwappu wallet are.
+        </p>
+      )}
 
       {confirmPublic && !data.shareTrades && (
         <div role="alert" className="rounded-lg border border-terminal-warn/40 bg-terminal-warn/5 p-3">

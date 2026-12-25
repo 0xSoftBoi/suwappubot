@@ -22,8 +22,10 @@ export function useSocialConfig(): SocialConfig | undefined {
   return data
 }
 
+/** Also true while an operator has the feed turned off: settings, blocks and reports still work. */
 export function useSocialFeedEnabled(): boolean {
-  return useSocialConfig()?.feed === true
+  const config = useSocialConfig()
+  return config?.feed === true || config?.installed === true
 }
 
 /**
