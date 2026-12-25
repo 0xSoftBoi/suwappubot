@@ -1382,6 +1382,101 @@ export interface DevWatchHit {
   label: string | null
 }
 
+// Sniping (Solana instant buys). Mirrors bot/services/sniping/terminal_snipe.py.
+export interface SnipeLimits {
+  minSolPerOrder: number
+  maxSolPerOrder: number
+  maxSolPerDay: number
+  minSlippageBps: number
+  maxSlippageBps: number
+  minTipLamports: number
+  maxTipLamports: number
+}
+
+export interface SnipeConfig {
+  enabled: boolean
+  eligibility: {
+    eligible: boolean
+    code: string | null
+    message: string | null
+    walletAddress: string | null
+  }
+  limits: SnipeLimits
+  usedTodaySol: number
+  settings: { quickAmounts: number[]; slippageBps: number; tipLamports: number }
+  autoSnipe: { available: boolean; active: boolean; activeRules: number }
+}
+
+export interface SnipeConfigUpdate {
+  quickAmounts?: number[]
+  slippageBps?: number
+  tipLamports?: number
+  autoSnipeEnabled?: false // the server never accepts true
+}
+
+export interface SnipeLaunch {
+  mint: string
+  platform: string
+  name: string | null
+  symbol: string | null
+  detectedAt: string
+  liquiditySol: number | null
+  hasSocials: boolean
+}
+
+export interface SnipePreviewParams {
+  mint: string
+  solAmount: string
+  slippageBps: number
+  tipLamports: number
+}
+
+export interface SnipePreview {
+  previewId: string | null // null when the buy is blocked or the balance is too low
+  expiresInSeconds: number
+  mint: string
+  name: string | null
+  symbol: string | null
+  safety: {
+    blocked: boolean
+    blockers: string[]
+    warnings: string[]
+    score: number
+    riskLevel: string
+    roundTripLossPct: number | null
+    top10Pct: number | null
+  }
+  walletAddress: string
+  walletBalanceSol: number
+  enoughBalance: boolean
+  slippageBps: number
+  expectedTokens: number
+  minTokens: number
+  cost: {
+    buySol: number
+    tipSol: number
+    maxNetworkFeeSol: number
+    maxAccountRentSol: number
+    maxTotalSol: number
+    platformFeeBps: number
+  }
+}
+
+export interface SnipeOrder {
+  id: number
+  mint: string | null
+  name: string | null
+  symbol: string | null
+  solAmount: number
+  tipLamports: number
+  slippageBps: number | null
+  status: string
+  message: string | null
+  txSignature: string | null
+  cancellable: boolean
+  createdAt: string | null
+}
+
 export interface RewardsClaimPayload {
   epochId: number
   index: number

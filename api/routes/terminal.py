@@ -19,6 +19,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 
+from api.authz import require_proof_of_possession
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/terminal", tags=["terminal"])
@@ -2773,6 +2775,170 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
             ),
         },
     )
+
+
+# === Sniping (Solana instant buys) ===
+# Thin HTTP layer over bot/services/sniping/terminal_snipe.py, which owns every
+# check. Only placing an order spends, so only that route needs a possession
+# proof; cancelling and switching auto-snipe off must always stay easy.
+
+
+class SnipeConfigBody(BaseModel):
+    quickAmounts: Optional[list[float]] = None
+    slippageBps: Optional[int] = None
+    tipLamports: Optional[int] = None
+    autoSnipeEnabled: Optional[bool] = None  # only false is accepted
+
+
+class SnipePreviewBody(BaseModel):
+    mint: str
+    # Decimal string, so the amount never round-trips through a binary float.
+    solAmount: str
+    slippageBps: int
+    tipLamports: int = 0
+
+
+class SnipeOrderBody(BaseModel):
+    previewId: str
+    idempotencyKey: str
+    acknowledgedRisk: bool = False
+
+
+async def _snipe_call(coro):
+    """Await a snipe service call, turning its refusals into HTTP errors."""
+    from bot.services.sniping.terminal_snipe import SnipeRejected
+
+    try:
+        return await coro
+    except SnipeRejected as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc))
+
+
+async def _snipe_rate_limit(endpoint_func, user_id: int, max_requests: int) -> None:
+    from bot.utils.rate_limiter import RateLimitExceeded, UserRateLimiter
+
+    limiter = getattr(endpoint_func, "_limiter", None)
+    if limiter is None:
+        limiter = UserRateLimiter(max_requests=max_requests, window_seconds=60)
+        endpoint_func._limiter = limiter
+    try:
+        await limiter.check(user_id)
+    except RateLimitExceeded:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Try again in a minute.",
+            headers={"Retry-After": "60"},
+        )
+
+
+@router.get("/snipe/config")
+async def terminal_snipe_config(request: Request):
+    """Flag state, eligibility, server caps and saved defaults."""
+    uid = int(_terminal_user(request)["user_id"])
+    from bot.services.sniping.terminal_snipe import terminal_snipe_service
+
+    return await _snipe_call(terminal_snipe_service.get_config(uid))
+
+
+@router.put("/snipe/config")
+async def terminal_snipe_update_config(request: Request, body: SnipeConfigBody):
+    """Save defaults, or switch every auto-snipe rule off."""
+    uid = int(_terminal_user(request)["user_id"])
+    from bot.services.sniping.terminal_snipe import terminal_snipe_service
+
+    return await _snipe_call(
+        terminal_snipe_service.update_config(
+            uid,
+            quick_amounts=body.quickAmounts,
+            slippage_bps=body.slippageBps,
+            tip_lamports=body.tipLamports,
+            auto_snipe_enabled=body.autoSnipeEnabled,
+        )
+    )
+
+
+@router.get("/snipe/launches")
+async def terminal_snipe_launches(request: Request, limit: int = Query(default=30, ge=1, le=100)):
+    """Launches held in memory by the detector, if it runs in this process.
+
+    ``detectorRunning`` tells the client an empty list means "not watching here"
+    rather than "no launches".
+    """
+    _terminal_user(request)
+    from bot.services.sniping.launch_detector import LaunchPlatform, launch_detector
+
+    return {
+        "detectorRunning": launch_detector._running,
+        "launches": [
+            {
+                "mint": launch.token_mint,
+                "platform": launch.platform.value,
+                "name": launch.name or None,
+                "symbol": launch.symbol or None,
+                "detectedAt": launch.detected_at.isoformat(),
+                # The detector records a placeholder, not a reading, for pump.fun.
+                "liquiditySol": (
+                    launch.initial_liquidity_sol
+                    if launch.platform == LaunchPlatform.RAYDIUM
+                    else None
+                ),
+                "hasSocials": launch.has_socials,
+            }
+            for launch in launch_detector.get_recent_launches(limit=limit)
+        ],
+    }
+
+
+@router.post("/snipe/preview")
+async def terminal_snipe_preview(request: Request, body: SnipePreviewBody):
+    """Quote plus safety check for one buy. Sends nothing."""
+    uid = int(_terminal_user(request)["user_id"])
+    from bot.services.sniping.terminal_snipe import terminal_snipe_service
+
+    await _snipe_rate_limit(terminal_snipe_preview, uid, 20)
+    return await _snipe_call(
+        terminal_snipe_service.preview(
+            uid,
+            mint=body.mint,
+            sol_amount=body.solAmount,
+            slippage_bps=body.slippageBps,
+            tip_lamports=body.tipLamports,
+        )
+    )
+
+
+@router.get("/snipe/orders")
+async def terminal_snipe_orders(request: Request, limit: int = Query(default=50, ge=1, le=100)):
+    uid = int(_terminal_user(request)["user_id"])
+    from bot.services.sniping.terminal_snipe import terminal_snipe_service
+
+    return {"orders": await _snipe_call(terminal_snipe_service.list_orders(uid, limit))}
+
+
+@router.post("/snipe/orders")
+async def terminal_snipe_create(request: Request, body: SnipeOrderBody):
+    """Place the previewed buy. MONEY-PATH: spends SOL from the user's wallet."""
+    uid = require_proof_of_possession(_terminal_user(request))
+    from bot.services.sniping.terminal_snipe import terminal_snipe_service
+
+    await _snipe_rate_limit(terminal_snipe_create, uid, 10)
+    return await _snipe_call(
+        terminal_snipe_service.create_order(
+            uid,
+            preview_id=body.previewId,
+            idempotency_key=body.idempotencyKey,
+            acknowledged_risk=body.acknowledgedRisk,
+        )
+    )
+
+
+@router.delete("/snipe/orders/{order_id}")
+async def terminal_snipe_cancel(request: Request, order_id: int):
+    """Cancel an order that hasn't started. Works while sniping is switched off."""
+    uid = int(_terminal_user(request)["user_id"])
+    from bot.services.sniping.terminal_snipe import terminal_snipe_service
+
+    return await _snipe_call(terminal_snipe_service.cancel_order(uid, order_id))
 
 
 # === Token Intel (Bubblemaps-style dev tracking) ===

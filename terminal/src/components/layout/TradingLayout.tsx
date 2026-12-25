@@ -73,6 +73,9 @@ const PendingApprovalsPanel = lazy(() =>
 const AuditLogPanel = lazy(() =>
   import('../agent-control/AuditLogPanel').then((m) => ({ default: m.AuditLogPanel })),
 )
+const SnipePanel = lazy(() =>
+  import('../snipe/SnipePanel').then((m) => ({ default: m.SnipePanel })),
+)
 const MarketDataPanel = lazy(() =>
   import('../market-data/MarketDataPanel').then((m) => ({ default: m.MarketDataPanel })),
 )
@@ -88,6 +91,7 @@ const BOTTOM_TABS: { id: BottomTab; label: string }[] = [
   { id: 'portfolio', label: 'Portfolio' },
   { id: 'signals', label: 'Signals' },
   { id: 'discovery', label: 'Discovery' },
+  { id: 'snipe', label: 'Snipe' },
   { id: 'watchlist', label: 'Watchlist' },
   { id: 'intel', label: 'Token Intel' },
   { id: 'data', label: 'Data' },
@@ -248,6 +252,11 @@ function MobileLayout() {
                 {bottomTab === 'discovery' && (
                   <ErrorBoundary label="Discovery">
                     <DiscoveryPanel />
+                  </ErrorBoundary>
+                )}
+                {bottomTab === 'snipe' && (
+                  <ErrorBoundary label="Snipe">
+                    <SnipePanel />
                   </ErrorBoundary>
                 )}
                 {bottomTab === 'watchlist' && <WatchlistPanel />}
@@ -413,6 +422,11 @@ function DesktopLayout() {
               {bottomTab === 'discovery' && (
                 <ErrorBoundary label="Discovery">
                   <DiscoveryPanel />
+                </ErrorBoundary>
+              )}
+              {bottomTab === 'snipe' && (
+                <ErrorBoundary label="Snipe">
+                  <SnipePanel />
                 </ErrorBoundary>
               )}
               {bottomTab === 'watchlist' && <WatchlistPanel />}

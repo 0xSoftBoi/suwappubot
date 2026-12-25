@@ -1161,6 +1161,25 @@ class Settings(BaseSettings):
         description="Let terminal users start, resume or enlarge automatic copy trading",
     )
 
+    # Terminal sniping (Solana instant buys from the terminal's Snipe tab).
+    # MONEY-PATH: OFF by default. Reading, cancelling and switching off
+    # auto-snipe rules keep working while this is off.
+    terminal_snipe_enabled: bool = Field(
+        default=False, description="Allow terminal users to buy new Solana launches (Snipe tab)"
+    )
+    terminal_snipe_max_sol_per_order: float = Field(
+        default=1.0, description="Hard cap on SOL spent per terminal snipe order"
+    )
+    terminal_snipe_max_sol_per_day: float = Field(
+        default=3.0, description="Hard cap on SOL one user can commit to snipes in 24 hours"
+    )
+    terminal_snipe_max_slippage_bps: int = Field(
+        default=2500, description="Highest slippage (bps) a terminal snipe may use"
+    )
+    terminal_snipe_max_tip_lamports: int = Field(
+        default=10_000_000, description="Highest Jito tip (lamports) a terminal snipe may pay"
+    )
+
     # Agent Interoperability
     agent_api_key: Optional[str] = Field(
         default=None, description="Secret key for other AI agents to access the API"

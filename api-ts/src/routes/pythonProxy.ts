@@ -63,6 +63,12 @@ const TERMINAL_SESSION_ROUTES = new Set([
 	'POST /terminal/perps/cancel',
 	'GET /terminal/predict/positions',
 	'POST /terminal/intel/devwatch',
+	'GET /terminal/snipe/config',
+	'PUT /terminal/snipe/config',
+	'GET /terminal/snipe/launches',
+	'POST /terminal/snipe/preview',
+	'GET /terminal/snipe/orders',
+	'POST /terminal/snipe/orders',
 ])
 
 const TERMINAL_BRIDGE_ROUTES = new Set([
@@ -109,6 +115,7 @@ const TERMINAL_WEBAPP_EXACT_ROUTES = new Set([
 const OAUTH_ROUTE = /^\/auth\/oauth\/(google|twitter)\/(authorize|callback)$/
 const TERMINAL_TOKEN_INTEL_ROUTE = /^\/terminal\/intel\/[^/]+\/[^/]+$/
 const TERMINAL_DEVWATCH_DELETE_ROUTE = /^\/terminal\/intel\/devwatch\/\d+$/
+const TERMINAL_SNIPE_CANCEL_ROUTE = /^\/terminal\/snipe\/orders\/\d+$/
 const TERMINAL_BRIDGE_TRANSFER_ROUTE = /^\/webapp\/bridge\/transfers\/\d+$/
 const TERMINAL_COPY_TRADER_ROUTE = /^\/webapp\/copy-trading\/traders\/\d+$/
 // Following can authorize future automatic trades, so starting one and changing
@@ -145,6 +152,7 @@ const TRUSTED_SPEND_EXACT_ROUTES = new Set([
 	'POST /terminal/perps/tpsl',
 	'POST /terminal/perps/cancel',
 	'POST /webapp/referrals/claim',
+	'POST /terminal/snipe/orders',
 	'POST /webapp/swap/submit-jito',
 	'POST /webapp/swap/execute',
 	'POST /webapp/dca/orders',
@@ -159,6 +167,7 @@ export function isPythonProxyAllowed(method: string, path: string): boolean {
 	if (normalizedMethod === 'GET' && OAUTH_ROUTE.test(path)) return true
 	if (normalizedMethod === 'GET' && TERMINAL_BRIDGE_TRANSFER_ROUTE.test(path)) return true
 	if (normalizedMethod === 'DELETE' && TERMINAL_DEVWATCH_DELETE_ROUTE.test(path)) return true
+	if (normalizedMethod === 'DELETE' && TERMINAL_SNIPE_CANCEL_ROUTE.test(path)) return true
 	if (
 		normalizedMethod === 'GET' &&
 		(TERMINAL_COPY_READ_ROUTES.has(path) || TERMINAL_COPY_TRADER_ROUTE.test(path))
@@ -223,6 +232,7 @@ function isRiskReducingControl(method: string, path: string): boolean {
 	const normalizedMethod = method.toUpperCase()
 	return (
 		(normalizedMethod === 'DELETE' && TERMINAL_LIMIT_ORDER_CANCEL_ROUTE.test(path)) ||
+		(normalizedMethod === 'DELETE' && TERMINAL_SNIPE_CANCEL_ROUTE.test(path)) ||
 		(normalizedMethod === 'POST' && TERMINAL_DCA_CONTROL_ROUTE.test(path)) ||
 		(normalizedMethod === 'POST' && TERMINAL_COPY_STOP_ROUTE.test(path))
 	)
