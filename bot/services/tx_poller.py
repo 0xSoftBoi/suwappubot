@@ -11,6 +11,7 @@ from decimal import Decimal, InvalidOperation
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import and_, or_, func
 
+from bot.models.execution import ExecutionIntent
 from bot.models.swap import SwapTransaction, SwapStatus
 from bot.config.chains import get_chain_by_name, ChainType
 from bot.utils.http_client import get_session
@@ -1044,13 +1045,34 @@ class TransactionPoller:
                     # Li.Fi DONE/REFUNDED branch (funds returned on the
                     # origin chain).
                     tx.error_message = tx_dict["error_message"]
+                expired = (
+                    new_status == SwapStatus.FAILED.value
+                    and tx_dict.get("error_message") == self.TX_EXPIRED_REASON
+                )
+                if expired:
+                    tx.error_message = self.TX_EXPIRED_REASON
 
                 # MONEY-PATH invariant: authoritative legacy status, realized
                 # receive amount, canonical lifecycle event/fill, and outbox
                 # must commit together. If projection fails, this session rolls
                 # back the legacy terminal transition too and the poller retries
                 # the same external identity on the next pass.
-                project_legacy_swap(session, tx)
+                parent = project_legacy_swap(session, tx)
+                if expired and tx.idempotency_key:
+                    # A FAILED row with a hash blocks its idempotency key for good
+                    # (retry guard, resume_dca), because a broadcast usually may
+                    # have moved funds. This one provably did not, so free the key:
+                    # the next attempt gets a row of its own, and this row keeps
+                    # the hash of what was sent.
+                    logger.warning(
+                        "Swap %s expired unmined; releasing idempotency key %s",
+                        tx.id,
+                        tx.idempotency_key,
+                    )
+                    tx.idempotency_key = None
+                    intent = session.get(ExecutionIntent, parent.intent_id)
+                    if intent:
+                        intent.idempotency_key = None
                 session.commit()
 
             logger.info(f"Transaction {tx_dict['id']} status: {old_status} -> {new_status}")
@@ -1159,6 +1181,17 @@ class TransactionPoller:
             return status, None
         elif chain.chain_type == ChainType.SOLANA:
             status = await self._check_solana_tx(tx_hash)
+            if status == SwapStatus.SUBMITTED.value:
+                # Not found, or not final. Usually "not yet", but once its
+                # blockhash has expired a missing transaction is proven dead.
+                from bot.services import solana_expiry
+
+                height = solana_expiry.recorded_last_valid_height(
+                    tx_dict.get("route_data"), tx_hash
+                )
+                if height and await solana_expiry.expired_without_landing(tx_hash, height):
+                    tx_dict["error_message"] = self.TX_EXPIRED_REASON
+                    return SwapStatus.FAILED.value, None
             return status, None
         elif chain.chain_type == ChainType.STARKNET:
             status = await self._check_starknet_tx(tx_hash)
@@ -1303,6 +1336,13 @@ class TransactionPoller:
     NONCE_UNSPENT_REASON = (
         "Broadcast outcome was never observed, and the sending wallet's nonce was "
         "never used on-chain — this swap did not execute and no funds moved."
+    )
+
+    # Written on rows whose swap transaction carried an expiry that has passed
+    # without it being mined.
+    TX_EXPIRED_REASON = (
+        "The swap transaction expired before it was included in a block. It can no "
+        "longer be executed and no funds moved."
     )
 
     # Ceiling on hashless rows resolved per pass. Each one costs an

@@ -47,6 +47,12 @@ export interface PolicyIntent {
 	contractAddress?: string | null
 	/** USD value of the trade. */
 	valueUsd: number
+	/**
+	 * True when the caller could not price the trade (valueUsd is then a
+	 * placeholder 0). Any USD limit fails CLOSED: counting the trade as $0 would
+	 * let it slip under every cap.
+	 */
+	valueUnpriced?: boolean
 	slippageBps?: number | null
 	gasUsd?: number | null
 }
@@ -113,6 +119,31 @@ export class PolicyService extends Context.Tag('PolicyService')<
 const lc = (s: string | null | undefined): string | null =>
 	s == null ? null : s.toLowerCase()
 
+/** True when the policy sets any limit that needs a USD value to evaluate. */
+const hasUsdLimit = (p: Policy): boolean =>
+	p.maxTxUsd != null ||
+	p.dailyCapUsd != null ||
+	p.sessionCapUsd != null ||
+	(p.approvalMode !== 'autonomous' && p.requireApprovalAboveUsd != null)
+
+/**
+ * Policy rows that govern an intent: the org's rows (org-wide or narrowed to
+ * this agent) when there is org context, plus ALWAYS the agent's own org-less
+ * rows. A row can only restrict, so adding the agent's rows to an org request
+ * never loosens the org's; leaving them out would drop an org-linked agent's own
+ * limits. Org-less rows are pinned to this agentId, so no other tenant's row matches.
+ */
+const governingRows = (orgId: string | null, agentId: string | null | undefined) =>
+	or(
+		orgId
+			? and(
+					eq(policies.organizationId, orgId),
+					agentId ? or(isNull(policies.agentId), eq(policies.agentId, agentId)) : isNull(policies.agentId),
+				)
+			: undefined,
+		agentId ? and(isNull(policies.organizationId), eq(policies.agentId, agentId)) : undefined,
+	)
+
 /**
  * Evaluate the per-transaction (stateless) rules of a single policy.
  * Returns a block reason, an approval reason, or null (passes).
@@ -126,6 +157,9 @@ function evalStateless(
 	const toTok = lc(intent.toToken)
 	const dest = lc(intent.destinationAddress)
 
+	if (intent.valueUnpriced && hasUsdLimit(p)) {
+		return { block: 'trade has no USD price, so USD limits cannot be checked' }
+	}
 	if (p.maxTxUsd != null && intent.valueUsd > p.maxTxUsd) {
 		return { block: `tx $${intent.valueUsd.toFixed(2)} exceeds per-tx limit $${p.maxTxUsd}` }
 	}
@@ -371,33 +405,14 @@ export const PolicyServiceLive = Layer.succeed(
 					})
 				}
 
-				// 2. Load enabled policies scoped to this org (applying to all agents
-				//    or narrowed to this one) OR, when there's no org, to org-less
-				//    per-agent policy rows for this agent. Lowest priority first. An
-				//    org query must still pin organizationId = orgId and must NOT match
-				//    org-less rows for other tenants — org-less rows only surface on the
-				//    no-org (bare agent-token) branch.
+				// 2. Load the enabled policies that govern this intent (see
+				//    governingRows). Lowest priority first.
 				const rows = yield* Effect.tryPromise({
 					try: () =>
 						db
 							.select()
 							.from(policies)
-							.where(
-								and(
-									eq(policies.enabled, true),
-									orgId
-										? and(
-												eq(policies.organizationId, orgId),
-												intent.agentId
-													? or(isNull(policies.agentId), eq(policies.agentId, intent.agentId))
-													: isNull(policies.agentId),
-											)
-										: and(
-												isNull(policies.organizationId),
-												eq(policies.agentId, intent.agentId as string),
-											),
-								),
-							)
+							.where(and(eq(policies.enabled, true), governingRows(orgId, intent.agentId)))
 							.orderBy(policies.priority),
 					catch: (e) => new DatabaseError({ message: `policy query failed: ${e}`, cause: e }),
 				})
@@ -546,15 +561,7 @@ export const PolicyServiceLive = Layer.succeed(
 							const rows = await tx
 								.select()
 								.from(policies)
-								.where(
-									and(
-										eq(policies.organizationId, orgId),
-										eq(policies.enabled, true),
-										intent.agentId
-											? or(isNull(policies.agentId), eq(policies.agentId, intent.agentId))
-											: isNull(policies.agentId),
-									),
-								)
+								.where(and(eq(policies.enabled, true), governingRows(orgId, intent.agentId)))
 								.orderBy(policies.priority)
 
 							const now = Date.now()
