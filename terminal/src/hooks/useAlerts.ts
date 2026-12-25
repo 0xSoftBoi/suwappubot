@@ -15,6 +15,14 @@ export function useAlerts() {
     refetchInterval: 60_000,
   })
 
+  const config = useQuery({
+    queryKey: ['alerts-config'],
+    queryFn: () => api.getAlertsConfig(),
+    enabled: isAuthenticated,
+    staleTime: 30_000,
+    refetchInterval: 60_000,
+  })
+
   const createAlert = useMutation({
     mutationFn: (params: CreateAlertParams) => api.createAlert(params),
     onSuccess: () => {
@@ -29,5 +37,5 @@ export function useAlerts() {
     },
   })
 
-  return { alerts, createAlert, deleteAlert }
+  return { alerts, config, createAlert, deleteAlert }
 }

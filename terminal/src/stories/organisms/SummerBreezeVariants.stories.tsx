@@ -82,6 +82,11 @@ const watchlistRows: Array<{
   },
 ];
 
+const alertTokens = [
+  { symbol: "ETH", price: 3985.22 },
+  { symbol: "SOL", price: 182.5 },
+];
+
 const alertSeeds: Alert[] = [
   {
     id: "alert-eth-1",
@@ -90,7 +95,6 @@ const alertSeeds: Alert[] = [
     chain: "ethereum",
     alertType: "price_above",
     targetValue: 4200,
-    currentPrice: 3985.22,
     status: "active",
     createdAt: new Date().toISOString(),
   },
@@ -99,9 +103,9 @@ const alertSeeds: Alert[] = [
     tokenSymbol: "SOL",
     tokenAddress: "So11111111111111111111111111111111111111112",
     chain: "solana",
-    alertType: "volume_spike",
-    targetValue: 2500000,
-    currentPrice: 182.5,
+    alertType: "price_above",
+    targetValue: 180,
+    triggeredPrice: 182.5,
     status: "triggered",
     createdAt: new Date().toISOString(),
   },
@@ -408,6 +412,7 @@ function SignalBoard() {
               <MetaPill>trigger design</MetaPill>
             </div>
             <CreateAlertForm
+              tokens={alertTokens}
               isLoading={false}
               onSubmit={(submission) => {
                 setAlerts((current) => [
@@ -418,7 +423,6 @@ function SignalBoard() {
                     chain: "ethereum",
                     alertType: submission.alertType,
                     targetValue: submission.targetValue,
-                    currentPrice: undefined,
                     status: "active",
                     createdAt: new Date().toISOString(),
                   },

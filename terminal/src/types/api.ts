@@ -765,7 +765,9 @@ export interface LeaderboardEntry {
 
 // === Alerts ===
 
-export type AlertType = 'price_above' | 'price_below' | 'volume_spike'
+// The form offers only what GET /webapp/alerts/config lists; percent_change
+// alerts can still appear in the list when they were made in the bot.
+export type AlertType = 'price_above' | 'price_below' | 'percent_change'
 export type AlertStatus = 'active' | 'inactive' | 'triggered'
 
 export interface Alert {
@@ -775,15 +777,28 @@ export interface Alert {
   chain?: string
   alertType: AlertType
   targetValue: number
-  currentPrice?: number
+  triggeredPrice?: number | null
   status: AlertStatus
+  // False when the price checker cannot fire this alert.
+  monitored?: boolean
   createdAt: string
-  triggeredAt?: string
+  triggeredAt?: string | null
+}
+
+export interface AlertToken {
+  symbol: string
+  price: number | null
+}
+
+export interface AlertsConfig {
+  alertTypes: AlertType[]
+  tokens: AlertToken[]
+  maxActive: number
+  telegramLinked: boolean
 }
 
 export interface CreateAlertParams {
   tokenSymbol: string
-  tokenAddress?: string
   chain?: string
   alertType: AlertType
   targetValue: number
@@ -794,27 +809,61 @@ export interface CreateAlertParams {
 export type DCAFrequency = 'hourly' | 'daily' | 'weekly' | 'monthly'
 export type DCAStatus = 'active' | 'paused' | 'completed' | 'cancelled'
 
+// Token amounts are decimal text, so they never pass through a float. Null means
+// the server does not know the value.
 export interface DCAOrder {
   id: string
+  chain: string
+  toChain: string
   fromToken: string
   toToken: string
-  amountPerOrder: number
-  totalAmount: number
-  totalInvested: number
-  frequency: DCAFrequency
-  totalOrders: number
+  amountPerOrder: string | null
+  totalAmount: string | null
+  totalInvested: string | null
+  frequency: DCAFrequency | null
+  intervalHours: number
+  // Null for plans made in the bot, which run until they are stopped.
+  totalOrders: number | null
   completedOrders: number
   status: DCAStatus
-  nextExecution?: string
+  nextExecution: string | null
+  lastError: string | null
+  lastErrorAt: string | null
   createdAt: string
 }
 
+export interface DCAChainOption {
+  id: string
+  name: string
+  nativeToken: string | null
+  fundingTokens: string[]
+  tokens: { symbol: string; name: string }[]
+}
+
+export interface DCAConfig {
+  enabled: boolean
+  // The wallet the server can sign for; null when the account has none.
+  walletAddress: string | null
+  chains: DCAChainOption[]
+  frequencies: { id: DCAFrequency; intervalHours: number }[]
+  limits: {
+    minPerBuy: string
+    maxPerBuy: string
+    minBuys: number
+    maxBuys: number
+    maxTotal: string
+    maxOpenPlans: number
+  }
+}
+
 export interface CreateDCAParams {
+  chain: string
   fromToken: string
   toToken: string
-  totalAmount: number
+  amountPerOrder: string
   frequency: DCAFrequency
   numberOfOrders: number
+  idempotencyKey: string
 }
 
 // === Limit Orders ===
