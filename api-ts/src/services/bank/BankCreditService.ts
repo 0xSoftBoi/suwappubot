@@ -494,6 +494,8 @@ const openLine = (i: OpenLineInput): Fx<LineView> =>
 
 // ------------------------------------------------------------------ pool (undercollateralized / receivable)
 
+const poolUnfunded = (asset: string, chain: string) => bankErr('LENDER_POOL_UNFUNDED', `no funded lender pool for ${asset} on ${chain}`, { reason: 'LENDER_POOL_UNFUNDED' })
+
 const findPool = (asset: string, chain: string, needMinor: bigint): Fx<BankAccount> =>
 	Effect.gen(function* () {
 		const ledger = yield* BankLedgerService
@@ -504,13 +506,11 @@ const findPool = (asset: string, chain: string, needMinor: bigint): Fx<BankAccou
 		const balances: Array<{ acct: BankAccount; bal: bigint }> = []
 		for (const p of usable) balances.push({ acct: p, bal: yield* ledger.balance(p.id) })
 		const best = balances.reduce<{ acct: BankAccount; bal: bigint } | undefined>((m, x) => (!m || x.bal > m.bal ? x : m), undefined)
-		if (!best || best.bal <= 0n || best.bal < needMinor)
-			return yield* Effect.fail(
-				bankErr('LENDER_POOL_UNFUNDED', `no funded lender pool for ${asset} on ${chain} (need ${needMinor}, best pool balance ${best?.bal ?? 0n})`, {
-					missing: `a funded bank_accounts row with kind='pool' (owner org/user/agent with a custody wallet), asset=${asset}, chain=${chain}, balance >= ${needMinor}`,
-					reason: 'LENDER_POOL_UNFUNDED',
-				}),
-			)
+		if (!best || best.bal <= 0n || best.bal < needMinor) {
+			// The pool balance is for operators only; callers just learn that no pool can fund the request.
+			logger.warn({ asset, chain, needMinor: needMinor.toString(), bestPoolMinor: (best?.bal ?? 0n).toString(), pools: usable.length }, '[bank-credit] no lender pool can fund the request')
+			return yield* Effect.fail(poolUnfunded(asset, chain))
+		}
 		return best.acct
 	})
 
@@ -611,7 +611,15 @@ const poolDraw = (owner: BankOwner, line: BankCreditLine, amount: bigint, key: s
 				owner: poolOwner(pool), idempotencyKey: `credit:draw:${line.id}:${key}`, type: 'credit', fromAccountId: pool.id, toAccountId: acct.id,
 				amountMinor: amount.toString(), memo: `credit draw ${line.kind}`, metadata: { creditLineId: line.id, op: 'draw' },
 			})
-			.pipe(Effect.tapError(() => failOpIfNoTransfer(line.id, 'draw', `draw:${key}`).pipe(Effect.ignore)))
+			.pipe(
+				Effect.tapError(() => failOpIfNoTransfer(line.id, 'draw', `draw:${key}`).pipe(Effect.ignore)),
+				// The payer here is the lender pool, so an "insufficient balance" message would describe the pool, not the borrower.
+				Effect.mapError((e) => {
+					if (e.code !== 'INSUFFICIENT_AVAILABLE' && e.code !== 'INSUFFICIENT_FUNDS') return e
+					logger.warn({ lineId: line.id, poolAccountId: pool.id, err: e.message }, '[bank-credit] pool cannot cover the draw')
+					return poolUnfunded(line.loanAsset, line.chain)
+				}),
+			)
 		if (t.status === 'failed') {
 			yield* failOp(line.id, `draw:${key}`)
 			return yield* Effect.fail(bankErr('UPSTREAM', `pool transfer failed: ${classifyFailure(t.failureReason).message}`))
@@ -1024,6 +1032,20 @@ const relatedRoots = async (tx: BankTx, t: string, id: string): Promise<Set<stri
 	return out
 }
 
+/**
+ * MONEY-PATH: the two sides of a financed invoice must be known people who are unrelated. An agent with no linked user only has its own
+ * identity, so two of them can never be told apart from one person's pair; financing is refused until both sides are linked.
+ * Relatedness: same root (user behind an agent / org owner), or either being a member of the other's org.
+ */
+const assertUnrelatedParties = async (tx: BankTx, issuer: { t: string; id: string }, payer: { t: string; id: string }): Promise<void> => {
+	const issuerRoot = await ownerRoot(tx, issuer.t, issuer.id)
+	const payerRoot = await ownerRoot(tx, payer.t, payer.id)
+	if (!issuerRoot.startsWith('u:') || !payerRoot.startsWith('u:')) throw bankErr('FORBIDDEN', 'Both the issuer and the payer must be linked to a user account before an invoice can be financed', { reason: 'UNLINKED_PARTY' })
+	const issuerSet = await relatedRoots(tx, issuer.t, issuer.id)
+	const payerSet = await relatedRoots(tx, payer.t, payer.id)
+	if ([...issuerSet].some((r) => payerSet.has(r))) throw bankErr('FORBIDDEN', 'Issuer and payer are related parties (same principal or org membership); invoice cannot be financed', { reason: 'RELATED_PARTIES' })
+}
+
 /** Every owner a root principal controls: the user, their agents, the orgs they own. */
 const controlledOwners = async (tx: BankTx, root: string): Promise<Array<{ t: string; id: string }>> => {
 	if (!root.startsWith('u:')) { const [t, ...rest] = root.split(':'); return [{ t: t!, id: rest.join(':') }] }
@@ -1108,7 +1130,10 @@ const financeReceivable: BankCreditServiceInterface['financeReceivable'] = (i) =
 		const face = BigInt(String(faceRaw)) - BigInt(String(pick(inv, 'paid_minor', 'paidMinor') ?? '0'))
 		if (face <= 0n) return yield* Effect.fail(bankErr('VALIDATION', 'Invoice has no outstanding balance to finance'))
 		const advance = (face * BigInt(RECEIVABLE_ADVANCE_BPS)) / 10_000n
+		// MONEY-PATH: refuse ineligible parties before scoring or looking at any pool; re-checked inside the finance transaction below.
+		yield* bankDb((db) => db.transaction((tx) => assertUnrelatedParties(tx, { t: i.owner.ownerType, id: i.owner.ownerId }, { t: String(pType), id: String(pId) })))
 		const { score: sc } = yield* score(i.owner, { asset: acct.asset, chain: acct.chain })
+		if (advance > BigInt(sc.proposedLimitMinor)) return yield* Effect.fail(bankErr('LIMIT_EXCEEDED', `Advance ${advance} exceeds your score-based financing limit (${sc.proposedLimitMinor})`, { reason: 'EXPOSURE_CAP' }))
 		const pool = yield* findPool(acct.asset, acct.chain, advance)
 		const prices = yield* rootPrices(root, acct.asset)
 		const line = yield* bankDb((db) => db.transaction(async (tx) => {
@@ -1123,10 +1148,10 @@ const financeReceivable: BankCreditServiceInterface['financeReceivable'] = (i) =
 			if (BigInt(cur.amount_minor) - BigInt(cur.paid_minor) !== face) throw bankErr('CONFLICT', 'Invoice amount or paid balance changed since it was read; retry')
 			const accNow = (await tx.execute(sql`select 1 as x from bank_invoice_acceptances where invoice_id = ${i.invoiceId} and payer_owner_type = ${String(pType)} and payer_owner_id = ${String(pId)} limit 1`)) as unknown as unknown[]
 			if (accNow.length === 0) throw bankErr('FORBIDDEN', 'Invoice acceptance no longer valid', { reason: 'NOT_ACCEPTED' })
-			// MONEY-PATH: issuer and payer must be unrelated principals: same root (user behind an agent / org owner) or either being a member of the other's org is refused.
-			const issuerSet = await relatedRoots(tx, i.owner.ownerType, i.owner.ownerId)
-			const payerSet = await relatedRoots(tx, String(pType), String(pId))
-			if ([...issuerSet].some((r) => payerSet.has(r))) throw bankErr('FORBIDDEN', 'Issuer and payer are related parties (same principal or org membership); invoice cannot be financed', { reason: 'RELATED_PARTIES' })
+			// MONEY-PATH: issuer and payer must be linked, unrelated principals (links or memberships may have changed since the first check).
+			await assertUnrelatedParties(tx, { t: i.owner.ownerType, id: i.owner.ownerId }, { t: String(pType), id: String(pId) })
+			// MONEY-PATH: the lock and the cap below are keyed on `root`; if the issuer was linked or unlinked while waiting, start over.
+			if ((await ownerRoot(tx, i.owner.ownerType, i.owner.ownerId)) !== root) throw bankErr('CONFLICT', 'The issuer\'s owner changed; retry')
 			// MONEY-PATH: one USD exposure cap per root principal across all non-collateral credit.
 			if (advance > (await rootRoomMinor(tx, root, prices, acct.asset, acct.chain))) throw bankErr('LIMIT_EXCEEDED', 'Total credit exposure cap reached for this principal (all assets, chains and owned agents/orgs)', { reason: 'EXPOSURE_CAP' })
 			// MONEY-PATH: no new advance while any of the issuer's non-collateral lines is delinquent.

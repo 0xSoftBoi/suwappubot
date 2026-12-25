@@ -127,6 +127,7 @@ const CREDIT_REASON_TEXT: Record<string, string> = {
   NO_PRICE: 'A price is unavailable right now, so the credit limit could not be checked. Try again shortly.',
   RELATED_PARTIES: 'Financing is not offered on invoices between related parties, such as your own accounts or members of the same business.',
   SETTLEMENT_ACCOUNT_MISMATCH: 'This invoice pays out into a different account. Choose the invoice\'s own account for the advance.',
+  UNLINKED_PARTY: 'Both sides of this invoice must be linked to a user account before it can be financed. Link the agent to its owner first.',
 }
 
 /** Plain-language line for every typed bank error code (api-ts services/bank/errors.ts). Falls back to the API's own message. */

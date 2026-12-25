@@ -1508,6 +1508,7 @@ export type BankCreditRefusalReason =
   | "ALREADY_FINANCED"
   | "INVOICE_STATE"
   | "NO_PRICE"
+  | "UNLINKED_PARTY"
   | "LENDER_POOL_UNFUNDED";
 /** GET /privacy/announcements response extras: `toBlock` is the hex block actually scanned (inclusive); defaults to min(fromBlock + 9999, head) when omitted. */
 export interface BankPrivacyAnnouncementsPage {
