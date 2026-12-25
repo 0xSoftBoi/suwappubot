@@ -192,6 +192,12 @@ async def history_stats_callback(update: Update, context: ContextTypes.DEFAULT_T
                 func.sum(
                     sa_case((SwapTransaction.status == SwapStatus.FAILED.value, 1), else_=0)
                 ).label("failed"),
+                func.sum(
+                    sa_case((SwapTransaction.status == SwapStatus.CANCELLED.value, 1), else_=0)
+                ).label("cancelled"),
+                func.sum(
+                    sa_case((SwapTransaction.status == SwapStatus.UNKNOWN.value, 1), else_=0)
+                ).label("unverified"),
                 func.coalesce(
                     func.sum(
                         sa_case(
@@ -221,7 +227,9 @@ async def history_stats_callback(update: Update, context: ContextTypes.DEFAULT_T
 
         completed = row.completed or 0
         failed = row.failed or 0
-        pending = total_swaps - completed - failed
+        cancelled = row.cancelled or 0
+        unverified = row.unverified or 0
+        pending = total_swaps - completed - failed - cancelled - unverified
         total_volume = float(row.volume or 0)
         total_gas = float(row.gas or 0)
         total_bridge = float(row.bridge or 0)
@@ -245,12 +253,18 @@ async def history_stats_callback(update: Update, context: ContextTypes.DEFAULT_T
 
         top_pairs = [(f"{r.from_token}→{r.to_token}", r.cnt) for r in top_pairs_raw]
 
+        # Neither of these is still running, so they are not "Pending".
+        ended = f"  🚫 Cancelled: {cancelled}\n" if cancelled else ""
+        if unverified:
+            ended += f"  ⚠️ Unverified, may have gone through: {unverified}\n"
+
         text = (
             f"📊 *Your Swap Statistics*\n\n"
             f"*Total Swaps:* {total_swaps}\n"
             f"  ✅ Completed: {completed}\n"
             f"  ❌ Failed: {failed}\n"
-            f"  ⏳ Pending: {pending}\n\n"
+            f"  ⏳ Pending: {pending}\n"
+            f"{ended}\n"
             f"*Volume:* {format_usd(total_volume)}\n"
             f"*Fees Paid:*\n"
             f"  ⛽ Gas: {format_usd(total_gas)}\n"
@@ -589,6 +603,7 @@ async def execution_receipt_callback(update: Update, context: ContextTypes.DEFAU
 history_callback = CallbackQueryHandler(history_command, pattern="^history$")
 history_menu_callback = CallbackQueryHandler(history_command, pattern="^history_menu$")
 history_page_handler = CallbackQueryHandler(history_page_callback, pattern="^history_page_")
+history_stats_handler = CallbackQueryHandler(history_stats_callback, pattern="^history_stats$")
 share_pnl_handler = CallbackQueryHandler(share_pnl_callback, pattern=r"^pnl_share_\d+$")
 execution_receipt_handler = CallbackQueryHandler(
     execution_receipt_callback, pattern=r"^exec_receipt_\d+$"

@@ -779,6 +779,14 @@ async def watchlist_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     return SELECT_ACTION
 
 
+async def watch_add_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Answer the watchlist's 'Add Token' button. Nothing creates WatchedToken rows yet."""
+    await update.callback_query.answer(
+        "Adding tokens to the watchlist is not available yet.", show_alert=True
+    )
+    return SELECT_ACTION
+
+
 # ============ SNIPE HISTORY ============
 
 
@@ -1209,6 +1217,7 @@ snipe_conversation_handler = ConversationHandler(
             CallbackQueryHandler(snipe_token_callback, pattern="^snipe_token$"),
             CallbackQueryHandler(launches_callback, pattern="^snipe_launches$"),
             CallbackQueryHandler(watchlist_callback, pattern="^snipe_watchlist$"),
+            CallbackQueryHandler(watch_add_callback, pattern="^snipe_watch_add$"),
             CallbackQueryHandler(history_callback, pattern="^snipe_history$"),
             CallbackQueryHandler(auto_snipe_callback, pattern="^snipe_auto$"),
             CallbackQueryHandler(auto_snipe_toggle_callback, pattern=r"^snipe_auto_toggle_\d+$"),
