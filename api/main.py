@@ -1945,7 +1945,9 @@ def _verify_telegram_widget(payload: Dict[str, Any], bot_token: str) -> bool:
     secret_key = hashlib.sha256(bot_token.encode("utf-8")).digest()
     calculated = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
 
-    if not hmac.compare_digest(calculated, str(received_hash)):
+    if not hmac.compare_digest(
+        calculated.encode("utf-8"), str(received_hash).encode("utf-8", "replace")
+    ):
         return False
 
     # Replay protection: the signature is valid forever on its own, so a

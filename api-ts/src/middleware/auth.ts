@@ -1,10 +1,10 @@
-import crypto from 'crypto'
 import { Effect, Either, Option } from 'effect'
 import type { Context, Next } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { inArray } from 'drizzle-orm'
 import { requireDb } from '../db/DrizzleService'
 import { agents } from '../db/schema'
+import { safeCompare } from '../lib/safeCompare'
 import { runEffect, runEffectEither } from '../runtime'
 import { AgentService } from '../services'
 import { writeAuditLog } from '../services/audit'
@@ -34,11 +34,6 @@ setInterval(async () => {
 		// silently ignore - activity tracking is non-critical
 	}
 }, 60_000)
-
-function safeCompare(a: string, b: string): boolean {
-	if (a.length !== b.length) return false
-	return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b))
-}
 
 // Per-IP failure tracking for admin key brute-force protection.
 // Sliding-window: up to MAX_FAILURES attempts per WINDOW_MS before lockout.

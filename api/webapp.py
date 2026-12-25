@@ -738,7 +738,9 @@ def validate_telegram_init_data(init_data: str, bot_token: str) -> Optional[Dict
         ).hexdigest()
 
         # Constant-time comparison
-        if not hmac.compare_digest(calculated_hash, received_hash):
+        if not hmac.compare_digest(
+            calculated_hash.encode("utf-8"), received_hash.encode("utf-8", "replace")
+        ):
             return None
 
         # Replay protection: the HMAC alone is valid forever, so captured initData

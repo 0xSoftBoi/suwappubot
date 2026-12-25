@@ -358,7 +358,9 @@ class WhatsAppService:
         if not self.verify_token:
             logger.warning("WhatsApp webhook verify rejected: no verify token configured")
             return None
-        if mode == "subscribe" and hmac.compare_digest(str(token or ""), str(self.verify_token)):
+        if mode == "subscribe" and hmac.compare_digest(
+            str(token or "").encode("utf-8", "replace"), str(self.verify_token).encode("utf-8")
+        ):
             logger.info("WhatsApp webhook verified successfully")
             return challenge
         logger.warning(f"WhatsApp webhook verification failed: mode={mode}")
@@ -381,7 +383,7 @@ class WhatsAppService:
             return False
         provided = signature_header.split("=", 1)[1].strip()
         expected = hmac.new(self.app_secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(expected, provided)
+        return hmac.compare_digest(expected.encode("utf-8"), provided.encode("utf-8", "replace"))
 
 
 # Singleton instance

@@ -338,7 +338,9 @@ async def oauth_callback(
         if (
             not expected_nonce
             or not presented_nonce
-            or not secrets.compare_digest(presented_nonce, expected_nonce)
+            or not secrets.compare_digest(
+                presented_nonce.encode("utf-8", "replace"), expected_nonce.encode("utf-8")
+            )
         ):
             logger.warning(
                 "OAuth callback: login nonce mismatch "

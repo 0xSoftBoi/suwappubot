@@ -52,7 +52,10 @@ def _verify_internal_key(x_internal_key: str = Header(None)):
     expected = os.environ.get("INTERNAL_API_KEY") or getattr(settings, "internal_api_key", None)
     if not expected:
         raise HTTPException(status_code=503, detail="internal signing not configured")
-    if not x_internal_key or not hmac.compare_digest(str(x_internal_key), str(expected)):
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str.
+    if not x_internal_key or not hmac.compare_digest(
+        str(x_internal_key).encode("utf-8", "replace"), str(expected).encode("utf-8")
+    ):
         raise HTTPException(status_code=401, detail="Invalid internal API key")
 
 

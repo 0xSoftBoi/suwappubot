@@ -197,7 +197,7 @@ class TwoFactorAuth:
             self._failed_attempts.pop(user_id, None)
             return False
 
-        if secrets.compare_digest(code, stored_code):
+        if secrets.compare_digest(code.encode("utf-8", "replace"), stored_code.encode("utf-8")):
             self._pending_codes.pop(user_id, None)
             self._failed_attempts.pop(user_id, None)
             return True

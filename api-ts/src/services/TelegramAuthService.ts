@@ -1,8 +1,8 @@
-import nodeCrypto from 'crypto'
 import { Context, Effect, Layer, Option } from 'effect'
 import { EnvService } from '../config/EnvService'
 import { UnauthorizedError } from '../errors'
 import { logger } from '../lib/logger'
+import { safeCompare } from '../lib/safeCompare'
 
 export interface TelegramUser {
 	id: number
@@ -109,8 +109,7 @@ export const TelegramAuthServiceLive = Layer.effect(
 						.join('')
 
 					// Constant-time comparison
-					const isValid = calculatedHash.length === receivedHash.length &&
-						nodeCrypto.timingSafeEqual(Buffer.from(calculatedHash, 'hex'), Buffer.from(receivedHash, 'hex'))
+					const isValid = safeCompare(calculatedHash, receivedHash.toLowerCase())
 					if (!isValid) {
 						logger.info({
 							receivedHash: receivedHash.substring(0, 16) + '...',
