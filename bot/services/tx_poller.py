@@ -1339,7 +1339,7 @@ class TransactionPoller:
     )
 
     # Written on rows whose swap transaction carried an expiry that has passed
-    # without it being mined. See swap_nonce.expired_without_landing.
+    # without it being mined.
     TX_EXPIRED_REASON = (
         "The swap transaction expired before it was included in a block. It can no "
         "longer be executed and no funds moved."
