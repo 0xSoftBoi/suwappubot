@@ -47,7 +47,7 @@ from bot.services.across_api import AcrossAPI
 from bot.services.wormhole_api import WormholeAPI
 from bot.services.cow_api import cow_api
 from bot.services.socket_api import socket_api, SocketError
-from bot.services.jito_api import jito_api, TipPriority
+from bot.services.jito_api import jito_api, JitoError, TipPriority
 from bot.services.sunswap_api import SunSwapAPI
 from bot.services.tempo_dex_api import tempo_dex_api
 from bot.services.tempo_fee_sponsor import tempo_fee_sponsor
@@ -2597,6 +2597,44 @@ class SwapEngine:
             raw_quote=quote.raw_response,
             platform_fee_bps=effective_fee_bps,
         )
+
+    async def get_solana_buy_quote(
+        self,
+        mint: str,
+        lamports: int,
+        from_address: str,
+        slippage_bps: int,
+        user_id: int,
+        jito_tip_lamports: int = 0,
+    ) -> SwapQuote:
+        """Quote spending exactly ``lamports`` of SOL on ``mint`` through Jupiter.
+
+        Used by terminal sniping. The platform fee is resolved from the user's
+        tier the same way ``get_quote`` does it. With a tip, the quote is tagged
+        ``jito`` and marked so execution puts the tip inside the swap
+        transaction (see ``_execute_tipped_jito_swap``).
+        """
+        from bot.services.fee_service import fee_service
+
+        platform_fee_bps = fee_service.get_fee_bps(await x402_service.get_tier(user_id))
+        quote = await self._get_jupiter_quote(
+            from_token="SOL",
+            to_token=mint,
+            amount=lamports / 1e9,
+            amount_raw=str(lamports),
+            from_address=from_address,
+            slippage_bps=slippage_bps,
+            platform_fee_bps=platform_fee_bps,
+        )
+        quote = await self._correct_destination_decimals(quote, mint, "solana", lamports / 1e9)
+        if jito_tip_lamports > 0:
+            quote.provider = "jito"
+            quote.raw_quote = {
+                "jupiter_quote": quote.raw_quote,
+                "jito_tip": jito_tip_lamports,
+                "jito_tip_in_tx": True,
+            }
+        return quote
 
     async def _get_sunswap_quote(
         self,
@@ -5649,11 +5687,28 @@ class SwapEngine:
                 {"encoding": "base64", "skipPreflight": False},
             ],
         }
-        async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
-            result = await resp.json()
-            if "error" in result:
-                raise SwapError(f"Transaction failed: {result['error']}")
-            return result["result"]
+        try:
+            async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
+                result = await resp.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            # The node's answer was lost, so the signed tx may be live. Record
+            # its signature instead of reporting a failure that invites a retry.
+            raise SwapBroadcastUnknown(self._solana_signature(signed_tx), type(e).__name__) from e
+        if "error" in result:
+            raise SwapError(f"Transaction failed: {result['error']}")
+        return result["result"]
+
+    @staticmethod
+    def _solana_signature(signed_tx: bytes) -> str:
+        """First signature (the transaction id) of a serialized signed transaction."""
+        import base58
+
+        # Wire format: compact-u16 signature count, then 64-byte signatures. The
+        # count is one byte for every transaction we build (fewer than 128 signers).
+        signature = bytes(signed_tx[1:65])
+        if len(signature) != 64 or not any(signature):
+            raise SwapError("Transaction was not signed")
+        return base58.b58encode(signature).decode()
 
     async def _execute_cow_swap(self, quote: SwapQuote, wallet_data: dict) -> str:
         """Execute a swap via CoW Protocol (MEV-protected batch auction).
@@ -5852,6 +5907,9 @@ class SwapEngine:
         jupiter_quote = raw_quote.get("jupiter_quote", {})
         jito_tip = raw_quote.get("jito_tip", TipPriority.MEDIUM.value)
 
+        if raw_quote.get("jito_tip_in_tx"):
+            return await self._execute_tipped_jito_swap(quote, wallet, wallet_data)
+
         # Attach feeAccount only when the (jito-wrapped) jupiter quote reserved a
         # platformFee — same ground-truth gate as the standard path, so we never
         # send a feeAccount Jupiter would reject.
@@ -5905,6 +5963,45 @@ class SwapEngine:
                 if "error" in result:
                     raise SwapError(f"Transaction failed: {result['error']}")
                 return result["result"]
+
+    async def _execute_tipped_jito_swap(
+        self, quote: SwapQuote, wallet: Wallet, wallet_data: dict
+    ) -> str:
+        """Send one Jupiter swap to Jito with the tip inside the same transaction.
+
+        The tip is only paid if the swap itself lands. Never falls back to a
+        public RPC: the user chose, and is paying for, private submission.
+        """
+        jupiter_quote = quote.raw_quote["jupiter_quote"]
+        jito_tip = int(quote.raw_quote["jito_tip"])
+        swap_tx = await self.jupiter.get_swap_transaction(
+            quote_response=jupiter_quote,
+            user_public_key=wallet_data["address"],
+            fee_account=(
+                self._jupiter_fee_account(quote.from_token, quote.to_token)
+                if jupiter_quote.get("platformFee")
+                else None
+            ),
+            jito_tip_lamports=jito_tip,
+        )
+        signed_tx = await self.wallet_service.sign_solana_transaction(
+            wallet, base64.b64decode(swap_tx.swap_transaction)
+        )
+        signature = self._solana_signature(signed_tx)
+        try:
+            bundle_id, _ = await self.jito.submit_swap_bundle(
+                swap_transaction=base64.b64encode(signed_tx).decode(),
+                tip_amount=jito_tip,
+            )
+        except Exception as e:
+            # A JSON-RPC error body means Jito refused the bundle. Anything else
+            # (timeout, 5xx) leaves the outcome open.
+            if isinstance(e, JitoError) and e.data:
+                raise SwapError(f"Jito rejected the bundle: {e}") from e
+            raise SwapBroadcastUnknown(signature, type(e).__name__) from e
+
+        logger.info(f"Jito bundle submitted: {bundle_id}, signature: {signature}")
+        return signature
 
     async def _execute_ccip_swap(self, quote: SwapQuote, wallet_data: dict) -> str:
         """Execute a cross-chain transfer via Chainlink CCIP."""
