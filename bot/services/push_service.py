@@ -6,11 +6,73 @@ their Expo push token via the mobile app.
 """
 
 import logging
+from dataclasses import dataclass
+from typing import Literal, Optional
+
 import httpx
 
 logger = logging.getLogger(__name__)
 
 EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send"
+
+
+@dataclass(frozen=True)
+class PushOutcome:
+    """What happened to one push.
+
+    ``unknown`` means it may have been delivered, so sending it again could show
+    the same alert twice.
+    """
+
+    status: Literal["sent", "failed", "unknown"]
+    error_code: Optional[str] = None
+    retryable: bool = False
+
+
+# httpx errors raised before the request reached Expo.
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+async def send_push(
+    push_token: str,
+    title: str,
+    body: str,
+    data: dict | None = None,
+    category: str | None = None,
+) -> PushOutcome:
+    """Send one push and say whether it was accepted, refused or left in doubt."""
+    if not push_token or not push_token.startswith("ExponentPushToken"):
+        return PushOutcome("failed", "invalid_token")
+
+    payload = {"to": push_token, "title": title, "body": body, "sound": "default"}
+    if data:
+        payload["data"] = data
+    if category:
+        payload["categoryId"] = category
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.post(EXPO_PUSH_URL, json=payload)
+    except _NOT_SENT as exc:
+        return PushOutcome("failed", type(exc).__name__, retryable=True)
+    except Exception as exc:
+        return PushOutcome("unknown", type(exc).__name__)
+
+    code = response.status_code
+    if code >= 500:
+        return PushOutcome("unknown", f"http_{code}")
+    if code != 200:
+        return PushOutcome("failed", f"http_{code}", retryable=code == 429)
+    try:
+        ticket = response.json().get("data", {})
+        if ticket.get("status") == "ok":
+            return PushOutcome("sent")
+        reason = (ticket.get("details") or {}).get("error")
+    except (AttributeError, ValueError):
+        return PushOutcome("unknown", "unreadable_reply")
+    return PushOutcome(
+        "failed", str(reason or "rejected")[:40], retryable=reason == "MessageRateExceeded"
+    )
 
 
 async def send_push_notification(
