@@ -552,7 +552,9 @@ class ReferralService:
                             session.query(func.sum(SwapTransaction.from_amount_usd))
                             .filter(
                                 SwapTransaction.user_id.in_(referee_ids),
-                                SwapTransaction.status.in_(["completed", "submitted"]),
+                                SwapTransaction.status.in_(
+                                    ["completed", "confirming", "submitted"]
+                                ),
                                 SwapTransaction.from_amount_usd.isnot(None),
                             )
                             .scalar()

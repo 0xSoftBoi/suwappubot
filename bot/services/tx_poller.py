@@ -21,6 +21,7 @@ from database.db import run_in_db
 from bot.config.settings import settings
 from bot.services.rpc_manager import rpc_manager
 from bot.utils.tx_hash import canonical_tx_hash, rpc_tx_hash, tx_hash_variants
+from bot.services.across_api import AcrossAPI
 from bot.services.lifi_api import LiFiAPI
 from bot.services.zerox_api import ZeroXAPI, ZEROX_CHAIN_IDS
 from bot.services.legacy_swap_execution_adapter import project_legacy_swap
@@ -53,6 +54,7 @@ class TransactionPoller:
         self._bot = None
         self._lifi = LiFiAPI()
         self._zerox = ZeroXAPI()
+        self._across = AcrossAPI()
         # Active Solana websocket watchers keyed by tx id (avoid duplicate subscriptions)
         self._ws_watchers: dict[int, asyncio.Task] = {}
         logger.info(f"Transaction poller initialized (interval: {poll_interval}s)")
@@ -171,12 +173,15 @@ class TransactionPoller:
                         # origin receipt is genuine completion (there is no
                         # bridge leg to settle), and the poller itself never
                         # writes CONFIRMING on that path.
+                        #
+                        # Across: deposit status, with the same cross-chain
+                        # predicate as its route.
                         and_(
                             SwapTransaction.status == SwapStatus.CONFIRMING.value,
                             or_(
                                 SwapTransaction.route_provider.in_(["0x_crosschain", "relay"]),
                                 and_(
-                                    SwapTransaction.route_provider == "lifi",
+                                    SwapTransaction.route_provider.in_(["lifi", "across"]),
                                     SwapTransaction.from_chain != SwapTransaction.to_chain,
                                 ),
                             ),
@@ -1045,12 +1050,14 @@ class TransactionPoller:
                 if new_status == SwapStatus.FAILED.value and tx_dict.get("error_message") in (
                     self.BRIDGE_UNSETTLED_TIMEOUT_REASON,
                     self.LIFI_REFUNDED_REASON,
+                    self.ACROSS_EXPIRED_REASON,
                 ):
                     # Set by _handle_zerox_status_unresolved / the
                     # bridge_pending wall-clock bound (a mined origin receipt
-                    # with no bridge settlement, NOT a revert), or by the
-                    # Li.Fi DONE/REFUNDED branch (funds returned on the
-                    # origin chain).
+                    # with no bridge settlement, NOT a revert), by the
+                    # Li.Fi DONE/REFUNDED and Across REFUNDED branches (funds
+                    # returned on the origin chain), or by the Across EXPIRED
+                    # branch (refund still to come).
                     tx.error_message = tx_dict["error_message"]
                 if new_status == SwapStatus.FAILED.value and str(
                     tx_dict.get("error_message") or ""
@@ -1178,19 +1185,21 @@ class TransactionPoller:
         if tx_dict.get("route_provider") == "0x_crosschain":
             return await self._check_zerox_crosschain_status_dict(tx_dict)
 
+        if (
+            tx_dict.get("route_provider") == "across"
+            and tx_dict["from_chain"] != tx_dict["to_chain"]
+        ):
+            return await self._check_across_status_dict(tx_dict)
+
         if chain.chain_type == ChainType.EVM:
             rpc_url = rpc_manager.get_rpc_url(chain.name)
             # The "stay CONFIRMING on a mined origin receipt" refusal below
-            # only applies to the 0x Cross-Chain provider (handled via its
-            # own get_cross_chain_status path elsewhere, or its unresolved-
-            # status fallback). This generic branch never sees provider ==
-            # "0x_crosschain" (that's routed away above), so a mined receipt
-            # here means a real same-provider completion -- restoring the
-            # legacy pre-PR behavior for providers like "across" that have
-            # no dedicated destination-fill check and would otherwise get
-            # stuck in CONFIRMING forever (excluded from re-polling once
-            # there, since the poller only re-queries CONFIRMING rows for
-            # route_provider == "0x_crosschain").
+            # only applies to providers with their own destination-fill check
+            # (0x Cross-Chain and Across, both routed away above). So a mined
+            # receipt here completes the row -- the legacy behavior for
+            # bridges like CCTP or LayerZero that have no such check and would
+            # otherwise get stuck in CONFIRMING forever (the poller only
+            # re-queries CONFIRMING rows for providers it can check).
             status = await self._check_evm_tx(
                 tx_hash, rpc_url, provider=tx_dict.get("route_provider")
             )
@@ -1320,6 +1329,58 @@ class TransactionPoller:
         except Exception as e:
             logger.error(f"Li.Fi status check error: {e}")
             return None, None
+
+    # Persisted as error_message when Across reports a deposit as expired. The
+    # deposit can no longer be filled, but its refund has not executed yet, so
+    # the copy must not say the funds are already back.
+    ACROSS_EXPIRED_REASON = (
+        "Bridge expired: the cross-chain transfer was not filled in time. Across "
+        "refunds the deposit to your wallet on the origin chain, which can take a "
+        "few hours."
+    )
+
+    async def _check_across_status_dict(self, tx_dict: dict) -> tuple[Optional[str], Optional[str]]:
+        """Check an Across bridge through its destination fill.
+
+        Only Across's own answer settles the row after the origin transaction
+        mines. If the status API is unreachable the row stays pending and is
+        retried each pass until it ages out of the poll window (max_age_hours);
+        there is deliberately no timeout verdict, because the funds may well
+        have arrived. A manual refresh can still settle an older row.
+        """
+        try:
+            result = await asyncio.wait_for(
+                self._across.get_deposit_status(rpc_tx_hash(tx_dict["tx_hash"])),
+                timeout=10,
+            )
+            if result.status == "FILLED":
+                return SwapStatus.COMPLETED.value, result.fill_tx_hash
+            if result.status == "REFUNDED":
+                tx_dict["error_message"] = self.LIFI_REFUNDED_REASON
+                return SwapStatus.FAILED.value, None
+            if result.status == "EXPIRED":
+                tx_dict["error_message"] = self.ACROSS_EXPIRED_REASON
+                return SwapStatus.FAILED.value, None
+            if result.status in ("PENDING", "SLOWFILLREQUESTED"):
+                return SwapStatus.CONFIRMING.value, None
+            if result.status != "NOT_FOUND":
+                logger.warning(
+                    f"Unrecognized Across status {result.status!r} for tx {tx_dict.get('id')}"
+                )
+        except Exception as e:
+            logger.error(f"Across status check error: {type(e).__name__}: {e}")
+
+        # No verdict from Across. The origin receipt can still prove a revert,
+        # but a mined one only means CONFIRMING (see _check_evm_tx). A row that
+        # is already CONFIRMING has a mined origin and nothing more to learn.
+        if tx_dict.get("status") == SwapStatus.CONFIRMING.value:
+            return SwapStatus.CONFIRMING.value, None
+        status = await self._check_evm_tx(
+            tx_dict["tx_hash"],
+            rpc_manager.get_rpc_url(tx_dict["from_chain"]),
+            provider="across",
+        )
+        return status, None
 
     # A consecutive-poll counter is too aggressive and irreversible -- a
     # short 0x API blip could burn through it in minutes at the poller's
@@ -1707,9 +1768,9 @@ class TransactionPoller:
     # origin receipt is NOT proof the whole route is done). Only these
     # providers get the "stay CONFIRMING on 0x1" refusal below; every other
     # provider (including ones with no dedicated cross-chain status check,
-    # e.g. "across") keeps the legacy behavior of completing on a mined
+    # e.g. "cctp") keeps the legacy behavior of completing on a mined
     # receipt, since there is no other path that will ever resolve them.
-    _PROVIDERS_WITH_DEST_FILL_CHECK = frozenset({"0x_crosschain", "relay"})
+    _PROVIDERS_WITH_DEST_FILL_CHECK = frozenset({"0x_crosschain", "relay", "across"})
 
     async def _check_evm_tx(
         self, tx_hash: str, rpc_url: str, provider: Optional[str] = None
@@ -1955,6 +2016,19 @@ class TransactionPoller:
                         f"The bridge has not yet confirmed settlement. "
                         f"Your funds are in transit with the bridge — do NOT retry "
                         f"this swap. Support has been flagged."
+                    )
+                    keyboard = InlineKeyboardMarkup(
+                        [
+                            [InlineKeyboardButton("📜 History", callback_data="history")],
+                        ]
+                    )
+                elif tx_dict.get("error_message") == self.ACROSS_EXPIRED_REASON:
+                    # The refund is still on its way, so neither "funds remain
+                    # in your wallet" nor a Retry button would be right yet.
+                    text = (
+                        f"❌ *Bridge Not Completed*\n\n"
+                        f"Your swap of {tx_dict['from_token']} → {tx_dict['to_token']} failed.\n"
+                        f"{self.ACROSS_EXPIRED_REASON}"
                     )
                     keyboard = InlineKeyboardMarkup(
                         [

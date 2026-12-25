@@ -194,7 +194,7 @@ export function Swap() {
   if (isSuccess) {
     const isCompleted = currentStatus === 'completed'
     const isFailed = currentStatus === 'failed'
-    const isConfirmingTx = currentStatus === 'submitted'
+    const isConfirmingTx = currentStatus === 'submitted' || currentStatus === 'confirming'
 
     return (
       <AppLayout header={header} activeNav="swap">

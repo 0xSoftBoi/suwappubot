@@ -139,8 +139,8 @@ class AcrossQuote:
 class AcrossStatus:
     """Status of an Across deposit."""
 
-    deposit_id: int
-    status: str  # PENDING, FILLED, EXPIRED
+    # NOT_FOUND, PENDING, SLOWFILLREQUESTED, FILLED, EXPIRED, REFUNDED
+    status: str
     fill_tx_hash: Optional[str]
     raw_response: Dict[str, Any]
 
@@ -640,41 +640,42 @@ class AcrossAPI:
             "value": value,
         }
 
-    async def get_deposit_status(
-        self,
-        from_chain: str,
-        deposit_id: int,
-    ) -> AcrossStatus:
-        """Check the status of a deposit."""
-        from_chain_id = self.get_chain_id(from_chain)
+    async def get_deposit_status(self, deposit_tx_hash: str) -> AcrossStatus:
+        """Look a deposit up by its origin transaction hash.
 
+        Raises AcrossError for anything that is not a real answer about this
+        deposit (HTTP error, unusable body, a different deposit), so a caller
+        can never mistake an outage for a status. NOT_FOUND means the indexer
+        has not seen the deposit, which is normal for a few seconds after it
+        mines and permanent if the origin transaction reverted.
+        """
         await api_limiter.wait_and_acquire("across")
 
         session = await get_session()
 
         async with session.get(
             f"{self.api_url}/deposit/status",
-            params={
-                "originChainId": from_chain_id,
-                "depositId": deposit_id,
-            },
+            params={"depositTxnRef": deposit_tx_hash},
         ) as response:
             if response.status == 404:
-                return AcrossStatus(
-                    deposit_id=deposit_id,
-                    status="PENDING",
-                    fill_tx_hash=None,
-                    raw_response={},
-                )
-
+                return AcrossStatus(status="NOT_FOUND", fill_tx_hash=None, raw_response={})
+            if response.status != 200:
+                raise AcrossError(f"Across deposit status error: HTTP {response.status}")
             data = await response.json()
 
-            return AcrossStatus(
-                deposit_id=deposit_id,
-                status=data.get("status", "PENDING").upper(),
-                fill_tx_hash=data.get("fillTx"),
-                raw_response=data,
-            )
+        if not isinstance(data, dict) or not data.get("status"):
+            raise AcrossError("Across deposit status response has no status")
+
+        # Omitted is fine (the lookup was keyed by our hash); a different one is not.
+        observed = data.get("depositTxnRef") or data.get("depositTxHash")
+        if observed and str(observed).lower() != deposit_tx_hash.lower():
+            raise AcrossError("Across deposit status is for a different deposit")
+
+        return AcrossStatus(
+            status=str(data["status"]).upper(),
+            fill_tx_hash=data.get("fillTxnRef") or data.get("fillTx"),
+            raw_response=data,
+        )
 
 
 # Global instance
