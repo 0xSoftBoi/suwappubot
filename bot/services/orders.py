@@ -1236,6 +1236,11 @@ class OrderService:
                 # never reopened or re-notified.
                 if not (db_order.error_message or "").startswith(_PREMATURE_FAILURE_SENTINEL):
                     return False
+                # Another premature verdict is not a correction. It leaves the
+                # sentinel in place, so accepting it would report "changed" and
+                # message the user again on every pass.
+                if reason.startswith(_PREMATURE_FAILURE_SENTINEL):
+                    return False
 
             db_order.status = OrderStatus.FAILED.value
             db_order.error_message = _truncate_reason(reason)
@@ -1278,6 +1283,9 @@ class OrderService:
             out = []
             for o in orders:
                 swap = _find_swap_for_key(session, _limit_order_key(o))
+                if swap is None and o.status == OrderStatus.FAILED.value:
+                    # Still no swap row, so the recorded verdict stands.
+                    continue
                 out.append(
                     (
                         o.id,
