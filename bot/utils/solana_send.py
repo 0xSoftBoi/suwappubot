@@ -24,7 +24,7 @@ from solders.rpc.errors import (
 from solders.signature import Signature
 from solders.system_program import ID as SYSTEM_PROGRAM_ID
 from solders.system_program import TransferParams, transfer
-from solders.transaction_status import TransactionErrorFieldless
+from solders.transaction_status import TransactionDetails, TransactionErrorFieldless
 from spl.token.constants import TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID
 from spl.token.instructions import (
     create_idempotent_associated_token_account,
@@ -45,6 +45,7 @@ _TOKEN_ACCOUNT_OWNER = slice(32, 64)  # after the mint, same in both programs
 _BLOCKHASH_LIFETIME = 150  # blocks
 # One more lifetime, for a height reported a little low or a node that lags.
 _EXPIRY_MARGIN = 150
+_BLOCK_SEARCH_SLOTS = 20  # some slots have no block
 
 # Errors with which a node answers sendTransaction before it forwards anything.
 _REFUSALS = (
@@ -141,19 +142,47 @@ def noted_expiry(notes: Optional[str]) -> Optional[int]:
     return None
 
 
+async def _finds_older_signature(client: AsyncClient, slot: int) -> bool:
+    """True if the node's history search finds a transaction from just after ``slot``."""
+    blocks = (await client.get_blocks(slot, slot + _BLOCK_SEARCH_SLOTS)).value
+    if not blocks:
+        return False
+    block = (
+        await client.get_block(
+            blocks[0],
+            max_supported_transaction_version=0,
+            transaction_details=TransactionDetails.Signatures,
+            rewards=False,
+            commitment=Finalized,
+        )
+    ).value
+    if block is None or not block.signatures:
+        return False
+    known = await client.get_signature_statuses(
+        [block.signatures[0]], search_transaction_history=True
+    )
+    return known.value[0] is not None
+
+
 async def can_never_land(signature: str, last_valid_block_height: int) -> bool:
     """True only if ``signature`` is not on-chain and its blockhash has expired.
 
     The caller refunds on True, so everything short of proof is False. An endpoint
     counts only if its finalized chain is past the expiry by ``_EXPIRY_MARGIN`` and
     its history reaches back to before the transaction was signed (a node that has
-    pruned those blocks also answers "not found"). Two such endpoints must agree
-    where there are two.
+    pruned those blocks also answers "not found").
+
+    Two such endpoints must agree. Every configured endpoint counts towards that,
+    also one that errors or is parked: it proves nothing, but it doesn't turn the
+    other one's word into proof either. Where only one is configured, it must also
+    find a transaction older than this one.
     """
     from bot.services.rpc_manager import rpc_manager
 
+    urls = list(dict.fromkeys(rpc_manager.get_all_urls("solana")))
+    needed = 1 if len(urls) == 1 else 2
     agreed = 0
-    for url in rpc_manager.get_healthy_urls("solana"):
+    for url in urls:
         try:
             async with solana_client(url) as client:
                 epoch = (await client.get_epoch_info(Finalized)).value
@@ -161,24 +190,32 @@ async def can_never_land(signature: str, last_valid_block_height: int) -> bool:
                     return False
                 # Blocks since signing, doubled because some slots have no block.
                 age = epoch.block_height - last_valid_block_height + _BLOCKHASH_LIFETIME
-                oldest_slot = (await client.get_first_available_block()).value
-                if oldest_slot > epoch.absolute_slot - 2 * age:
+                before_signing = epoch.absolute_slot - 2 * age
+                if (await client.get_first_available_block()).value > before_signing:
                     continue
                 status = (
                     await client.get_signature_statuses(
                         [Signature.from_string(signature)], search_transaction_history=True
                     )
                 ).value[0]
+                if status is not None:
+                    return False
+                if needed == 1 and not await _finds_older_signature(client, before_signing):
+                    continue
         except Exception as e:
             # Type only: HTTP errors carry the RPC URL and its key.
             logger.warning("Solana expiry check of %s failed: %s", signature, type(e).__name__)
             continue
-        if status is not None:
-            return False
         agreed += 1
-        if agreed == 2:
-            break
-    return agreed > 0
+        if agreed == needed:
+            return True
+    logger.info(
+        "Solana transaction %s not found, but only %d of the %d nodes needed can prove it",
+        signature,
+        agreed,
+        needed,
+    )
+    return False
 
 
 def _check_wallet(address: Pubkey, account: Optional[Account]) -> None:
