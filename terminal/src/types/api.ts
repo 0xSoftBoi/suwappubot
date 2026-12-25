@@ -886,7 +886,9 @@ export interface LeaderboardEntry {
 
 // === Alerts ===
 
-export type AlertType = 'price_above' | 'price_below' | 'volume_spike'
+// The form offers only what GET /webapp/alerts/config lists; percent_change
+// alerts can still appear in the list when they were made in the bot.
+export type AlertType = 'price_above' | 'price_below' | 'percent_change'
 export type AlertStatus = 'active' | 'inactive' | 'triggered'
 
 export interface Alert {
@@ -896,15 +898,28 @@ export interface Alert {
   chain?: string
   alertType: AlertType
   targetValue: number
-  currentPrice?: number
+  triggeredPrice?: number | null
   status: AlertStatus
+  // False when the price checker cannot fire this alert.
+  monitored?: boolean
   createdAt: string
-  triggeredAt?: string
+  triggeredAt?: string | null
+}
+
+export interface AlertToken {
+  symbol: string
+  price: number | null
+}
+
+export interface AlertsConfig {
+  alertTypes: AlertType[]
+  tokens: AlertToken[]
+  maxActive: number
+  telegramLinked: boolean
 }
 
 export interface CreateAlertParams {
   tokenSymbol: string
-  tokenAddress?: string
   chain?: string
   alertType: AlertType
   targetValue: number

@@ -425,7 +425,7 @@ function DesktopLayout() {
               {bottomTab === 'wallet-tracker' && <WalletTrackerPanel />}
               {bottomTab === 'tweets' && <TweetMonitorPanel />}
               {bottomTab === 'defi' && (
-                <div className="h-full grid grid-cols-3 divide-x divide-terminal-border">
+                <div className="h-full grid grid-cols-3 grid-rows-1 divide-x divide-terminal-border">
                   <AlertsPanel />
                   <DCAManager />
                   <LendingPanel />

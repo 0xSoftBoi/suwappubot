@@ -68,6 +68,7 @@ import type {
   RedeemRewardResponse,
   LeaderboardEntry,
   Alert,
+  AlertsConfig,
   CreateAlertParams,
   DCAOrder,
   CreateDCAParams,
@@ -796,6 +797,10 @@ export const api = {
   // Alerts
   getAlerts() {
     return request<Alert[]>('/webapp/alerts')
+  },
+
+  getAlertsConfig() {
+    return request<AlertsConfig>('/webapp/alerts/config')
   },
 
   createAlert(params: CreateAlertParams) {
