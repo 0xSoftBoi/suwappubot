@@ -63,6 +63,7 @@ from bot.services.rpc_manager import rpc_manager
 from bot.services.spending_limits import spending_limit_service
 from bot.services.twofa import twofa_service
 from bot.services.wallet import WalletService, _zeroize_str
+from bot.utils.envelope_crypto import run_key_op
 from bot.utils.rate_limiter import swap_limiter, enforce_rate_limit_for_update
 from bot.utils.telegram_safe import show_progress
 from bot.utils.tos_utils import enforce_tos
@@ -448,7 +449,7 @@ async def _execute_solana_sequential(
     from solders.system_program import TransferParams, transfer as sol_transfer
 
     rpc_url = rpc_manager.get_rpc_url("solana")
-    private_key_str = wallet_service.get_private_key(wallet)
+    private_key_str = await run_key_op(wallet_service.get_private_key, wallet)
     try:
         key_bytes = _base58.b58decode(private_key_str)
         keypair = Keypair.from_bytes(key_bytes)
@@ -540,7 +541,7 @@ async def _execute_tron_sequential(
             r.error = "tronpy not installed"
         return recipients
 
-    private_key_str = wallet_service.get_tron_private_key(wallet)
+    private_key_str = await run_key_op(wallet_service.get_tron_private_key, wallet)
     try:
         key_bytes = bytes.fromhex(private_key_str.replace("0x", ""))
         tron_pk = TronPrivateKey(key_bytes)

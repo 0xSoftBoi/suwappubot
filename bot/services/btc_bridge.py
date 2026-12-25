@@ -39,6 +39,7 @@ from bot.config.settings import settings
 from bot.models.btc_swap import BtcSwap
 from bot.services.atomiq_api import AtomiqAPI, AtomiqClientError, AtomiqError, atomiq_api
 from bot.utils.encryption import decrypt_private_key, encrypt_private_key
+from bot.utils.envelope_crypto import run_key_op
 from database.db import get_session
 
 logger = logging.getLogger(__name__)
@@ -465,7 +466,7 @@ class BtcBridge:
             # Validate BEFORE signing/executing anything.
             await self._validate_calls(row, invoke_calls)
 
-            private_key = self.wallet_service.get_private_key(wallet)
+            private_key = await run_key_op(self.wallet_service.get_private_key, wallet)
             try:
                 from bot.services.starknet.client import get_starknet_account
 

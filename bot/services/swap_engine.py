@@ -85,6 +85,7 @@ from bot.services.wallet import WalletService
 from bot.models.subscription import SubscriptionTier
 from bot.models.user import Wallet
 from bot.models.swap import SwapTransaction, SwapStatus
+from bot.utils.envelope_crypto import run_key_op
 from bot.utils.quote_validator import quote_validator
 from bot.utils.exceptions import ScreeningUnavailableError, SwapError, SwapBroadcastUnknown
 from bot.services.event_bus import event_bus
@@ -6540,7 +6541,7 @@ class SwapEngine:
             try:
                 from bot.services.tempo_tip20 import tempo_tip20
 
-                owner_key = self.wallet_service.get_private_key(wallet)
+                owner_key = await run_key_op(self.wallet_service.get_private_key, wallet)
                 if not owner_key.startswith("0x"):
                     owner_key = "0x" + owner_key
                 v, r, s, deadline = await tempo_tip20.build_permit_signature(
@@ -6694,7 +6695,7 @@ class SwapEngine:
         sender_key = (
             None
             if (sender_turnkey or access_key is not None)
-            else self.wallet_service.get_private_key(wallet)
+            else await run_key_op(self.wallet_service.get_private_key, wallet)
         )
 
         # nonce_key 0 == protocol nonce, which is the standard account nonce.
@@ -6731,7 +6732,9 @@ class SwapEngine:
         if access_key is not None:
             from bot.services.tempo_keychain import tempo_keychain_service
 
-            tx = tempo_keychain_service.sign_swap_with_access_key(tx, sender, access_key)
+            tx = await run_key_op(
+                tempo_keychain_service.sign_swap_with_access_key, tx, sender, access_key
+            )
         else:
             sender_sig = await self._tempo_signature(
                 address=sender,
@@ -7873,7 +7876,7 @@ class SwapEngine:
 
         from_address = wallet_data["address"]
         from_token_address = get_token_address(quote.from_token, "tron")
-        private_key_hex = self.wallet_service.get_tron_private_key(wallet)
+        private_key_hex = await run_key_op(self.wallet_service.get_tron_private_key, wallet)
 
         raw = quote.raw_quote
         path = raw.get("path", [])
@@ -7996,7 +7999,7 @@ class SwapEngine:
             except Exception as e:
                 logger.warning("Paymaster eligibility check failed: %s", str(e)[:200])
 
-        private_key = self.wallet_service.get_private_key(wallet)
+        private_key = await run_key_op(self.wallet_service.get_private_key, wallet)
         try:
             account = await get_starknet_account(private_key, wallet.address)
 
@@ -8190,7 +8193,7 @@ class SwapEngine:
 
         elif chain.chain_type == ChainType.TRON:
             # TRON: sign and broadcast via TronGrid
-            private_key_hex = self.wallet_service.get_tron_private_key(wallet)
+            private_key_hex = await run_key_op(self.wallet_service.get_tron_private_key, wallet)
             # OKX returns transaction data that needs to be broadcast
             tx_hash = await self.sunswap.sign_and_broadcast(tx_data, private_key_hex)
             logger.info(f"OKX DEX TRON swap tx: {tx_hash}")

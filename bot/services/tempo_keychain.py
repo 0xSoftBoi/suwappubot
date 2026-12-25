@@ -29,6 +29,7 @@ from bot.utils.envelope_crypto import (
     encrypt_private_key_v2,
     encode_for_db,
     get_private_key_with_auto_migrate,
+    run_key_op,
 )
 from database.db import get_session
 
@@ -249,7 +250,7 @@ class TempoKeychainService:
         return tx_hash
 
     async def _root_signature(self, wallet, address: str, hash32: bytes):
-        raw_key = None if wallet.is_turnkey_wallet else self._wallet_key(wallet)
+        raw_key = None if wallet.is_turnkey_wallet else await run_key_op(self._wallet_key, wallet)
         return await self._signature(
             address=address, is_turnkey=wallet.is_turnkey_wallet, raw_key=raw_key, hash32=hash32
         )

@@ -12,6 +12,7 @@ from typing import Optional
 
 from bot.services.turnkey_client import is_turnkey_refusal
 from bot.services.turnkey_client import TurnkeyAPIError
+from bot.utils.envelope_crypto import run_key_op
 
 
 def _zeroize_str(value: str) -> None:
@@ -141,10 +142,10 @@ async def sign_evm_with_fallback(wallet_service, wallet, transaction: dict) -> s
         return await wallet_service._sign_evm_via_turnkey(wallet, transaction)
 
     if not wallet.is_turnkey_wallet:
-        return wallet_service._sign_evm_local(wallet, transaction)
+        return await run_key_op(wallet_service._sign_evm_local, wallet, transaction)
 
     if should_use_fallback():
-        return _sign_evm_local(wallet_service, wallet, transaction)
+        return await run_key_op(_sign_evm_local, wallet_service, wallet, transaction)
 
     try:
         result = await wallet_service._sign_evm_via_turnkey(wallet, transaction)
@@ -163,7 +164,7 @@ async def sign_evm_with_fallback(wallet_service, wallet, transaction: dict) -> s
         get_circuit_breaker().record_failure()
         logger.warning(f"Turnkey EVM signing failed, trying backup: {e}")
         if wallet.encrypted_private_key and wallet.encrypted_private_key != "turnkey_managed":
-            return _sign_evm_local(wallet_service, wallet, transaction)
+            return await run_key_op(_sign_evm_local, wallet_service, wallet, transaction)
         raise
 
 
@@ -175,10 +176,10 @@ async def sign_typed_data_with_fallback(wallet_service, wallet, typed_data: dict
         return await wallet_service.sign_typed_data(wallet, typed_data)
 
     if not wallet.is_turnkey_wallet:
-        return await wallet_service._sign_typed_data_local(wallet, typed_data)
+        return await run_key_op(wallet_service._sign_typed_data_local, wallet, typed_data)
 
     if should_use_fallback():
-        return _sign_typed_data_local(wallet_service, wallet, typed_data)
+        return await run_key_op(_sign_typed_data_local, wallet_service, wallet, typed_data)
 
     try:
         result = await wallet_service._sign_typed_data_via_turnkey(wallet, typed_data)
@@ -192,7 +193,7 @@ async def sign_typed_data_with_fallback(wallet_service, wallet, typed_data: dict
         get_circuit_breaker().record_failure()
         logger.warning(f"Turnkey typed data signing failed, trying backup: {e}")
         if wallet.encrypted_private_key and wallet.encrypted_private_key != "turnkey_managed":
-            return _sign_typed_data_local(wallet_service, wallet, typed_data)
+            return await run_key_op(_sign_typed_data_local, wallet_service, wallet, typed_data)
         raise
 
 
@@ -204,10 +205,10 @@ async def sign_solana_with_fallback(wallet_service, wallet, transaction_bytes: b
         return await wallet_service.sign_solana_transaction(wallet, transaction_bytes)
 
     if not wallet.is_turnkey_wallet:
-        return await wallet_service._sign_solana_local(wallet, transaction_bytes)
+        return await run_key_op(wallet_service._sign_solana_local, wallet, transaction_bytes)
 
     if should_use_fallback():
-        return _sign_solana_local(wallet_service, wallet, transaction_bytes)
+        return await run_key_op(_sign_solana_local, wallet_service, wallet, transaction_bytes)
 
     try:
         result = await wallet_service._sign_solana_via_turnkey(wallet, transaction_bytes)
@@ -221,7 +222,7 @@ async def sign_solana_with_fallback(wallet_service, wallet, transaction_bytes: b
         get_circuit_breaker().record_failure()
         logger.warning(f"Turnkey Solana signing failed, trying backup: {e}")
         if wallet.encrypted_private_key and wallet.encrypted_private_key != "turnkey_managed":
-            return _sign_solana_local(wallet_service, wallet, transaction_bytes)
+            return await run_key_op(_sign_solana_local, wallet_service, wallet, transaction_bytes)
         raise
 
 

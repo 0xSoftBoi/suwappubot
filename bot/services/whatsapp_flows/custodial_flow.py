@@ -64,7 +64,8 @@ UNRESOLVED_WITHDRAW_BLOCK_MINUTES = 30
 
 
 class BroadcastRejected(RuntimeError):
-    """The node definitively refused the transaction: nothing was broadcast.
+    """The node definitively refused the transaction, or its nonce was already taken
+    before we sent it: nothing was broadcast.
 
     Distinct from PostBroadcastAmbiguous, which means the node may have
     accepted it. This one is safe to report as a plain failure and safe to
@@ -763,6 +764,13 @@ class WithdrawFlow(BaseWhatsAppFlow):
                 # while we are still unambiguously pre-broadcast.
                 raise ValueError("signer returned an empty transaction payload")
 
+            # Signing awaits (KMS or Turnkey), and a swap from the same wallet can take
+            # this nonce meanwhile. Nothing awaits between this check and the send.
+            if w3.eth.get_transaction_count(from_address, "pending") != nonce:
+                raise BroadcastRejected(
+                    f"nonce {nonce} was used by another transaction while this one was signed"
+                )
+
             # The tx hash is deterministic from the signed bytes, so stamp it
             # onto the claimed row BEFORE calling the node. If the send below
             # throws after the node already accepted the tx, the row left
@@ -834,12 +842,12 @@ class WithdrawFlow(BaseWhatsAppFlow):
 
         except BroadcastRejected as exc:
             # The node definitively refused it and the chain confirms no such
-            # tx exists, so nothing is in flight: release the claim (the key
-            # becomes reusable for a genuine retry) and say plainly that
-            # nothing was sent.
+            # tx exists, or we never sent it: nothing is in flight. Release the
+            # claim (the key becomes reusable for a genuine retry) and say
+            # plainly that nothing was sent.
             self._release(hot_wallet_service, claimed_tx_id, broadcast_attempted)
             logger.warning(
-                "whatsapp withdraw definitively rejected by node for user %s (tx_id=%s): %s",
+                "whatsapp withdraw rejected, nothing broadcast, for user %s (tx_id=%s): %s",
                 db_uid,
                 claimed_tx_id,
                 exc,

@@ -28,6 +28,7 @@ from bot.utils.envelope_crypto import (
     encrypt_private_key_v2,
     encode_for_db,
     get_private_key_with_auto_migrate,
+    run_key_op,
     SCHEME_LEGACY_FERNET_V1,
     SCHEME_KMS_AESGCM_V2,
 )
@@ -1689,7 +1690,7 @@ class WalletService:
 
         from starknet_py.net.signer.stark_curve_signer import KeyPair
 
-        private_key = self.get_private_key(wallet)
+        private_key = await run_key_op(self.get_private_key, wallet)
         try:
             key_pair = KeyPair.from_private_key(int(private_key, 16))
         finally:
@@ -1779,7 +1780,7 @@ class WalletService:
         from bot.config.starknet_addresses import ARGENT_V040_CLASS_HASH
         from bot.services.starknet.client import get_starknet_chain_id, get_starknet_client
 
-        private_key = self.get_private_key(wallet)
+        private_key = await run_key_op(self.get_private_key, wallet)
         try:
             key_int = int(private_key, 16)
             key_pair = KeyPair.from_private_key(key_int)
@@ -2237,7 +2238,7 @@ class WalletService:
 
             return await sign_evm_with_fallback(self, wallet, transaction)
 
-        return self._sign_evm_local(wallet, transaction)
+        return await run_key_op(self._sign_evm_local, wallet, transaction)
 
     def _sign_evm_local(self, wallet: Wallet, transaction: dict) -> str:
         """Sign EVM transaction with local private key."""
@@ -2259,7 +2260,7 @@ class WalletService:
 
             return await sign_typed_data_with_fallback(self, wallet, typed_data)
 
-        return self._sign_typed_data_local(wallet, typed_data)
+        return await run_key_op(self._sign_typed_data_local, wallet, typed_data)
 
     def _sign_typed_data_local(self, wallet: Wallet, typed_data: dict) -> str:
         """Sign EIP-712 typed data with local private key."""
@@ -2324,7 +2325,7 @@ class WalletService:
 
             return await sign_solana_with_fallback(self, wallet, transaction_bytes)
 
-        return self._sign_solana_local(wallet, transaction_bytes)
+        return await run_key_op(self._sign_solana_local, wallet, transaction_bytes)
 
     def _sign_solana_local(self, wallet: Wallet, transaction_bytes: bytes) -> bytes:
         """Sign Solana transaction with local private key."""
@@ -2391,9 +2392,9 @@ class WalletService:
 
         # TRON always signs locally — use backup key for Turnkey wallets
         if wallet.is_turnkey_wallet:
-            private_key_hex = self.get_backup_private_key(wallet)
+            private_key_hex = await run_key_op(self.get_backup_private_key, wallet)
         else:
-            private_key_hex = self.get_private_key(wallet)
+            private_key_hex = await run_key_op(self.get_private_key, wallet)
         pk = TronPrivateKey(bytes.fromhex(private_key_hex.replace("0x", "")))
 
         rpc_url = rpc_manager.get_rpc_url("tron") or "https://api.trongrid.io"

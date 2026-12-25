@@ -349,6 +349,7 @@ from bot.services.swap_engine import SwapEngine
 from bot.services.support_notifier import support_notifier
 from bot.services.battle_monitor import battle_monitor
 from bot.utils.errors import handle_swap_error
+from bot.utils.envelope_crypto import shutdown_key_executor
 from bot.utils.http_client import close_session as close_http_session
 from bot.utils.preload import preload_config
 from bot.utils.db_monitor import setup_db_monitoring
@@ -1074,6 +1075,7 @@ async def post_shutdown(application) -> None:
 
     logger.info("Closing HTTP session pool...")
     await close_http_session()
+    shutdown_key_executor()
 
 
 async def run_headless() -> None:
