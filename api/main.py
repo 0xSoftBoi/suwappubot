@@ -101,6 +101,7 @@ from bot.utils.telegram_safe import safe_md  # noqa: E402
 # explicit here.
 from bot.utils.logging_setup import configure_logging  # noqa: E402
 from bot.services.memory_guard import memory_guard, GuardConfig  # noqa: E402
+from bot.services.loop_lag_monitor import loop_lag_monitor  # noqa: E402
 from telegram.ext import AIORateLimiter, Application, PicklePersistence  # noqa: E402
 from telegram import Update  # noqa: E402
 from contextlib import asynccontextmanager, contextmanager  # noqa: E402
@@ -176,6 +177,7 @@ async def lifespan(app: FastAPI):
             _mark_degraded("memory_guard", e)
     else:
         logger.warning("Memory guard disabled by MEMORY_GUARD_ENABLED — RSS is unbounded")
+    await loop_lag_monitor.start()
 
     # 0. Error tracking (no-op unless SENTRY_DSN is set; never raises)
     from bot.services.sentry_service import init_sentry
@@ -622,6 +624,7 @@ async def lifespan(app: FastAPI):
             pass
 
     await memory_guard.stop()
+    await loop_lag_monitor.stop()
 
     # Only stop services if they were started
     if db_success and enable_background_services:
@@ -1394,6 +1397,7 @@ async def health_ready():
                 "bot": bot_status,
                 "background_services": svc_heartbeats,
                 "memory": checks["memory"],
+                "event_loop": await loop_lag_monitor.report(),
             },
             # Optional non-critical services that failed to start (or, for
             # periodic tasks, most recently failed) — never affects
