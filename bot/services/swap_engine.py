@@ -72,7 +72,7 @@ from bot.models.subscription import SubscriptionTier
 from bot.models.user import Wallet
 from bot.models.swap import SwapTransaction, SwapStatus
 from bot.utils.quote_validator import quote_validator
-from bot.utils.exceptions import SwapError, SwapBroadcastUnknown
+from bot.utils.exceptions import ScreeningUnavailableError, SwapError, SwapBroadcastUnknown
 from bot.services.event_bus import event_bus
 from database.db import get_session, run_in_db
 from bot.services.swap_nonce import (
@@ -4329,8 +4329,18 @@ class SwapEngine:
                     tokens=[quote.from_token, quote.to_token],
                     chain=quote.from_chain,
                 )
+                if compliance_result.unavailable:
+                    raise ScreeningUnavailableError()
                 if not compliance_result.allowed:
                     raise SwapError(f"🚫 {compliance_result.reason}")
+
+                # On-chain sanctions oracle, recipient only. Fails open, and is
+                # bounded to a few seconds, so an RPC outage cannot block a swap.
+                remote_result = await compliance_service.screen_recipient_remote(
+                    recipient, chain=quote.from_chain, to_chain=quote.to_chain
+                )
+                if not remote_result.allowed:
+                    raise SwapError(f"🚫 {remote_result.reason}")
 
             # Validate balance
             await quote_validator.validate_balance(

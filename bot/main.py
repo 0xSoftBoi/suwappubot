@@ -332,6 +332,7 @@ from bot.handlers.claim_agent import claim_agent_handler, unlink_agent_handler
 from bot.handlers.aegis_scan import aegis_scan_update
 from bot.handlers.inline_query import inline_query_handler
 from bot.handlers.chart import chart_handler
+from bot.services.compliance import start_sdn_feed, stop_sdn_feed
 from bot.services.sniping import launch_detector
 from bot.services.fee_sweeper import fee_sweeper
 from bot.services.alerts import alert_service
@@ -823,6 +824,10 @@ async def post_init(application) -> None:
     """Called after the application is initialized."""
     logger.info("Starting background services...")
 
+    # Live OFAC feed, no-op unless COMPLIANCE_SDN_FEED_ENABLED. Outside the
+    # background-services gate: this process screens swaps from its own blocklist.
+    start_sdn_feed()
+
     # Set up Telegram Mini App menu button
     try:
         await application.bot.set_chat_menu_button(
@@ -990,6 +995,7 @@ async def post_init(application) -> None:
 async def post_shutdown(application) -> None:
     """Called when the application shuts down."""
     logger.info("Stopping background services...")
+    stop_sdn_feed()
 
     if settings.enable_background_services:
         await fee_sweeper.stop()
@@ -1017,6 +1023,8 @@ async def post_shutdown(application) -> None:
 async def run_headless() -> None:
     """Run background services without Telegram polling."""
     logger.warning("⚠️ Starting in HEADLESS MODE (Telegram token invalid/missing)")
+
+    start_sdn_feed()
 
     # Initialize background services manually
     admin_ids = getattr(settings, "admin_ids", [])
