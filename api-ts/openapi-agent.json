@@ -1920,8 +1920,30 @@
       "get": {
         "summary": "List perp markets",
         "operationId": "listPerpMarkets",
-        "description": "List supported Hyperliquid perpetual markets with current mark/funding context. maxLeverage is the effective Suwappu quote cap; venueMaxLeverage is the raw venue maximum. Public endpoint, no auth required.",
+        "description": "List supported Hyperliquid perpetual markets with current mark/funding context. maxLeverage is the effective Suwappu quote cap; venueMaxLeverage is the raw venue maximum. With dex or includeBuilderDexs the list also covers markets that POST /perps/quote does not accept, cached for up to 30 seconds. Public endpoint, no auth required.",
         "security": [],
+        "parameters": [
+          {
+            "name": "dex",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{0,16}$"
+            },
+            "description": "List every market on one Hyperliquid perp dex, by name from GET /perps/dexs. Empty string means the default venue. Takes precedence over includeBuilderDexs."
+          },
+          {
+            "name": "includeBuilderDexs",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Set to true to list the default venue plus every builder dex. A dex that does not respond is left out."
+          }
+        ],
         "responses": {
           "200": {
             "description": "Available perp markets",
@@ -1957,6 +1979,57 @@
                       "venueMaxLeverage": 40,
                       "markPrice": 67120.5,
                       "fundingRate": -0.00005
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/perps/dexs": {
+      "get": {
+        "summary": "List Hyperliquid perp dexs",
+        "operationId": "listPerpDexs",
+        "description": "List the default Hyperliquid perp venue (empty name) and all builder-deployed (HIP-3) perp dexs. Public endpoint, no auth required.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Available perp dexs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "dexs": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string"
+                          },
+                          "fullName": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "example": {
+                  "dexs": [
+                    {
+                      "name": "",
+                      "fullName": "Hyperliquid"
+                    },
+                    {
+                      "name": "xyz",
+                      "fullName": "XYZ"
                     }
                   ]
                 }
@@ -5108,6 +5181,22 @@
           "fundingRate": {
             "type": "number",
             "description": "Current raw market funding rate reported by Hyperliquid."
+          },
+          "dex": {
+            "type": "string",
+            "description": "Hyperliquid perp dex the market is listed on. Empty for the default venue."
+          },
+          "assetClass": {
+            "type": "string",
+            "enum": [
+              "crypto",
+              "equity",
+              "fx",
+              "commodity",
+              "bond",
+              "other"
+            ],
+            "description": "Best-effort classification from the ticker. Not authoritative."
           }
         }
       },
