@@ -145,6 +145,11 @@ class CopyFollow(Base):
     auto_sell_enabled = Column(Boolean, default=True)
     chains_filter = Column(String(200), nullable=True)
 
+    # Failure breaker for automatic copies (see copy_service). Persisted so a
+    # restart neither resets the streak nor silently resumes a paused follow.
+    consecutive_failures = Column(Integer, default=0)
+    auto_paused_at = Column(DateTime, nullable=True)
+
     # Stats
     total_copied_trades = Column(Integer, default=0)
     total_copied_volume = Column(Float, default=0.0)

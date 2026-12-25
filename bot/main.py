@@ -260,6 +260,7 @@ from bot.handlers.copy import (
     view_trader_callback_handler,
     follow_callback_handler,
     unfollow_callback_handler,
+    resume_callback_handler,
     following_callback_handler,
     profile_callback_handler,
     toggle_public_callback_handler,
@@ -759,6 +760,7 @@ def add_handlers(application: Application) -> None:
     application.add_handler(view_trader_callback_handler)
     application.add_handler(follow_callback_handler)
     application.add_handler(unfollow_callback_handler)
+    application.add_handler(resume_callback_handler)
     application.add_handler(following_callback_handler)
     application.add_handler(profile_callback_handler)
     application.add_handler(toggle_public_callback_handler)

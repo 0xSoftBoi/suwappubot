@@ -2622,6 +2622,8 @@ async def follow_terminal_trader(
         db.add(follow)
 
     follow.is_active = True
+    follow.consecutive_failures = 0
+    follow.auto_paused_at = None
     _apply_copy_settings(follow, settings)
     profile.follower_count = int(profile.follower_count or 0) + 1
     db.commit()
@@ -2666,6 +2668,7 @@ async def get_terminal_following(
 ):
     user_id = _require_terminal_user(auth_payload)
     from bot.models.copy_trading import CopyFollow, TraderProfile
+    from bot.services.copy_service import is_auto_copy_paused
 
     rows = (
         db.query(CopyFollow, TraderProfile)
@@ -2686,6 +2689,7 @@ async def get_terminal_following(
             "address": _trader_address(db, profile.user_id),
             "name": _trader_name(profile),
             "copyMode": _copy_mode_for_response(follow),
+            "autoCopyPaused": is_auto_copy_paused(follow),
             "dailyPnl": 0,
             "totalPnl": float(follow.total_copy_pnl or 0),
             "settings": _copy_settings_response(follow),
