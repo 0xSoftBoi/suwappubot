@@ -1159,6 +1159,10 @@ class Settings(BaseSettings):
     admin_telegram_ids: str = Field(
         default="", description="Comma-separated Telegram user IDs for admin access"
     )
+    support_group_chat_id: Optional[str] = Field(
+        default=None,
+        description="Telegram group that also gets admin alerts and tickets; empty = admin DMs only",
+    )
 
     # Natural-language trade intent parsing (Anthropic). OFF by default — NL
     # parsing only ever produces a structured TradeIntent; it never quotes or
