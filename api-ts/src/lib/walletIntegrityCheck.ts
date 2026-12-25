@@ -2,6 +2,39 @@ import postgres from 'postgres'
 import { logger } from './logger'
 
 /**
+ * Agents whose metadata (EVM or Solana keys) points at a python wallet row that was
+ * not provisioned for them. Same rule as _verify_agent_owns_wallet in
+ * api/routes/internal.py. Returns null when the query fails, so a problem here never
+ * hides what the other checks found.
+ */
+async function findUnboundWallets(sql: ReturnType<typeof postgres>): Promise<string[] | null> {
+	try {
+		const rows = await sql`
+			select distinct a.uuid::text as id
+			from agents a
+			cross join (values (''), ('_solana')) as k(sfx)
+			left join wallets w on w.id::text = a.metadata::jsonb->>('internal_wallet_id' || k.sfx)
+			left join users u on u.id = w.user_id
+			where a.metadata::jsonb->>('internal_wallet_id' || k.sfx) is not null
+			  and (u.username is distinct from 'agent_' || left(a.uuid::text, 8)
+			       or w.name is distinct from u.username
+			       or w.wallet_provider is distinct from 'turnkey'
+			       or u.telegram_id::bigint is distinct from
+			          -(('x' || lpad(left(encode(sha256(convert_to(a.uuid::text, 'UTF8')), 'hex'), 14), 16, '0'))::bit(64)::bigint + 1)
+			       or u.id::text is distinct from a.metadata::jsonb->>('internal_user_id' || k.sfx)
+			       or lower(w.address) is distinct from lower(a.metadata::jsonb->>('wallet_address' || k.sfx)))
+			order by id limit 50`
+		return rows.map((r) => r.id as string)
+	} catch (err) {
+		logger.warn(
+			{ event: 'wallet_integrity_unbound_check_failed', error: String(err).slice(0, 300) },
+			'[integrity] unbound agent wallet query could not run',
+		)
+		return null
+	}
+}
+
+/**
  * Boot-time, read-only integrity check for agent managed wallets.
  *
  * Before the prediction-signing fix, an agent could put `walletAddress` /
@@ -37,19 +70,7 @@ export async function runWalletIntegrityCheck(databaseUrl: string | undefined): 
 			   or lower(pa.wallet_address) <> lower(coalesce(a.metadata::jsonb->>'wallet_address', ''))
 			order by pa.id limit 50`
 		const total = await sql`select count(*)::int as n from polymarket_accounts`
-		// Agents whose metadata points at a python wallet row that was not created for
-		// them (same rule as _verify_agent_owns_wallet in api/routes/internal.py).
-		const unboundWallets = await sql`
-			select a.uuid::text as id
-			from agents a
-			left join wallets w on w.id::text = a.metadata::jsonb->>'internal_wallet_id'
-			left join users u on u.id = w.user_id
-			where a.metadata::jsonb->>'internal_wallet_id' is not null
-			  and (u.username is distinct from 'agent_' || left(a.uuid::text, 8)
-			       or u.telegram_id >= 0
-			       or u.id::text is distinct from a.metadata::jsonb->>'internal_user_id'
-			       or lower(w.address) is distinct from lower(a.metadata::jsonb->>'wallet_address'))
-			order by id limit 50`
+		const unboundWallets = await findUnboundWallets(sql)
 		// Swaps whose recorded route pays the old quote placeholder address instead
 		// of the user's wallet (webapp /swap/execute signed placeholder-receiver quotes).
 		const placeholderSwaps = await sql`
@@ -58,15 +79,16 @@ export async function runWalletIntegrityCheck(databaseUrl: string | undefined): 
 			   or route_data ilike '%"toAddress": "0xd8da6bf26964af9d7eed9e03e53415d37aa96045"%'
 			order by id desc limit 50`
 		const clean =
-			spoofed.length === 0 && mismatched.length === 0 && unboundWallets.length === 0 && placeholderSwaps.length === 0
+			spoofed.length === 0 && mismatched.length === 0 && unboundWallets?.length === 0 && placeholderSwaps.length === 0
 		const payload = {
 			event: 'wallet_integrity_check',
 			clean,
 			agentsWithManagedWallet: managed[0]?.n ?? 0,
 			agentsWithSpoofableMetadataKeys: spoofed.length,
 			spoofedAgentIds: spoofed.map((r) => r.id),
-			agentsWithUnboundInternalWallet: unboundWallets.length,
-			unboundWalletAgentIds: unboundWallets.map((r) => r.id),
+			// null: that query failed, so the result is unknown rather than clean.
+			agentsWithUnboundInternalWallet: unboundWallets?.length ?? null,
+			unboundWalletAgentIds: unboundWallets,
 			polymarketAccounts: total[0]?.n ?? 0,
 			polymarketAccountsNotOnManagedWallet: mismatched.length,
 			swapsPaidToQuotePlaceholder: placeholderSwaps.length,

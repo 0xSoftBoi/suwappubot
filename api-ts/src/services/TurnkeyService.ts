@@ -3,6 +3,14 @@ import { Context, Effect, Layer } from 'effect'
 import { EnvService } from '../config/EnvService'
 import { logger } from '../lib/logger'
 
+/** Turnkey could not be asked who owns the wallet. Not a mismatch: nothing is known either way. */
+export class WalletCheckUnavailableError extends Error {
+	constructor(cause: unknown) {
+		super('Could not verify the managed wallet with Turnkey', { cause })
+		this.name = 'WalletCheckUnavailableError'
+	}
+}
+
 export interface TurnkeyWallet {
 	subOrgId: string
 	walletId: string
@@ -60,9 +68,10 @@ export interface TurnkeyServiceInterface {
 		chainType: 'evm' | 'solana'
 	) => Effect.Effect<TurnkeyWallet, Error>
 	/**
-	 * MONEY-PATH. Fails unless Turnkey itself says `subOrgId` was created for this
-	 * agent and holds `address`. Call it before signing with a sub-org id read from
-	 * agents.metadata, which is a cache of the identity, not proof of it.
+	 * MONEY-PATH. Fails unless Turnkey says `subOrgId` carries the name we give this
+	 * agent's sub-org and holds `address`. Call it before signing with a sub-org id
+	 * read from agents.metadata, which is a cache of the identity, not proof of it.
+	 * Fails with WalletCheckUnavailableError when Turnkey could not be read.
 	 */
 	readonly verifyAgentWallet: (
 		agentId: number,
@@ -479,8 +488,9 @@ export const TurnkeyServiceLive = Layer.effect(
 		const createAgentWallet = (agentId: number, chainType: 'evm' | 'solana') =>
 			createManagedCustodyWallet(`agent-${agentId}`, chainType)
 
-		// A sub-org's name and first address never change, so a pass holds for the
-		// life of the process. Failures are not remembered.
+		// A pass is remembered per process, to keep signing at one Turnkey call. Nothing
+		// here renames a sub-org or removes an account, but Turnkey allows both, so a
+		// change made there is only seen after a restart. Failures are not remembered.
 		const verifiedAgentWallets = new Set<string>()
 		const verifyAgentWallet = (
 			agentId: number,
@@ -498,9 +508,11 @@ export const TurnkeyServiceLive = Layer.effect(
 							turnkeyClient.apiClient().getWhoami({ organizationId: subOrgId }),
 							turnkeyClient.apiClient().getWalletAccounts({ organizationId: subOrgId }),
 						]),
-					catch: (err) => new Error('Could not verify the managed wallet with Turnkey', { cause: err }),
+					catch: (err) => new WalletCheckUnavailableError(err),
 				})
-				// createManagedCustodyWallet has named agent sub-orgs this way from the start.
+				// The name createManagedCustodyWallet gives an agent's sub-org. A wallet made
+				// any other way is refused, including one made directly in the parent org, as
+				// commit 636dd185 (2026-03-31, replaced the same night) did.
 				const ownedByAgent =
 					whoami.organizationId === subOrgId && whoami.organizationName === `agent-${agentId}-${chainType}`
 				const holdsAddress = accounts.some((a) =>

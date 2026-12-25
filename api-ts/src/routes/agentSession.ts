@@ -22,7 +22,7 @@ import { rateLimit } from '../middleware/rateLimit'
 import { requireScope } from '../middleware/requireScope'
 import { runEffectEither } from '../runtime'
 import { createSession, getSession, revokeSession, SessionServiceError, type SessionDeps } from '../services/AgentSessionService'
-import { TurnkeyService } from '../services/TurnkeyService'
+import { TurnkeyService, WalletCheckUnavailableError } from '../services/TurnkeyService'
 import { runEffect } from '../runtime'
 import { CreateWalletSessionSchema, formatZodErrors } from './validators'
 
@@ -87,11 +87,20 @@ async function loadDeps(agentId: number): Promise<Either.Either<SessionDeps, unk
 				gasSeedWei: seed,
 					ttlDays,
 					maxDailyCapWei,
-				signDigest: (subOrgId, owner, digest) =>
+				signDigest: (subOrgId, owner, digest, opts) =>
 					runEffect(
 						turnkey
 							.verifyAgentWallet(agentId, subOrgId, owner, 'evm')
-							.pipe(Effect.zipRight(turnkey.signRawPayload(subOrgId, digest.slice(2), owner, 'HASH_FUNCTION_NO_OP', 'PAYLOAD_ENCODING_HEXADECIMAL'))),
+							.pipe(
+								// Turnkey's read API being down must not keep a session key alive on-chain.
+								// revokeSession still checks that the signature recovers to `owner`.
+								Effect.catchAll((e) => {
+									if (!opts?.revoking || !(e instanceof WalletCheckUnavailableError)) return Effect.fail(e)
+									logger.warn({ event: 'agent_session_revoke_unverified', agentId }, 'agent_session: wallet check unavailable; signing the revoke anyway')
+									return Effect.void
+								}),
+								Effect.zipRight(turnkey.signRawPayload(subOrgId, digest.slice(2), owner, 'HASH_FUNCTION_NO_OP', 'PAYLOAD_ENCODING_HEXADECIMAL')),
+							),
 					).then((r) => ({ signature: r.signature as `0x${string}` })),
 			}
 			return deps
