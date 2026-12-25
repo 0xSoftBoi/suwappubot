@@ -7,6 +7,7 @@ refund path) so native P2P trades can actually settle.
 
   /p2prelease <trade_id> <buyer_address>   escrow ──USDC──▶ buyer   (FIAT_SENT → COMPLETED)
   /p2prefund  <trade_id> <seller_address>  escrow ──USDC──▶ seller  (refund + CANCELLED)
+  /p2psettle  <trade_id>                   settle a held trade from the chain (never pays)
 """
 
 import logging
@@ -154,7 +155,7 @@ async def p2p_refund_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def p2p_disputes_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Admin: list native trades awaiting arbitration. Usage: /p2pdisputes"""
+    """Admin: list native trades that need an operator. Usage: /p2pdisputes"""
     user = update.effective_user
     if not is_admin(user.id):
         await update.message.reply_text("❌ Admin access required.")
@@ -162,6 +163,7 @@ async def p2p_disputes_command(update: Update, context: ContextTypes.DEFAULT_TYP
 
     try:
         disputed = await p2p_service.get_disputed_trades()
+        held = await p2p_service.get_held_trades()
     except Exception as e:
         logger.exception("p2pdisputes failed")
         await update.message.reply_text(
@@ -174,6 +176,17 @@ async def p2p_disputes_command(update: Update, context: ContextTypes.DEFAULT_TYP
             parse_mode="Markdown",
         )
         return
+
+    if held:
+        lines = ["⏸ On hold: escrow transaction sent, result not confirmed\n"]
+        for t in held:
+            what = t.escrow_payout or ("payout" if t.status == "resolving" else "lock")
+            tx_hash = t.escrow_release_tx if t.status == "resolving" else t.escrow_lock_tx
+            lines.append(
+                f"• Trade {t.id}: {what} of {t.crypto_amount} {t.crypto_asset} on "
+                f"{t.crypto_chain}\n  tx {tx_hash or 'not recorded'}\n  → /p2psettle {t.id}"
+            )
+        await update.message.reply_text("\n".join(lines))
 
     if not disputed:
         await update.message.reply_text("✅ No open disputes.")
@@ -236,6 +249,67 @@ async def p2p_resolve_command(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
 
 
+_SETTLE_RESULT = {
+    "success": "The transaction is confirmed on-chain.",
+    "reverted": "The transaction reverted on-chain. No crypto moved.",
+    "replaced": "Another transaction used its nonce, so it can never go through.",
+    "never_sent": "No transaction was ever broadcast for it. No crypto moved.",
+}
+
+
+async def p2p_settle_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Admin: settle a held trade from the chain, without paying. Usage: /p2psettle <trade_id>"""
+    user = update.effective_user
+    if not is_admin(user.id):
+        await update.message.reply_text("❌ Admin access required.")
+        return
+
+    args = context.args or []
+    if len(args) != 1 or not args[0].isdigit():
+        await update.message.reply_text(
+            "Usage: /p2psettle <trade_id>\n"
+            "Reads the outcome of a held escrow transaction from the chain and updates "
+            "the trade to match. It never sends a payment."
+        )
+        return
+    trade_id = int(args[0])
+
+    await update.message.reply_text(f"⏳ Checking trade {trade_id} on-chain…")
+    try:
+        trade, outcome = await p2p_service.settle_from_chain(trade_id=trade_id, admin_id=user.id)
+    except Exception as e:
+        logger.exception("p2psettle failed for trade %s", trade_id)
+        await update.message.reply_text(
+            user_facing_error(
+                e,
+                prefix=f"❌ Settle failed{_type_suffix(e, (P2PError,))}: ",
+                safe_exceptions=(P2PError,),
+                escape_for_markdown=True,
+            ),
+            parse_mode="Markdown",
+        )
+        return
+
+    if outcome == "pending":
+        await update.message.reply_text(
+            f"⏸ Trade {trade_id} stays on hold: the chain has no final result yet. "
+            "Try again in a few minutes."
+        )
+        return
+    text = f"✅ {_SETTLE_RESULT[outcome]}\nTrade {trade_id} is now: {trade.status}"
+    if trade.status == "disputed":
+        text += (
+            f"\nTo pay it out: /p2presolve {trade_id} release (buyer) or "
+            f"/p2presolve {trade_id} refund (seller)"
+        )
+    elif trade.status == "escrow_locked":
+        text += (
+            "\nThe buyer was told not to send fiat. Contact both parties, or return the "
+            f"crypto with /p2prefund {trade_id}"
+        )
+    await update.message.reply_text(text)
+
+
 async def p2p_dispute_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Open a dispute on your own trade. Usage: /p2pdispute <trade_id> <reason>"""
     user = update.effective_user
@@ -275,3 +349,4 @@ p2p_refund_handler = CommandHandler("p2prefund", p2p_refund_command)
 p2p_disputes_handler = CommandHandler("p2pdisputes", p2p_disputes_command)
 p2p_resolve_handler = CommandHandler("p2presolve", p2p_resolve_command)
 p2p_dispute_handler = CommandHandler("p2pdispute", p2p_dispute_command)
+p2p_settle_handler = CommandHandler("p2psettle", p2p_settle_command)

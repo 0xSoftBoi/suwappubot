@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import os
-from typing import Any, Optional, Tuple
+from typing import Any, Awaitable, Callable, Optional, Tuple
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from web3 import Web3
@@ -17,6 +17,7 @@ from bot.services.rpc_manager import rpc_manager
 from bot.config.chains import apply_min_gas_price, get_chain_by_name
 from bot.config.tokens import get_token_address, NATIVE_TOKEN_ADDRESS
 from bot.utils.encryption import encrypt_private_key
+from bot.utils.evm_send_slot import evm_send_slot
 from bot.utils.envelope_crypto import (
     encrypt_private_key_v2,
     encode_for_db,
@@ -1537,34 +1538,40 @@ class HotWalletService:
         amount_wei = int(amount * Decimal(10**18))
 
         # Build transaction
-        nonce = web3.eth.get_transaction_count(Web3.to_checksum_address(wallet.address))
-        gas_price = web3.eth.gas_price
+        async with evm_send_slot(chain_name, wallet.address) as slot:
+            nonce = await slot.next_nonce(web3)
+            gas_price = web3.eth.gas_price
 
-        tx = {
-            "nonce": nonce,
-            "to": Web3.to_checksum_address(to_address),
-            "value": amount_wei,
-            "gas": 21000,
-            "gasPrice": gas_price,
-            "chainId": chain.chain_id,
-        }
+            tx = {
+                "nonce": nonce,
+                "to": Web3.to_checksum_address(to_address),
+                "value": amount_wei,
+                "gas": 21000,
+                "gasPrice": gas_price,
+                "chainId": chain.chain_id,
+            }
 
-        # Sign based on wallet provider. Signing itself is pre-broadcast and
-        # safe to let fail normally; only the send_raw_transaction call is
-        # ambiguous once invoked.
-        if wallet.is_turnkey_wallet:
-            signed_tx_hex = await self._sign_via_turnkey(wallet, tx)
-            raw_tx = bytes.fromhex(signed_tx_hex.replace("0x", ""))
-        else:
-            private_key = self.get_private_key(wallet)
-            if not private_key.startswith("0x"):
-                private_key = "0x" + private_key
-            signed = Account.sign_transaction(tx, private_key)
-            # eth-account >= 0.13 uses raw_transaction (snake_case)
-            raw_tx = getattr(signed, "raw_transaction", None) or signed.rawTransaction
+            # Sign based on wallet provider. Signing itself is pre-broadcast and
+            # safe to let fail normally; only the send_raw_transaction call is
+            # ambiguous once invoked.
+            if wallet.is_turnkey_wallet:
+                signed_tx_hex = await self._sign_via_turnkey(wallet, tx)
+                raw_tx = bytes.fromhex(signed_tx_hex.replace("0x", ""))
+            else:
+                private_key = self.get_private_key(wallet)
+                if not private_key.startswith("0x"):
+                    private_key = "0x" + private_key
+                signed = Account.sign_transaction(tx, private_key)
+                # eth-account >= 0.13 uses raw_transaction (snake_case)
+                raw_tx = getattr(signed, "raw_transaction", None) or signed.rawTransaction
 
-        tx_hash = self._broadcast_evm_raw_tx(web3, raw_tx, claimed_tx_id=claimed_tx_id)
-        return tx_hash.hex()
+            try:
+                tx_hash = self._broadcast_evm_raw_tx(web3, raw_tx, claimed_tx_id=claimed_tx_id)
+            except PostBroadcastAmbiguous as exc:
+                slot.mark_maybe_sent(nonce, exc.tx_hash)
+                raise
+            slot.mark_sent(nonce)
+            return Web3.to_hex(tx_hash)
 
     def _broadcast_evm_raw_tx(self, web3: Web3, raw_tx: bytes, claimed_tx_id: Optional[int] = None):
         """Submit a signed raw EVM transaction. The tx hash is deterministic
@@ -1580,7 +1587,7 @@ class HotWalletService:
         PostBroadcastAmbiguous — the node may have already accepted the tx
         even though the call raised. Callers must NOT refund/release on this
         path; leave it for the reconciler."""
-        precomputed_hash = Web3.keccak(raw_tx).hex()
+        precomputed_hash = Web3.to_hex(Web3.keccak(raw_tx))
         if claimed_tx_id is not None:
             self.stamp_pending_tx_hash(claimed_tx_id, precomputed_hash)
         try:
@@ -1771,6 +1778,7 @@ class HotWalletService:
         decimals: int,
         memo: str = "",
         claimed_tx_id: Optional[int] = None,
+        on_signed: Optional[Callable[[Any], Awaitable[None]]] = None,
     ) -> str:
         """Send ERC20/SPL token from hot wallet. Returns tx hash/signature.
 
@@ -1782,6 +1790,14 @@ class HotWalletService:
 
         ``claimed_tx_id`` — see send_native_token: stamps the deterministic
         pre-broadcast hash onto the caller's claimed idempotency placeholder.
+
+        ``on_signed`` (EVM only) is for a caller that keeps its own record of the
+        payment, not a withdrawal row. It is awaited with the signed transaction
+        (``evm_broadcast.SignedTx``) before anything is broadcast, and raising
+        there cancels the send. Such a send is also followed further: the same
+        bytes go to the chain's other endpoints when the first reply is unclear,
+        and a reply that proves a refusal is raised as the node's own error
+        instead of PostBroadcastAmbiguous.
         """
         _assert_withdrawals_enabled()
         _assert_recipient_compliant(to_address, chain_name, token_address)
@@ -1797,76 +1813,92 @@ class HotWalletService:
 
         amount_raw = int(amount * Decimal(10**decimals))
 
-        nonce = web3.eth.get_transaction_count(Web3.to_checksum_address(wallet.address))
-        gas_price = web3.eth.gas_price
+        async with evm_send_slot(chain_name, wallet.address) as slot:
+            nonce = await slot.next_nonce(web3)
+            gas_price = web3.eth.gas_price
 
-        if chain_name == "tempo":
-            # TIP-20 transferWithMemo (Tempo native). build_transfer_with_memo
-            # returns {to, data, value}; we add the standard tx fields here.
-            from bot.services.tempo_tip20 import tempo_tip20
+            if chain_name == "tempo":
+                # TIP-20 transferWithMemo (Tempo native). build_transfer_with_memo
+                # returns {to, data, value}; we add the standard tx fields here.
+                from bot.services.tempo_tip20 import tempo_tip20
 
-            base = tempo_tip20.build_transfer_with_memo(
-                token_address=token_address,
-                to=to_address,
-                amount=amount_raw,
-                memo=memo or "",
-            )
-            tx = {
-                "from": Web3.to_checksum_address(wallet.address),
-                "to": base["to"],
-                "data": base["data"],
-                "value": base.get("value", 0),
-                "nonce": nonce,
-                "gasPrice": gas_price,
-                "chainId": chain.chain_id,
-            }
-        else:
-            # ERC20 transfer ABI
-            abi = [
-                {
-                    "constant": False,
-                    "inputs": [
-                        {"name": "_to", "type": "address"},
-                        {"name": "_value", "type": "uint256"},
-                    ],
-                    "name": "transfer",
-                    "outputs": [{"name": "", "type": "bool"}],
-                    "type": "function",
-                }
-            ]
-
-            contract = web3.eth.contract(address=Web3.to_checksum_address(token_address), abi=abi)
-
-            # Build transaction
-            tx = contract.functions.transfer(
-                Web3.to_checksum_address(to_address), amount_raw
-            ).build_transaction(
-                {
+                base = tempo_tip20.build_transfer_with_memo(
+                    token_address=token_address,
+                    to=to_address,
+                    amount=amount_raw,
+                    memo=memo or "",
+                )
+                tx = {
+                    "from": Web3.to_checksum_address(wallet.address),
+                    "to": base["to"],
+                    "data": base["data"],
+                    "value": base.get("value", 0),
                     "nonce": nonce,
                     "gasPrice": gas_price,
                     "chainId": chain.chain_id,
                 }
-            )
+            else:
+                # ERC20 transfer ABI
+                abi = [
+                    {
+                        "constant": False,
+                        "inputs": [
+                            {"name": "_to", "type": "address"},
+                            {"name": "_value", "type": "uint256"},
+                        ],
+                        "name": "transfer",
+                        "outputs": [{"name": "", "type": "bool"}],
+                        "type": "function",
+                    }
+                ]
 
-        # Estimate gas
-        tx["gas"] = web3.eth.estimate_gas(tx)
+                contract = web3.eth.contract(
+                    address=Web3.to_checksum_address(token_address), abi=abi
+                )
 
-        # Sign based on wallet provider. Signing itself is pre-broadcast and
-        # safe to let fail normally; only the send_raw_transaction call is
-        # ambiguous once invoked.
-        if wallet.is_turnkey_wallet:
-            signed_tx_hex = await self._sign_via_turnkey(wallet, tx)
-            raw_tx = bytes.fromhex(signed_tx_hex.replace("0x", ""))
-        else:
-            private_key = self.get_private_key(wallet)
-            if not private_key.startswith("0x"):
-                private_key = "0x" + private_key
-            signed = Account.sign_transaction(tx, private_key)
-            # eth-account >= 0.13 uses raw_transaction (snake_case)
-            raw_tx = getattr(signed, "raw_transaction", None) or signed.rawTransaction
+                # Build transaction
+                tx = contract.functions.transfer(
+                    Web3.to_checksum_address(to_address), amount_raw
+                ).build_transaction(
+                    {
+                        "nonce": nonce,
+                        "gasPrice": gas_price,
+                        "chainId": chain.chain_id,
+                    }
+                )
 
-        tx_hash = self._broadcast_evm_raw_tx(web3, raw_tx, claimed_tx_id=claimed_tx_id)
-        return tx_hash.hex()
+            # Estimate gas
+            tx["gas"] = web3.eth.estimate_gas(tx)
+
+            # Sign based on wallet provider. Signing itself is pre-broadcast and
+            # safe to let fail normally; only the send_raw_transaction call is
+            # ambiguous once invoked.
+            if wallet.is_turnkey_wallet:
+                signed_tx_hex = await self._sign_via_turnkey(wallet, tx)
+                raw_tx = bytes.fromhex(signed_tx_hex.replace("0x", ""))
+            else:
+                private_key = self.get_private_key(wallet)
+                if not private_key.startswith("0x"):
+                    private_key = "0x" + private_key
+                signed = Account.sign_transaction(tx, private_key)
+                # eth-account >= 0.13 uses raw_transaction (snake_case)
+                raw_tx = getattr(signed, "raw_transaction", None) or signed.rawTransaction
+
+            try:
+                if on_signed is None:
+                    tx_hash = self._broadcast_evm_raw_tx(web3, raw_tx, claimed_tx_id=claimed_tx_id)
+                else:
+                    from bot.services.evm_broadcast import SignedTx, broadcast_signed_tx
+
+                    await on_signed(
+                        SignedTx(Web3.to_hex(Web3.keccak(raw_tx)), wallet.address, nonce)
+                    )
+                    tx_hash = await asyncio.to_thread(broadcast_signed_tx, web3, raw_tx, chain_name)
+            except PostBroadcastAmbiguous as exc:
+                slot.mark_maybe_sent(nonce, exc.tx_hash)
+                raise
+            slot.mark_sent(nonce)
+            return Web3.to_hex(tx_hash)
 
     async def _sign_via_turnkey(self, wallet: HotWallet, transaction: dict) -> str:
         """Sign a transaction via Turnkey API."""

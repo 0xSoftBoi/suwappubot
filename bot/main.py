@@ -287,6 +287,7 @@ from bot.handlers.admin_p2p import (
     p2p_refund_handler,
     p2p_disputes_handler,
     p2p_resolve_handler,
+    p2p_settle_handler,
     p2p_dispute_handler,
 )
 from bot.handlers.approvals import approval_decision_handler, approvals_command_handler
@@ -534,6 +535,7 @@ def add_handlers(application: Application) -> None:
     application.add_handler(p2p_dispute_handler)  # /p2pdispute — party freezes escrow
     application.add_handler(p2p_disputes_handler)  # admin /p2pdisputes — arbiter queue
     application.add_handler(p2p_resolve_handler)  # admin /p2presolve — arbitrate
+    application.add_handler(p2p_settle_handler)  # admin /p2psettle — settle a hold from the chain
     application.add_handler(approvals_command_handler)  # /approvals (agent control-plane)
     application.add_handler(approval_decision_handler)  # apprv:<id>:yes|no callback
     application.add_handler(kill_switch_handler)  # admin /ks — agent-policy kill switch
