@@ -253,7 +253,10 @@ def test_get_quote_selects_best_among_wired_providers(engine, monkeypatch):
 
         return _q
 
-    # Across offers the best output -> it should win the race.
+    # Across is off by default; once on, it offers the best output -> it should
+    # win the race.
+    assert engine._is_across_route("ethereum", "base", "USDC", "USDC") is False
+    monkeypatch.setattr(settings, "across_bridge_enabled", True)
     monkeypatch.setattr(engine, "_get_lifi_quote", make("lifi", 0.95))
     monkeypatch.setattr(engine, "_get_cctp_quote", make("cctp", 1.00))
     monkeypatch.setattr(engine, "_get_across_quote", make("across", 1.02))
@@ -275,8 +278,10 @@ def test_get_quote_selects_best_among_wired_providers(engine, monkeypatch):
     assert best.to_amount_human == 1.02
 
 
-def test_get_quote_includes_ccip(engine, monkeypatch):
-    """#257: CCIP must be raced by get_quote(), not only get_all_quotes()."""
+def test_get_quote_excludes_ccip_until_executor_is_complete(engine, monkeypatch):
+    """CCIP is a supported route, but its executor cannot complete a transfer yet
+    (see INCOMPLETE_EXECUTION_PROVIDERS), so it must not be selected even at the
+    best price."""
     assert engine._is_ccip_route("ethereum", "arbitrum", "USDC", "USDC") is True
 
     def make(provider, out):
@@ -303,7 +308,8 @@ def test_get_quote_includes_ccip(engine, monkeypatch):
 
         return _q
 
-    # CCIP offers the best price -> it must win, proving it's wired into get_quote.
+    # CCIP offers the best price, but the best *executable* quote must win.
+    monkeypatch.setattr(settings, "across_bridge_enabled", True)
     monkeypatch.setattr(engine, "_get_lifi_quote", make("lifi", 0.97))
     monkeypatch.setattr(engine, "_get_ccip_quote", make("ccip", 1.05))
     monkeypatch.setattr(engine, "_get_cctp_quote", make("cctp", 1.00))
@@ -321,5 +327,5 @@ def test_get_quote_includes_ccip(engine, monkeypatch):
             slippage=0.5,
         )
     )
-    assert best.provider == "ccip"
-    assert best.to_amount_human == 1.05
+    assert best.provider == "across"
+    assert best.to_amount_human == 1.01

@@ -49,6 +49,20 @@ default. Two related knobs:
 Before switching to `fast`, be aware the fee is deducted from the burned amount
 at mint, so the recipient gets `amount - fee`. The quote accounts for this.
 
+## `across_bridge_enabled` — OFF
+
+Gates Across in swaps, both quoting and execution. The deposit path has never
+completed a live transfer. Preconditions:
+
+1. Destination-fill tracking for Across is deployed (`tx_poller` checks the
+   deposit status). Without it a swap reads "completed" as soon as the sending
+   transaction mines, before anything has arrived.
+2. One $1 transfer (for example USDC, Base to Arbitrum) completed end-to-end:
+   the recipient balance on the destination chain actually increases.
+
+Turning it off again stops new transfers only; transfers already sent are still
+tracked. HyperLiquid funding through Across does not use this switch.
+
 ## `cctp_generic_rail_enabled` — OFF. **Do not flip alone.**
 
 This rail previously burned USDC that was never minted. It is gated because
