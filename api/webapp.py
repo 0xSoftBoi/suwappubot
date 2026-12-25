@@ -926,8 +926,67 @@ def _utc_iso(value: Optional[datetime]) -> Optional[str]:
     return value.isoformat() if value.tzinfo else f"{value.isoformat()}Z"
 
 
+# Plain words per failure category. The UI matches on some of these phrases, so
+# keep them free of its "timed out" and "slippage" needles where retrying at
+# once could be wrong.
+_SWAP_ERROR_COPY = {
+    "insufficient_gas": "Not enough of the native token for the network fee. Top it up and retry.",
+    "insufficient_balance": "Insufficient balance for this swap.",
+    "slippage_exceeded": "The price moved past your limit. Get a fresh quote and try again.",
+    "allowance_missing": "This token needs an approval before it can be swapped.",
+    "simulation_revert": "The swap would have failed on-chain, so it was stopped.",
+    "no_route": "No route could complete this swap. Try again shortly.",
+    "unsupported": "This token or route is not supported.",
+}
+_SWAP_ERROR_FALLBACK = "The swap could not be confirmed. Check its status before you try again."
+
+
+def _public_swap_error(exc: Exception) -> str:
+    """Text for a failed execution that is safe to return to the browser.
+
+    A SwapError raised on purpose already carries a message written for the
+    user. Anything that wraps another exception (an RPC client, a provider)
+    may quote endpoints or payloads, so only its category is reported; the raw
+    text stays in the server log.
+    """
+    from bot.services import error_guidance
+    from bot.services.swap_engine import SwapError
+    from bot.utils.exceptions import SwapBroadcastUnknown
+
+    chain: List[BaseException] = []
+    link: Optional[BaseException] = exc
+    while link is not None and link not in chain:
+        chain.append(link)
+        link = link.__cause__ or link.__context__
+    if any(isinstance(item, SwapBroadcastUnknown) for item in chain):
+        return _SWAP_ERROR_FALLBACK
+    # The engine wraps whatever stopped it, so the first cause is the last link.
+    root = chain[-1]
+    if isinstance(root, SwapError):
+        return str(root)
+    # Not classify_swap_failure(): the engine already logged this failure.
+    category = error_guidance._classify_category(root, str(root))
+    return _SWAP_ERROR_COPY.get(category, _SWAP_ERROR_FALLBACK)
+
+
+def _public_stored_error(swap: SwapTransaction) -> Optional[str]:
+    """Why a stored swap didn't finish, without the raw exception text."""
+    from bot.services import error_guidance
+    from bot.services.tx_poller import TransactionPoller
+
+    message = swap.error_message
+    if not message or message in (
+        TransactionPoller.LIFI_REFUNDED_REASON,
+        TransactionPoller.BRIDGE_UNSETTLED_TIMEOUT_REASON,
+        TransactionPoller.NONCE_UNSPENT_REASON,
+    ):
+        return message
+    category = swap.error_category or error_guidance._classify_category(message, message)
+    return _SWAP_ERROR_COPY.get(category, "The swap did not complete.")
+
+
 def _terminal_swap_error(
-    db: Session, user_id: int, quote_id: str, status_code: int, detail: str
+    db: Session, user_id: int, quote_id: str, status_code: int, exc: Exception
 ) -> JSONResponse:
     """Execution error that also names the swap row, when one was created.
 
@@ -935,7 +994,8 @@ def _terminal_swap_error(
     UNKNOWN. With the id, the client can follow the recorded outcome instead of
     guessing from the message.
     """
-    content: Dict[str, Any] = {"detail": detail}
+    logger.warning(f"Terminal swap execution failed: {exc!r}")
+    content: Dict[str, Any] = {"detail": _public_swap_error(exc)}
     try:
         row = (
             db.query(SwapTransaction.id)
@@ -4751,9 +4811,9 @@ async def execute_terminal_swap(
             idempotency_key=body.quoteId,
         )
     except SwapError as exc:
-        return _terminal_swap_error(db, user_id, body.quoteId, 400, str(exc))
+        return _terminal_swap_error(db, user_id, body.quoteId, 400, exc)
     except Exception as exc:
-        return _terminal_swap_error(db, user_id, body.quoteId, 502, f"Swap execution failed: {exc}")
+        return _terminal_swap_error(db, user_id, body.quoteId, 502, exc)
 
     return WebAppSwapExecuteResponse(
         success=True,
@@ -5145,7 +5205,7 @@ async def get_terminal_swaps(
             destinationTxHash=swap.destination_tx_hash,
             createdAt=swap.created_at.isoformat() if swap.created_at else "",
             completedAt=swap.completed_at.isoformat() if swap.completed_at else None,
-            errorMessage=swap.error_message,
+            errorMessage=_public_stored_error(swap),
         )
         for swap in swaps
     ]
@@ -5206,7 +5266,7 @@ async def get_terminal_swap(
         destinationTxHash=swap.destination_tx_hash,
         createdAt=_utc_iso(swap.created_at) or "",
         completedAt=_utc_iso(swap.completed_at),
-        errorMessage=swap.error_message,
+        errorMessage=_public_stored_error(swap),
         errorCategory=swap.error_category,
     )
 
@@ -5253,7 +5313,7 @@ async def get_my_swaps(
             destinationTxHash=swap.destination_tx_hash,
             createdAt=swap.created_at.isoformat() if swap.created_at else "",
             completedAt=swap.completed_at.isoformat() if swap.completed_at else None,
-            errorMessage=swap.error_message,
+            errorMessage=_public_stored_error(swap),
         )
         for swap in swaps
     ]
@@ -5305,7 +5365,7 @@ async def get_my_swap_detail(
         destinationTxHash=swap.destination_tx_hash,
         createdAt=swap.created_at.isoformat() if swap.created_at else "",
         completedAt=swap.completed_at.isoformat() if swap.completed_at else None,
-        errorMessage=swap.error_message,
+        errorMessage=_public_stored_error(swap),
     )
 
 
