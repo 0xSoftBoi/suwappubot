@@ -22,6 +22,7 @@ new surface executes a swap directly.
 
 import logging
 import re
+from typing import Optional, Tuple
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
@@ -278,30 +279,30 @@ async def _render_token_card(
     )
 
 
-async def on_freeform_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Catch raw text with no command: paste-to-trade, else a keyword router."""
-    if not update.message or not update.message.text:
-        return
-    text = update.message.text.strip()
-    if not text:
-        return
+def find_token_address(text: str) -> Optional[Tuple[str, str]]:
+    """Return (address, chain_family) for the first token address in ``text``.
 
+    Pure string work, no I/O, so callers can use it to decide routing before
+    spending an API or LLM call. Returns None when there is no address.
+    """
     words = text.split()
+    if not words:
+        return None
 
     # Fast path: the first whitespace token is the address candidate.
     first = words[0]
     is_addr, family = detect_address_chain(first)
-    if is_addr:
-        await _render_token_card(update, context, first, family)
-        return
+    if is_addr and family:
+        return first, family
 
-    # Forward-a-tweet / alpha-message discovery: scan the rest of the message for
-    # a contract address embedded anywhere (e.g. a forwarded tweet
+    # Forward-a-tweet / alpha-message discovery: scan the message for a contract
+    # address embedded anywhere (e.g. a forwarded tweet
     # "🚀 $BONK sending it — CA: <mint>"). Strip surrounding punctuation and any
     # "CA:"/"$"-style prefix from each token and take the first that validates.
     # Bounded to the first 80 tokens; only tokens long enough to be an address
     # are probed, which keeps this cheap and avoids false positives on prose.
-    for raw in words[1:80]:
+    # The first word is included: "CA:<addr>" and a pasted link are one word.
+    for raw in words[:80]:
         # Probe the token itself AND any URL/prefix segments, so an address that
         # is embedded in a link (dexscreener.com/solana/<addr>, birdeye.so/token/
         # <addr>, pump.fun/<addr>, solscan.io/token/<addr>) or behind a "CA:"
@@ -311,9 +312,24 @@ async def on_freeform_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             if len(cand) < 32:
                 continue
             ok, fam = detect_address_chain(cand)
-            if ok:
-                await _render_token_card(update, context, cand, fam)
-                return
+            if ok and fam:
+                return cand, fam
+
+    return None
+
+
+async def on_freeform_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Catch raw text with no command: paste-to-trade, else a keyword router."""
+    if not update.message or not update.message.text:
+        return
+    text = update.message.text.strip()
+    if not text:
+        return
+
+    found = find_token_address(text)
+    if found:
+        await _render_token_card(update, context, *found)
+        return
 
     await _route_intent(update, context, text.lower())
 

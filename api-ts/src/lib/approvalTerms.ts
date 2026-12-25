@@ -57,8 +57,8 @@ export function termsFromSolanaQuote(
 		amountOutMin: quote.otherAmountThreshold,
 		walletAddress,
 		slippageBps: quote.slippageBps,
-		// Solana quotes carry no USD value at this layer; caps that key on USD
-		// value are skipped for Solana trades (see PolicyIntent callers).
+		// Placeholder: Solana terms are not priced here. The policy gate marks
+		// them valueUnpriced, so any USD limit blocks (see PolicyIntent callers).
 		valueUsd: 0,
 	}
 }

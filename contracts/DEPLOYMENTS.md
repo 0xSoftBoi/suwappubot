@@ -1,5 +1,10 @@
 # Suwappu Contract Deployments
 
+Current addresses: [Hardened redeploy](#hardened-redeploy-post-audit--base-sepolia) below.
+Every other Suwappu address on this page is superseded or was a one-off verification
+deployment. Summary and verification status:
+[`docs/reference/contracts.md`](../docs/reference/contracts.md).
+
 ## Base Sepolia (testnet) — chain 84532
 
 | Contract | Address |

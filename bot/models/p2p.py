@@ -64,6 +64,8 @@ class P2PTradeStatus(str, enum.Enum):
     """
 
     INITIATED = "initiated"  # Trade created, awaiting escrow
+    # Escrow lock signed and handed to the network, result not confirmed. NOT funded.
+    LOCK_UNCONFIRMED = "lock_unconfirmed"
     ESCROW_LOCKED = "escrow_locked"  # Crypto locked on-chain (native)
     FIAT_PENDING = "fiat_pending"  # Waiting for buyer to send fiat
     FIAT_SENT = "fiat_sent"  # Buyer marked fiat paid
@@ -71,7 +73,7 @@ class P2PTradeStatus(str, enum.Enum):
     COMPLETED = "completed"  # Settled end-to-end
     CANCELLED = "cancelled"
     DISPUTED = "disputed"
-    RESOLVING = "resolving"  # arbiter claimed the dispute; on-chain move in flight
+    RESOLVING = "resolving"  # escrow payout (release or refund) in flight or unconfirmed
     EXPIRED = "expired"
 
 
@@ -166,6 +168,12 @@ class P2PTrade(Base):
     escrow_address = Column(String(255), nullable=True)
     escrow_lock_tx = Column(String(255), nullable=True)
     escrow_release_tx = Column(String(255), nullable=True)
+    # The escrow transaction in flight, recorded before it is broadcast so its
+    # outcome can always be read from the chain: which way it pays ('release' or
+    # 'refund', null for a lock), who signed it, and with which nonce.
+    escrow_payout = Column(String(16), nullable=True)
+    escrow_tx_from = Column(String(255), nullable=True)
+    escrow_tx_nonce = Column(BigInteger, nullable=True)
 
     # Resolved EVM payout addresses captured server-side at trade creation, so
     # settlement never relies on free-text operator input. release_escrow pays

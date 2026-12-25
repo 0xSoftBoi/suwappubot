@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { usePair } from '../../contexts/PairContext'
 import { useTrading, type TradingMode } from '../../contexts/TradingContext'
 import { useBottomTab, type BottomTab } from '../../contexts/BottomTabContext'
+import { VENUE_TABS } from '../layout/venueTabs'
 import { usePopularTokens, useSearchTokens } from '../../hooks/useTokens'
 import type { SwapToken } from '../../types/api'
 
@@ -125,6 +126,7 @@ export function CommandPalette() {
       tab('wallet-tracker', 'Wallet Tracker', 'Track on-chain wallets', '🔍'),
       tab('defi', 'DeFi Center', 'Lending, alerts, DCA', '🏦'),
       tab('curve', 'Curve', 'Curve Finance pools, TVL & APR', '🌀'),
+      ...VENUE_TABS.map((v) => tab(v.id, v.label, v.hint, v.icon)),
       tab('copilot', 'AI Co-Pilot', 'Ask the trading assistant', '🤖'),
     ]
   }, [setTradingMode, goSpotTab])

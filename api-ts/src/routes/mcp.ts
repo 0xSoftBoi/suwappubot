@@ -10,6 +10,7 @@
 
 import { fromAtomic, resolveNearAsset, toAtomic } from '../services/near/assets'
 import { Hono } from 'hono'
+import type { ZodError } from 'zod'
 import { HTTPException } from 'hono/http-exception'
 import { and, desc, eq } from 'drizzle-orm'
 import { Effect, Either, Option } from 'effect'
@@ -20,7 +21,14 @@ import { bankAgentRoutes } from './bank'
 import { PolymarketService } from '../services/PolymarketService'
 import { HyperliquidService } from '../services/HyperliquidService'
 import { MorphoService } from '../services/MorphoService'
-import { PerpsQuoteSchema, SimulateSwapSchema } from './validators'
+import {
+	McpBrowseMppDirectorySchema,
+	McpExecuteSwapSchema,
+	McpGetTempoTokensSchema,
+	McpListTokensSchema,
+	PerpsQuoteSchema,
+	SimulateSwapSchema,
+} from './validators'
 import { runEffectEither } from '../runtime'
 import { ValidationError } from '../errors'
 import { agentBearerAuth, scanValueObserveOnly } from '../middleware'
@@ -32,11 +40,12 @@ import { extractPaymentFromMeta, MCP_PAYMENT_RESPONSE_META_KEY } from '@x402/mcp
 import { chargeAgentForCall, costForTool, refundChargedCall, setX402Headers } from '../middleware/x402Payment'
 import { resolveRequestIp } from '../middleware/ipRateLimit'
 import { EnvService } from '../config/EnvService'
-import { cacheAgentQuote, getCachedQuote } from '../lib/quoteCache'
+import { cacheAgentQuote, type CachedQuote, claimCachedQuote, getCachedQuote } from '../lib/quoteCache'
 import { buildEvmSimulationReport, buildSolanaSimulationReport } from '../lib/swapSimulation'
 import { fetchTokenPrices, SUPPORTED_PRICE_SYMBOLS } from '../lib/prices'
 import { parseMppDirectoryResponse } from '../lib/mppDirectory'
 import { logger } from '../lib/logger'
+import { McpGetQuoteSchema } from './validators'
 import openApiSpec from '../../openapi-agent.json'
 import { requireDb, swapTransactions } from '../db'
 import type { Agent } from '../db'
@@ -124,6 +133,21 @@ function negotiateProtocolVersion(requested: unknown): string {
 // MPP_ENABLED=true.
 const MPP_ENABLED = process.env.MPP_ENABLED === 'true'
 const MPP_DIRECTORY_URL = process.env.MPP_DIRECTORY_URL || 'https://directory.mpp.dev/v1'
+
+// MONEY-PATH. MCP_READ_ONLY: emergency switch that limits MCP to tools that only
+// read. Enforced in tools/list AND in tools/call, because hiding a tool does not
+// stop a client that already knows its name. Read on every request, and several
+// truthy spellings count, so a value like MCP_READ_ONLY=1 can't leave writes open.
+function isMcpReadOnly(): boolean {
+	return ['true', '1', 'yes', 'on'].includes((process.env.MCP_READ_ONLY ?? '').trim().toLowerCase())
+}
+
+/** A tool with no annotation counts as writable, so a new tool is refused until classified. */
+function isReadOnlyTool(name: string): boolean {
+	return TOOL_ANNOTATIONS[toolSchemaName(name)]?.readOnlyHint === true
+}
+
+if (isMcpReadOnly()) logger.warn('[mcp] MCP_READ_ONLY is on: tools that move funds or change state are refused.')
 
 const ADVERTISED_TOOLS = TOOLS.filter((t) => MPP_ENABLED || t.name !== 'browse_mpp_directory')
 export { ADVERTISED_TOOLS as MCP_ADVERTISED_TOOLS }
@@ -516,8 +540,20 @@ function buildTempoTokens() {
 	}))
 }
 
+function invalidArgsMessage(error: ZodError): string {
+	const issues = error.issues.map((i) => (i.path.length ? `${i.path.join('.')}: ${i.message}` : i.message))
+	return `Invalid arguments: ${issues.join('; ')}`
+}
+
+/** Agents often send an explicit null for an optional argument; treat it as absent. */
+function dropNullArgs(args: Record<string, unknown>): Record<string, unknown> {
+	return Object.fromEntries(Object.entries(args).filter(([, v]) => v !== null))
+}
+
 function handleGetTempoTokens(args: Record<string, unknown>) {
-	const search = (args.search as string)?.toUpperCase()
+	const parsed = McpGetTempoTokensSchema.safeParse(dropNullArgs(args))
+	if (!parsed.success) return { isError: true, content: [{ type: 'text', text: invalidArgsMessage(parsed.error) }] }
+	const search = parsed.data.search?.toUpperCase()
 	let tokens = buildTempoTokens()
 	if (search) {
 		tokens = tokens.filter((t) => t.symbol.toUpperCase().includes(search))
@@ -544,8 +580,10 @@ function handleGetTempoTokens(args: Record<string, unknown>) {
 }
 
 export async function handleBrowseMppDirectory(args: Record<string, unknown>) {
-	const category = args.category as string | undefined
-	const limit = Math.min(Math.max((args.limit as number) || 20, 1), 100)
+	const parsed = McpBrowseMppDirectorySchema.safeParse(dropNullArgs(args))
+	if (!parsed.success) return { isError: true, content: [{ type: 'text', text: invalidArgsMessage(parsed.error) }] }
+	const { category } = parsed.data
+	const limit = Math.min(Math.max(parsed.data.limit || 20, 1), 100)
 
 	try {
 		const url = new URL(`${MPP_DIRECTORY_URL}/services`)
@@ -644,12 +682,22 @@ export function buildSignUrl(p: {
 }
 
 async function handleGetQuote(args: Record<string, unknown>, agent: Agent | undefined) {
-	const { from_token, to_token, amount, chain, from_chain, to_chain, wallet_address, slippage } = args as {
-		from_token: string; to_token: string; amount: string; chain?: string
-		from_chain?: string; to_chain?: string; wallet_address?: string; slippage?: number
+	// Enforce the schema this tool publishes. Without it a slippage of 1 (meant as
+	// 1%) was a 100% tolerance. Agents often send null or "" for arguments they skip,
+	// and numbers for amounts; both used to work and still do.
+	const given = Object.fromEntries(Object.entries(args).filter(([, v]) => v !== null && v !== ''))
+	if (typeof given.amount === 'number') given.amount = String(given.amount)
+	const parsed = McpGetQuoteSchema.safeParse(given)
+	if (!parsed.success) {
+		const issues = parsed.error.issues.map((i) => (i.path.length ? `${i.path.join('.')}: ${i.message}` : i.message))
+		return { isError: true, content: [{ type: 'text', text: `Invalid arguments: ${issues.join('; ')}` }] }
 	}
+	const { from_token, to_token, amount, chain, from_chain, to_chain, wallet_address, slippage } = parsed.data
 
 	const chainKey = (from_chain || chain || 'ethereum') as string
+	// While MCP_READ_ONLY is on, a quote is a price only: no transaction to sign and
+	// no link that opens the trade in the terminal.
+	const readOnly = isMcpReadOnly()
 
 	// Starknet is read-only in the TS stack — signing/broadcast lives in the Python bot
 	if (isStarknet(chainKey) || (to_chain && isStarknet(to_chain))) {
@@ -689,7 +737,7 @@ async function handleGetQuote(args: Record<string, unknown>, agent: Agent | unde
 					price_impact: `${quote.priceImpactPct}%`,
 					route: quote.routePlan.map((r: any) => r.swapInfo.label).join(' -> '),
 					expires_in_seconds: 60,
-					sign_url: buildSignUrl({ fromToken: from_token, toToken: to_token, amount, chain: 'solana', fromAddress: fromInfo.address, toAddress: toInfo.address }),
+					...(readOnly ? {} : { sign_url: buildSignUrl({ fromToken: from_token, toToken: to_token, amount, chain: 'solana', fromAddress: fromInfo.address, toAddress: toInfo.address }) }),
 				}
 			})
 		)
@@ -793,8 +841,8 @@ async function handleGetQuote(args: Record<string, unknown>, agent: Agent | unde
 				// Use the RESOLVED chains: aliases/IDs (arb, 8453) map to the terminal's
 				// canonical key, and a defaulted bridge (from_chain only) never yields a
 				// same-chain link.
-				sign_url: buildSignUrl({ fromToken: from_token, toToken: to_token, amount, chain: srcInfo.key, toChain: dstInfo.key, fromAddress: fromInfo.address, toAddress: toInfo.address }),
-				...(wallet_address ? {
+				...(readOnly ? {} : { sign_url: buildSignUrl({ fromToken: from_token, toToken: to_token, amount, chain: srcInfo.key, toChain: dstInfo.key, fromAddress: fromInfo.address, toAddress: toInfo.address }) }),
+				...(wallet_address && !readOnly ? {
 					transaction: {
 						to: quote.transactionRequest.to, value: quote.transactionRequest.value,
 						data: quote.transactionRequest.data, chain_id: quote.transactionRequest.chainId,
@@ -857,7 +905,9 @@ function handleListChains() {
 }
 
 function handleListTokens(args: Record<string, unknown>) {
-	const { chain, search } = args as { chain?: string; search?: string }
+	const parsed = McpListTokensSchema.safeParse(dropNullArgs(args))
+	if (!parsed.success) return { isError: true, content: [{ type: 'text', text: invalidArgsMessage(parsed.error) }] }
+	const { chain, search } = parsed.data
 	const searchUp = search?.toUpperCase()
 
 	if (chain && isSolanaChain(chain)) {
@@ -939,7 +989,7 @@ async function handlePerpsMarkets() {
 async function handlePerpsQuote(args: Record<string, unknown>) {
 	const parsed = PerpsQuoteSchema.safeParse(args)
 	if (!parsed.success)
-		return { isError: true, content: [{ type: 'text', text: `Invalid arguments: ${parsed.error.issues.map((i) => i.message).join('; ')}` }] }
+		return { isError: true, content: [{ type: 'text', text: invalidArgsMessage(parsed.error) }] }
 	const { market, side, size, leverage } = parsed.data
 
 	const result = await runEffectEither(
@@ -1024,16 +1074,15 @@ async function policyGateResponseToMcpEnvelope(
 	return { isError: true, content: [{ type: 'text', text: JSON.stringify(body) }] }
 }
 
-async function handleExecuteSwap(args: Record<string, unknown>, agent: Agent, c: Context) {
+// Exported for src/__tests__/mcpExecuteSwapConsume.test.ts.
+export async function handleExecuteSwap(args: Record<string, unknown>, agent: Agent, c: Context) {
 	// idempotency_key is accepted for parity with POST /v1/agent/swap/execute, but this
 	// tool only returns an unsigned transaction for client-side signing (no backend
 	// execute call to dedupe here) — it is echoed back so callers can carry it through
 	// to whichever submission path they use.
-	const { quote_id, wallet_address, idempotency_key } = args as {
-		quote_id: string
-		wallet_address: string
-		idempotency_key?: string
-	}
+	const parsed = McpExecuteSwapSchema.safeParse(dropNullArgs(args))
+	if (!parsed.success) return { isError: true, content: [{ type: 'text', text: invalidArgsMessage(parsed.error) }] }
+	const { quote_id, wallet_address, idempotency_key } = parsed.data
 	const cached = getCachedQuote(quote_id)
 	// Reject a missing quote OR one belonging to another agent (cross-agent quote
 	// hijacking) — same generic message so existence can't be probed. Webapp quotes
@@ -1041,6 +1090,29 @@ async function handleExecuteSwap(args: Record<string, unknown>, agent: Agent, c:
 	if (!cached || (cached.agentId !== undefined && cached.agentId !== agent.id))
 		return { isError: true, content: [{ type: 'text', text: 'Quote expired or not found. Get a new quote first.' }] }
 
+	// MONEY-PATH: one quote yields one signable transaction from this tool. Take it
+	// before the first await: a delete after the build let two concurrent calls both
+	// return the trade. Anything short of a prepared transaction (policy block,
+	// Jupiter error, wrong wallet, a throw) puts it back so the call can be retried.
+	const claim = claimCachedQuote(quote_id)
+	if (!claim) return { isError: true, content: [{ type: 'text', text: 'Quote expired or not found. Get a new quote first.' }] }
+	let prepared = false
+	try {
+		const result = await prepareSwapTransaction(claim.value, wallet_address, idempotency_key, agent, c)
+		prepared = !('isError' in result && result.isError)
+		return result
+	} finally {
+		if (!prepared) claim.restore()
+	}
+}
+
+async function prepareSwapTransaction(
+	cached: CachedQuote,
+	wallet_address: string,
+	idempotency_key: string | undefined,
+	agent: Agent,
+	c: Context,
+) {
 	const quote = cached.quote
 
 	// --- Institutional policy gate ---
@@ -1086,6 +1158,12 @@ async function handleExecuteSwap(args: Record<string, unknown>, agent: Agent, c:
 		return {
 			isError: true,
 			content: [{ type: 'text', text: 'This quote was not built for wallet_address. Get a new quote with wallet_address set, then call execute_swap with the new quote_id.' }],
+		}
+	}
+	if (!quote.transactionRequest) {
+		return {
+			isError: true,
+			content: [{ type: 'text', text: 'This quote carries no transaction data. Get a new quote with wallet_address set, then call execute_swap with the new quote_id.' }],
 		}
 	}
 	return { content: [{ type: 'text', text: JSON.stringify({
@@ -1418,7 +1496,7 @@ async function handleSimulateSwap(args: Record<string, unknown>, agent: Agent) {
 	if (!parsed.success) {
 		return {
 			isError: true,
-			content: [{ type: 'text', text: `Invalid arguments: ${parsed.error.issues.map((i) => i.message).join('; ')}` }],
+			content: [{ type: 'text', text: invalidArgsMessage(parsed.error) }],
 		}
 	}
 	const { quote_id, from_token, to_token, amount, chain, from_chain, to_chain, wallet_address, slippage } = parsed.data
@@ -1758,7 +1836,11 @@ mcpRoutes.post('/', async (c) => {
 
 		case 'tools/list':
 			return c.json(rpcOk(req.id, resultForMcpEra(
-				{ tools: TOOLS_WITH_ANNOTATIONS },
+				{
+					tools: isMcpReadOnly()
+						? TOOLS_WITH_ANNOTATIONS.filter((t) => isReadOnlyTool(t.name))
+						: TOOLS_WITH_ANNOTATIONS,
+				},
 				modern,
 				{ ttlMs: MCP_CATALOG_TTL_MS, cacheScope: 'public' },
 			)), 200)
@@ -1824,6 +1906,16 @@ mcpRoutes.post('/', async (c) => {
 			const argsError = validateToolArgs(name, args || {})
 			if (argsError) {
 				return c.json(rpcErr(req.id, -32602, argsError, undefined, 'VALIDATION_ERROR'), 200)
+			}
+
+			// Second MCP_READ_ONLY layer (tools/list is the first). Before metering, so
+			// a refused call is never billed.
+			if (isMcpReadOnly() && !isReadOnlyTool(name)) {
+				logger.warn({ event: 'mcp_read_only_refused', tool: name, agentId: agent?.id }, '[mcp] tool refused: read-only mode')
+				return c.json(
+					rpcErr(req.id, -32000, `Tool "${name}" is unavailable: this server is in read-only mode.`, undefined, 'POLICY_VIOLATION'),
+					200,
+				)
 			}
 
 			// AEGIS observe-mode scan (Phase 3). Runs after arg validation and

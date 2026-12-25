@@ -46,6 +46,7 @@ from bot.utils.exceptions import SwapError
 from bot.utils.formatters import format_amount, format_usd
 from bot.utils.quote_validator import quote_validator
 from bot.utils.rate_limiter import swap_limiter, enforce_rate_limit_for_update
+from bot.utils.telegram_safe import show_progress
 from bot.utils.tos_utils import enforce_tos
 from bot.utils.validators import validate_amount
 from database.db import get_session
@@ -875,7 +876,7 @@ async def _run_bulk_swap(edit, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         await edit("Session expired. Start over with /bulk.")
         return ConversationHandler.END
 
-    await edit(f"Executing {len(quoted_legs)} swap(s) — this may take a moment...")
+    await show_progress(edit, f"Executing {len(quoted_legs)} swap(s) — this may take a moment...")
 
     results: list[dict] = []  # {"leg": ..., "tx": SwapTransaction | None, "error": str | None}
 
@@ -883,13 +884,11 @@ async def _run_bulk_swap(edit, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         idempotency_key = f"bulk:{user_id}:{wallet_id}:{attempt_id}:{i}"
         try:
             # Update progress before each leg
-            try:
-                await edit(
-                    f"Executing leg {i}/{len(quoted_legs)}: "
-                    f"{leg['from_token']} → {leg['to_token']} ({format_amount(leg['amount'])})..."
-                )
-            except Exception:
-                pass  # best-effort progress update
+            await show_progress(
+                edit,
+                f"Executing leg {i}/{len(quoted_legs)}: "
+                f"{leg['from_token']} → {leg['to_token']} ({format_amount(leg['amount'])})...",
+            )
 
             swap_tx: SwapTransaction = await swap_engine.execute_swap(
                 quote=quote,

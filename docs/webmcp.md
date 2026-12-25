@@ -46,12 +46,13 @@ agent asking for more rope must never be able to phrase it as a tidy-up. Approve
 and the mandate really changes, persists, and governs the very next
 `check_mandate`.
 
-`compile_mandate_to_policy` then turns that negotiated envelope into
-`POST /v1/agent/wallet/policy` payloads — real Turnkey policies that gate
-managed execution server-side, where a browser page cannot reach. It reports
-honestly what did not survive the compile (a per-trade cap has no direct Turnkey
-equivalent; a token allow-list needs addresses, not symbols). You leave with a
-rule set, not a session.
+`compile_mandate_to_policy` then turns that negotiated envelope into the one
+body `POST /v1/agent/policies` accepts. The human installs it from the mandate
+panel with the agent's API key; from the next request on, the API checks the
+per-trade cap, the rolling daily cap, the slippage ceiling and the chain list
+before it builds a swap for the agent. The tool reports what stays desk-only:
+the price-impact ceiling, which the API has no control for, and the buy-token
+list, because the API's token allow-list binds both sides of a trade.
 
 ### The agent can argue, but it cannot route around you
 
@@ -63,13 +64,30 @@ permission prompt, a negotiation.
 
 ### Honest scope
 
-The desk does not execute, so the mandate **cannot physically cap spending** —
-a user who ignores the desk and signs in their wallet is outside its reach. It
-governs what this page puts in front of you and what the agent is told before it
-asks. Binding enforcement lives server-side in Suwappu's wallet spending
-policies (`POST /v1/agent/wallet/policy`), which gate managed execution. The
-mandate is the browser-side sibling of that idea, not a replacement. The code
-says so, and so does `read_mandate`'s own payload.
+The desk does not execute, so by itself the mandate **cannot physically cap
+spending**: it governs what this page puts in front of you and what the agent is
+told before it asks. Installing it as a spend policy is what makes the API check
+it. `read_mandate` and the receipt say which it is (`enforcement.status`:
+`none`, `enforced`, or `stale` when the mandate changed after it was installed).
+
+What an installed policy covers: swaps through `POST /v1/agent/swap`,
+`POST /v1/agent/swap/execute` and the MCP `execute_swap` tool, and Suwappu Bank
+transfers and currency exchange.
+
+What it does not do:
+
+- It does not cover prediction-market orders, Bank earn and credit, or a wallet
+  the agent signs with itself.
+- While the agent has no linked owner, it does not stop a determined agent:
+  anyone holding the agent key, the agent included, can remove the policy. It
+  guards against runaway logic, not a compromised key.
+- Once a human owner is linked to the agent, the agent key can only add
+  policies. The desk uses that key, so Re-apply and Remove are refused and the
+  desk says why; the owner removes the earlier policy while signed in
+  (`DELETE /v1/agent/owner/policies/:id`), and Re-apply works again.
+- It prices Solana swaps from the token sold. While a dollar limit is
+  installed, one it cannot price is blocked.
+- It counts what the API approved, not what settled.
 
 ## Design rules
 
@@ -94,9 +112,17 @@ says so, and so does `read_mandate`'s own payload.
    exists only while something is blocked; `open_signing_handoff` only while an
    approved, unspent proposal is on the desk, and it refuses a replay once
    consumed. An agent cannot reach for a tool the human has not unlocked.
-5. **This page never holds a key.** The handoff opens Terminal
-   (`/alert-swap`, which prefills the ticket and still requires a human tap) or
-   the Telegram bot with a copy-ready `/s` command. A plan's handoff is
+5. **This page never holds a signing key.** (If the human pastes the agent's API
+   key to install the mandate, it lives in that tab's session storage, is sent
+   only to the Suwappu API, and never enters a tool result, the activity log or
+   the receipt.) The handoff opens Terminal
+   (`/alert-swap?from=&to=&chain=&side=&amount=` for a same-chain pair, or
+   `/bridge?from=&to=&token=&amount=` for a stable moving chains; both prefill
+   the form and still require a human tap) or the Telegram bot with a
+   copy-ready `/s` command. A cross-chain swap into a different token has no
+   Terminal form, so its handoff is the bot command alone and `terminalUrl`
+   is null; the desk never links to a form the human would have to refill
+   from memory. A plan's handoff is
    **sequenced**: one leg at a time, in order — the next leg's link does not
    exist until the human marks the current one signed on the desk, and signing
    the final leg spends the approval.
@@ -149,7 +175,7 @@ instruction-injection-shaped description is now gone.
 | --- | --- | --- |
 | `read_mandate` | read | The human's envelope, plus today's remaining budget |
 | `amend_mandate` | **completes** | Propose changing the envelope; approval rewrites it in place |
-| `compile_mandate_to_policy` | **completes** | Compile the envelope into enforceable wallet-policy payloads |
+| `compile_mandate_to_policy` | read | Compile the envelope into the spend policy the API checks; report whether it is installed |
 | `navigate_desk` | read | Move the human's view to a section; report what lives there |
 | `check_mandate` | read | Silent dry-run: which rules a trade breaks, with limit vs actual |
 | `list_chains` | read | Chains Suwappu can route across |
@@ -185,14 +211,14 @@ step detail.
 ```bash
 cd showcase
 bun run dev                     # serve the desk (Next dev on :3000; set DESK_URL if elsewhere)
-bun run webmcp:smoke            # 98 assertions against a modelContext polyfill
+bun run webmcp:smoke            # 108 assertions against a modelContext polyfill
 bun run webmcp:evals:adversarial # 49 injection-under-the-skin checks
 bun run webmcp:lint             # imperative/injection-shaped description lint
 bun run webmcp:grade            # trajectory/pass^k/CuP grader self-test
 ```
 
 `scripts/webmcp-smoke.mjs` installs a spec-shaped `document.modelContext` and
-drives the real page through **98 assertions**, among them: that the ticket
+drives the real page through **108 assertions**, among them: that the ticket
 form is a declarative WebMCP tool (named, described, six described parameters,
 no `toolautosubmit`) and that submitting it prices for real; that a
 mandate-breaking proposal reports itself blocked **and** its Approve button is

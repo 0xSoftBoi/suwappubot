@@ -55,6 +55,12 @@ if [[ "$MODE" == "all" || "$MODE" == "env" ]]; then
 fi
 
 if [[ "$MODE" == "all" || "$MODE" == "docs" ]]; then
+  echo "=== Contracts reference drift ==="
+  if ! python3 scripts/check_contracts_ref.py; then
+    echo "✗ docs/reference/contracts.{json,md} disagree with the code or contracts/DEPLOYMENTS.md."
+    echo "  Update both reference files alongside the change."
+    exit 1
+  fi
   echo "=== Docs drift ==="
   if ! python3 scripts/check_docs_drift.py; then
     echo "✗ Canonical docs reference paths that no longer exist."

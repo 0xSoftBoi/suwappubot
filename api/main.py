@@ -12,9 +12,12 @@ except ImportError:
     pass
 
 import re
+import signal
+import threading
 import time
 import uuid
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timedelta, timezone
@@ -59,6 +62,7 @@ if project_root not in sys.path:
     sys.path.append(project_root)
 
 from bot.services.wallet import WalletService  # noqa: E402
+from bot.services.compliance import start_sdn_feed, stop_sdn_feed  # noqa: E402
 from bot.config.settings import settings  # noqa: E402
 from bot.services.fee_sweeper import fee_sweeper  # noqa: E402
 from bot.services.alerts import alert_service  # noqa: E402
@@ -73,6 +77,7 @@ from bot.services.health_monitor import health_monitor  # noqa: E402
 from bot.services.approval_notifier import approval_notifier  # noqa: E402
 from bot.services.webhook_dispatcher import webhook_dispatcher  # noqa: E402
 from bot.services.balance_refresher import balance_refresher  # noqa: E402
+from bot.services.portfolio_snapshotter import portfolio_snapshotter  # noqa: E402
 from bot.services.perps_monitor import perps_monitor  # noqa: E402
 from bot.services.hl_ecosystem_monitor import hl_ecosystem_monitor  # noqa: E402
 from bot.services.hl_ws_alerts import hl_ws_alerts  # noqa: E402
@@ -85,7 +90,7 @@ from bot.services.api_client import api_client  # noqa: E402
 from bot.utils.preload import preload_config  # noqa: E402
 from bot.services.rpc_manager import rpc_manager  # noqa: E402
 from bot.services.aegis_service import get_aegis  # noqa: E402
-from database.db import init_db, engine, get_session, DATABASE_AVAILABLE  # noqa: E402
+from database.db import init_db, get_session, DATABASE_AVAILABLE  # noqa: E402
 from bot.models.user import User, Wallet  # noqa: E402
 from bot.models.swap import SwapTransaction, SwapStatus  # noqa: E402
 from bot.models.agent import RegisteredAgent  # noqa: E402
@@ -150,7 +155,88 @@ def _track_degraded(name: str, log_prefix: str, auto_clear: bool = True):
         _mark_degraded(name, e)
 
 
+# Strong references: the event loop only keeps weak ones, so a task whose handle
+# is dropped can be garbage-collected mid-run.
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _watch_task(name: str, task: asyncio.Task) -> asyncio.Task:
+    """Make an unexpected background-task death visible in the logs and /health.
+
+    Deliberately does not restart anything: the money loops own their own tasks
+    and error handling, and a second copy of one is worse than a dead one.
+    """
+    _background_tasks.add(task)
+
+    def _on_done(t: asyncio.Task) -> None:
+        _background_tasks.discard(t)
+        if t.cancelled():
+            return
+        exc = t.exception()
+        if exc is not None:
+            logger.error("Background task %s died: %s", name, exc, exc_info=exc)
+            # Type name only. /health is public and exception text can carry a
+            # credential (python-telegram-bot puts the bot token in InvalidToken).
+            DEGRADED_SERVICES[name] = f"task died: {type(exc).__name__}"
+
+    task.add_done_callback(_on_done)
+    return task
+
+
+@dataclass
+class _Runtime:
+    """What startup created, for shutdown to stop."""
+
+    started: bool = False
+    services_started: bool = False
+    bot_app: Any = None
+    bot_initialized: bool = False
+    # Send-only Telegram client for worker mode. Whatever creates one records it
+    # here: startup and shutdown are separate functions and share no locals.
+    send_only_bot: Any = None
+    polling_task: Optional[asyncio.Task] = None
+    discord_bot: Any = None
+    recovery_task: Optional[asyncio.Task] = None
+    auth_cleanup_task: Optional[asyncio.Task] = None
+    # A late startup raised part-way: shut down and exit non-zero.
+    late_startup_failed: bool = False
+
+
+# Railway fails a deploy whose /health is not 200 within 300s (healthcheckTimeout),
+# so the first few retries have to land well inside that.
+DB_RECOVERY_INITIAL_DELAY_SECONDS = 10.0
+DB_RECOVERY_MAX_DELAY_SECONDS = 60.0
+
+# How long a process whose late startup failed may take to shut down before it is
+# killed. Same as Railway's drainingSeconds, which does not apply here because the
+# process ends itself.
+FAILED_STARTUP_EXIT_SECONDS = 30.0
+
+
 # --- Lifespan Manager ---
+
+
+async def _admin_notice_bot():
+    """A send-only Telegram client for admin notices in worker mode.
+
+    The worker runs with RUN_TELEGRAM_BOT=false, so there is no bot Application and
+    services started with ``bot=None`` stay silent. This client never polls or takes
+    webhooks (that stays with python-api); it only calls send_message, which is safe
+    alongside the main bot on the same token. Returns None if it cannot initialise,
+    so the caller degrades to log-only rather than failing startup.
+    """
+    from telegram import Bot
+
+    token = getattr(settings, "telegram_bot_token", None)
+    if not token:
+        return None
+    try:
+        notice_bot = Bot(token)
+        await notice_bot.initialize()
+        return notice_bot
+    except Exception as exc:  # noqa: BLE001 - notices are optional
+        logger.warning("Admin notice bot unavailable, ledger alerts will be log-only: %s", exc)
+        return None
 
 
 @asynccontextmanager
@@ -189,6 +275,11 @@ async def lifespan(app: FastAPI):
     await redis_cache.connect()
     await rpc_manager.start()
 
+    # Live OFAC feed (no-op unless COMPLIANCE_SDN_FEED_ENABLED). The blocklist it
+    # fills is per process and python-api screens swaps and withdrawals too, so
+    # this must not sit behind ENABLE_BACKGROUND_SERVICES. Never blocks boot.
+    start_sdn_feed()
+
     # Initialize database with error handling
     db_success = False
     try:
@@ -199,12 +290,113 @@ async def lifespan(app: FastAPI):
         logger.error(f"Database initialization error: {e}")
         logger.warning("⚠️ API will run in degraded mode without database")
 
-    # Set up database monitoring if database is available
-    if engine and db_success:
-        setup_db_monitoring(engine)
-        logger.info("✓ Database monitoring enabled")
-    else:
+    if not db_success:
         logger.warning("⚠️ Database monitoring disabled (no connection)")
+
+    rt = _Runtime()
+    app.state.bot_app = None
+    app.state.db_recovery_pending = not db_success
+    if db_success:
+        await _start_db_dependents(app, rt)
+    else:
+        logger.warning("⚠️ Bot and background services NOT started - database unavailable")
+        _mark_degraded("database_startup", RuntimeError("waiting for the database"))
+        rt.recovery_task = _watch_task(
+            "database_recovery", asyncio.create_task(_recover_database(app, rt))
+        )
+    await _start_integrations(rt)
+
+    yield
+
+    try:
+        await _shutdown(rt)
+    finally:
+        if rt.late_startup_failed:
+            # A clean uvicorn shutdown exits 0, which Railway's ON_FAILURE policy
+            # does not restart. Requests have drained and the services are stopped.
+            _exit_failed()
+
+
+def _exit_failed() -> None:
+    """End the process with a non-zero code so the platform restarts it."""
+    for handler in logging.getLogger().handlers:
+        try:
+            handler.flush()
+        except Exception:  # noqa: BLE001 - nothing may stop the exit
+            pass
+    os._exit(1)
+
+
+async def _recover_database(app: FastAPI, rt: _Runtime) -> None:
+    """Finish startup once a database that was down at boot comes back.
+
+    DATABASE_AVAILABLE is only set by init_db(), which used to run once, so an
+    outage longer than its few boot retries left the process on 503 for life.
+    Reconnecting alone would be worse: /health would turn 200 on a process whose
+    bot and deposit/settlement loops never started, and Railway would promote it.
+    So this runs the same startup a normal boot runs, and /health stays 503
+    (db_recovery_pending) until that has finished.
+
+    If that startup raises, some loops are running and others are not. A normal
+    boot that raises ends the process, so this does too: it asks uvicorn for the
+    usual graceful shutdown (requests drain, _shutdown stops what started) and
+    lifespan then exits non-zero, so Railway restarts the service.
+    """
+    from database import db as db_module
+
+    def _try_init() -> bool:
+        # init_db() keeps its engine when it connects but a later step fails.
+        if db_module.engine is not None:
+            db_module.engine.dispose()
+        return init_db(settings.database_url, max_retries=1)
+
+    delay = DB_RECOVERY_INITIAL_DELAY_SECONDS
+    while True:
+        await asyncio.sleep(delay)
+        try:
+            # Blocking (connect timeout, DDL): keep it off the event loop.
+            if await asyncio.to_thread(_try_init):
+                break
+        except Exception as e:  # noqa: BLE001 - keep retrying whatever went wrong
+            logger.warning("Database recovery attempt failed: %s", e)
+        delay = min(delay * 2, DB_RECOVERY_MAX_DELAY_SECONDS)
+
+    logger.info("✓ Database is back, finishing startup")
+    try:
+        await _start_db_dependents(app, rt)
+    except Exception as e:
+        logger.critical("Startup after database recovery failed, restarting: %s", e, exc_info=True)
+        _mark_degraded("database_startup", RuntimeError(f"startup failed: {type(e).__name__}"))
+        rt.late_startup_failed = True
+        # A thread, so a stuck request or stop() cannot keep a half-started process alive.
+        watchdog = threading.Timer(FAILED_STARTUP_EXIT_SECONDS, _exit_failed)
+        watchdog.daemon = True
+        watchdog.start()
+        os.kill(os.getpid(), signal.SIGTERM)
+        return
+    app.state.db_recovery_pending = False
+    _clear_degraded("database_startup")
+    logger.info("✓ Startup completed after database recovery")
+
+
+async def _start_db_dependents(app: FastAPI, rt: _Runtime) -> None:
+    """Start everything that needs the database: bot, Discord, background services.
+
+    Call only once init_db() has succeeded. Runs at most once per process, from
+    either the normal boot or _recover_database(), so no money loop starts twice.
+    """
+    if rt.started:
+        logger.error("Startup already ran in this process, not starting services again")
+        return
+    rt.started = True
+
+    # Read the engine from the module: init_db() assigns it, so the name imported
+    # at the top of this file is still None.
+    from database import db as db_module
+
+    if db_module.engine is not None:
+        setup_db_monitoring(db_module.engine)
+        logger.info("✓ Database monitoring enabled")
 
     # Reconcile any EXECUTING rows that have no tx_hash (process died mid-execution)
     #
@@ -216,59 +408,58 @@ async def lifespan(app: FastAPI):
     # to retry — so a swap that actually landed could be re-broadcast with the
     # user's funds. UNKNOWN is not in that guard's retryable list, so it blocks
     # the retry and the row waits for human verification instead.
-    if db_success:
-        try:
-            cutoff = datetime.now(timezone.utc) - timedelta(minutes=10)
-            with get_session() as session:
-                # Conditional UPDATE, not a read-modify-write. Selecting the
-                # rows and then mutating the loaded objects would compare a
-                # stale in-session tx_hash: the process that owns a swap (or
-                # another replica) can persist its hash and move it to
-                # SUBMITTED between the select and the commit, and overwriting
-                # that would strand a row whose hash was perfectly pollable.
-                # Pushing the predicate into the UPDATE lets the database
-                # decide, so a row that acquired a hash is simply not matched.
-                orphan_ids = [
-                    row.id
-                    for row in session.query(SwapTransaction.id)
+    try:
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=10)
+        with get_session() as session:
+            # Conditional UPDATE, not a read-modify-write. Selecting the
+            # rows and then mutating the loaded objects would compare a
+            # stale in-session tx_hash: the process that owns a swap (or
+            # another replica) can persist its hash and move it to
+            # SUBMITTED between the select and the commit, and overwriting
+            # that would strand a row whose hash was perfectly pollable.
+            # Pushing the predicate into the UPDATE lets the database
+            # decide, so a row that acquired a hash is simply not matched.
+            orphan_ids = [
+                row.id
+                for row in session.query(SwapTransaction.id)
+                .filter(
+                    SwapTransaction.status == SwapStatus.EXECUTING.value,
+                    SwapTransaction.tx_hash.is_(None),
+                    SwapTransaction.created_at < cutoff,
+                )
+                .all()
+            ]
+            if orphan_ids:
+                updated = (
+                    session.query(SwapTransaction)
                     .filter(
+                        SwapTransaction.id.in_(orphan_ids),
                         SwapTransaction.status == SwapStatus.EXECUTING.value,
                         SwapTransaction.tx_hash.is_(None),
-                        SwapTransaction.created_at < cutoff,
                     )
-                    .all()
-                ]
-                if orphan_ids:
-                    updated = (
-                        session.query(SwapTransaction)
-                        .filter(
-                            SwapTransaction.id.in_(orphan_ids),
-                            SwapTransaction.status == SwapStatus.EXECUTING.value,
-                            SwapTransaction.tx_hash.is_(None),
-                        )
-                        .update(
-                            {
-                                SwapTransaction.status: SwapStatus.UNKNOWN.value,
-                                SwapTransaction.error_message: (
-                                    "Reconciled at startup: EXECUTING with no tx_hash. The "
-                                    "broadcast may have succeeded; outcome unverified. Not "
-                                    "retried to avoid a duplicate send."
-                                ),
-                            },
-                            synchronize_session=False,
-                        )
+                    .update(
+                        {
+                            SwapTransaction.status: SwapStatus.UNKNOWN.value,
+                            SwapTransaction.error_message: (
+                                "Reconciled at startup: EXECUTING with no tx_hash. The "
+                                "broadcast may have succeeded; outcome unverified. Not "
+                                "retried to avoid a duplicate send."
+                            ),
+                        },
+                        synchronize_session=False,
                     )
-                    session.commit()
-                    if updated:
-                        logger.error(
-                            "Reconciled %d orphaned EXECUTING transactions to UNKNOWN "
-                            "(may have broadcast, outcome unverified, retry blocked) — "
-                            "needs on-chain verification: swap ids %s",
-                            updated,
-                            orphan_ids,
-                        )
-        except Exception as e:
-            logger.warning(f"Orphan reconciliation error (non-fatal): {e}")
+                )
+                session.commit()
+                if updated:
+                    logger.error(
+                        "Reconciled %d orphaned EXECUTING transactions to UNKNOWN "
+                        "(may have broadcast, outcome unverified, retry blocked) — "
+                        "needs on-chain verification: swap ids %s",
+                        updated,
+                        orphan_ids,
+                    )
+    except Exception as e:
+        logger.warning(f"Orphan reconciliation error (non-fatal): {e}")
 
     # 2. Build Bot Application (skipped entirely in worker mode: RUN_TELEGRAM_BOT=false)
     bot_app = None
@@ -298,21 +489,20 @@ async def lifespan(app: FastAPI):
 
     # Store bot_app (or None in worker mode) in app.state for webhook endpoint access
     app.state.bot_app = bot_app
+    rt.bot_app = bot_app
 
-    # 3. Start Bot Hooks (only if database is available)
-    polling_task = None
+    # 3. Start Bot Hooks
     bot_initialized = False
     using_webhook = False
 
     if not settings.run_telegram_bot:
         logger.info("⏭️ Telegram bot DISABLED via RUN_TELEGRAM_BOT=false (worker mode)")
-    elif not db_success:
-        logger.warning("⚠️ Skipping bot initialization - database not available")
     else:
         try:
             await bot_app.initialize()
             await bot_app.start()
             bot_initialized = True
+            rt.bot_initialized = True
 
             if settings.telegram_bot_token and settings.telegram_bot_token != "123456789:ABCDEF":
                 # Check if webhook mode is enabled
@@ -354,15 +544,18 @@ async def lifespan(app: FastAPI):
                             _replica_count,
                             _raw_replica_count,
                         )
-                        # Leave polling_task = None so shutdown is unaffected.
+                        # Leave rt.polling_task = None so shutdown is unaffected.
                     else:
                         # Polling mode for local development / single-instance deploys
                         logger.info("✓ Starting Telegram polling background task")
                         # drop_pending_updates=True helps avoid conflicts during redeploys
-                        polling_task = asyncio.create_task(
-                            bot_app.updater.start_polling(
-                                allowed_updates=Update.ALL_TYPES, drop_pending_updates=True
-                            )
+                        rt.polling_task = _watch_task(
+                            "telegram_polling",
+                            asyncio.create_task(
+                                bot_app.updater.start_polling(
+                                    allowed_updates=Update.ALL_TYPES, drop_pending_updates=True
+                                )
+                            ),
                         )
             else:
                 logger.warning(
@@ -374,25 +567,26 @@ async def lifespan(app: FastAPI):
 
     # 4. Start Discord Bot (if configured)
     discord_bot = None
-    discord_task = None
-    if db_success and settings.discord_bot_token:
+    if settings.discord_bot_token:
         try:
             from bot.platforms.discord_bot import SuwappuDiscordBot
 
             discord_bot = SuwappuDiscordBot()
-            discord_task = asyncio.create_task(discord_bot.start())  # noqa: F841
+            rt.discord_bot = discord_bot
+            _watch_task("discord_bot", asyncio.create_task(discord_bot.start()))
             app.state.discord_bot = discord_bot
             logger.info("✓ Discord bot starting")
         except Exception as e:
             logger.warning(f"⚠️ Discord bot failed to start: {e}")
 
-    # 5. Start Background Services (only if database is available AND enabled)
+    # 5. Start Background Services (only if enabled)
     admin_ids = getattr(settings, "admin_ids", [])
     enable_background_services = getattr(settings, "enable_background_services", True)
 
     if not enable_background_services:
         logger.info("⏭️ Background services DISABLED via ENABLE_BACKGROUND_SERVICES=false")
-    elif db_success:
+    else:
+        rt.services_started = True
         # Publish this build's fingerprint so the worker is verifiable.
         #
         # python-worker has NO public URL, so /health cannot be probed and
@@ -438,7 +632,7 @@ async def lifespan(app: FastAPI):
                     except Exception:  # pragma: no cover - best effort
                         pass
 
-            asyncio.create_task(_republish_fingerprint())
+            _watch_task("fingerprint_republisher", asyncio.create_task(_republish_fingerprint()))
         except Exception as e:
             logger.warning(f"Could not publish worker fingerprint: {e}")
 
@@ -463,7 +657,9 @@ async def lifespan(app: FastAPI):
         with _track_degraded("ledger_reconciler", "⚠️ Ledger reconciler failed to start"):
             from bot.services.ledger_reconciler import ledger_reconciler
 
-            await ledger_reconciler.start(bot=bot_app.bot if bot_initialized else None)
+            if not bot_initialized:
+                rt.send_only_bot = await _admin_notice_bot()
+            await ledger_reconciler.start(bot=bot_app.bot if bot_initialized else rt.send_only_bot)
         await asyncio.sleep(2)
         # Market data capture (candles for the Historical API). No-op unless
         # market_data_capture_enabled (default True).
@@ -490,6 +686,9 @@ async def lifespan(app: FastAPI):
         )
         await asyncio.sleep(2)
         await balance_refresher.start()
+        await asyncio.sleep(2)
+        # Terminal portfolio chart. Values the balances balance_refresher reads.
+        await portfolio_snapshotter.start()
         await asyncio.sleep(2)
         # Agent control-plane approval notifier: DMs the owning Telegram user
         # for pending api-ts approval_requests rows (gated on
@@ -554,8 +753,10 @@ async def lifespan(app: FastAPI):
                 logger.info("✓ Discord alert service started")
 
         logger.info("✓ All background services running")
-    else:
-        logger.warning("⚠️ Background services NOT started - database unavailable")
+
+
+async def _start_integrations(rt: _Runtime) -> None:
+    """Start what does not need the database."""
 
     # 5b. Periodic cleanup for auth challenge storage (prevents memory leak)
     async def _cleanup_auth_challenges_loop():
@@ -568,7 +769,9 @@ async def lifespan(app: FastAPI):
                 if removed:
                     logger.debug(f"Cleaned up {removed} expired auth challenges")
 
-    auth_cleanup_task = asyncio.create_task(_cleanup_auth_challenges_loop())
+    rt.auth_cleanup_task = _watch_task(
+        "auth_challenge_cleanup", asyncio.create_task(_cleanup_auth_challenges_loop())
+    )
 
     # 6. Start cross-service integrations
     with _track_degraded("event_bus", "⚠️ Event bus failed to connect", auto_clear=False):
@@ -587,10 +790,18 @@ async def lifespan(app: FastAPI):
     with _track_degraded("whatsapp_queue", "⚠️ WhatsApp message queue failed to start"):
         await _wa_queue.start()
 
-    yield
 
-    # --- Shutdown ---
+async def _shutdown(rt: _Runtime) -> None:
+    """Stop what startup recorded in `rt`."""
+    from bot.utils.redis_cache import redis_cache
+
+    send_only_bot = rt.send_only_bot
+
     logger.info("🛑 Shutting down Suwappu Monolith...")
+    # First, so a late startup cannot start services while they are being stopped.
+    if rt.recovery_task and not rt.recovery_task.done():
+        rt.recovery_task.cancel()
+        await asyncio.wait([rt.recovery_task], timeout=10)
     try:
         await _wa_queue.stop()
     except Exception as e:
@@ -598,33 +809,36 @@ async def lifespan(app: FastAPI):
     await redis_cache.close()
 
     # Stop Discord bot
-    if discord_bot:
+    if rt.discord_bot:
         try:
-            await discord_bot.stop()
+            await rt.discord_bot.stop()
             logger.info("✓ Discord bot stopped")
         except Exception as e:
             logger.warning(f"Failed to stop Discord bot: {e}")
 
     # Stop bot polling if it was started
-    if polling_task:
-        await bot_app.updater.stop()
+    if rt.polling_task:
+        try:
+            await rt.bot_app.updater.stop()
+        except Exception as e:  # noqa: BLE001 - e.g. polling never got running
+            logger.warning(f"Telegram polling stop failed: {e}")
 
     # NOTE: Do NOT delete the webhook on shutdown. In ECS rolling deployments the new
     # task sets the webhook before the old task shuts down, so deleting it here would
     # silently kill the bot until the next restart.
 
     # Only stop/shutdown bot if it was initialized
-    if bot_initialized:
+    if rt.bot_initialized:
         try:
-            await bot_app.stop()
-            await bot_app.shutdown()
+            await rt.bot_app.stop()
+            await rt.bot_app.shutdown()
         except Exception:
             pass
 
     await memory_guard.stop()
 
     # Only stop services if they were started
-    if db_success and enable_background_services:
+    if rt.services_started:
         await fee_sweeper.stop()
         await digest_service.stop()
         await alert_service.stop()
@@ -639,8 +853,14 @@ async def lifespan(app: FastAPI):
             await ledger_reconciler.stop()
         except Exception as e:  # noqa: BLE001 - shutdown must not raise
             logger.warning(f"Ledger reconciler stop failed: {e}")
+        if send_only_bot is not None:
+            try:
+                await send_only_bot.shutdown()
+            except Exception as e:  # noqa: BLE001 - shutdown must not raise
+                logger.warning(f"Send-only Telegram client close failed: {e}")
         await health_monitor.stop()
         await balance_refresher.stop()
+        await portfolio_snapshotter.stop()
         await approval_notifier.stop()
         await webhook_dispatcher.stop()
         await execution_scorer.stop()
@@ -649,6 +869,13 @@ async def lifespan(app: FastAPI):
         await predict_monitor.stop()
         await hl_ws_alerts.stop()
         await cctp_generic_relayer.stop()
+        await cctp_relayer.stop()
+        try:
+            from bot.services.deposit_watcher import deposit_watcher
+
+            await deposit_watcher.stop()
+        except Exception as e:  # noqa: BLE001 - shutdown must not raise
+            logger.warning(f"Deposit watcher stop failed: {e}")
         if getattr(settings, "starknet_btc_bridge_enabled", False):
             from bot.services.btc_bridge_poller import btc_bridge_poller
 
@@ -659,7 +886,10 @@ async def lifespan(app: FastAPI):
             await morpho_monitor.stop()
 
     # Stop auth challenge cleanup
-    auth_cleanup_task.cancel()
+    if rt.auth_cleanup_task:
+        rt.auth_cleanup_task.cancel()
+
+    stop_sdn_feed()
 
     # Stop RPC manager
     await rpc_manager.stop()
@@ -1373,8 +1603,11 @@ async def health_ready():
         # that already came and went since the last restart.
         "memory": memory_guard.snapshot(),
     }
-    # Critical: DB must be up; Redis + bot strongly preferred
-    is_ready = checks["database"] and not SCHEMA_FAILURES
+    # Critical: DB must be up; Redis + bot strongly preferred.
+    # A database that came back late is not enough: the bot and the background
+    # services must have started too (see _recover_database).
+    recovery_pending = getattr(app.state, "db_recovery_pending", False)
+    is_ready = checks["database"] and not SCHEMA_FAILURES and not recovery_pending
     status_code = 200 if is_ready else 503
 
     return JSONResponse(
@@ -3035,6 +3268,34 @@ async def telegram_webhook(request: Request):
         # Errors are logged but we don't want to block the webhook
 
     return {"status": "ok"}
+
+
+@app.post("/telegram/tbot/{bot_id}", include_in_schema=False)
+async def tenant_bot_webhook(bot_id: str, request: Request):
+    """Telegram updates for a hosted white-label bot. Off unless TENANT_BOTS_ENABLED.
+
+    The per-bot secret Telegram sends back is checked in handle_update. Once the
+    feature is on this answers 200 whatever happened: Telegram re-sends anything
+    else, and the reply does not say whether a bot id exists. The exception is 429,
+    when too many ids we have never seen arrive, so a real bot's message is re-sent.
+    """
+    if not settings.tenant_bots_enabled:
+        raise HTTPException(status_code=404, detail="Not found")
+    from bot.services.tenant_bot_runtime import handle_update, redact
+
+    try:
+        payload = await request.json()
+        secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token")
+        await handle_update(bot_id, secret, payload if isinstance(payload, dict) else {})
+    except RateLimitExceeded as e:
+        raise HTTPException(
+            status_code=429,
+            detail="Try again shortly",
+            headers={"Retry-After": str(max(1, int(e.retry_after)))},
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.error("Hosted bot update failed: %s: %s", type(e).__name__, redact(e))
+    return {"ok": True}
 
 
 @app.post("/internal/railway-webhook", include_in_schema=False)

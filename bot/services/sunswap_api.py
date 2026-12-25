@@ -118,7 +118,11 @@ class SunSwapAPI:
     def __init__(self):
         self.router = SUNSWAP_V2_ROUTER
         self.wtrx = WTRX_ADDRESS
-        self.base_url = rpc_manager.get_rpc_url("tron") or TRONGRID_BASE
+
+    @property
+    def base_url(self) -> str:
+        """Current TRON RPC. Read per call: this client can outlive a failover."""
+        return rpc_manager.get_rpc_url("tron") or TRONGRID_BASE
 
     def _get_headers(self) -> dict:
         """Get request headers, including API key if configured."""

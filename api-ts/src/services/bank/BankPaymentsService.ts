@@ -522,7 +522,7 @@ export const BankPaymentsServiceLive = Layer.succeed(BankPaymentsService, {
 			const paidRows = showPaid
 				? yield* bankDb((db) => db.select().from(bankInvoicePayments).where(and(eq(bankInvoicePayments.invoiceId, inv.id), eq(bankInvoicePayments.status, 'confirmed'))).orderBy(bankInvoicePayments.confirmedAt).limit(100))
 				: []
-			const invAsset = assetOf(inv.asset, inv.chain)
+			const invAsset = yield* guard(() => assetOf(inv.asset, inv.chain))
 			const payments = paidRows.map((p) => {
 				const url = p.txHash ? (invAsset.family === 'solana' ? `https://solscan.io/tx/${p.txHash}` : invAsset.chainId != null ? getExplorerUrl(invAsset.chainId, p.txHash) : null) : null
 				return { amountMinor: p.amountMinor, confirmedAt: (p.confirmedAt ?? p.createdAt).toISOString(), ...(p.txHash ? { txHash: p.txHash } : {}), ...(url ? { explorerUrl: url } : {}) }
@@ -535,7 +535,7 @@ export const BankPaymentsServiceLive = Layer.succeed(BankPaymentsService, {
 				paidMinor: inv.paidMinor,
 				asset: inv.asset,
 				symbol: inv.asset,
-				decimals: assetOf(inv.asset, inv.chain).decimals,
+				decimals: invAsset.decimals,
 				chainName: chainName(inv.chain),
 				chain: inv.chain,
 				acceptance: yield* acceptanceOf(inv),

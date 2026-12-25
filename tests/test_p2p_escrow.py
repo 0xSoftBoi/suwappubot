@@ -677,7 +677,7 @@ async def test_resolving_marker_not_hijacked_by_release_or_cancel(tmp_db):
     await svc.open_dispute(trade_id=trade.id, reason="d", opened_by=222)
 
     # Simulate the in-flight resolution window (arbiter claimed the dispute).
-    assert await svc._reserve_from_dispute(trade.id) is True
+    assert await svc._claim_payout(trade.id, P2PTradeStatus.DISPUTED.value, "release") is True
     mid = await svc.get_trade(trade.id)
     assert mid.status == P2PTradeStatus.RESOLVING.value
 

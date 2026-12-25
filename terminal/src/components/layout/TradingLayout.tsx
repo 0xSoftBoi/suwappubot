@@ -12,6 +12,7 @@ import { useBottomTab, type BottomTab } from '../../contexts/BottomTabContext'
 import { useTrading } from '../../contexts/TradingContext'
 import { MarketInfoBar } from './MarketInfoBar'
 import { useIsMobile } from '../../hooks/useIsMobile'
+import { VENUE_TABS } from './venueTabs'
 
 // Chart + book + tape + swap stay eager: they are the default spot desk and
 // should render as soon as the entry chunk executes. Everything below the fold
@@ -83,6 +84,16 @@ function DeferredPanel({ children }: { children: ReactNode }) {
   return <Suspense fallback={null}>{children}</Suspense>
 }
 
+function VenuePanel({ tab }: { tab: BottomTab }) {
+  const venue = VENUE_TABS.find((v) => v.id === tab)
+  if (!venue) return null
+  return (
+    <ErrorBoundary key={venue.id} label={venue.label}>
+      <venue.Panel />
+    </ErrorBoundary>
+  )
+}
+
 const BOTTOM_TABS: { id: BottomTab; label: string }[] = [
   { id: 'portfolio', label: 'Portfolio' },
   { id: 'signals', label: 'Signals' },
@@ -100,6 +111,7 @@ const BOTTOM_TABS: { id: BottomTab; label: string }[] = [
   { id: 'rewards', label: 'Cashback' },
   { id: 'approvals', label: 'Agent Approvals' },
   { id: 'audit', label: 'Agent Audit' },
+  ...VENUE_TABS.map(({ id, label }) => ({ id, label })),
 ]
 
 type MobileTab = 'chart' | 'swap' | 'earn' | 'portfolio' | 'more'
@@ -240,6 +252,11 @@ function MobileLayout() {
             {/* Tab content */}
             <div className="min-h-0 flex-1 overflow-hidden">
               <DeferredPanel>
+                {/* One boundary around every bottom panel, keyed by tab so a
+                    crash in one (DeFi Center's lending cards took down the
+                    whole terminal) is contained to that tab and clears when
+                    the trader switches away. */}
+                <ErrorBoundary key={bottomTab} label={bottomTab}>
                 {bottomTab === 'signals' && <SignalsFeed />}
                 {bottomTab === 'discovery' && (
                   <ErrorBoundary label="Discovery">
@@ -280,6 +297,8 @@ function MobileLayout() {
                     <MarketDataPanel />
                   </ErrorBoundary>
                 )}
+                <VenuePanel tab={bottomTab} />
+                </ErrorBoundary>
               </DeferredPanel>
             </div>
           </div>
@@ -385,12 +404,15 @@ function DesktopLayout() {
       <Allotment.Pane preferredSize={sizes.bottom} minSize={120}>
         <div className="h-full flex flex-col terminal-panel">
           {/* Bottom tab bar */}
-          <div className="flex items-center border-b border-terminal-border px-2 shrink-0" data-testid="bottom-tabs">
+          {/* Scrolls horizontally: at laptop widths the strip is wider than the
+              viewport and the last tabs (Agent Approvals / Audit) were clipped
+              off-screen with no way to reach them. */}
+          <div className="flex items-center border-b border-terminal-border px-2 shrink-0 overflow-x-auto terminal-mobile-scroll" data-testid="bottom-tabs">
             {BOTTOM_TABS.map(tab => (
               <button
                 key={tab.id}
                 onClick={() => setBottomTab(tab.id)}
-                className={`terminal-tab ${bottomTab === tab.id ? 'terminal-tab-active' : ''}`}
+                className={`terminal-tab shrink-0 whitespace-nowrap ${bottomTab === tab.id ? 'terminal-tab-active' : ''}`}
               >
                 {tab.label}
               </button>
@@ -400,6 +422,11 @@ function DesktopLayout() {
           {/* Tab content */}
           <div className="flex-1 overflow-hidden">
             <DeferredPanel>
+              {/* One boundary around every bottom panel, keyed by tab so a
+                  crash in one panel (DeFi Center's lending cards took the
+                  whole terminal down) stays inside that tab and clears when
+                  the trader switches away. */}
+              <ErrorBoundary key={bottomTab} label={bottomTab}>
               {bottomTab === 'portfolio' && (
                 <ErrorBoundary label="Portfolio">
                   <PortfolioPanel />
@@ -450,6 +477,8 @@ function DesktopLayout() {
                   <MarketDataPanel />
                 </ErrorBoundary>
               )}
+              <VenuePanel tab={bottomTab} />
+              </ErrorBoundary>
             </DeferredPanel>
           </div>
         </div>

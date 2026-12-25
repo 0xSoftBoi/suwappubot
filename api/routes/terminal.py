@@ -54,8 +54,28 @@ async def _coinbase_get(path: str, params: dict | None = None) -> list | dict:
         return response.json()
 
 
+# Chains whose native coin *is* ETH. Native ETH on Base/Arbitrum/Optimism is the
+# same asset as on mainnet, so the desk keeps the CEX-grade Coinbase ETH-USD
+# candles instead of hunting for a per-chain pool (which failed and blanked
+# the chart the moment a trader switched chains).
+def _eth_native_chains() -> set:
+    chains = {"ethereum", "eth"}
+    try:
+        from bot.config.chains import CHAINS
+
+        for name, cfg in CHAINS.items():
+            if str(getattr(cfg, "native_token", "")).upper() == "ETH":
+                chains.add(str(name).lower())
+    except Exception:
+        chains.update({"arbitrum", "base", "optimism", "linea", "zksync", "scroll", "blast"})
+    return chains
+
+
+ETH_NATIVE_CHAINS = _eth_native_chains()
+
+
 def _is_eth_usdc_chart(pair: str, chain: str) -> bool:
-    return chain.lower() == "ethereum" and pair.lower() in ETH_NATIVE_ADDRESSES
+    return chain.lower() in ETH_NATIVE_CHAINS and pair.lower() in ETH_NATIVE_ADDRESSES
 
 
 # --- Per-token charts via GeckoTerminal pool OHLCV (any token, not just ETH/USDC) ---
@@ -2266,6 +2286,7 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
         WithdrawalsPausedError,
         PostBroadcastAmbiguous,
         ComplianceBlockedError,
+        ComplianceUnavailableError,
         quantize_to_decimals,
     )
     from bot.models.custodial import TransactionType
@@ -2410,6 +2431,8 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
             user_id=uid, chain=chain, token_symbol=token, amount=amount, operation="add"
         )
         hot_wallet_service.release_claimed_transaction(claimed_tx_id)
+        if isinstance(exc, ComplianceUnavailableError):
+            raise HTTPException(status_code=503, detail=str(exc))
         raise HTTPException(
             status_code=403,
             detail="This withdrawal cannot be completed due to compliance restrictions.",
@@ -2617,26 +2640,13 @@ async def terminal_token_intel(chain: str, token_address: str, request: Request)
     from bot.handlers.intel import _resolve_chain as _intel_resolve_chain
     from bot.services.token_intel import token_intel_service
     from bot.services.token_intel.intel_service import TokenIntelReport
-    from bot.utils.rate_limiter import RateLimitExceeded, UserRateLimiter
     from bot.utils.validators import detect_address_chain
+    from bot.utils.visitor_limit import limit_visitor
 
     # This route is unauthenticated and each cache miss fans out to Blockscout /
-    # DexScreener / RPC, so throttle per client IP to avoid amplifying abuse into
-    # an upstream ban. Same UserRateLimiter pattern as the WhatsApp webhook.
-    limiter = getattr(terminal_token_intel, "_limiter", None)
-    if limiter is None:
-        limiter = UserRateLimiter(max_requests=30, window_seconds=60)
-        terminal_token_intel._limiter = limiter
-    client_ip = request.client.host if request.client else "unknown"
-    try:
-        # NB: check() signals rejection by raising, it does not return False.
-        await limiter.check(client_ip)
-    except RateLimitExceeded as e:
-        raise HTTPException(
-            status_code=429,
-            detail="Rate limit exceeded, try again shortly",
-            headers={"Retry-After": str(max(1, int(getattr(e, "retry_after", 60))))},
-        )
+    # DexScreener / RPC, so throttle per visitor to avoid amplifying abuse into
+    # an upstream ban.
+    await limit_visitor("terminal_token_intel", request, 30)
 
     token_address = (token_address or "").strip()
     resolved_chain = (chain or "").strip()
