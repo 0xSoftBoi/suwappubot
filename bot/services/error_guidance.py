@@ -192,8 +192,8 @@ _CATEGORY_COPY: dict[str, dict[str, Any]] = {
     CAT_SIGNING_REFUSED: {
         "title": "This transaction was not signed",
         "explanation": (
-            "The service that protects your wallet's key did not accept this "
-            "transaction, so it was not sent."
+            "The service that protects your wallet's key did not accept it, "
+            "so this transaction was not signed."
         ),
         "next_action": "Check the amount and details. If they look right, contact support.",
         "action_payload": {"retry": False},
@@ -597,8 +597,8 @@ def user_facing_error(
 
     if _is_signing_refusal(exc_or_message):
         return (
-            f"{prefix}The wallet service did not accept this request, so nothing was signed or "
-            f"sent. Contact support if it looks right. _Reference: `{reference_id}`_"
+            f"{prefix}The wallet service did not accept this request, so this transaction was "
+            f"not signed. Contact support if it looks right. _Reference: `{reference_id}`_"
         )
 
     lowered = message.lower()

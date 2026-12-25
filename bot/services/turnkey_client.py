@@ -214,7 +214,11 @@ class TurnkeyClient:
                 else:
                     error_msg = str(result)
                 logger.error(f"Turnkey API error: {response.status} - {error_msg}")
-                raise TurnkeyAPIError(response.status, error_msg)
+                raise TurnkeyAPIError(
+                    response.status,
+                    error_msg,
+                    refused=_is_refusal_response(response.status, result),
+                )
 
             return result
 
@@ -265,6 +269,8 @@ class TurnkeyClient:
 
         # Poll for completion if needed
         activity_id = activity.get("id")
+        if not activity_id:
+            raise TurnkeyActivityError(None, "No activity in the answer")
         return await self._poll_activity(org_id, activity_id)
 
     async def _poll_activity(
@@ -1492,11 +1498,15 @@ def cleanup_expired_challenges() -> int:
 
 
 class TurnkeyAPIError(Exception):
-    """Raised when Turnkey API returns an error."""
+    """Raised when Turnkey API returns an error.
 
-    def __init__(self, status_code: int, message: str):
+    ``refused`` is True only when Turnkey itself answered no (_is_refusal_response).
+    """
+
+    def __init__(self, status_code: int, message: str, refused: bool = False):
         self.status_code = status_code
         self.message = message
+        self.refused = refused
         super().__init__(f"Turnkey API error {status_code}: {message}")
 
 
@@ -1522,13 +1532,33 @@ class TurnkeyRefusedError(TurnkeyActivityError):
     """Turnkey answered and did not complete the activity. Final: never sign another way."""
 
 
-def is_turnkey_refusal(error: Optional[BaseException]) -> bool:
-    """True when Turnkey was reachable and said no, False for an outage.
+def _is_refusal_response(status: int, body: Any) -> bool:
+    """True when an HTTP error is Turnkey saying no, False when it is an outage.
 
-    408 and 429 are capacity answers, so they count as an outage like a 5xx does.
+    Turnkey's errors are JSON objects; anything else came from a proxy in between.
+    408 and 429 are capacity answers. "api operations disabled" is Turnkey switching
+    its whole API off for everyone, not a decision about this request.
     """
+    if not 400 <= status < 500 or status in (408, 429):
+        return False
+    if not isinstance(body, dict) or not body:
+        return False
+    details = body.get("details")
+    codes = [body.get("turnkeyErrorCode")] + [
+        d.get("turnkeyErrorCode")
+        for d in (details if isinstance(details, list) else [])
+        if isinstance(d, dict)
+    ]
+    return not (
+        "API_OPERATIONS_DISABLED" in codes
+        or "api operations disabled" in str(body.get("message")).lower()
+    )
+
+
+def is_turnkey_refusal(error: Optional[BaseException]) -> bool:
+    """True when Turnkey was reachable and said no, False for an outage."""
     if isinstance(error, TurnkeyAPIError):
-        return error.status_code < 500 and error.status_code not in (408, 429)
+        return error.refused
     return isinstance(error, TurnkeyRefusedError)
 
 
