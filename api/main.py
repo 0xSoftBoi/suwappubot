@@ -656,9 +656,9 @@ async def _start_db_dependents(app: FastAPI, rt: _Runtime) -> None:
         with _track_degraded("ledger_reconciler", "⚠️ Ledger reconciler failed to start"):
             from bot.services.ledger_reconciler import ledger_reconciler
 
-            await ledger_reconciler.start(
-                bot=bot_app.bot if bot_initialized else await _admin_notice_bot()
-            )
+            if not bot_initialized:
+                rt.send_only_bot = await _admin_notice_bot()
+            await ledger_reconciler.start(bot=bot_app.bot if bot_initialized else rt.send_only_bot)
         await asyncio.sleep(2)
         # Market data capture (candles for the Historical API). No-op unless
         # market_data_capture_enabled (default True).
@@ -791,9 +791,7 @@ async def _shutdown(rt: _Runtime) -> None:
     """Stop what startup recorded in `rt`."""
     from bot.utils.redis_cache import redis_cache
 
-    # Nothing creates one yet: the worker's send-only client (#1190) is closed below
-    # under this name.
-    send_only_bot = rt.send_only_bot  # noqa: F841
+    send_only_bot = rt.send_only_bot
 
     logger.info("🛑 Shutting down Suwappu Monolith...")
     # First, so a late startup cannot start services while they are being stopped.
@@ -851,6 +849,11 @@ async def _shutdown(rt: _Runtime) -> None:
             await ledger_reconciler.stop()
         except Exception as e:  # noqa: BLE001 - shutdown must not raise
             logger.warning(f"Ledger reconciler stop failed: {e}")
+        if send_only_bot is not None:
+            try:
+                await send_only_bot.shutdown()
+            except Exception as e:  # noqa: BLE001 - shutdown must not raise
+                logger.warning(f"Send-only Telegram client close failed: {e}")
         await health_monitor.stop()
         await balance_refresher.stop()
         await approval_notifier.stop()
