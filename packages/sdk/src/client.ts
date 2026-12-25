@@ -111,6 +111,10 @@ function simulationCheckStatus(value: unknown): SwapSimulation["checks"][number]
  * `code` is the machine-parseable `error_code` field from the response body
  * (e.g. `INVALID_API_KEY`, `RATE_LIMITED`), when the API returns one.
  * Undefined for older API responses or bodies that aren't JSON.
+ *
+ * `status` is `0` when no complete response arrived: `code` is then `timeout`
+ * or `network_error`. For anything but a GET the server may still have
+ * processed the request, so check its outcome before sending it again.
  */
 export class SuwappuError extends Error {
   readonly status: number;
@@ -120,7 +124,7 @@ export class SuwappuError extends Error {
   readonly retryAfter?: number;
 
   constructor(status: number, body: string, code?: string, retryAfter?: number) {
-    super(`Suwappu API error ${status}: ${body}`);
+    super(status === 0 ? `Suwappu request failed: ${body}` : `Suwappu API error ${status}: ${body}`);
     this.name = "SuwappuError";
     this.status = status;
     this.body = body;
@@ -162,9 +166,13 @@ interface RequestOptions {
   headers?: Record<string, string>;
 }
 
+/** Time limit (ms) for GET requests when `SuwappuConfig.timeoutMs` is not set. */
+export const DEFAULT_GET_TIMEOUT_MS = 60_000;
+
 export class Suwappu {
   private readonly apiKey: string;
   private readonly baseUrl: string;
+  private readonly timeoutMs: number | undefined;
 
   /** Hyperliquid perpetuals. */
   readonly perps: PerpsNamespace;
@@ -191,6 +199,7 @@ export class Suwappu {
       (typeof process !== "undefined" ? process.env?.SUWAPPU_API_KEY : undefined) ??
       "";
     this.baseUrl = config.baseUrl ?? DEFAULT_BASE_URL;
+    this.timeoutMs = config.timeoutMs;
 
     this.perps = new PerpsNamespace(this);
     this.predict = new PredictNamespace(this);
@@ -201,6 +210,38 @@ export class Suwappu {
     this.audit = new AuditNamespace(this);
     this.killswitch = new KillSwitchNamespace(this);
     this.bank = new BankNamespace(this);
+  }
+
+  /**
+   * Send one request and read the whole body, turning a timeout or a lost
+   * connection into a `SuwappuError` with status 0.
+   *
+   * Requests that can move funds or change state get no default limit: giving
+   * up early on a slow swap would report a failure for a trade that landed.
+   */
+  private async _send(url: string, init: RequestInit & { method: string }): Promise<{ res: Response; text: string }> {
+    const timeoutMs = this.timeoutMs ?? (init.method.toUpperCase() === "GET" ? DEFAULT_GET_TIMEOUT_MS : 0);
+    // AbortController and not AbortSignal.timeout, which React Native lacks.
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs)
+        : undefined;
+    try {
+      const res = await fetch(url, { ...init, signal: controller.signal });
+      // An error status is worth reporting even if its body got cut off.
+      const text = res.ok ? await res.text() : await res.text().catch(() => "");
+      return { res, text };
+    } catch (err) {
+      if (timedOut) throw new SuwappuError(0, `no response within ${timeoutMs}ms`, "timeout");
+      throw new SuwappuError(0, err instanceof Error ? err.message : String(err), "network_error");
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** @internal Low-level request helper used by the client and namespaces. */
@@ -223,14 +264,13 @@ export class Suwappu {
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
     Object.assign(headers, options.headers);
 
-    const res = await fetch(url, {
+    const { res, text } = await this._send(url, {
       method,
       headers,
       ...(options.json !== undefined ? { body: JSON.stringify(options.json) } : {}),
     });
 
     if (!res.ok) {
-      const text = await res.text().catch(() => "");
       let code: string | undefined;
       try {
         const parsed = JSON.parse(text);
@@ -242,7 +282,7 @@ export class Suwappu {
       throw new SuwappuError(res.status, text, code, Number.isFinite(ra) && ra >= 0 ? ra : undefined);
     }
 
-    return (await res.json()) as T;
+    return JSON.parse(text) as T;
   }
 
   /** @internal Like `_request`, but returns the raw response text (used for `format=csv`). */
@@ -261,8 +301,7 @@ export class Suwappu {
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
     Object.assign(headers, options.headers);
 
-    const res = await fetch(url, { method, headers });
-    const text = await res.text();
+    const { res, text } = await this._send(url, { method, headers });
     if (!res.ok) {
       let code: string | undefined;
       try {
@@ -382,7 +421,6 @@ export class Suwappu {
     });
   }
 
-  /** GET /v1/agent/swap/status/:swapId */
   /**
    * POST /v1/agent/swap/simulate — dry-run a swap without broadcasting.
    *
@@ -460,6 +498,7 @@ export class Suwappu {
     };
   }
 
+  /** GET /v1/agent/swap/status/:swapId */
   async getSwapStatus(swapId: string | number): Promise<SwapStatus> {
     const data = await this._request<Record<string, any>>(
       "GET",
