@@ -22,6 +22,7 @@ import { runAutopilotBootstrap } from './services/autopilot/bootstrap'
 import { startBankReconciler, stopBankReconciler } from './services/bank/reconciler'
 import { startAutopilotScheduler, stopAutopilotScheduler } from './services/autopilot/scheduler'
 import { shutdownX402 } from './services/X402ResourceService'
+import { startTenantBotScheduler, stopTenantBotScheduler } from './services/tenantBots/scheduler'
 
 async function main() {
 	// Get environment config
@@ -78,6 +79,7 @@ async function main() {
 		otelEnabled: env.OTEL_ENABLED,
 		hackathonTrustLayer: trustLayerEnabled(env),
 		hackathonArbiter: arbiterEnabled(env),
+		tenantBots: env.TENANT_BOTS_ENABLED === 'true',
 	})
 
 	// Start server. `websocket` (from hono/bun) wires the Bun-native WS upgrade
@@ -110,6 +112,9 @@ async function main() {
 	// Bank pending-transfer reconciler (BANK_RECONCILE_SECONDS, 0 disables).
 	startBankReconciler(env)
 
+	// Scheduled posts of hosted Telegram bots. Needs both settings; neither is on by default.
+	if (env.TENANT_BOTS_ENABLED === 'true') startTenantBotScheduler(env.TENANT_BOT_TICK_SECONDS)
+
 	// Graceful shutdown
 	const shutdown = async () => {
 		logger.info('Shutting down...')
@@ -118,6 +123,7 @@ async function main() {
 		stopDataLiveTicker()
 		stopAutopilotScheduler()
 		stopBankReconciler()
+		stopTenantBotScheduler()
 		// Drain the write-behind usage buffer before stopping the flush timer —
 		// otherwise any unflushed /v1/data/* request counts from the last <30s
 		// are silently dropped on every deploy/restart.
