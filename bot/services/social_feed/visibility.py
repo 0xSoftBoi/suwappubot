@@ -18,6 +18,7 @@ from sqlalchemy.orm import Query, Session, aliased
 from bot.models.copy_trading import TraderProfile
 from bot.models.social_feed import SocialPreference, SocialSignal, SocialTradeEvent
 from bot.models.social_safety import SocialBlock, SocialHiddenEvent, SocialSuspension
+from bot.models.swap import SwapTransaction
 
 SWAP_COMPLETED = "swap.completed"
 COPY_COMPLETED = "copy.completed"
@@ -39,7 +40,11 @@ MUTE_TRADER = "mute_trader"
 MUTE_TOKEN = "mute_token"
 NOT_INTERESTED = "not_interested"
 
+# How far back the feeds and a stream without a cursor look.
+HISTORY = timedelta(days=30)
+
 MOMENTUM_WINDOW = timedelta(minutes=60)
+MOMENTUM_MIN_USD = 10.0
 # Below three people a "several traders bought X" card would describe one or two
 # identifiable ones.
 MOMENTUM_MIN_TRADERS = 3
@@ -126,13 +131,18 @@ def visible_events(session: Session) -> Query:
 
 
 def public_buyers(session: Session) -> Query:
-    """Shared, unretracted buys, joined and filtered but not yet aggregated."""
+    """Shared, unretracted buys, joined and filtered but not yet aggregated.
+
+    Tiny buys are left out, so that a crowd costs something to fake.
+    """
     retraction = aliased(SocialTradeEvent)
     return (
         session.query(SocialTradeEvent)
         .join(TraderProfile, TraderProfile.user_id == SocialTradeEvent.actor_user_id)
         .join(SocialPreference, SocialPreference.user_id == SocialTradeEvent.actor_user_id)
+        .join(SwapTransaction, SwapTransaction.id == SocialTradeEvent.source_swap_id)
         .filter(
+            SwapTransaction.from_amount_usd >= MOMENTUM_MIN_USD,
             SocialTradeEvent.event_type.in_(TRADE_TYPES),
             SocialTradeEvent.side == "buy",
             consent_filter(),
@@ -181,6 +191,20 @@ def token_key(chain: Optional[str], token: Optional[str]) -> str:
     return f"{(chain or '').strip().lower()}:{normalized}"
 
 
+def within(session: Session, age: timedelta):
+    """Limits a stream read to recent rows by id, which keeps it an index range.
+
+    Without it a read has to walk the whole history whenever most of it is no
+    longer visible.
+    """
+    first = (
+        session.query(func.min(SocialTradeEvent.id))
+        .filter(SocialTradeEvent.published_at >= datetime.utcnow() - age)
+        .scalar()
+    )
+    return SocialTradeEvent.id >= int(first or 0)
+
+
 @dataclass
 class ViewerScope:
     """What one viewer has chosen not to see, and who is hidden by a block."""
@@ -207,6 +231,27 @@ class ViewerScope:
         if event.root_id in self.hidden_roots:
             return False
         return token_key(event.chain, event.token) not in self.hidden_tokens
+
+    def filter(self, query: Query) -> Query:
+        """The part of ``allows`` about people, in SQL.
+
+        A page must not be cut around rows this viewer may not see: a short page or
+        a cursor that stops on such a row tells a blocked person that it is there.
+        """
+        mine = and_(
+            SocialTradeEvent.event_type == VIEWER_WITHDRAWN,
+            SocialTradeEvent.related_user_id == self.viewer_id,
+            SocialTradeEvent.actor_user_id.in_(self.blocked_ids),
+        )
+        others = [SocialTradeEvent.event_type != VIEWER_WITHDRAWN]
+        if self.blocked_ids:
+            others.append(
+                or_(
+                    SocialTradeEvent.actor_user_id.is_(None),
+                    SocialTradeEvent.actor_user_id.notin_(self.blocked_ids),
+                )
+            )
+        return query.filter(or_(mine, and_(*others)))
 
     def redact(self, event: SocialTradeEvent, payload: dict) -> dict:
         """Drop the name of a blocked trader from somebody else's copied trade.

@@ -14,15 +14,18 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Iterable, Optional
 
-from sqlalchemy import and_, case, func
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, case, exists, func
+from sqlalchemy.orm import Session, aliased
 
-from bot.models.social_feed import SocialTradeEvent
+from bot.models.copy_trading import TraderProfile
+from bot.models.social_feed import SocialPreference, SocialTradeEvent
 from bot.models.social_safety import SocialReport, SocialReportState
 from bot.models.user import User
 from bot.services.social_feed.visibility import (
     MOMENTUM_WINDOW,
+    SWAP_RETRACTED,
     TRADE_TYPES,
+    consent_filter,
     hidden_card,
     public_buyers,
 )
@@ -173,14 +176,25 @@ def _scan(session: Session, now: datetime) -> Activity:
     since = now - ROUND_TRIP_WINDOW
     bought = func.sum(case((SocialTradeEvent.side == "buy", 1), else_=0))
     sold = func.sum(case((SocialTradeEvent.side == "sell", 1), else_=0))
+    retraction = aliased(SocialTradeEvent)
     trips = (
         session.query(
             SocialTradeEvent.actor_user_id, SocialTradeEvent.chain, SocialTradeEvent.token
         )
+        .join(TraderProfile, TraderProfile.user_id == SocialTradeEvent.actor_user_id)
+        .join(SocialPreference, SocialPreference.user_id == SocialTradeEvent.actor_user_id)
         .filter(
             SocialTradeEvent.event_type.in_(TRADE_TYPES),
             SocialTradeEvent.occurred_at >= since,
+            # A remark must not describe trades the person has withdrawn.
+            consent_filter(),
             ~hidden_card(),
+            ~exists().where(
+                and_(
+                    retraction.root_id == SocialTradeEvent.root_id,
+                    retraction.event_type == SWAP_RETRACTED,
+                )
+            ),
         )
         .group_by(SocialTradeEvent.actor_user_id, SocialTradeEvent.chain, SocialTradeEvent.token)
         .having(and_(bought >= ROUND_TRIPS, sold >= ROUND_TRIPS))

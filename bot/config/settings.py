@@ -1205,6 +1205,13 @@ class Settings(BaseSettings):
     SOCIAL_FEED_ENABLED: bool = Field(
         default=False, description="Master switch for the social trading feed and event stream"
     )
+    # Swaps signed in a person's own wallet are recorded from what the browser
+    # says. The chain is only asked whether the transaction succeeded, not who sent
+    # it or what it bought, so anyone could put an invented trade on the feed.
+    SOCIAL_FEED_WEB_WALLET_TRADES: bool = Field(
+        default=False,
+        description="Publish trades signed in a web wallet, whose contents are not verified on chain",
+    )
     # Usage counts for the feed. Also needs SOCIAL_FEED_ENABLED and a secret; see
     # docs/architecture/SOCIAL_METRICS.md.
     SOCIAL_METRICS_ENABLED: bool = Field(

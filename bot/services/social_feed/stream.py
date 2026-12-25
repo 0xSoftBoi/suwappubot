@@ -22,10 +22,13 @@ from bot.models.social_feed import SocialTradeEvent
 from bot.services.social_feed.serialize import related_profiles, serialize_event
 from bot.services.social_feed.switch import switch_now
 from bot.services.social_feed.visibility import (
+    HISTORY,
+    VIEWER_WITHDRAWN,
     ViewerScope,
     drop_thin_momentum,
     load_viewer_scope,
     visible_events,
+    within,
 )
 from database.db import get_session, run_in_db
 
@@ -59,14 +62,22 @@ def head_cursor(session: Session) -> int:
     return int(session.query(func.max(SocialTradeEvent.id)).scalar() or 0)
 
 
-def read_after(session: Session, cursor: int, limit: int) -> tuple[list[Delivery], int, bool]:
-    """Consented events after ``cursor`` in order, the next cursor, and has-more."""
+def read_after(
+    session: Session, cursor: int, limit: int, scope: Optional[ViewerScope] = None
+) -> tuple[list[Delivery], int, bool]:
+    """Consented events after ``cursor`` in order, the next cursor, and has-more.
+
+    The tail reads for everybody and passes no ``scope``. A read for one viewer
+    must pass theirs.
+    """
     # Read the head first: anything committed later has a higher id and is left
     # for the next page.
     head = head_cursor(session)
+    query = visible_events(session)
+    if scope is not None:
+        query = scope.filter(query)
     rows = (
-        visible_events(session)
-        .filter(SocialTradeEvent.id > cursor, SocialTradeEvent.id <= head)
+        query.filter(SocialTradeEvent.id > cursor, SocialTradeEvent.id <= head)
         .order_by(SocialTradeEvent.id.asc())
         .limit(limit + 1)
         .all()
@@ -87,8 +98,8 @@ def replay(viewer_id: int, cursor: Optional[int], limit: int) -> dict:
         if cursor is None:
             head = head_cursor(session)
             rows = (
-                visible_events(session)
-                .filter(SocialTradeEvent.id <= head)
+                scope.filter(visible_events(session))
+                .filter(SocialTradeEvent.id <= head, within(session, HISTORY))
                 .order_by(SocialTradeEvent.id.desc())
                 .limit(limit)
                 .all()
@@ -101,7 +112,7 @@ def replay(viewer_id: int, cursor: Optional[int], limit: int) -> dict:
                 if scope.allows(e)
             ]
             return {"items": items, "nextCursor": str(head), "hasMore": False}
-        batch, next_cursor, has_more = read_after(session, cursor, limit)
+        batch, next_cursor, has_more = read_after(session, cursor, limit, scope)
         return {
             "items": [scope.redact(d.event, d.payload) for d in batch if scope.allows(d.event)],
             "nextCursor": str(next_cursor),
@@ -214,7 +225,7 @@ async def sse_stream(viewer_id: int, cursor: Optional[int]) -> AsyncIterator[str
 
     def _page(after: int):
         with get_session() as session:
-            batch, next_cursor, more = read_after(session, after, PAGE_SIZE)
+            batch, next_cursor, more = read_after(session, after, PAGE_SIZE, scope)
             session.expunge_all()
             return batch, next_cursor, more
 
@@ -260,7 +271,17 @@ async def sse_stream(viewer_id: int, cursor: Optional[int]) -> AsyncIterator[str
             if (await switch_now()).mode == "off":
                 yield _frame("resync", {"reason": "off"})
                 return
-            if subscriber.scope_changed or time.monotonic() - scoped > SCOPE_REFRESH_SECONDS:
+            # The block may have been stored by another replica just now.
+            blocked = (
+                delivery is not None
+                and delivery.event.event_type == VIEWER_WITHDRAWN
+                and delivery.event.related_user_id == viewer_id
+            )
+            if (
+                blocked
+                or subscriber.scope_changed
+                or time.monotonic() - scoped > SCOPE_REFRESH_SECONDS
+            ):
                 subscriber.scope_changed = False
                 scope = await run_in_db(_scope)
                 scoped = time.monotonic()

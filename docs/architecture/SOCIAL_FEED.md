@@ -28,6 +28,15 @@ Never published: agent-key swaps, bridges and wraps of one asset,
 stablecoin-to-stablecoin moves, wallet addresses, transaction hashes, swap ids, internal user ids,
 Telegram usernames.
 
+### Trades signed in a person's own wallet
+
+Left out unless `SOCIAL_FEED_WEB_WALLET_TRADES` is on. `/webapp/swap/record` stores
+what the browser says about them, and the transaction poller only checks that the
+hash succeeded. Nobody checks who sent it or which tokens moved, so an invented trade
+would look like a real one. Switch it on only once the sender and the token
+transfers are read from the chain. `GET /me/sharing` tells the person through
+`sharesWebWalletTrades`.
+
 ## Event stream
 
 `bot/services/social_feed/publisher.py` runs in python-worker. It reads settled
@@ -40,7 +49,7 @@ touch the swap engine, the transaction poller or any RPC.
 | `copy.completed` | The same, for a copied trade; `copiedFrom` is set only if that trader shares too |
 | `swap.corrected` | The realized output arrived later. Same `rootId`, higher `revision` |
 | `swap.retracted` | The swap did not complete after all. Drop the card |
-| `token.momentum` | Three or more sharing traders bought one token within an hour. Hidden again if one of them stops sharing |
+| `token.momentum` | Three or more sharing traders each bought at least $10 of one token within an hour. Hidden again if one of them stops sharing |
 | `actor.withdrawn` | A trader stopped sharing, or is no longer shown to this viewer. Drop their cards with a lower cursor |
 | `card.removed` | An operator hid the card with this `rootId`. Drop it. No actor, no reason |
 
@@ -152,13 +161,17 @@ Off unless `SOCIAL_NOTIFICATIONS_ENABLED` is on as well as `SOCIAL_FEED_ENABLED`
 in both python-api and python-worker.
 
 **Following means "tell me".** A followed trader starts at `notify`. The choices
-are `notify`, `off` and `paper`. `paper` also notifies; it is stored for paper
-trading to read and executes nothing. Automatic copying cannot be set here. The
+are `notify`, `off` and `paper`. `paper` also notifies, and
+`paper_follow.py` makes one $100 paper copy of each new trade when
+`SOCIAL_PAPER_TRADING_ENABLED` is on too. No real money moves. Automatic copying cannot be set here. The
 API shows the current copy mode so that a screen can link to copy trading.
 Unfollowing forgets the choice.
 
 A followed token (`chain` + `token`) alerts on `token.momentum`. With `minUsd` it
 also alerts on a single trade of that size, but only if the trader shows sizes.
+
+**One trader can't flood an inbox.** After five trades within an hour, further ones
+from the same trader stay on the feed and alert nobody.
 
 **In-app first.** Everyone starts with inbox entries only. Telegram and push are
 sent only to people who picked them (`channels`, in order of preference), and

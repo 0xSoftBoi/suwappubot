@@ -27,13 +27,16 @@ from bot.services.market_data import DEXSCREENER_CHAIN, GECKO_NETWORK
 from bot.services.social_feed.actions import REASONS, registry_symbol
 from bot.utils.http_client import get_session as get_http_session
 from bot.utils.money import d, from_atomic, q_usd, quantize, to_atomic
-from bot.utils.rate_limiter import api_limiter
+from bot.utils.rate_limiter import TokenBucket, api_limiter
 
 logger = logging.getLogger(__name__)
 
 PRICE_URL = "https://api.dexscreener.com/latest/dex/tokens/{address}"
 PRICE_SOURCE = "dexscreener"
 FETCH_TIMEOUT_SECONDS = 6
+# Real trades use the same quote services and the same allowance there. A paper
+# quote that finds this small share used up goes straight to the model.
+_quote_share = TokenBucket(rate=1, capacity=5)
 QUOTE_TIMEOUT_SECONDS = 5
 
 UNIT_PLACES = 18
@@ -213,6 +216,8 @@ async def _route_quote(
 
 async def route_quote(chain: str, address: str, side: str, amount: Decimal) -> Optional[RouteQuote]:
     """A real quote for this size, or None when there is none in time."""
+    if not await _quote_share.acquire():
+        return None
     try:
         return await asyncio.wait_for(
             _route_quote(chain, address, side, amount), QUOTE_TIMEOUT_SECONDS

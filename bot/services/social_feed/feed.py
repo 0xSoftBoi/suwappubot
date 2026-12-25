@@ -6,7 +6,6 @@ import base64
 import binascii
 import hashlib
 import json
-import math
 import time
 from datetime import datetime, timedelta
 from typing import Literal, Optional
@@ -24,6 +23,7 @@ from bot.services.social_feed.safeguards import Penalties, notices
 from bot.services.social_feed.serialize import related_profiles, serialize_event
 from bot.services.social_feed.stream import head_cursor
 from bot.services.social_feed.visibility import (
+    HISTORY,
     ROOT_TYPES,
     SWAP_CORRECTED,
     SWAP_RETRACTED,
@@ -34,6 +34,7 @@ from bot.services.social_feed.visibility import (
     on_feed,
     sharing_trader,
     visible_events,
+    within,
 )
 from bot.utils.redis_cache import redis_cache
 from database.db import get_session, run_in_db
@@ -63,11 +64,11 @@ def _decode(cursor: str, kind: str) -> dict:
             raise InvalidCursor()
         out = {"i": int(data["i"])}
         if kind == "for-you":
-            out |= {"c": int(data["c"]), "t": int(data["t"]), "s": float(data["s"])}
+            # "p" is a place in the order, not a score: the score holds a part that
+            # comes from reports, and a cursor can be read by anyone.
+            out |= {"c": int(data["c"]), "t": int(data["t"]), "p": int(data["p"])}
             datetime.utcfromtimestamp(out["t"])
-        if not math.isfinite(out.get("s", 0.0)):
-            raise InvalidCursor()
-        if not all(0 <= out[key] < 2**63 for key in out if key != "s"):
+        if not all(0 <= value < 2**63 for value in out.values()):
             raise InvalidCursor()
         return out
     except (KeyError, TypeError, ValueError, OverflowError, OSError, binascii.Error) as exc:
@@ -159,7 +160,7 @@ def _by_time(viewer_id: int, kind: FeedKind, before: Optional[int], limit: int) 
         if kind == "following" and not on_feed(session, followed - scope.blocked_ids):
             return {"items": [], "nextCursor": None, "emptyReason": "not_following_anyone"}
 
-        query = _roots(session, scope)
+        query = _roots(session, scope).filter(within(session, HISTORY))
         if kind == "following":
             query = query.filter(SocialTradeEvent.actor_user_id.in_(followed))
 
@@ -290,12 +291,11 @@ async def _for_you(viewer_id: int, cursor: Optional[dict], limit: int, explain: 
 
     start = 0
     if cursor is not None:
-        after = (-cursor["s"], -cursor["i"])
         ids = [int(pair[1]) for pair in order]
         if cursor["i"] in ids:
             start = ids.index(cursor["i"]) + 1
         else:
-            start = sum(1 for pair in order if (-float(pair[0]), -int(pair[1])) <= after)
+            start = min(cursor["p"], len(order))
 
     items, end = await run_in_db(_load_ranked, viewer_id, order, start, limit)
     if explain:
@@ -304,9 +304,7 @@ async def _for_you(viewer_id: int, cursor: Optional[dict], limit: int, explain: 
     following = None
     if end < len(order) and end > 0:
         last = order[end - 1]
-        following = _encode(
-            {"k": "for-you", "c": ceiling, "t": as_of, "s": last[0], "i": int(last[1])}
-        )
+        following = _encode({"k": "for-you", "c": ceiling, "t": as_of, "p": end, "i": int(last[1])})
     return {
         "items": items,
         "nextCursor": following,
