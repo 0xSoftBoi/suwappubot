@@ -1210,6 +1210,16 @@ class Settings(BaseSettings):
     SOCIAL_NOTIFICATIONS_ENABLED: bool = Field(
         default=False, description="Follow preferences, inbox and delivery of social-trade alerts"
     )
+    # Asking for comments or live video is not enough to switch them on: every
+    # launch gate in docs/architecture/SOCIAL_SAFETY.md must also be recorded as
+    # passed. See bot/services/social_feed/gates.py.
+    SOCIAL_COMMENTS_ENABLED: bool = Field(
+        default=False,
+        description="Request feed comments (no effect until every launch gate passes)",
+    )
+    SOCIAL_LIVE_ENABLED: bool = Field(
+        default=False, description="Request live video (no effect until every launch gate passes)"
+    )
 
     # Multi-provider LLM (direct provider keys, no aggregator) + credit
     # metering. OFF by default: with the flag off, NL parsing keeps today's

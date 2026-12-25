@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from bot.models.social_feed import SocialTradeEvent
 from bot.services.social_feed.serialize import related_profiles, serialize_event
+from bot.services.social_feed.switch import switch_now
 from bot.services.social_feed.visibility import (
     ViewerScope,
     drop_thin_momentum,
@@ -94,11 +95,15 @@ def replay(viewer_id: int, cursor: Optional[int], limit: int) -> dict:
             )
             rows = drop_thin_momentum(session, rows[::-1])
             related = related_profiles(session, [event for event, _p, _s in rows])
-            items = [serialize_event(e, p, s, related) for e, p, s in rows if scope.allows(e)]
+            items = [
+                scope.redact(e, serialize_event(e, p, s, related))
+                for e, p, s in rows
+                if scope.allows(e)
+            ]
             return {"items": items, "nextCursor": str(head), "hasMore": False}
         batch, next_cursor, has_more = read_after(session, cursor, limit)
         return {
-            "items": [d.payload for d in batch if scope.allows(d.event)],
+            "items": [scope.redact(d.event, d.payload) for d in batch if scope.allows(d.event)],
             "nextCursor": str(next_cursor),
             "hasMore": has_more,
         }
@@ -109,6 +114,8 @@ class Subscriber:
     viewer_id: int
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=QUEUE_SIZE))
     overflowed: bool = False
+    # Set when the viewer's blocks change, so the next event is checked against them.
+    scope_changed: bool = False
 
 
 class TooManyStreams(Exception):
@@ -140,6 +147,15 @@ class SocialEventHub:
 
     def unsubscribe(self, subscriber: Subscriber) -> None:
         self._subscribers.discard(subscriber)
+
+    def scope_changed(self, *viewer_ids: int) -> None:
+        """Make these viewers' streams in this process reload what they may see.
+
+        Streams on another replica notice within ``SCOPE_REFRESH_SECONDS``.
+        """
+        for subscriber in self._subscribers:
+            if subscriber.viewer_id in viewer_ids:
+                subscriber.scope_changed = True
 
     async def _tail(self) -> None:
         """Runs only while someone is connected."""
@@ -222,7 +238,8 @@ async def sse_stream(viewer_id: int, cursor: Optional[int]) -> AsyncIterator[str
             batch, next_cursor, more = await run_in_db(_page, sent)
             for delivery in batch:
                 if scope.allows(delivery.event):
-                    yield _frame("event", delivery.payload, delivery.seq)
+                    payload = scope.redact(delivery.event, delivery.payload)
+                    yield _frame("event", payload, delivery.seq)
             sent = max(sent, next_cursor)
             replayed += len(batch)
             if more and replayed >= MAX_REPLAY_EVENTS:
@@ -240,14 +257,18 @@ async def sse_stream(viewer_id: int, cursor: Optional[int]) -> AsyncIterator[str
             except asyncio.TimeoutError:
                 yield ": ping\n\n"
                 delivery = None
-            if time.monotonic() - scoped > SCOPE_REFRESH_SECONDS:
+            if (await switch_now()).mode == "off":
+                yield _frame("resync", {"reason": "off"})
+                return
+            if subscriber.scope_changed or time.monotonic() - scoped > SCOPE_REFRESH_SECONDS:
+                subscriber.scope_changed = False
                 scope = await run_in_db(_scope)
                 scoped = time.monotonic()
             if delivery is None or delivery.seq <= sent:
                 continue
             sent = delivery.seq
             if scope.allows(delivery.event):
-                yield _frame("event", delivery.payload, sent)
+                yield _frame("event", scope.redact(delivery.event, delivery.payload), sent)
         yield _frame("reconnect", {"cursor": str(sent)}, sent)
     finally:
         hub.unsubscribe(subscriber)

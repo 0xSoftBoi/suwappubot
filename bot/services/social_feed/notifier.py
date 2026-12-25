@@ -40,7 +40,6 @@ from telegram.error import (
 )
 
 from bot.config.settings import settings
-from bot.models.copy_trading import CopyTrade
 from bot.models.social_feed import SocialFollow, SocialTradeEvent
 from bot.models.social_notifications import (
     SocialNotification,
@@ -71,6 +70,7 @@ from bot.services.social_feed.notifications import (
     trader_follows,
 )
 from bot.services.social_feed.stream import head_cursor
+from bot.services.social_feed.switch import current_switch
 from bot.services.social_feed.visibility import (
     ROOT_TYPES,
     TOKEN_MOMENTUM,
@@ -231,6 +231,10 @@ class SocialNotifier:
     async def run_once(self) -> dict[str, int]:
         """One pass. A failing step does not stop the ones after it."""
         counts: dict[str, int] = {}
+        if (await run_in_db(current_switch)).mode == "off":
+            # What builds up meanwhile is too old to send by the time it is back on,
+            # unless the pause was short.
+            return counts
         for name, step in (
             ("recovered", self.recover),
             ("queued", self.fan_out),
@@ -562,16 +566,6 @@ class SocialNotifier:
         reason = follow_reason(session, note.user_id, event, preference)
         if reason is None:
             return None, "unfollowed"
-        # Copy trading already tells its followers about this trade.
-        if event.source_swap_id is not None and (
-            session.query(CopyTrade.id)
-            .filter(
-                CopyTrade.original_swap_id == event.source_swap_id,
-                CopyTrade.copier_id == note.user_id,
-            )
-            .first()
-        ):
-            return None, "copy_alert"
         note.reason = reason
         card = visible_cards(session, note.user_id, [note.root_id]).get(note.root_id)
         if card is None:

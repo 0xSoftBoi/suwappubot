@@ -1,0 +1,145 @@
+import { request } from './api'
+
+export type FeedKind = 'for-you' | 'following' | 'latest'
+
+export interface SocialActor {
+  traderId: string
+  name: string
+  emoji: string | null
+  trades: number
+  winRate: number | null
+  // Only whole cards say how the viewer relates to the trader. Stream events do not.
+  isFollowed?: boolean
+  isYou?: boolean
+}
+
+export interface SocialTrade {
+  side: 'buy' | 'sell' | 'swap'
+  token: string
+  chain: string
+  fromToken: string
+  toToken: string
+  fromChain: string
+  toChain: string
+  amountUsd: number | null
+  receivedUsd: number | null
+}
+
+export type SocialEventType =
+  | 'swap.completed'
+  | 'copy.completed'
+  | 'swap.corrected'
+  | 'swap.retracted'
+  | 'token.momentum'
+  | 'actor.withdrawn'
+
+/** What the live stream sends. */
+export interface SocialEvent {
+  id: string
+  cursor: string
+  type: SocialEventType
+  rootId: string
+  revision: number
+  occurredAt: string
+  publishedAt: string
+  /** `actor.withdrawn` carries the trader id alone. */
+  actor: SocialActor | null
+  trade: SocialTrade | null
+  copiedFrom: { traderId: string; name: string } | null
+  momentum: { token: string; chain: string; traderCount: number; windowMinutes: number } | null
+}
+
+/** What the feeds return: an event plus everything needed to act on it. */
+export interface SocialCard extends SocialEvent {
+  action: {
+    eligible: boolean
+    reasonCode: string | null
+    reason: string | null
+    market: { chain: string; token: string } | null
+  }
+  risk: { status: string; href: string }
+}
+
+export interface FeedPage {
+  items: SocialCard[]
+  nextCursor: string | null
+  emptyReason: 'not_following_anyone' | 'no_activity' | null
+  /** First page only. Everything up to here is already reflected in `items`. */
+  liveCursor: string | null
+}
+
+export interface CardRisk {
+  status: 'no_warnings' | 'caution' | 'high' | 'unknown'
+  flags: { label: string; level: 'danger' | 'warn' | 'ok' }[]
+  sources: string[]
+  checkedAt: string | null
+}
+
+export interface SharingState {
+  shareTrades: boolean
+  showAmounts: boolean
+  profilePublic: boolean
+  traderId: string | null
+  publicName: string | null
+}
+
+export interface SharingUpdate {
+  shareTrades?: boolean
+  showAmounts?: boolean
+  publicName?: string
+  makeProfilePublic?: boolean
+}
+
+export type SignalRequest =
+  | { kind: 'mute_trader'; traderId: string }
+  | { kind: 'mute_token'; chain: string; token: string }
+  | { kind: 'not_interested'; eventId: string }
+
+export interface MutedSignal {
+  id: string
+  kind: 'mute_trader' | 'mute_token'
+  label: string | null
+  createdAt: string
+}
+
+const BASE = '/webapp/social'
+
+export const socialApi = {
+  config: () => request<{ feed?: boolean }>(`${BASE}/config`),
+
+  feed(kind: FeedKind, cursor?: string | null, limit = 20) {
+    const params = new URLSearchParams({ limit: String(limit) })
+    if (cursor) params.set('cursor', cursor)
+    return request<FeedPage>(`${BASE}/feed/${kind}?${params}`)
+  },
+
+  event: (id: string) => request<SocialCard>(`${BASE}/events/${encodeURIComponent(id)}`),
+  risk: (href: string) => request<CardRisk>(href),
+
+  setFollow: (traderId: string, follow: boolean) =>
+    request<{ following: boolean; copying: boolean }>(`${BASE}/follows/${traderId}`, {
+      method: follow ? 'PUT' : 'DELETE',
+    }),
+
+  signals: () => request<{ items: MutedSignal[] }>(`${BASE}/signals`),
+  addSignal: (body: SignalRequest) =>
+    request<{ id: string }>(`${BASE}/signals`, { method: 'POST', body: JSON.stringify(body) }),
+  removeSignal: (id: string) =>
+    request<{ removed: boolean }>(`${BASE}/signals/${id}`, { method: 'DELETE' }),
+
+  sharing: () => request<SharingState>(`${BASE}/me/sharing`),
+  updateSharing: (body: SharingUpdate) =>
+    request<SharingState>(`${BASE}/me/sharing`, { method: 'PUT', body: JSON.stringify(body) }),
+}
+
+export type SocialApi = typeof socialApi
+
+export function errorStatus(error: unknown): number | undefined {
+  const status = (error as { status?: unknown } | null)?.status
+  return typeof status === 'number' ? status : undefined
+}
+
+export function errorMessage(error: unknown, fallback: string): string {
+  const detail = (error as { detail?: unknown } | null)?.detail
+  return typeof detail === 'string' && detail ? detail : fallback
+}

@@ -921,6 +921,11 @@ from api.routes.social_notifications import (  # noqa: E402
 )
 
 app.include_router(social_notifications_router)
+from api.routes.social_safety import admin_router as social_admin_router  # noqa: E402
+from api.routes.social_safety import router as social_safety_router  # noqa: E402
+
+app.include_router(social_safety_router)
+app.include_router(social_admin_router)
 
 try:
     from api.routes.internal import router as internal_router

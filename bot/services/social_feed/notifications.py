@@ -40,6 +40,9 @@ from bot.services.social_feed.visibility import (
     MUTE_TOKEN,
     MUTE_TRADER,
     TOKEN_MOMENTUM,
+    blocked_ids,
+    on_feed,
+    sharing_trader,
     token_key,
 )
 
@@ -143,15 +146,19 @@ def follow_reason(
 
 
 def _trader_view(
+    visible: set[int],
     profile: TraderProfile,
     preference: Optional[SocialPreference],
     follow: Optional[SocialFollow],
     mode: Optional[str],
     copy: Optional[CopyFollow],
 ) -> dict:
-    # The chosen name is for people who are sharing. Once they stop, the follow
-    # is still listed so it can be removed, but under the neutral name.
-    sharing = bool(profile.is_public and preference and preference.share_trades)
+    # A trader who stopped sharing, was suspended or blocked this person looks the
+    # same in every case: neutral name, not followed. A block deletes the follow,
+    # so showing the follow of someone who only stopped sharing would tell them apart.
+    sharing = profile.user_id in visible
+    if not sharing:
+        follow = None
     return {
         "traderId": str(profile.id),
         "name": public_name(profile, preference if sharing else None),
@@ -161,6 +168,10 @@ def _trader_view(
         # Reported so a screen can link to copy trading. It cannot be set here.
         "copy": {"mode": copy.copy_mode} if copy is not None else None,
     }
+
+
+def _visible_traders(session: Session, viewer_id: int, user_ids: set[int]) -> set[int]:
+    return on_feed(session, user_ids - blocked_ids(session, viewer_id))
 
 
 def _trader_rows(session: Session, user_id: int) -> Query:
@@ -194,18 +205,21 @@ def list_trader_preferences(session: Session, user_id: int) -> list[dict]:
         .filter(SocialFollow.id.isnot(None))
         .order_by(SocialFollow.id.desc())
         .limit(MAX_FOLLOWS)
+        .all()
     )
-    return [_trader_view(*row) for row in rows]
+    visible = _visible_traders(session, user_id, {row[0].user_id for row in rows})
+    return [_trader_view(visible, *row) for row in rows if row[0].user_id in visible]
 
 
 def trader_preference(session: Session, user_id: int, trader_id: int) -> Optional[dict]:
     row = _trader_rows(session, user_id).filter(TraderProfile.id == trader_id).first()
     if row is None:
         return None
-    profile, _preference, follow, _mode, copy = row
-    if follow is None and copy is None and not profile.is_public:
+    profile, _preference, _follow, _mode, copy = row
+    visible = _visible_traders(session, user_id, {profile.user_id})
+    if not visible and copy is None:
         return None
-    return _trader_view(*row)
+    return _trader_view(visible, *row)
 
 
 def set_trader_preference(
@@ -218,7 +232,7 @@ def set_trader_preference(
         .filter(TraderProfile.id == trader_id, SocialFollow.follower_id == user_id)
         .first()
     )
-    if follow is None:
+    if follow is None or not _visible_traders(session, user_id, {follow.trader_user_id}):
         raise NotFollowing()
     key = {"follower_id": user_id, "trader_user_id": follow.trader_user_id}
     mine = session.query(SocialFollowPreference).filter_by(**key)
@@ -546,10 +560,9 @@ def telegram_action(
         return "This alert can't be muted."
     if event.actor_user_id is not None:
         profile = session.query(TraderProfile).filter_by(user_id=event.actor_user_id).first()
-        preference = session.get(SocialPreference, event.actor_user_id)
+        seen = sharing_trader(session, note.user_id, profile.id) if profile else None
         kind, target = MUTE_TRADER, str(event.actor_user_id)
-        sharing = bool(profile and profile.is_public and preference and preference.share_trades)
-        label = public_name(profile, preference if sharing else None) if profile else "Trader"
+        label = public_name(*seen) if seen else f"Trader {profile.id}" if profile else "Trader"
         said = "Trader muted. You won't see their trades."
     else:
         kind, target = MUTE_TOKEN, token_key(event.chain, event.token)
