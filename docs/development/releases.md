@@ -11,7 +11,8 @@ from other `v*` tags (for example `v0.5.0`).
    the new version.
 2. `git tag v2026.12.0 && git push origin v2026.12.0`
 
-`.github/workflows/release.yml` then publishes a GitHub Release with a source archive, a
+The tag has to point at a commit that is on `main`; the workflow refuses to sign anything
+else. `.github/workflows/release.yml` then publishes a GitHub Release with a source archive, a
 CycloneDX SBOM, and a `.sigstore.json` signature for each. No secret or setting is needed.
 
 ## Verify a download
