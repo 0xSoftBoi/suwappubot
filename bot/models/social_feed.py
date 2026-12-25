@@ -47,6 +47,9 @@ class SocialPreference(Base):
     # published under, so switching off and on again never brings old trades back.
     share_epoch = Column(Integer, nullable=False, default=0)
     share_trades_since = Column(DateTime, nullable=True)
+    # A web wallet's swap is recorded when the client reports it, up to a quote's
+    # lifetime after it was signed, so consent for those starts a little later.
+    share_web_trades_since = Column(DateTime, nullable=True)
     updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 

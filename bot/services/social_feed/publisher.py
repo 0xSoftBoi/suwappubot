@@ -50,9 +50,6 @@ PUBLISH_WINDOW = timedelta(days=7)
 CORRECTION_WINDOW = timedelta(hours=48)
 
 MOMENTUM_COOLDOWN = timedelta(hours=6)
-# A web wallet's swap is recorded when the client reports it, up to a quote's
-# lifetime after it was signed, so consent has to be older than that.
-EXTERNAL_RECORD_LAG = timedelta(seconds=60)
 
 STABLES = frozenset(
     {symbol.upper() for symbol, token in TOKENS.items() if token.is_stablecoin}
@@ -122,6 +119,11 @@ def _consented_trade() -> tuple:
         TraderProfile.is_public.is_(True),
         SocialPreference.share_trades.is_(True),
         SwapTransaction.created_at >= SocialPreference.share_trades_since,
+        or_(
+            SwapTransaction.idempotency_key.is_(None),
+            SwapTransaction.idempotency_key.notlike("ext:%"),
+            SwapTransaction.created_at >= SocialPreference.share_web_trades_since,
+        ),
         # An agent key can act for an organization; its trades are not covered by
         # one person's sharing switch.
         SwapTransaction.agent_id.is_(None),
@@ -271,10 +273,6 @@ class SocialEventPublisher:
 
         count = 0
         for swap, pref in rows:
-            if (swap.idempotency_key or "").startswith(
-                "ext:"
-            ) and swap.created_at < pref.share_trades_since + EXTERNAL_RECORD_LAG:
-                continue
             is_copy, credit = self._copied_from(session, swap)
             side = classify_side(swap.from_token, swap.to_token)
             is_sell = side == "sell"

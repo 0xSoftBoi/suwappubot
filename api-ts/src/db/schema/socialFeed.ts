@@ -25,6 +25,7 @@ export const socialPreferences = pgTable('social_preferences', {
 	publicName: varchar('public_name', { length: 30 }),
 	shareEpoch: integer('share_epoch').notNull(),
 	shareTradesSince: timestamp('share_trades_since'),
+	shareWebTradesSince: timestamp('share_web_trades_since'),
 	updatedAt: timestamp('updated_at').notNull(),
 })
 
