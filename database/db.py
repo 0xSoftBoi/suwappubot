@@ -769,7 +769,8 @@ def _ensure_schema(db_engine) -> None:
             with db_engine.begin() as conn:
                 conn.execute(text(ddl))
             logger.info(f"Added p2p_trades.{col_name}")
-        # Additive: dispute/arbitration columns. Idempotent, typed per column.
+        # Additive: dispute/arbitration columns and the escrow transaction in
+        # flight. Idempotent, typed per column.
         for col_name, col_type in (
             ("dispute_reason", "TEXT"),
             ("disputed_at", "TIMESTAMP"),
@@ -778,6 +779,9 @@ def _ensure_schema(db_engine) -> None:
             ("resolved_by", "BIGINT"),
             ("resolved_at", "TIMESTAMP"),
             ("resolution_note", "TEXT"),
+            ("escrow_payout", "VARCHAR(16)"),
+            ("escrow_tx_from", "VARCHAR(255)"),
+            ("escrow_tx_nonce", "BIGINT"),
         ):
             if col_name in cols:
                 continue

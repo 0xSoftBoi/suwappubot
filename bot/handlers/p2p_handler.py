@@ -854,7 +854,8 @@ async def mine_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
             text += (
                 f"• #{t.id} [{_provider_name(t.source)}] "
                 f"{t.crypto_asset}/{t.fiat_currency} "
-                f"{float(t.fiat_amount or 0):,.2f} {t.fiat_currency} — _{t.status}_\n"
+                f"{float(t.fiat_amount or 0):,.2f} {t.fiat_currency} — "
+                f"_{t.status.replace('_', ' ')}_\n"
             )
     else:
         text += "_No trades yet._"

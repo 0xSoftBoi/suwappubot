@@ -384,10 +384,55 @@ async def _execute_evm_token_sequential(
     return recipients
 
 
+# How long a repeated Solana payment waits for the blockhash to change (~400 ms a slot).
+_NEW_BLOCKHASH_ATTEMPTS = 20
+_NEW_BLOCKHASH_WAIT_SECONDS = 1.0
+
+
 def _solana_rejected(exc: Exception) -> bool:
-    """True when the node refused the transaction in preflight, before relaying it."""
+    """True when the node refused the transaction before relaying it: preflight
+    failed, or the endpoint turned the request away with a rate limit."""
+    response = getattr(exc.__cause__, "response", None)
+    if getattr(response, "status_code", None) == 429:
+        return True
     text = f"{exc!r} {exc}".lower()
     return "preflight" in text or "simulation failed" in text
+
+
+async def _send_solana_payment(client, keypair, ix, r: Recipient, used_signatures: set) -> None:
+    """Sign and send one payment, recording the result on ``r``.
+
+    A Solana signature depends only on the instruction, the signer and the recent
+    blockhash. Two lines with the same address and amount therefore produce the
+    SAME transaction until the blockhash changes, and the network pays it once.
+    So wait for a new blockhash, and don't count the line as sent without one.
+    """
+    from solders.message import Message
+    from solders.transaction import Transaction
+
+    for attempt in range(_NEW_BLOCKHASH_ATTEMPTS):
+        if attempt:
+            await asyncio.sleep(_NEW_BLOCKHASH_WAIT_SECONDS)
+        recent_bh = (await client.get_latest_blockhash()).value.blockhash
+        tx = Transaction.new_unsigned(Message.new_with_blockhash([ix], keypair.pubkey(), recent_bh))
+        tx.sign([keypair], recent_bh)
+        signature = str(tx.signatures[0])
+        if signature not in used_signatures:
+            break
+    else:
+        raise RuntimeError("Not sent: identical to an earlier line in this batch")
+
+    try:
+        result = await client.send_transaction(tx)
+    except Exception as exc:
+        if _solana_rejected(exc):
+            raise
+        used_signatures.add(signature)
+        _mark_unknown(r, signature)
+        return
+    used_signatures.add(signature)
+    r.tx_hash = str(result.value)
+    r.status = "ok"
 
 
 async def _execute_solana_sequential(
@@ -400,8 +445,6 @@ async def _execute_solana_sequential(
     from solders.keypair import Keypair
     from solders.pubkey import Pubkey
     from solders.system_program import TransferParams, transfer as sol_transfer
-    from solders.transaction import Transaction
-    from solders.message import Message
 
     rpc_url = rpc_manager.get_rpc_url("solana")
     private_key_str = wallet_service.get_private_key(wallet)
@@ -412,6 +455,7 @@ async def _execute_solana_sequential(
         _zeroize_str(private_key_str)
 
     is_native = token.upper() in ("SOL", NATIVE_SYMBOL)
+    used_signatures: set[str] = set()
 
     if is_native:
         from solana.rpc.async_api import AsyncClient
@@ -427,20 +471,7 @@ async def _execute_solana_sequential(
                             lamports=lamports,
                         )
                     )
-                    bh_resp = await client.get_latest_blockhash()
-                    recent_bh = bh_resp.value.blockhash
-                    msg = Message.new_with_blockhash([ix], keypair.pubkey(), recent_bh)
-                    tx = Transaction.new_unsigned(msg)
-                    tx.sign([keypair], recent_bh)
-                    try:
-                        result = await client.send_transaction(tx)
-                    except Exception as exc:
-                        if _solana_rejected(exc):
-                            raise
-                        _mark_unknown(r, str(tx.signatures[0]))
-                        continue
-                    r.tx_hash = str(result.value)
-                    r.status = "ok"
+                    await _send_solana_payment(client, keypair, ix, r, used_signatures)
                 except Exception as exc:
                     r.status = "failed"
                     r.error = str(exc)[:120]
@@ -483,20 +514,7 @@ async def _execute_solana_sequential(
                             decimals=decimals,
                         )
                     )
-                    bh_resp = await client.get_latest_blockhash()
-                    recent_bh = bh_resp.value.blockhash
-                    msg = Message.new_with_blockhash([ix], keypair.pubkey(), recent_bh)
-                    tx = Transaction.new_unsigned(msg)
-                    tx.sign([keypair], recent_bh)
-                    try:
-                        result = await client.send_transaction(tx)
-                    except Exception as exc:
-                        if _solana_rejected(exc):
-                            raise
-                        _mark_unknown(r, str(tx.signatures[0]))
-                        continue
-                    r.tx_hash = str(result.value)
-                    r.status = "ok"
+                    await _send_solana_payment(client, keypair, ix, r, used_signatures)
                 except Exception as exc:
                     r.status = "failed"
                     r.error = str(exc)[:120]
@@ -1110,6 +1128,17 @@ async def _pay_twofa_entered(update: Update, context: ContextTypes.DEFAULT_TYPE)
     return await _run_bulk_pay(status_msg.edit_text, context, wallet, recipients=None)
 
 
+def _split_report(lines: list[str], limit: int = 3900) -> list[str]:
+    """Join lines into messages that fit Telegram's 4096-character limit."""
+    parts = [lines[0]]
+    for line in lines[1:]:
+        if len(parts[-1]) + 1 + len(line) > limit:
+            parts.append(line.lstrip("\n"))
+        else:
+            parts[-1] += "\n" + line
+    return parts
+
+
 async def _run_bulk_pay(
     edit,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1205,19 +1234,9 @@ async def _run_bulk_pay(
     unknown = [r for r in all_recipients if r.status == "unknown"]
     failed = [r for r in all_recipients if r.status not in ("ok", "unknown")]
 
-    lines = [f"Bulk Payment Complete — {len(ok)}/{len(all_recipients)} sent\n"]
+    lines = [f"Bulk Payment Complete — {len(ok)}/{len(all_recipients)} sent"]
 
-    if ok:
-        lines.append("Sent successfully:")
-        seen_hashes: set[str] = set()
-        for r in ok:
-            addr_short = r.address[:8] + "…" + r.address[-6:]
-            if r.tx_hash and r.tx_hash not in seen_hashes:
-                lines.append(f"  {addr_short}  {r.amount} {token}  tx: {r.tx_hash[:16]}…")
-                seen_hashes.add(r.tx_hash)
-            else:
-                lines.append(f"  {addr_short}  {r.amount} {token}")
-
+    # What needs the user's attention comes first.
     if unknown:
         lines.append("\nResult unknown (may have been sent, check before paying again):")
         for r in unknown:
@@ -1233,12 +1252,17 @@ async def _run_bulk_pay(
             "\nTo retry failed recipients, start a new /pay flow with only the failed addresses."
         )
 
-    report = "\n".join(lines)
-    # Telegram message limit ~4096 chars
-    if len(report) > 3900:
-        report = report[:3900] + "\n…(truncated)"
+    if ok:
+        lines.append("\nSent successfully:")
+        for r in ok:
+            addr_short = r.address[:8] + "…" + r.address[-6:]
+            tx_part = f"  tx: {r.tx_hash[:16]}…" if r.tx_hash else ""
+            lines.append(f"  {addr_short}  {r.amount} {token}{tx_part}")
 
-    await edit(report)
+    parts = _split_report(lines)
+    message = await edit(parts[0])
+    for part in parts[1:]:
+        message = await message.reply_text(part)
 
     if failed:
         logger.warning(

@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import os
-from typing import Any, Optional, Tuple
+from typing import Any, Awaitable, Callable, Optional, Tuple
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from web3 import Web3
@@ -1778,6 +1778,7 @@ class HotWalletService:
         decimals: int,
         memo: str = "",
         claimed_tx_id: Optional[int] = None,
+        on_signed: Optional[Callable[[Any], Awaitable[None]]] = None,
     ) -> str:
         """Send ERC20/SPL token from hot wallet. Returns tx hash/signature.
 
@@ -1789,6 +1790,14 @@ class HotWalletService:
 
         ``claimed_tx_id`` — see send_native_token: stamps the deterministic
         pre-broadcast hash onto the caller's claimed idempotency placeholder.
+
+        ``on_signed`` (EVM only) is for a caller that keeps its own record of the
+        payment, not a withdrawal row. It is awaited with the signed transaction
+        (``evm_broadcast.SignedTx``) before anything is broadcast, and raising
+        there cancels the send. Such a send is also followed further: the same
+        bytes go to the chain's other endpoints when the first reply is unclear,
+        and a reply that proves a refusal is raised as the node's own error
+        instead of PostBroadcastAmbiguous.
         """
         _assert_withdrawals_enabled()
         _assert_recipient_compliant(to_address, chain_name, token_address)
@@ -1876,7 +1885,15 @@ class HotWalletService:
                 raw_tx = getattr(signed, "raw_transaction", None) or signed.rawTransaction
 
             try:
-                tx_hash = self._broadcast_evm_raw_tx(web3, raw_tx, claimed_tx_id=claimed_tx_id)
+                if on_signed is None:
+                    tx_hash = self._broadcast_evm_raw_tx(web3, raw_tx, claimed_tx_id=claimed_tx_id)
+                else:
+                    from bot.services.evm_broadcast import SignedTx, broadcast_signed_tx
+
+                    await on_signed(
+                        SignedTx(Web3.to_hex(Web3.keccak(raw_tx)), wallet.address, nonce)
+                    )
+                    tx_hash = await asyncio.to_thread(broadcast_signed_tx, web3, raw_tx, chain_name)
             except PostBroadcastAmbiguous as exc:
                 slot.mark_maybe_sent(nonce, exc.tx_hash)
                 raise
