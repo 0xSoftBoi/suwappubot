@@ -10,10 +10,11 @@
 ## 1. Overview
 
 The control plane gates fund-moving agent calls (`POST /v1/agent/swap`,
-`POST /v1/agent/swap/execute`, and the MCP `execute_swap` tool) through a
-shared evaluator, `PolicyService.evaluate()`, before any transaction is built
-or broadcast. Read-only MCP tools (quotes, portfolio, prices, etc.) are **not**
-policy-gated — only `execute_swap`.
+`POST /v1/agent/swap/execute`, `POST /v1/agent/execute` when it returns a
+transaction, and the MCP `execute_swap` tool) through a shared evaluator,
+`PolicyService.evaluate()`, before any transaction is returned or broadcast.
+Read-only MCP tools (quotes, portfolio, prices, etc.) are **not** policy-gated
+— only `execute_swap`.
 
 - **Policies** (`api-ts/src/db/schema/policies.ts`, `policies` table,
   evaluated by `api-ts/src/services/PolicyService.ts`) are rows scoped to an
@@ -57,6 +58,8 @@ in `api-ts/src/routes/agent.ts` is the single shared implementation, used by:
 
 - `POST /v1/agent/swap` (quote_id path)
 - `POST /v1/agent/swap/execute` (custodial sign+broadcast path)
+- `POST /v1/agent/execute` (natural-language swap, only when `wallet_address`
+  is set and the response carries a transaction)
 - MCP `execute_swap` (via `routes/mcp.ts`'s `policyGateResponseToMcpEnvelope`,
   which converts the same `Response` into the MCP `{isError, content}`
   envelope)
@@ -96,7 +99,7 @@ window and is per-process) into `approval_requests`
   "reason": "tx $1200.00 exceeds approval threshold $1000",
   "approval_id": "6f2b1c3a-...-uuid",
   "expires_at": "2026-08-02T12:49:56.000Z",
-  "hint": "Poll GET /v1/agent/approvals/:id until status is \"approved\", then re-submit with approval_id set (quote_id not required — the trade is re-quoted server-side)."
+  "hint": "Poll GET /v1/agent/approvals/:id until status is \"approved\", then call POST /v1/agent/swap or POST /v1/agent/swap/execute with approval_id set (quote_id not required — the trade is re-quoted server-side)."
 }
 ```
 

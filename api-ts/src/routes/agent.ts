@@ -1468,10 +1468,11 @@ async function enforceAgentNativeCap(
  * infra error — fail open, logged) it returns null and the caller proceeds
  * to build the transaction.
  *
- * Shared by POST /swap (quote_id path) and POST /swap/execute (custodial
- * sign+broadcast path) — both are the SAME swap-execution action and MUST be
- * gated identically. /swap/execute forwarding straight to the internal
- * signer with no gate here was the money-path bypass this closes.
+ * Shared by POST /swap (quote_id path), POST /execute (when it returns a
+ * transaction) and POST /swap/execute (custodial sign+broadcast path) — all are
+ * the SAME swap-execution action and MUST be gated identically. /swap/execute
+ * forwarding straight to the internal signer with no gate here was the
+ * money-path bypass this closes.
  * Exported so routes/mcp.ts's execute_swap tool can reuse the exact same gate
  * (including approval-request creation) instead of a parallel implementation
  * — it converts the returned Response into the MCP isError envelope.
@@ -1697,7 +1698,7 @@ export async function enforcePolicyGateForFreshQuote(
 				reason: reason ?? null,
 				approval_id: created.right.id,
 				expires_at: created.right.expiresAt.toISOString(),
-				hint: 'Poll GET /v1/agent/approvals/:id until status is "approved", then re-submit with approval_id set (quote_id not required — the trade is re-quoted server-side).',
+				hint: 'Poll GET /v1/agent/approvals/:id until status is "approved", then call POST /v1/agent/swap or POST /v1/agent/swap/execute with approval_id set (quote_id not required — the trade is re-quoted server-side).',
 			},
 			202,
 		)
@@ -2638,7 +2639,7 @@ agentRoutes.post('/execute', async (c) => {
 
 				const toAmountHuman = parseFloat(quote.toAmount) / 10 ** toTokenInfo.decimals
 
-				return {
+				const response = {
 					quote_id: quote.quoteId,
 					from_token: fromTokenInfo.symbol,
 					to_token: toTokenInfo.symbol,
@@ -2659,6 +2660,7 @@ agentRoutes.post('/execute', async (c) => {
 							}
 						: undefined,
 				}
+				return { quote, response }
 			}),
 		)
 
@@ -2675,12 +2677,31 @@ agentRoutes.post('/execute', async (c) => {
 			return c.json({ success: false, ...body }, status)
 		}
 
+		const { quote, response } = result.right
+
+		// MONEY-PATH. A response that carries a transaction goes through the same
+		// policy gate as POST /swap, POST /swap/execute and MCP execute_swap.
+		// Without wallet_address this is only a price quote, so nothing is gated
+		// (an allowed evaluation counts toward the agent's rolling limits).
+		if (wallet_address) {
+			const apiKeyCtx = c.get('apiKeyAuth') as { orgId: string } | undefined
+			const gateResponse = await enforcePolicyGateForFreshQuote(
+				c,
+				agentIdentifierOf(agent),
+				apiKeyCtx?.orgId ?? null,
+				quote,
+				false,
+				wallet_address,
+			)
+			if (gateResponse) return gateResponse
+		}
+
 		return c.json({
 			success: true,
 			action: 'swap',
 			status: 'quoted',
-			message: `Quote ready: ${amount} ${fromToken.toUpperCase()} -> ${result.right.amount_out} ${toToken.toUpperCase()} on ${result.right.chain}`,
-			...result.right,
+			message: `Quote ready: ${amount} ${fromToken.toUpperCase()} -> ${response.amount_out} ${toToken.toUpperCase()} on ${response.chain}`,
+			...response,
 			next_step: wallet_address
 				? 'Sign and submit the transaction to execute the swap'
 				: 'Add wallet_address to get executable transaction data',
