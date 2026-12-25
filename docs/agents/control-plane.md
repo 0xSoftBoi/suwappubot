@@ -59,7 +59,10 @@ in `api-ts/src/routes/agent.ts` is the single shared implementation, used by:
 - `POST /v1/agent/swap` (quote_id path)
 - `POST /v1/agent/swap/execute` (custodial sign+broadcast path)
 - `POST /v1/agent/execute` (natural-language swap, only when `wallet_address`
-  is set and the response carries a transaction)
+  is set and the response carries a transaction). Checks only
+  (`countAllow: false`): the wallet is always the agent's managed one, so the trade
+  can only run through `/swap/execute`, which checks again and counts it. An
+  `allow` here leaves no `policy_decisions` row; blocks and approvals still do
 - MCP `execute_swap` (via `routes/mcp.ts`'s `policyGateResponseToMcpEnvelope`,
   which converts the same `Response` into the MCP `{isError, content}`
   envelope)

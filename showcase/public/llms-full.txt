@@ -6565,7 +6565,7 @@ result = res.json()
 
 A swap command produces a quote (and a `transaction` when `wallet_address` is supplied). Sign and submit it yourself, or take the `quote_id` to [`POST /v1/agent/swap/execute`](swap-execute.md) for managed execution.
 
-Returning a `transaction` counts toward your agent's hourly and daily policy limits, and managed execution counts again. If you use those limits with managed execution, get the quote from [`POST /v1/agent/quote`](quote.md) instead, so each trade counts once.
+This route checks your agent's hourly and daily policy limits but does not use them up. Managed execution checks again and counts the trade.
 
 ### Supported commands
 
@@ -6580,7 +6580,7 @@ An unrecognized command returns `action: "unknown"` with the list of supported c
 ### Notes
 
 - If `wallet_address` is provided it must be your agent's own managed wallet, or the request returns `403`.
-- With `wallet_address`, a swap goes through the same policy check as [`POST /v1/agent/swap`](swap.md). If a policy asks for approval, the response is `202` with an `approval_id`; once approved, send that `approval_id` to `POST /v1/agent/swap` or `POST /v1/agent/swap/execute`.
+- With `wallet_address`, a swap goes through the same policy check as [`POST /v1/agent/swap`](swap.md). If a policy asks for approval, the response is `202` with an `approval_id`; once approved, send that `approval_id` to `POST /v1/agent/swap` or `POST /v1/agent/swap/execute`. If the check stops the swap, credits charged for the call are returned.
 - The `chain` defaults to `ethereum` when not specified in the command.
 - For precise, structured swaps, prefer [`POST /v1/agent/quote`](quote.md) over natural language.
 
