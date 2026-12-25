@@ -94,6 +94,8 @@ class APIRateLimiter:
             "coingecko": (1, 5),  # 1 req/sec, burst 5 (free tier)
             "sunswap": (10, 20),  # 10 req/sec, burst 20 (shares TronGrid)
             "okx_dex": (5, 10),  # 5 req/sec, burst 10
+            "relay": (50 / 60, 5),  # quotes: a default API key gets 50 req/min
+            "relay_status": (2, 10),  # own bucket, so status polls never starve quotes
             "rpc": (20, 50),  # 20 req/sec per RPC
         }
 
