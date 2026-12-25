@@ -514,7 +514,7 @@ const TOOL_ANNOTATIONS: Record<string, ToolAnnotations> = {
 	predict_markets: { title: 'Search Prediction Markets', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	predict_market: { title: 'Prediction Market Detail', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	perps_markets: { title: 'List Perp Markets', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-	perps_quote: { title: 'Quote Perp Position', readOnlyHint: true, idempotentHint: false, openWorldHint: true },
+	perps_quote: { title: 'Quote Perp Position', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	perps_positions: { title: 'List Perp Positions', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	lend_markets: { title: 'List Lending Markets', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	lend_market: { title: 'Lending Market Detail', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
@@ -523,7 +523,7 @@ const TOOL_ANNOTATIONS: Record<string, ToolAnnotations> = {
 	predict_book: { title: 'Prediction Market Order Book', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	predict_price: { title: 'Prediction Market Prices', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	predict_trades: { title: 'Prediction Market Trades', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-	list_wallet_policies: { title: 'List Wallet Policies', readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+	list_wallet_policies: { title: 'List Wallet Policies', readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 	near_resolve_asset: { title: 'Resolve NEAR Intents Asset', readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 	near_convert_amount: { title: 'Convert NEAR Asset Amount', readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 }
