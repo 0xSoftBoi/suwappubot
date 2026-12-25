@@ -125,6 +125,21 @@ function negotiateProtocolVersion(requested: unknown): string {
 const MPP_ENABLED = process.env.MPP_ENABLED === 'true'
 const MPP_DIRECTORY_URL = process.env.MPP_DIRECTORY_URL || 'https://directory.mpp.dev/v1'
 
+// MONEY-PATH. MCP_READ_ONLY: emergency switch that limits MCP to tools that only
+// read. Enforced in tools/list AND in tools/call, because hiding a tool does not
+// stop a client that already knows its name. Read on every request, and several
+// truthy spellings count, so a value like MCP_READ_ONLY=1 can't leave writes open.
+function isMcpReadOnly(): boolean {
+	return ['true', '1', 'yes', 'on'].includes((process.env.MCP_READ_ONLY ?? '').trim().toLowerCase())
+}
+
+/** A tool with no annotation counts as writable, so a new tool is refused until classified. */
+function isReadOnlyTool(name: string): boolean {
+	return TOOL_ANNOTATIONS[toolSchemaName(name)]?.readOnlyHint === true
+}
+
+if (isMcpReadOnly()) logger.warn('[mcp] MCP_READ_ONLY is on: tools that move funds or change state are refused.')
+
 const ADVERTISED_TOOLS = TOOLS.filter((t) => MPP_ENABLED || t.name !== 'browse_mpp_directory')
 export { ADVERTISED_TOOLS as MCP_ADVERTISED_TOOLS }
 
@@ -1758,7 +1773,11 @@ mcpRoutes.post('/', async (c) => {
 
 		case 'tools/list':
 			return c.json(rpcOk(req.id, resultForMcpEra(
-				{ tools: TOOLS_WITH_ANNOTATIONS },
+				{
+					tools: isMcpReadOnly()
+						? TOOLS_WITH_ANNOTATIONS.filter((t) => isReadOnlyTool(t.name))
+						: TOOLS_WITH_ANNOTATIONS,
+				},
 				modern,
 				{ ttlMs: MCP_CATALOG_TTL_MS, cacheScope: 'public' },
 			)), 200)
@@ -1824,6 +1843,16 @@ mcpRoutes.post('/', async (c) => {
 			const argsError = validateToolArgs(name, args || {})
 			if (argsError) {
 				return c.json(rpcErr(req.id, -32602, argsError, undefined, 'VALIDATION_ERROR'), 200)
+			}
+
+			// Second MCP_READ_ONLY layer (tools/list is the first). Before metering, so
+			// a refused call is never billed.
+			if (isMcpReadOnly() && !isReadOnlyTool(name)) {
+				logger.warn({ event: 'mcp_read_only_refused', tool: name, agentId: agent?.id }, '[mcp] tool refused: read-only mode')
+				return c.json(
+					rpcErr(req.id, -32000, `Tool "${name}" is unavailable: this server is in read-only mode.`, undefined, 'POLICY_VIOLATION'),
+					200,
+				)
 			}
 
 			// AEGIS observe-mode scan (Phase 3). Runs after arg validation and
