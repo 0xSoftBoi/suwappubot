@@ -11,10 +11,13 @@ that are exactly "approve the input amount to Relay's depository" and "deposit
 the input amount into Relay's depository". The depository addresses are pinned
 in this file and are never taken from the API.
 
-API notes:
-- `POST /quote/v2` for quotes, `GET /intents/status/v3?requestId=` for fills.
-- No key is needed for quotes; `x-api-key` raises the rate limit. `referrer`
-  without a key is rejected with 401, so it is only sent together with one.
+API notes (docs.relay.link):
+- `POST /quote/v3` for quotes, `GET /intents/status/v3?requestId=` for fills,
+  `GET /chains` for the names that orders use for chains.
+- Every v3 quote needs an API key, so without RELAY_API_KEY the provider stays
+  off even when RELAY_ENABLED is true.
+- `includeProtocolData` returns the order behind the deposit's order id. The id
+  is recomputed from it, so the terms checked here are the ones the id commits to.
 - App fees are part of the order: `currencyOut` is already net of them.
 """
 
@@ -23,8 +26,12 @@ import hmac
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
+
+import base58
+from eth_account.messages import encode_typed_data
 
 from bot.config.chains import ChainType, get_chain_by_name
 from bot.config.settings import settings
@@ -76,6 +83,67 @@ DEPOSIT_ERC20_SELECTOR = "0xe8017952"
 _BYTES32_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
 _HEX_DATA_RE = re.compile(r"^0x[0-9a-fA-F]*$")
 
+# EIP-712 types of a Relay "v1" order. The order id is hashStruct(order), with no
+# domain. Source: getOrderId in @relay-protocol/settlement-sdk, the package that
+# Relay's input validation guide names for this check.
+_ORDER_TYPES = {
+    name: [{"name": field_name, "type": field_type} for field_name, field_type in fields]
+    for name, fields in {
+        "Order": [
+            ("version", "string"),
+            ("solverChainId", "string"),
+            ("solver", "address"),
+            ("salt", "uint256"),
+            ("inputs", "Input[]"),
+            ("output", "Output"),
+            ("fees", "Fee[]"),
+        ],
+        "Input": [("payment", "InputPayment"), ("refunds", "InputRefund[]")],
+        "InputPayment": [
+            ("chainId", "string"),
+            ("currency", "bytes"),
+            ("amount", "uint256"),
+            ("weight", "uint256"),
+        ],
+        "InputRefund": [
+            ("chainId", "string"),
+            ("recipient", "bytes"),
+            ("currency", "bytes"),
+            ("minimumAmount", "uint256"),
+            ("deadline", "uint32"),
+            ("extraData", "bytes"),
+        ],
+        "Output": [
+            ("chainId", "string"),
+            ("payments", "OutputPayment[]"),
+            ("deadline", "uint32"),
+            ("calls", "bytes[]"),
+            ("extraData", "bytes"),
+        ],
+        "OutputPayment": [
+            ("recipient", "bytes"),
+            ("currency", "bytes"),
+            ("minimumAmount", "uint256"),
+            ("expectedAmount", "uint256"),
+        ],
+        "Fee": [
+            ("recipientChainId", "string"),
+            ("recipient", "bytes"),
+            ("currencyChainId", "string"),
+            ("currency", "bytes"),
+            ("amount", "uint256"),
+        ],
+    }.items()
+}
+
+# An order must stay fillable for at least this long after we quote it: up to 90
+# seconds until the user confirms, two approvals of up to 120 seconds each, and
+# the deposit itself.
+MIN_ORDER_LIFETIME_SEC = 600
+
+# How long the chain names from GET /chains are reused.
+CHAINS_TTL_SEC = 3600
+
 
 @dataclass
 class RelayStatus:
@@ -86,11 +154,14 @@ class RelayStatus:
     tx_hashes: List[str]  # destination-side (fill) hashes only
     raw: Dict[str, Any]
     in_tx_hashes: List[str] = field(default_factory=list)  # origin-side (deposit) hashes
+    # Relay's reason why a failed fill gets no automatic refund. Only with it is
+    # FAILED final; without it Relay may still retry the fill or refund.
+    refund_fail_reason: Optional[str] = None
 
 
 @dataclass
 class RelayQuote:
-    """A quote from Relay's POST /quote/v2, with validated signable steps."""
+    """A quote from Relay's POST /quote/v3, with validated signable steps."""
 
     request_id: str
     from_chain: str
@@ -103,7 +174,8 @@ class RelayQuote:
     from_amount_human: float
     to_amount_human: float
     gas_cost_usd: float
-    relayer_fee_usd: float
+    gas_cost_known: bool  # False when Relay could not price the origin gas
+    relayer_fee_usd: float  # Relay's own costs and fees, without our app fee
     app_fee_usd: float
     total_cost_usd: float
     price_impact_pct: float
@@ -225,6 +297,111 @@ def validate_order_steps(
     return order_id
 
 
+def _uint(value: Any, bits: int = 256) -> int:
+    """An unsigned integer sent as a number, a decimal string or 0x hex."""
+    number = int(value, 0) if isinstance(value, str) else value
+    if isinstance(number, bool) or not isinstance(number, int) or not 0 <= number < 2**bits:
+        raise ValueError(f"not a uint{bits}: {value!r}")
+    return number
+
+
+def _hex_bytes(value: str) -> bytes:
+    if not _HEX_DATA_RE.match(value):
+        raise ValueError(f"not 0x hex: {value!r}")
+    return bytes.fromhex(value[2:])
+
+
+def compute_order_id(order: Dict[str, Any], vm_types: Dict[str, str]) -> str:
+    """Recompute the id of a Relay "v1" order from its `orderData`.
+
+    `vm_types` maps the chain names used inside orders to Relay's vmType, which
+    decides how an address is encoded. Raises RelayError for anything that cannot
+    be encoded exactly, including another order version or another kind of chain.
+    """
+
+    def addr(address: str, chain: str) -> bytes:
+        vm_type = vm_types[chain]
+        if vm_type == "evm":
+            raw, size = _hex_bytes(address), 20
+        elif vm_type == "svm":
+            raw, size = base58.b58decode(address), 32
+        else:
+            raise ValueError(f"unsupported chain type {vm_type!r}")
+        if len(raw) != size:
+            raise ValueError(f"bad address length on {chain}")
+        return raw
+
+    try:
+        if order["version"] != "v1":
+            raise ValueError(f"unsupported order version {order['version']!r}")
+        output = order["output"]
+        message = {
+            "version": order["version"],
+            "solverChainId": order["solverChainId"],
+            "solver": order["solver"],
+            "salt": _uint(order["salt"]),
+            "inputs": [
+                {
+                    "payment": {
+                        "chainId": item["payment"]["chainId"],
+                        "currency": addr(item["payment"]["currency"], item["payment"]["chainId"]),
+                        "amount": _uint(item["payment"]["amount"]),
+                        "weight": _uint(item["payment"]["weight"]),
+                    },
+                    "refunds": [
+                        {
+                            "chainId": refund["chainId"],
+                            "recipient": addr(refund["recipient"], refund["chainId"]),
+                            "currency": addr(refund["currency"], refund["chainId"]),
+                            "minimumAmount": _uint(refund["minimumAmount"]),
+                            "deadline": _uint(refund["deadline"], 32),
+                            "extraData": _hex_bytes(refund["extraData"]),
+                        }
+                        for refund in item["refunds"]
+                    ],
+                }
+                for item in order["inputs"]
+            ],
+            "output": {
+                "chainId": output["chainId"],
+                "payments": [
+                    {
+                        "recipient": addr(payment["recipient"], output["chainId"]),
+                        "currency": addr(payment["currency"], output["chainId"]),
+                        "minimumAmount": _uint(payment["minimumAmount"]),
+                        "expectedAmount": _uint(payment["expectedAmount"]),
+                    }
+                    for payment in output["payments"]
+                ],
+                "deadline": _uint(output["deadline"], 32),
+                "calls": [_hex_bytes(call) for call in output["calls"]],
+                "extraData": _hex_bytes(output["extraData"]),
+            },
+            "fees": [
+                {
+                    "recipientChainId": fee["recipientChainId"],
+                    "recipient": addr(fee["recipient"], fee["recipientChainId"]),
+                    "currencyChainId": fee["currencyChainId"],
+                    "currency": addr(fee["currency"], fee["currencyChainId"]),
+                    "amount": _uint(fee["amount"]),
+                }
+                for fee in order["fees"]
+            ],
+        }
+        # `.body` of the signable message is hashStruct(message), without a domain.
+        signable = encode_typed_data(
+            domain_data={}, message_types=_ORDER_TYPES, message_data=message
+        )
+        return "0x" + signable.body.hex()
+    except Exception as exc:
+        raise RelayError(f"Relay order cannot be verified: {type(exc).__name__}: {exc}") from exc
+
+
+def relay_ready() -> bool:
+    """True when Relay may quote and execute: switched on AND an API key is set."""
+    return bool(settings.relay_enabled and (settings.relay_api_key or "").strip())
+
+
 def _order_signature(payload: str) -> str:
     key = str(settings.encryption_key).encode()
     return hmac.new(key, b"relay-order-v1|" + payload.encode(), hashlib.sha256).hexdigest()
@@ -256,6 +433,43 @@ class RelayAPI:
 
     def __init__(self):
         self.api_url = RELAY_API_URL
+        self._chains: Dict[int, Dict[str, str]] = {}
+        self._chains_at = 0.0
+
+    @staticmethod
+    def _headers() -> Dict[str, str]:
+        key = (settings.relay_api_key or "").strip()
+        return {"x-api-key": key} if key else {}
+
+    async def _get_chains(self) -> Dict[int, Dict[str, str]]:
+        """Relay chain id -> {name, vm_type, depository}, from GET /chains.
+
+        Orders name chains with Relay's own strings ("base"), not with chain ids.
+        This answer is used only to read those names. The depository in it must
+        equal the pinned one, and it never decides what may be signed.
+        """
+        if self._chains and time.monotonic() - self._chains_at < CHAINS_TTL_SEC:
+            return self._chains
+        await api_limiter.wait_and_acquire("relay_chains")
+        session = await get_session()
+        async with session.get(f"{self.api_url}/chains", headers=self._headers()) as response:
+            if response.status != 200:
+                raise RelayError(f"Relay chains error ({response.status})")
+            data = await response.json()
+
+        chains: Dict[int, Dict[str, str]] = {}
+        for chain in data.get("chains") or []:
+            protocol = (chain.get("protocol") or {}).get("v2") or {}
+            if protocol.get("chainId"):
+                chains[int(chain["id"])] = {
+                    "name": str(protocol["chainId"]),
+                    "vm_type": str(chain.get("vmType") or ""),
+                    "depository": str(protocol.get("depository") or ""),
+                }
+        if not chains:
+            raise RelayError("Relay returned no usable chain list")
+        self._chains, self._chains_at = chains, time.monotonic()
+        return chains
 
     def get_chain_id(self, chain: str) -> Optional[int]:
         """Resolve a chain name to its Relay chain id, for supported chains only."""
@@ -285,7 +499,7 @@ class RelayAPI:
 
     @staticmethod
     def _normalize_steps(raw_steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Normalize Relay's `steps[]` to a flat, ordered list of txs.
+        """Normalize Relay's `steps[]` to an ordered list of txs.
 
         Fails loudly on malformed steps and on `kind == "signature"` steps:
         an off-chain signature request is never signed by this integration.
@@ -295,30 +509,26 @@ class RelayAPI:
             step_id = step.get("id", "unknown")
             if step.get("kind") == "signature":
                 raise RelayError(f"signature steps not supported (step id={step_id!r})")
-            items = step.get("items") or []
-            if not items:
-                raise RelayError(f"Malformed Relay step (no items): {step}")
-            for item in items:
-                tx = item.get("data") or {}
-                if not tx.get("to") or not tx.get("data"):
-                    raise RelayError(f"Malformed transaction in Relay response: {tx}")
-                gas = tx.get("gas")
-                try:
-                    value = int(tx.get("value", 0) or 0)
-                    chain_id = int(tx.get("chainId", 0) or 0)
-                    gas_int = int(gas) if gas not in (None, "") else None
-                except (TypeError, ValueError) as e:
-                    raise RelayError(f"Non-numeric field in Relay step {step_id!r}: {e}")
-                steps.append(
-                    {
-                        "step_id": step_id,
-                        "to": tx["to"],
-                        "data": tx["data"],
-                        "value": value,
-                        "chainId": chain_id,
-                        "gas": gas_int,
-                    }
-                )
+            tx = step.get("data") or {}
+            if not isinstance(tx, dict) or not tx.get("to") or not tx.get("data"):
+                raise RelayError(f"Malformed transaction in Relay step {step_id!r}")
+            gas = tx.get("gas")
+            try:
+                value = int(tx.get("value", 0) or 0)
+                chain_id = int(tx.get("chainId", 0) or 0)
+                gas_int = int(gas) if gas not in (None, "") else None
+            except (TypeError, ValueError) as e:
+                raise RelayError(f"Non-numeric field in Relay step {step_id!r}: {e}")
+            steps.append(
+                {
+                    "step_id": step_id,
+                    "to": tx["to"],
+                    "data": tx["data"],
+                    "value": value,
+                    "chainId": chain_id,
+                    "gas": gas_int,
+                }
+            )
         return steps
 
     def _parse_quote(
@@ -334,11 +544,19 @@ class RelayAPI:
         currency_in = details.get("currencyIn") or {}
         currency_out = details.get("currencyOut") or {}
 
-        def _usd(fee_key: str) -> float:
+        def _cost_usd(*keys: str) -> float:
+            """Sum of fee components as a positive cost. v3 signs costs negative."""
             try:
-                return float((fees.get(fee_key) or {}).get("amountUsd", 0) or 0)
+                total = sum(float((fees.get(key) or {}).get("usd") or 0) for key in keys)
             except (TypeError, ValueError):
                 return 0.0
+            return max(0.0, -total)
+
+        # null means that Relay has no price for the gas, not that gas is free.
+        try:
+            gas_usd = float((data.get("originGas") or {}).get("amountUsd"))
+        except (TypeError, ValueError):
+            gas_usd = None
 
         try:
             price_impact_pct = float((details.get("totalImpact") or {}).get("percent", 0) or 0)
@@ -360,7 +578,7 @@ class RelayAPI:
         if not 0 < minimum_amount <= to_amount:
             raise RelayError(f"Relay quote minimumAmount {minimum_amount} is out of range")
 
-        gas_cost_usd = _usd("gas")
+        gas_cost_usd = gas_usd or 0.0
         return RelayQuote(
             request_id=request_id,
             from_chain=from_chain,
@@ -373,9 +591,10 @@ class RelayAPI:
             from_amount_human=float(currency_in.get("amountFormatted", 0) or 0),
             to_amount_human=float(currency_out.get("amountFormatted", 0) or 0),
             gas_cost_usd=gas_cost_usd,
-            relayer_fee_usd=_usd("relayer"),
-            app_fee_usd=_usd("app"),
-            # Relay's currencyOut is ALREADY net of relayer + app fees (checked on
+            gas_cost_known=gas_usd is not None,
+            relayer_fee_usd=_cost_usd("execution", "swap", "platform"),
+            app_fee_usd=_cost_usd("app"),
+            # Relay's currencyOut is ALREADY net of its own and the app fees (checked on
             # a captured quote: 25.0 - 0.02539 - 0.075 = 24.89961). Only origin gas
             # is an extra cost, so the fees are never deducted a second time.
             total_cost_usd=gas_cost_usd,
@@ -386,12 +605,14 @@ class RelayAPI:
         )
 
     @staticmethod
-    def _assert_matches_request(quote: RelayQuote, body: Dict[str, Any]) -> None:
+    def _assert_matches_request(
+        quote: RelayQuote, body: Dict[str, Any], chains: Dict[int, Dict[str, str]]
+    ) -> None:
         """Refuse a response that is not the swap we asked for.
 
-        The deposit calldata only carries an order id, so the recipient of the
-        payout is not visible in it. It is checked here instead, on the order
-        that Relay says the id stands for.
+        The deposit calldata only carries an order id, so the terms of the payout
+        are not visible in it. They are checked here on the order itself, after
+        recomputing the id from that order.
         """
         data = quote.raw_quote
         details = data.get("details") or {}
@@ -414,6 +635,17 @@ class RelayAPI:
             ):
                 raise RelayError(f"Relay quote {side} is not the requested token")
 
+        # The quoted minimum may not give away more than the slippage we asked for.
+        # One raw unit of the output token is allowed for rounding.
+        if "slippageTolerance" in body:
+            keep_bps = 10_000 - int(body["slippageTolerance"])
+            floor = int(quote.to_amount) * keep_bps // 10_000 - 1
+            if int(quote.to_amount_min) < floor:
+                raise RelayError(
+                    f"Relay quote minimum {quote.to_amount_min} is below the requested "
+                    f"slippage of {body['slippageTolerance']} bps"
+                )
+
         order_id = validate_order_steps(
             quote.steps,
             origin_chain=quote.from_chain,
@@ -422,24 +654,52 @@ class RelayAPI:
             sender=sender,
         )
 
+        origin, destination = (
+            chains.get(int(body[key])) for key in ("originChainId", "destinationChainId")
+        )
+        if not origin or not destination:
+            raise RelayError("Relay does not list one of the chains of this swap")
+        names = [c["name"] for c in chains.values()]
+        if names.count(origin["name"]) != 1 or names.count(destination["name"]) != 1:
+            raise RelayError("Relay uses one chain name for two chains")
+        if origin["depository"].lower() != RELAY_DEPOSITORIES[quote.from_chain.lower()]:
+            raise RelayError(f"Relay lists another depository for {quote.from_chain}")
+
         protocol = (data.get("protocol") or {}).get("v2") or {}
         order = protocol.get("orderData") or {}
-        output = order.get("output") or {}
-        payments = output.get("payments") or []
-        if str(protocol.get("orderId") or "").lower() != order_id:
-            raise RelayError("Relay deposit does not carry the quoted order id")
-        if len(payments) != 1 or output.get("calls"):
+        computed_id = compute_order_id(order, {c["name"]: c["vm_type"] for c in chains.values()})
+        if computed_id != order_id or str(protocol.get("orderId") or "").lower() != order_id:
+            raise RelayError("Relay deposit does not carry the id of the quoted order")
+
+        # compute_order_id has read every field used below, so they all exist.
+        inputs, output = order["inputs"], order["output"]
+        if len(inputs) != 1:
+            raise RelayError("Relay order takes more than one input")
+        payment = inputs[0]["payment"]
+        if payment["chainId"] != origin["name"] or not _same_address(
+            payment["currency"], body["originCurrency"]
+        ):
+            raise RelayError("Relay order takes a different input token")
+        if _uint(payment["amount"]) != int(body["amount"]):
+            raise RelayError("Relay order takes a different input amount")
+
+        if output["chainId"] != destination["name"]:
+            raise RelayError(f"Relay order pays out on {output['chainId']!r}")
+        payments = output["payments"]
+        if len(payments) != 1 or output["calls"]:
             raise RelayError("Relay order does more than one plain payout")
-        if not _same_address(payments[0].get("recipient"), recipient):
+        if not _same_address(payments[0]["recipient"], recipient):
             raise RelayError("Relay order pays a different recipient")
-        if not _same_address(payments[0].get("currency"), body["destinationCurrency"]):
+        if not _same_address(payments[0]["currency"], body["destinationCurrency"]):
             raise RelayError("Relay order pays a different token")
-        if str(payments[0].get("minimumAmount")) != quote.to_amount_min:
+        if _uint(payments[0]["minimumAmount"]) != int(quote.to_amount_min):
             raise RelayError("Relay order minimum differs from the quoted minimum")
-        refunds = [r for i in order.get("inputs") or [] for r in i.get("refunds") or []]
+        if _uint(output["deadline"]) < time.time() + MIN_ORDER_LIFETIME_SEC:
+            raise RelayError("Relay order expires too soon")
+
+        refunds = inputs[0]["refunds"]
         if not refunds or not all(
-            _same_address(r.get("recipient"), sender)
-            or _same_address(r.get("recipient"), recipient)
+            _same_address(r["recipient"], sender) or _same_address(r["recipient"], recipient)
             for r in refunds
         ):
             raise RelayError("Relay order refunds to an address that is not the user's")
@@ -456,7 +716,7 @@ class RelayAPI:
         slippage_bps: Optional[int] = None,
         app_fee_bps: Optional[int] = None,
     ) -> RelayQuote:
-        """Get a validated quote from Relay's POST /quote/v2.
+        """Get a validated quote from Relay's POST /quote/v3.
 
         Args:
             from_chain / to_chain: chain names (our config's chain names).
@@ -469,6 +729,8 @@ class RelayAPI:
             app_fee_bps: our platform fee, taken by Relay inside the order.
                 Dropped when no fee recipient is configured.
         """
+        if not relay_ready():
+            raise RelayError("Relay is off: it needs RELAY_ENABLED=true and RELAY_API_KEY")
         if not self.is_supported_route(from_chain, to_chain):
             raise RelayError(f"Relay does not support route {from_chain} -> {to_chain}")
 
@@ -482,29 +744,30 @@ class RelayAPI:
             "tradeType": "EXACT_INPUT",
             "recipient": to_address or from_address,
             "refundTo": from_address,
+            "referrer": "suwappu",
+            # Returns the order behind the deposit's order id, so it can be checked.
+            "includeProtocolData": True,
         }
         if slippage_bps is not None:
             body["slippageTolerance"] = str(int(slippage_bps))
-
-        headers: Dict[str, str] = {}
-        if settings.relay_api_key:
-            headers["x-api-key"] = settings.relay_api_key
-            body["referrer"] = "suwappu"
 
         fee_recipient = self.fee_recipient()
         if fee_recipient and app_fee_bps and int(app_fee_bps) > 0:
             body["appFees"] = [{"recipient": fee_recipient, "fee": str(int(app_fee_bps))}]
 
+        chains = await self._get_chains()
         await api_limiter.wait_and_acquire("relay")
         session = await get_session()
-        async with session.post(f"{self.api_url}/quote/v2", json=body, headers=headers) as response:
+        async with session.post(
+            f"{self.api_url}/quote/v3", json=body, headers=self._headers()
+        ) as response:
             if response.status != 200:
                 error_text = await response.text()
                 raise RelayError(f"Relay quote error ({response.status}): {error_text[:300]}")
             data = await response.json()
 
         quote = self._parse_quote(data, from_chain, to_chain, from_token_address, to_token_address)
-        self._assert_matches_request(quote, body)
+        self._assert_matches_request(quote, body, chains)
         return quote
 
     @staticmethod
@@ -515,16 +778,16 @@ class RelayAPI:
     async def get_status(self, request_id: str) -> RelayStatus:
         """Poll GET /intents/status/v3?requestId=... for an intent's fill status.
 
-        Only Relay's explicit success / failure / refund are terminal. Every
-        other status, including one we have never seen, is PENDING.
+        Only success and refund are final. A failure can still turn into a retry
+        or a refund, unless refund_fail_reason is set. Every other status,
+        including one we have never seen, is PENDING.
         """
-        headers = {"x-api-key": settings.relay_api_key} if settings.relay_api_key else {}
-        await api_limiter.wait_and_acquire("relay")
+        await api_limiter.wait_and_acquire("relay_status")
         session = await get_session()
         async with session.get(
             f"{self.api_url}/intents/status/v3",
             params={"requestId": request_id},
-            headers=headers,
+            headers=self._headers(),
         ) as response:
             if response.status != 200:
                 raise RelayError(f"Relay status error ({response.status})")
@@ -533,6 +796,8 @@ class RelayAPI:
         status = {"success": "FILLED", "failure": "FAILED", "refund": "REFUNDED"}.get(
             str(data.get("status") or "").lower(), "PENDING"
         )
+        # "N/A" is how Relay spells "no refund failure has occurred".
+        refund_fail_reason = str(data.get("refundFailReason") or "").strip()
         return RelayStatus(
             request_id=request_id,
             status=status,
@@ -540,6 +805,7 @@ class RelayAPI:
             tx_hashes=list(data.get("txHashes") or []),
             raw=data,
             in_tx_hashes=list(data.get("inTxHashes") or []),
+            refund_fail_reason=refund_fail_reason if refund_fail_reason != "N/A" else None,
         )
 
 

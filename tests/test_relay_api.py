@@ -1,14 +1,15 @@
 """Tests for the Relay (relay.link) API client — session-mocked, no network.
 
 Uses the real quote fixture captured live against api.relay.link
-(tests/fixtures/relay_quote_v2_base_usdc_arbitrum_usdc.json) so the
-parsing logic is checked against an actual response shape, not a hand-rolled
-approximation of one.
+(tests/fixtures/relay_quote_v2_base_usdc_arbitrum_usdc.json). It was captured
+from /quote/v2; `_as_v3` reshapes it with the field mapping in Relay's "Migrating
+to Quote v3" guide. The order and its id are the captured ones, untouched.
 """
 
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -20,9 +21,45 @@ os.environ.setdefault("DATABASE_URL", "sqlite:///test.db")
 from bot.services.relay_api import RelayAPI, RelayError  # noqa: E402
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures"
-QUOTE_FIXTURE = json.loads(
-    (FIXTURE_DIR / "relay_quote_v2_base_usdc_arbitrum_usdc.json").read_text()
-)
+V2_FIXTURE = json.loads((FIXTURE_DIR / "relay_quote_v2_base_usdc_arbitrum_usdc.json").read_text())
+
+
+def _as_v3(v2):
+    """Reshape a /quote/v2 response into /quote/v3, per Relay's migration guide."""
+    quote = json.loads(json.dumps(v2))
+    quote["steps"] = [
+        {
+            **{key: step[key] for key in ("id", "action", "description", "kind")},
+            **step["items"][0],
+        }
+        for step in quote["steps"]
+    ]
+    impact = quote["details"].pop("expandedPriceImpact")
+    quote["originGas"] = quote["fees"]["gas"]
+    quote["fees"] = {
+        "execution": impact["execution"],
+        "swap": impact["swap"],
+        "platform": impact["relay"],
+        "app": impact["app"],
+        "sponsored": impact["sponsored"],
+    }
+    return quote
+
+
+QUOTE_FIXTURE = _as_v3(V2_FIXTURE)
+_DEPOSITORY = "0x4cd00e387622c35bddb9b4c962c136462338bc31"
+CHAINS = {
+    "chains": [
+        {
+            "id": chain_id,
+            "vmType": "evm",
+            "protocol": {"v2": {"chainId": name, "depository": _DEPOSITORY}},
+        }
+        for chain_id, name in ((8453, "base"), (42161, "arbitrum"))
+    ]
+}
+# Before the deadline of the captured order.
+_CAPTURE_TIME = V2_FIXTURE["protocol"]["v2"]["orderData"]["output"]["deadline"] - 3600
 
 BASE_USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 ARB_USDC = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831"
@@ -61,6 +98,8 @@ class _FakeSession:
 
     def get(self, url, params=None, headers=None):
         self.calls.append(("GET", url, params, None, headers))
+        if url.endswith("/chains"):
+            return _FakeResp(200, json_data=CHAINS)
         return self._next()
 
     def post(self, url, json=None, headers=None):
@@ -88,7 +127,14 @@ def _patch(resp):
 
 
 @pytest.fixture()
-def relay():
+def relay(monkeypatch):
+    """Relay switched on with a key; the clock stands at the capture time."""
+    monkeypatch.setattr("bot.services.relay_api.settings.relay_enabled", True)
+    monkeypatch.setattr("bot.services.relay_api.settings.relay_api_key", "test-key")
+    monkeypatch.setattr(
+        "bot.services.relay_api.time",
+        SimpleNamespace(time=lambda: _CAPTURE_TIME, monotonic=lambda: 1.0),
+    )
     return RelayAPI()
 
 
@@ -96,7 +142,7 @@ def relay():
 
 
 @pytest.mark.asyncio
-async def test_quote_v2_parses_fixture(relay):
+async def test_quote_v3_parses_fixture(relay):
     """Full round-trip through the real Base USDC -> Arbitrum USDC + app-fee fixture."""
     p_session, p_limiter, session = _patch(_FakeResp(200, json_data=QUOTE_FIXTURE))
     with p_session, p_limiter:
@@ -109,14 +155,14 @@ async def test_quote_v2_parses_fixture(relay):
             from_address=SENDER,
         )
 
-    # Request actually hit POST /quote/v2.
+    # Request actually hit POST /quote/v3.
     method, url, params, body, headers = _last_post(session)
     assert method == "POST"
-    assert url.endswith("/quote/v2")
+    assert url.endswith("/quote/v3")
     assert body["originChainId"] == 8453
     assert body["destinationChainId"] == 42161
     assert body["tradeType"] == "EXACT_INPUT"
-    assert "referrer" not in body  # no api key configured -> never send referrer
+    assert body["includeProtocolData"] is True
 
     # Parsed fields match the fixture's fees{}/details{} blocks.
     assert quote.request_id == QUOTE_FIXTURE["requestId"]
@@ -124,7 +170,7 @@ async def test_quote_v2_parses_fixture(relay):
     assert quote.to_amount == "24899610"
     assert quote.to_amount_min == "24401618"  # details.currencyOut.minimumAmount
     assert quote.gas_cost_usd == pytest.approx(0.001140, abs=1e-6)
-    assert quote.relayer_fee_usd == pytest.approx(0.025387, abs=1e-6)
+    assert quote.relayer_fee_usd == pytest.approx(0.025388, abs=1e-6)
     assert quote.app_fee_usd == pytest.approx(0.074993, abs=1e-6)
     # currencyOut is already net of relayer + app fees (25.0 - 0.02539 - 0.075
     # = 24.89961 in the fixture), so only origin gas is an extra cost.
@@ -173,10 +219,8 @@ async def test_app_fee_attached_when_configured(relay, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_referrer_only_sent_with_api_key(relay, monkeypatch):
-    """Spec: sending `referrer` without a key 401s (UNAUTHORIZED_QUOTE) — only
-    send it together with x-api-key."""
-    monkeypatch.setattr("bot.services.relay_api.settings.relay_api_key", "test-key", raising=False)
-
+    """Spec: every v3 quote without a key 401s (UNAUTHORIZED_QUOTE), so nothing
+    is sent without one, and `referrer` goes together with x-api-key."""
     p_session, p_limiter, session = _patch(_FakeResp(200, json_data=QUOTE_FIXTURE))
     with p_session, p_limiter:
         await relay.get_quote(
@@ -191,6 +235,20 @@ async def test_referrer_only_sent_with_api_key(relay, monkeypatch):
     _, _, _, body, headers = _last_post(session)
     assert headers["x-api-key"] == "test-key"
     assert body["referrer"] == "suwappu"
+
+    monkeypatch.setattr("bot.services.relay_api.settings.relay_api_key", None)
+    p_session, p_limiter, session = _patch(_FakeResp(200, json_data=QUOTE_FIXTURE))
+    with p_session, p_limiter:
+        with pytest.raises(RelayError, match="RELAY_API_KEY"):
+            await relay.get_quote(
+                from_chain="base",
+                to_chain="arbitrum",
+                from_token_address=BASE_USDC,
+                to_token_address=ARB_USDC,
+                amount_raw="25000000",
+                from_address=SENDER,
+            )
+    assert session.calls == []
 
 
 @pytest.mark.asyncio
@@ -217,7 +275,8 @@ def test_malformed_step_rejected(relay):
         {
             "id": "deposit",
             "kind": "transaction",
-            "items": [{"status": "incomplete", "data": {"value": "0", "chainId": 8453}}],
+            "status": "incomplete",
+            "data": {"value": "0", "chainId": 8453},
         }
     ]
     with pytest.raises(RelayError):
@@ -229,16 +288,17 @@ def test_signature_step_rejected(relay):
         {
             "id": "authorize",
             "kind": "signature",
-            "items": [{"status": "incomplete", "data": {"to": "0x1", "data": "0x2"}}],
+            "status": "incomplete",
+            "data": {"to": "0x1", "data": "0x2"},
         }
     ]
     with pytest.raises(RelayError, match="signature steps not supported"):
         relay._normalize_steps(sig_steps)
 
 
-def test_step_with_no_items_rejected(relay):
+def test_step_with_no_data_rejected(relay):
     with pytest.raises(RelayError):
-        relay._normalize_steps([{"id": "deposit", "kind": "transaction", "items": []}])
+        relay._normalize_steps([{"id": "deposit", "kind": "transaction"}])
 
 
 # --- Status mapping -----------------------------------------------------------

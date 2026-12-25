@@ -25,8 +25,8 @@ from typing import Optional, List
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from web3 import Web3
-from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func
 import aiohttp
 import base64
 
@@ -52,6 +52,7 @@ from bot.services.relay_api import (
     RelayAPI,
     RelayError,
     open_order,
+    relay_ready,
     seal_order,
     validate_order_steps,
 )
@@ -815,6 +816,11 @@ class SwapEngine:
         self.cctp = CircleCCTPAPI()
         self.across = AcrossAPI()
         self.relay = RelayAPI()
+        if settings.relay_enabled and not relay_ready():
+            logger.error(
+                "RELAY_ENABLED is true but RELAY_API_KEY is not set: Relay requires a key for "
+                "every quote, so the Relay provider stays OFF"
+            )
         self.wormhole = WormholeAPI()
         self.sunswap = SunSwapAPI()
         self.okx_dex = OKXDEXAPI()
@@ -1007,7 +1013,7 @@ class SwapEngine:
 
     def _is_relay_route(self, from_chain: str, to_chain: str) -> bool:
         """Relay: solver-network cross-chain swaps, any token pair. Off by default."""
-        if not settings.relay_enabled:
+        if not relay_ready():
             return False
         return self.relay.is_supported_route(from_chain, to_chain)
 
@@ -3861,8 +3867,10 @@ class SwapEngine:
             to_amount_human=to_amount_human,
             to_amount_min=relay_quote.to_amount_min,
             gas_cost_usd=relay_quote.gas_cost_usd,
-            gas_cost_trusted=True,  # fees.gas.amountUsd is Relay's own figure
-            fee_cost_usd=relay_quote.relayer_fee_usd + relay_quote.app_fee_usd,
+            # originGas.amountUsd is Relay's own figure, when it has one.
+            gas_cost_trusted=relay_quote.gas_cost_known,
+            # Shown as "Bridge fee" next to our platform fee, so without app_fee_usd.
+            fee_cost_usd=relay_quote.relayer_fee_usd,
             total_cost_usd=relay_quote.total_cost_usd,
             estimated_time=relay_quote.estimated_fill_time,
             time_trusted=True,  # real details.timeEstimate from Relay's own API
@@ -4302,7 +4310,10 @@ class SwapEngine:
         # silently mis-executed our own quote-only bridge providers
         # (near_intents / allbridge / symbiosis / arbitrum_native / usdt0).
         # Rejected here, before locks, DB rows or any fund movement.
-        if quote.provider not in EXECUTABLE_PROVIDERS:
+        # Relay has an executor only while it is switched on.
+        if quote.provider not in EXECUTABLE_PROVIDERS or (
+            quote.provider == "relay" and not relay_ready()
+        ):
             raise SwapError(
                 f"No executor is wired for provider '{quote.provider}' -- refusing to execute. "
                 "Executing it through another provider's executor would sign a transaction "
@@ -7447,8 +7458,8 @@ class SwapEngine:
         and goes through _send_raw_swap_tx; the row completes only when tx_poller
         sees Relay report the destination fill.
         """
-        if not settings.relay_enabled:
-            # The provider name is caller-supplied on the agent API path.
+        if not relay_ready():
+            # execute_swap refuses this earlier; kept for any other caller.
             raise SwapError("Relay swaps are not enabled")
 
         wallet = await self._get_wallet_for_signing(wallet_data)

@@ -49,6 +49,7 @@ SIGNED_B = "0x" + "bb" * 110
 def _relay_on(monkeypatch):
     """Relay ships disabled; these tests exercise the executor behind the flag."""
     monkeypatch.setattr(settings, "relay_enabled", True)
+    monkeypatch.setattr(settings, "relay_api_key", "test-key")
 
 
 def _word(value) -> str:

@@ -504,8 +504,8 @@ class Settings(BaseSettings):
     )
     relay_api_key: Optional[str] = Field(
         default=None,
-        description="Relay (relay.link) API key, sent as x-api-key. Raises rate limits; "
-        "quotes work without it.",
+        description="Relay (relay.link) API key, sent as x-api-key. Required when "
+        "relay_enabled is true: Relay refuses quotes without a key, so the provider stays off.",
     )
     relay_app_fee_recipient: Optional[str] = Field(
         default=None,
