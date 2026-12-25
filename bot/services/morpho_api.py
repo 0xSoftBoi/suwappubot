@@ -53,6 +53,7 @@ from bot.config.morpho_config import (
     WAD,
     assert_market_id,
 )
+from bot.utils.evm_broadcast import broadcast_or_hash
 
 T = TypeVar("T")
 
@@ -431,7 +432,7 @@ class MorphoAPI:
         tx["gas"] = int(web3.eth.estimate_gas(tx) * 1.2)
 
         raw = self._sign_transaction(wallet, tx)
-        tx_hash = web3.eth.send_raw_transaction(raw)
+        tx_hash = broadcast_or_hash(web3, raw)
         try:
             receipt = web3.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
         except Exception as e:

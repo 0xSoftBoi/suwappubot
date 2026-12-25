@@ -18,6 +18,8 @@ from typing import Callable, Optional, TypeVar
 
 from web3 import Web3
 
+from bot.utils.evm_broadcast import broadcast_or_hash
+
 T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
@@ -220,7 +222,7 @@ class SavingsService:
         tx["gas"] = int(web3.eth.estimate_gas(tx) * 1.2)
 
         raw = self._sign_transaction(wallet, tx)
-        tx_hash = web3.eth.send_raw_transaction(raw)
+        tx_hash = broadcast_or_hash(web3, raw)
         # Point of no return: the tx is broadcast. Any failure after this must
         # surface as _SentTx so the failover loop never re-sends elsewhere.
         try:
