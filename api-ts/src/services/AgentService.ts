@@ -164,6 +164,9 @@ export const AgentServiceLive = Layer.succeed(AgentService, {
 							apiKeyHash,
 							callbackUrl: params.callbackUrl || null,
 							metadata: params.metadata || null,
+							// Explicit: a table created by the Python models has no server default
+							// here, and a NULL reads as inactive (the fresh key would 401).
+							isActive: true,
 						})
 						.returning(),
 				catch: (e) => {
@@ -308,7 +311,11 @@ export const AgentServiceLive = Layer.succeed(AgentService, {
 				try: () => db.select().from(agents).where(eq(agents.name, name)),
 				catch: (e) =>
 					new DatabaseError({
-						message: `Failed to get agent by name: ${e}`,
+						// Drizzle's error text omits the driver error, which is what names a
+						// missing column.
+						message: `Failed to get agent by name: ${e}${
+							e instanceof Error && e.cause ? ` (cause: ${e.cause})` : ''
+						}`,
 						cause: e,
 					}),
 			})

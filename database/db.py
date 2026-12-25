@@ -1256,7 +1256,8 @@ def _add_digest_columns(db_engine, inspector, is_sqlite: bool) -> None:
 
 def _add_agent_drizzle_columns(db_engine, inspector, table_name: str, is_sqlite: bool) -> None:
     """Add columns to agents table to match Drizzle schema."""
-    cols = {c["name"] for c in inspector.get_columns(table_name)}
+    columns = {c["name"]: c for c in inspector.get_columns(table_name)}
+    cols = set(columns)
 
     new_columns = [
         ("uuid", "VARCHAR(36)", "NULL"),
@@ -1269,6 +1270,10 @@ def _add_agent_drizzle_columns(db_engine, inspector, table_name: str, is_sqlite:
         # Crypto-native subscription overlay (api-ts resolves effective tier from these).
         ("subscription_tier", "VARCHAR(20)", "NULL"),
         ("subscription_expires_at", "TIMESTAMP", "NULL"),
+        # Every Drizzle select on agents reads these two. A database the Python side
+        # created first (or api-ts run with SKIP_SCHEMA_SYNC=true) gets them only here.
+        ("organization_id", "VARCHAR(36)" if is_sqlite else "UUID", "NULL"),
+        ("last_active_at", "TIMESTAMP", "NULL"),
     ]
 
     for col_name, col_type, default in new_columns:
@@ -1279,6 +1284,22 @@ def _add_agent_drizzle_columns(db_engine, inspector, table_name: str, is_sqlite:
                 ddl = f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_type} DEFAULT {default}"
             with db_engine.begin() as conn:
                 conn.execute(text(ddl))
+
+    # api-ts inserts leave is_active and uuid to the database, but a table created by
+    # the Python models has no server default for them, so new agents got NULL and a
+    # NULL is_active reads as inactive (401 on a fresh key). Only acts where the
+    # default is missing; a deliberately deactivated agent is FALSE, never NULL.
+    if not is_sqlite:
+        for col_name, default in (("is_active", "TRUE"), ("uuid", "gen_random_uuid()")):
+            if (columns.get(col_name) or {}).get("default") is not None:
+                continue
+            with db_engine.begin() as conn:
+                conn.execute(
+                    text(f"ALTER TABLE {table_name} ALTER COLUMN {col_name} SET DEFAULT {default}")
+                )
+                conn.execute(
+                    text(f"UPDATE {table_name} SET {col_name} = {default} WHERE {col_name} IS NULL")
+                )
 
     # Unique index on uuid
     with db_engine.begin() as conn:
