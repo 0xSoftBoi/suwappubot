@@ -1,6 +1,7 @@
 """Wallet management service for EVM and Solana chains."""
 
 import asyncio
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -50,17 +51,19 @@ _STARKNET_FAILURE_COOLDOWN_SECONDS = 30.0
 # in flight at least this long (the balance path's per-call budget is 4 s).
 _STARKNET_SLOW_CANCEL_SECONDS = 2.0
 
-# Cap on in-flight Solana RPC requests in this process. The balance refresher
-# runs 5 wallets at once on top of user-facing reads, all against one or two
-# endpoints that limit requests per second; a 429 is never cached, so a burst
-# that rate-limits itself is refetched on the next pass.
+# Cap on in-flight Solana portfolio requests (get_solana_all_balances). The
+# balance refresher runs 5 wallets at once against one or two endpoints that
+# limit requests per second; a 429 is never cached, so a burst that rate-limits
+# itself is refetched on the next pass. It covers nothing else: single-balance
+# reads skip it (see _solana_rpc_post), and swaps, withdrawals, the tx poller and
+# token checks call the RPC on their own.
 _SOLANA_RPC_MAX_CONCURRENCY = 4
 # Per event loop: a Semaphore binds to the loop that first waits on it.
 _SOLANA_RPC_SEMAPHORES: (
     "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]"
 ) = weakref.WeakKeyDictionary()
-# Endpoints that refused a JSON-RPC batch. They may still serve single calls, so
-# they are asked one call at a time from then on.
+# Endpoints that refused a JSON-RPC batch and then answered the same calls sent
+# singly. They are asked one call at a time from then on.
 _SOLANA_NO_BATCH_URLS: set[str] = set()
 
 
@@ -972,20 +975,34 @@ class WalletService:
             return 0.0
 
     async def _solana_rpc_post(
-        self, session: aiohttp.ClientSession, payload: dict, context: str
+        self,
+        session: aiohttp.ClientSession,
+        payload: dict,
+        context: str,
+        *,
+        url: Optional[str] = None,
+        skip_queue: bool = False,
     ) -> dict:
-        """POST one JSON-RPC payload to the healthiest Solana endpoint.
+        """POST one JSON-RPC payload to ``url``, or the healthiest Solana endpoint.
 
         Reports the outcome to rpc_manager so rate-limited (429) or blocked
         (403) endpoints circuit-open and the next call rotates to another URL
         — without this the fetcher hammers the same dead endpoint forever.
+
+        ``skip_queue`` is for reads a user is waiting on, like the balance check
+        before a swap: those must not wait for background refreshes.
         """
-        async with _solana_rpc_semaphore():
-            url = rpc_manager.get_rpc_url("solana")
+        async with contextlib.nullcontext() if skip_queue else _solana_rpc_semaphore():
+            url = url or rpc_manager.get_rpc_url("solana")
             start = time.monotonic()
             async with session.post(url, json=payload) as resp:
                 self._raise_for_solana_status(resp.status, url, context)
-                result = await resp.json()
+                try:
+                    result = await resp.json()
+                except (aiohttp.ContentTypeError, ValueError) as e:
+                    rpc_manager.report_failure("solana", url, "invalid_json")
+                    logger.warning(f"Solana RPC sent a non-JSON answer {context}")
+                    raise ConnectionError("Solana RPC sent a non-JSON answer") from e
         self._raise_for_solana_error(result, url, context)
         rpc_manager.report_success("solana", url, (time.monotonic() - start) * 1000)
         return result
@@ -1007,6 +1024,11 @@ class WalletService:
             rpc_manager.report_failure("solana", url, f"rpc_error: {str(result['error'])[:80]}")
             logger.warning(f"Solana RPC error {context}: {result['error']}")
             raise ConnectionError(f"Solana RPC error: {result['error']}")
+        if result.get("result") is None:
+            # Neither a result nor an error: unknown, which is not a zero balance.
+            rpc_manager.report_failure("solana", url, "empty_result")
+            logger.warning(f"Solana RPC answered without a result {context}")
+            raise ConnectionError("Solana RPC answered without a result")
 
     async def _solana_rpc_post_many(
         self, session: aiohttp.ClientSession, payloads: list[dict], context: str
@@ -1014,9 +1036,10 @@ class WalletService:
         """Send several JSON-RPC calls as one HTTP request, results in input order.
 
         Every payload needs a unique ``id``: a batch may be answered in any
-        order. An endpoint that refuses batches is not unhealthy, so it is not
-        reported as a failure (a 403 would park it for hours); the calls are sent
-        one by one instead, and those report the endpoint's real state.
+        order. An endpoint that refuses batches is not unhealthy, so anything but
+        a 429 or a JSON list (a 403, a 5xx, a body that isn't JSON) is not reported
+        as a failure, which could park it for hours. The calls are sent to the same
+        endpoint one by one instead, and those report its real state.
         """
         ids = [p.get("id") for p in payloads]
         if None in ids or len(set(ids)) != len(ids):
@@ -1028,16 +1051,22 @@ class WalletService:
             start = time.monotonic()
             if url not in _SOLANA_NO_BATCH_URLS:
                 async with session.post(url, json=payloads) as resp:
-                    if resp.status == 429 or resp.status >= 500:
+                    if resp.status == 429:
                         self._raise_for_solana_status(resp.status, url, context)
                     if resp.status < 400:
-                        body = await resp.json()
-                if not isinstance(body, list):
-                    _SOLANA_NO_BATCH_URLS.add(url)
-                    logger.info("A Solana endpoint refused a JSON-RPC batch; using single calls")
+                        try:
+                            body = await resp.json()
+                        except (aiohttp.ContentTypeError, ValueError):
+                            body = None
 
         if not isinstance(body, list):
-            return [await self._solana_rpc_post(session, p, context) for p in payloads]
+            results = [await self._solana_rpc_post(session, p, context, url=url) for p in payloads]
+            if url not in _SOLANA_NO_BATCH_URLS:
+                # Only now: if the single calls had failed too, the endpoint was
+                # down and may well take batches once it is back.
+                _SOLANA_NO_BATCH_URLS.add(url)
+                logger.info("A Solana endpoint refused a JSON-RPC batch; using single calls")
+            return results
 
         by_id = {entry.get("id"): entry for entry in body if isinstance(entry, dict)}
         for entry in by_id.values():
@@ -1048,6 +1077,15 @@ class WalletService:
             raise ConnectionError(f"Solana RPC batch missing id {missing[0]!r}")
         rpc_manager.report_success("solana", url, (time.monotonic() - start) * 1000)
         return [by_id[i] for i in ids]
+
+    @staticmethod
+    def _solana_result_value(response: dict, expected: type):
+        """``result.value``, or ConnectionError: an unreadable balance is not zero."""
+        result = response["result"]
+        value = result.get("value") if isinstance(result, dict) else None
+        if not isinstance(value, expected):
+            raise ConnectionError("Solana RPC answered with an unreadable balance")
+        return value
 
     async def get_solana_all_balances(self, address: str) -> dict[str, float]:
         """Fetch SOL + every configured SPL token balance in one batched request.
@@ -1085,12 +1123,12 @@ class WalletService:
                 ],
                 f"fetching balances for {address[:8]}...",
             )
-            lamports = (native.get("result") or {}).get("value")
-            if isinstance(lamports, int) and lamports > 0:
+            lamports = self._solana_result_value(native, int)
+            if lamports > 0:
                 balances["SOL"] = lamports / 1e9
 
             for result in token_responses:
-                for account in (result.get("result") or {}).get("value") or []:
+                for account in self._solana_result_value(result, list):
                     try:
                         info = account["account"]["data"]["parsed"]["info"]
                         symbol = mint_to_symbol.get(info.get("mint"))
@@ -1133,6 +1171,7 @@ class WalletService:
                         "params": [address, {"mint": token_mint}, {"encoding": "jsonParsed"}],
                     },
                     f"fetching {token_symbol} for {address[:8]}...",
+                    skip_queue=True,
                 )
                 if "result" in result and result["result"]["value"]:
                     accounts = result["result"]["value"]
@@ -1161,6 +1200,7 @@ class WalletService:
                     session,
                     {"jsonrpc": "2.0", "id": 1, "method": "getBalance", "params": [address]},
                     f"fetching SOL for {address[:8]}...",
+                    skip_queue=True,
                 )
                 if "result" in result:
                     lamports = result["result"]["value"]
