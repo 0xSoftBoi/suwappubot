@@ -1,4 +1,6 @@
 import {
+	boolean,
+	doublePrecision,
 	integer,
 	pgTable,
 	real,
@@ -55,6 +57,12 @@ export const referralCodes = pgTable('referral_codes', {
 	totalReferrals: integer('total_referrals').default(0),
 	totalRewards: real('total_rewards').default(0),
 
+	// python-api reads and writes these instead of the two totals above
+	// (database/db.py _add_legacy_referral_stat_columns).
+	timesUsed: integer('times_used').default(0),
+	totalRewardsEarned: doublePrecision('total_rewards_earned').default(0),
+	lastUsedAt: timestamp('last_used_at'),
+
 	// Timestamps
 	createdAt: timestamp('created_at').defaultNow(),
 })
@@ -77,6 +85,9 @@ export const referralRewards = pgTable('referral_rewards', {
 	tier: varchar('tier', { length: 20 }).default('tier_1'),
 	rewardPercentage: real('reward_percentage').default(30.0),
 	status: varchar('status', { length: 20 }).default('pending'),
+	// python-api tracks payment here, not in `status`.
+	isPaid: boolean('is_paid').default(false),
+	paidAt: timestamp('paid_at'),
 	createdAt: timestamp('created_at').defaultNow(),
 })
 
