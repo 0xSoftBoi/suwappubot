@@ -149,6 +149,8 @@ class OrderResult:
     order_id: str = ""
     status: str = ""
     error: str = ""
+    # The order was sent but the CLOB gave no clear answer, so it may be live.
+    outcome_unknown: bool = False
 
 
 class PolymarketClient:
@@ -375,6 +377,7 @@ class PolymarketClient:
         the SAME order hash instead of minting a fresh random one each attempt —
         the CLOB can then dedupe a genuine retry instead of risking a double fill.
         """
+        sent = False
         try:
             from bot.config.settings import settings
             from bot.services.polymarket_v2_order import (
@@ -469,6 +472,7 @@ class PolymarketClient:
             )
 
             session = await self._get_session()
+            sent = True
             async with session.post(
                 f"{CLOB_BASE_URL}/order", data=payload, headers=headers
             ) as resp:
@@ -487,13 +491,19 @@ class PolymarketClient:
                 or f"CLOB returned {resp.status}"
             )
             logger.warning("Polymarket order rejected (%s): %s", resp.status, error_msg)
-            return OrderResult(success=False, error=str(error_msg))
+            # A 4xx or an explicit success=false is a refusal. Anything else is not.
+            refused = 400 <= resp.status < 500 or (resp_body or {}).get("success") is False
+            return OrderResult(success=False, error=str(error_msg), outcome_unknown=not refused)
 
         except Exception as e:
             # This scope handles the signing key and CLOB API secret; exception
             # text from those layers must never reach logs or the caller.
             logger.error("place_order failed with %s", type(e).__name__)
-            return OrderResult(success=False, error=f"Order placement failed ({type(e).__name__})")
+            return OrderResult(
+                success=False,
+                error=f"Order placement failed ({type(e).__name__})",
+                outcome_unknown=sent,
+            )
 
     async def get_tick_size(self, token_id: str) -> str:
         """The market's minimum price increment, cached briefly per token.

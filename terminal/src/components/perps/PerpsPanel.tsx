@@ -5,6 +5,7 @@ import { useAuth } from '../../contexts/AuthContext'
 import { usePerpsFunding, formatCountdown, formatFundingPct } from '../../hooks/usePerpsFunding'
 import { usePerpsMarginMode } from '../../hooks/usePerpsMarginMode'
 import { usePerpsAccount, useExecutePerps } from '../../hooks/useTerminalPerps'
+import { useIdempotencyKey } from '../../hooks/bank/useIdempotencyKey'
 import { ConnectHyperliquid } from './ConnectHyperliquid'
 import { usePersistentState } from '../../lib/persist'
 import type { MarginMode } from '../../types/perps'
@@ -36,6 +37,11 @@ export function PerpsPanel({ markets, selectedMarket, onSelectMarket }: Props) {
 
   const { data: account } = usePerpsAccount()
   const execute = useExecutePerps()
+  // Pressing again after a lost response re-sends the same key, so the server
+  // returns the first order instead of opening a second one.
+  const orderKey = useIdempotencyKey(
+    JSON.stringify(['perps', selectedMarket, side, orderType, size, limitPrice, tpPrice, slPrice, leverage, marginMode]),
+  )
 
   const market = markets?.find((m: HLMarket) => m.name === selectedMarket)
   const maxLeverage = normalizeMaxLeverage(market?.maxLeverage)
@@ -121,6 +127,7 @@ export function PerpsPanel({ markets, selectedMarket, onSelectMarket }: Props) {
     if (isLimit && !(limitNum > 0)) return
     try {
       const res = await execute.mutateAsync({
+        idempotencyKey: orderKey.current(),
         market: selectedMarket,
         side,
         size: sizeNum,
@@ -131,6 +138,7 @@ export function PerpsPanel({ markets, selectedMarket, onSelectMarket }: Props) {
         tpPrice: !isLimit && tpNum > 0 ? tpNum : undefined,
         slPrice: !isLimit && slNum > 0 ? slNum : undefined,
       })
+      orderKey.reset()
       if (res.kind === 'order' && res.order) {
         toast.success(
           `Limit ${side} ${res.order.size} ${market.asset} resting @ $${res.order.price.toFixed(2)}`,

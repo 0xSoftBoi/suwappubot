@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -1476,6 +1479,7 @@ class PerpsExecuteBody(BaseModel):
     limitPrice: Optional[float] = None  # required when orderType == "limit"
     tpPrice: Optional[float] = None  # market only
     slPrice: Optional[float] = None  # market only
+    idempotencyKey: Optional[str] = None  # see _place_order_once
 
 
 class PerpsCloseBody(BaseModel):
@@ -1505,6 +1509,107 @@ class PredictOrderBody(BaseModel):
     side: str  # "BUY" | "SELL"
     amount: float
     price: float
+    idempotencyKey: Optional[str] = None  # see _place_order_once
+
+
+# ── Client-keyed order placement ──────────────────────────────────────
+
+_ORDER_KEY_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+_ORDER_UNCONFIRMED = (
+    "This order was sent but we could not confirm the result. "
+    "Check your orders and positions before placing it again."
+)
+
+
+class _OrderNotPlaced(HTTPException):
+    """A 5xx for an order that certainly was not placed, so its key can be reused."""
+
+
+async def _place_order_once(
+    uid: int, intent_type: str, body: BaseModel, place: Callable[[], Awaitable[dict]]
+) -> dict:
+    """Run ``place`` at most once per client ``idempotencyKey``. MONEY-PATH.
+
+    The key is claimed in the database before anything is sent, like withdrawals.
+    A repeat gets the first result; 409 while there is none, or if the order
+    differs. The claim is only given up when the order certainly was not placed:
+    an unknown outcome keeps it, so the key can never send a second order.
+    Without a key the order is placed as is.
+    """
+    key = body.idempotencyKey
+    if key is None:
+        return await place()
+    if not _ORDER_KEY_RE.fullmatch(key):
+        raise HTTPException(
+            status_code=400, detail="idempotencyKey must be 1-128 characters of A-Za-z0-9_.:-"
+        )
+
+    from database.db import get_session, run_in_db
+    from bot.services.execution_store import execution_store
+
+    terms = json.dumps(body.model_dump(exclude={"idempotencyKey"}), sort_keys=True)
+    fingerprint = hashlib.sha256(terms.encode()).hexdigest()
+
+    def _claim():
+        with get_session() as session:
+            return execution_store.claim_intent(
+                session,
+                # Scoped per order type so these keys never meet swap keys.
+                principal_key=f"user:{uid}:{intent_type}",
+                idempotency_key=key,
+                intent_type=intent_type,
+                fingerprint=fingerprint,
+                user_id=uid,
+            )
+
+    def _complete(response: dict):
+        with get_session() as session:
+            execution_store.complete_intent(session, intent_id=intent_id, response=response)
+
+    def _release():
+        with get_session() as session:
+            execution_store.release_intent(session, intent_id=intent_id)
+
+    async def _settle(write, *args):
+        # The order's own outcome is already decided. If this write fails the
+        # claim simply stays, which can only block a repeat, never send one.
+        try:
+            await run_in_db(write, *args)
+        except Exception as e:
+            logger.error("order claim %s not updated: %s", intent_id, e)
+
+    intent_id, prior = await run_in_db(_claim)
+    if intent_id is None:
+        if prior.get("fingerprint") != fingerprint:
+            raise HTTPException(
+                status_code=409,
+                detail="An order with different details was already submitted with this key. "
+                "Check your orders and positions before placing another.",
+            )
+        if "response" in prior:
+            return prior["response"]
+        raise HTTPException(
+            status_code=409,
+            detail="This order was already submitted and has no confirmed result yet. "
+            "Check your orders and positions before placing it again.",
+        )
+
+    try:
+        result = await place()
+    except HTTPException as exc:
+        if exc.status_code < 500 or isinstance(exc, _OrderNotPlaced):
+            await _settle(_release)
+            raise
+        raise HTTPException(status_code=502, detail=_ORDER_UNCONFIRMED) from exc
+    except Exception as exc:
+        logger.exception("%s failed with an unknown outcome (claim %s)", intent_type, intent_id)
+        raise HTTPException(status_code=502, detail=_ORDER_UNCONFIRMED) from exc
+
+    if result.get("ok"):
+        await _settle(_complete, result)
+    else:
+        await _settle(_release)
+    return result
 
 
 # ── Perps (HyperLiquid) ───────────────────────────────────────────────
@@ -1737,7 +1842,11 @@ async def terminal_perps_execute(request: Request, body: PerpsExecuteBody):
     perps_service.
     """
     uid = int(_terminal_user(request)["user_id"])
-    from bot.services.perps_service import perps_service
+    return await _place_order_once(uid, "perps_order", body, lambda: _execute_perps(uid, body))
+
+
+async def _execute_perps(uid: int, body: PerpsExecuteBody) -> dict:
+    from bot.services.perps_service import OrderNotPlacedError, perps_service
 
     order_type = (body.orderType or "market").strip().lower()
     if order_type not in ("market", "limit"):
@@ -1791,6 +1900,11 @@ async def terminal_perps_execute(request: Request, body: PerpsExecuteBody):
         raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:
         raise
+    except OrderNotPlacedError as e:
+        logger.error("terminal perps execute failed: %s", e)
+        raise _OrderNotPlaced(
+            status_code=502, detail="Order failed on HyperLiquid. Try again."
+        ) from e
     except Exception as e:
         logger.error("terminal perps execute failed: %s", e)
         raise HTTPException(
@@ -1886,6 +2000,12 @@ async def terminal_predict_order(request: Request, body: PredictOrderBody):
     PredictionOrder + PredictionPosition rows like the handler does.
     """
     uid = int(_terminal_user(request)["user_id"])
+    return await _place_order_once(
+        uid, "predict_order", body, lambda: _place_predict_order(uid, body)
+    )
+
+
+async def _place_predict_order(uid: int, body: PredictOrderBody) -> dict:
     from database.db import get_session
     from bot.models.user import Wallet
     from bot.models.predict import PredictionOrder, PredictionPosition
@@ -2012,6 +2132,8 @@ async def terminal_predict_order(request: Request, body: PredictOrderBody):
                 db_order.status = "failed"
                 db_order.error_message = result.error
 
+    if result.outcome_unknown and body.idempotencyKey:
+        raise HTTPException(status_code=502, detail=_ORDER_UNCONFIRMED)
     return {
         "ok": result.success,
         "orderId": result.order_id,

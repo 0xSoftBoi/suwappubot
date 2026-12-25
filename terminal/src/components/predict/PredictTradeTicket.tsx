@@ -3,6 +3,7 @@ import toast from 'react-hot-toast'
 import type { PredictionMarket } from '../../types/api'
 import { useAuth } from '../../contexts/AuthContext'
 import { usePlacePredictionOrder } from '../../hooks/useTerminalPredict'
+import { useIdempotencyKey } from '../../hooks/bank/useIdempotencyKey'
 import { TerminalEmptyState } from '../foundation'
 import { WalletConnect } from '../auth/WalletConnect'
 
@@ -23,6 +24,9 @@ export function PredictTradeTicket({ market }: { market: PredictionMarket | null
   const selectedToken = tokens[outcomeIdx]
   const price = prices[outcomeIdx] ?? 0
   const amountNum = parseFloat(amount)
+  // Pressing again after a lost response re-sends the same key, so the server
+  // cannot buy twice. The live price is left out: a price tick is not a new order.
+  const orderKey = useIdempotencyKey(JSON.stringify(['predict', selectedToken?.tokenId, 'BUY', amount]))
   const shares = useMemo(
     () => (price > 0 && amountNum > 0 ? amountNum / price : 0),
     [price, amountNum],
@@ -50,7 +54,9 @@ export function PredictTradeTicket({ market }: { market: PredictionMarket | null
         side: 'BUY',
         amount: amountNum,
         price,
+        idempotencyKey: orderKey.current(),
       })
+      orderKey.reset()
       if (res.ok) {
         toast.success(`Bought ${shares.toFixed(1)} ${selectedToken.outcome} shares`)
         setAmount('')
