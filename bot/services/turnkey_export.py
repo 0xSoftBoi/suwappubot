@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import or_
 
+from bot.config.settings import settings
 from bot.models.user import Wallet
 from bot.utils.envelope_crypto import encrypt_private_key_v2, encode_for_db
 
@@ -41,6 +42,9 @@ async def export_and_backup_wallet(wallet_row, turnkey_client, session) -> bool:
 
     Returns:
         True if the wallet has a backup (stored now or already present)
+
+    Raises:
+        RuntimeError: KMS_PROVIDER=dev, a local mock that must never wrap a real key.
     """
     if not wallet_row.turnkey_wallet_id:
         logger.warning(f"Wallet {wallet_row.id} has no Turnkey wallet ID, skipping export")
@@ -49,6 +53,9 @@ async def export_and_backup_wallet(wallet_row, turnkey_client, session) -> bool:
     if wallet_row.encrypted_private_key not in (None, "", NO_BACKUP_SENTINEL):
         logger.info(f"Wallet {wallet_row.id} already has a backup key, skipping export")
         return True
+
+    if settings.kms_provider.lower() == "dev":
+        raise RuntimeError("Refusing to back up a wallet key with KMS_PROVIDER=dev")
 
     raw_key = None
     try:
