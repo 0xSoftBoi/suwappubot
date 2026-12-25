@@ -1539,7 +1539,7 @@ class HotWalletService:
 
         # Build transaction
         async with evm_send_slot(chain_name, wallet.address) as slot:
-            nonce = slot.next_nonce(web3)
+            nonce = await slot.next_nonce(web3)
             gas_price = web3.eth.gas_price
 
             tx = {
@@ -1568,7 +1568,7 @@ class HotWalletService:
             try:
                 tx_hash = self._broadcast_evm_raw_tx(web3, raw_tx, claimed_tx_id=claimed_tx_id)
             except PostBroadcastAmbiguous as exc:
-                slot.mark_maybe_sent(nonce, exc)
+                slot.mark_maybe_sent(nonce, exc.tx_hash)
                 raise
             slot.mark_sent(nonce)
             return Web3.to_hex(tx_hash)
@@ -1805,7 +1805,7 @@ class HotWalletService:
         amount_raw = int(amount * Decimal(10**decimals))
 
         async with evm_send_slot(chain_name, wallet.address) as slot:
-            nonce = slot.next_nonce(web3)
+            nonce = await slot.next_nonce(web3)
             gas_price = web3.eth.gas_price
 
             if chain_name == "tempo":
@@ -1878,7 +1878,7 @@ class HotWalletService:
             try:
                 tx_hash = self._broadcast_evm_raw_tx(web3, raw_tx, claimed_tx_id=claimed_tx_id)
             except PostBroadcastAmbiguous as exc:
-                slot.mark_maybe_sent(nonce, exc)
+                slot.mark_maybe_sent(nonce, exc.tx_hash)
                 raise
             slot.mark_sent(nonce)
             return Web3.to_hex(tx_hash)
