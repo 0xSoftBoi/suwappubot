@@ -87,6 +87,17 @@ export function useWithdraw() {
 
         if (e.status === 409 && e.detail && typeof e.detail === 'object') {
           const duplicate = e.detail as { message?: string; txHash?: string | null; status?: string | null }
+          if (duplicate.status === 'failed') {
+            // Final: it never went through and the balance was given back. Its
+            // key can't send again, so a new try is a new withdrawal.
+            intentRef.current = null
+            qc.invalidateQueries({ queryKey: ['wallet-summary'] })
+            qc.invalidateQueries({ queryKey: ['portfolio'] })
+            throw {
+              status: 409,
+              detail: 'This withdrawal failed and the amount was returned to your balance.',
+            }
+          }
           if (duplicate.txHash) {
             return {
               ok: true,
