@@ -1154,6 +1154,12 @@ class Settings(BaseSettings):
             "TERMINAL_WITHDRAW_ENABLED=false still pauses every withdraw surface regardless."
         ),
     )
+    # MONEY-PATH: gates only starting automatic copying in the terminal, or making
+    # it spend more. Stopping, pausing and lowering limits never depend on it.
+    terminal_copy_trading_enabled: bool = Field(
+        default=False,
+        description="Let terminal users start, resume or enlarge automatic copy trading",
+    )
 
     # Agent Interoperability
     agent_api_key: Optional[str] = Field(

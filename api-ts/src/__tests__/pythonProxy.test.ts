@@ -152,6 +152,11 @@ describe('Python Terminal compatibility gateway', () => {
 			['GET', '/webapp/referrals/stats'],
 			['GET', '/webapp/copy-trading/top-traders'],
 			['GET', '/webapp/copy-trading/following'],
+			['GET', '/webapp/copy-trading/access'],
+			['POST', '/webapp/copy-trading/follow/12'],
+			['PUT', '/webapp/copy-trading/follow/12/settings'],
+			['POST', '/webapp/copy-trading/follow/12/pause'],
+			['POST', '/webapp/copy-trading/unfollow/12'],
 			['GET', '/webapp/alerts'],
 			['POST', '/webapp/alerts'],
 			['GET', '/webapp/alerts/config'],
@@ -181,8 +186,9 @@ describe('Python Terminal compatibility gateway', () => {
 		}
 
 		for (const [method, path] of [
-			['POST', '/webapp/copy-trading/follow/12'],
-			['PUT', '/webapp/copy-trading/follow/12/settings'],
+			['POST', '/webapp/copy-trading/follow/not-a-number'],
+			['DELETE', '/webapp/copy-trading/follow/12'],
+			['POST', '/webapp/copy-trading/follow/12/settings'],
 			['POST', '/webapp/limit-orders'],
 			['POST', '/webapp/me/limit-orders'],
 			['DELETE', '/webapp/me/limit-orders/not-a-number'],

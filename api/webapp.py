@@ -22,7 +22,7 @@ from typing import Optional, Dict, List, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Header, Depends, Request, Cookie, Query
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 import jwt
 import httpx
@@ -37,6 +37,15 @@ from bot.config.tokens import (
     get_token_decimals,
 )
 from bot.config.settings import settings
+from bot.utils.copy_limits import (
+    COPY_SETTING_RANGES,
+    MIN_COPY_USD,
+    PAUSED_BY_LOSS_LIMIT,
+    PAUSED_BY_USER,
+    CopyRules,
+    adds_risk,
+    parse_chains,
+)
 from bot.utils.tx_hash import canonical_tx_hash, tx_hash_variants
 from bot.models.user import User, Wallet
 from bot.models.swap import SwapTransaction
@@ -669,15 +678,23 @@ class WebAppSwapRecordResponse(BaseModel):
     explorerUrl: Optional[str] = None
 
 
+def _copy_setting(name: str):
+    minimum, maximum, _default = COPY_SETTING_RANGES[name]
+    return Field(default=None, ge=minimum, le=maximum, allow_inf_nan=False)
+
+
 class WebAppFollowSettings(BaseModel):
+    # An unknown field could be a limit someone believes is protecting them.
+    # Reject it instead of dropping it silently.
+    model_config = ConfigDict(extra="forbid")
+
     copyMode: Literal["notify", "fixed", "percentage"] = "notify"
-    fixedAmount: Optional[float] = Field(default=None, gt=0, le=1_000_000)
-    percentageAmount: Optional[float] = Field(default=None, gt=0, le=100)
-    maxPerTrade: Optional[float] = Field(default=None, gt=0, le=1_000_000)
-    dailyLimit: Optional[float] = Field(default=None, gt=0, le=10_000_000)
-    autoSellEnabled: Optional[bool] = None
-    stopLossPercent: Optional[float] = None
-    takeProfitPercent: Optional[float] = None
+    fixedAmount: Optional[float] = _copy_setting("fixedAmount")
+    percentageAmount: Optional[float] = _copy_setting("percentageAmount")
+    maxPerTrade: Optional[float] = _copy_setting("maxPerTrade")
+    dailyLimit: Optional[float] = _copy_setting("dailyLimit")
+    totalLimit: Optional[float] = _copy_setting("totalLimit")
+    stopLoss: Optional[float] = _copy_setting("stopLoss")
     chainFilter: Optional[
         List[
             Literal[
@@ -692,7 +709,9 @@ class WebAppFollowSettings(BaseModel):
             ]
         ]
     ] = Field(default=None, max_length=8)
-    maxSlippage: Optional[float] = Field(default=None, gt=0, le=10)
+    maxSlippage: Optional[float] = _copy_setting("maxSlippage")
+    # Restart a paused follow. Saving settings alone never does.
+    resume: bool = False
 
     @model_validator(mode="after")
     def validate_automatic_copy_settings(self):
@@ -704,6 +723,24 @@ class WebAppFollowSettings(BaseModel):
             raise ValueError("Fixed auto-copy requires a fixed amount")
         if self.copyMode == "percentage" and self.percentageAmount is None:
             raise ValueError("Percentage auto-copy requires a percentage amount")
+        if (
+            self.maxPerTrade is None
+            or self.dailyLimit is None
+            or self.totalLimit is None
+            or self.stopLoss is None
+            or self.maxSlippage is None
+        ):
+            raise ValueError(
+                "Automatic copy requires a per-trade, daily, total, loss and slippage limit"
+            )
+        if self.copyMode == "fixed" and self.fixedAmount > self.maxPerTrade:
+            raise ValueError("The fixed amount can't be above the per-trade limit")
+        if self.maxPerTrade > self.dailyLimit:
+            raise ValueError("The per-trade limit can't be above the daily limit")
+        if self.dailyLimit > self.totalLimit:
+            raise ValueError("The daily limit can't be above the total limit")
+        if self.stopLoss > self.totalLimit:
+            raise ValueError("The loss limit can't be above the total limit")
         return self
 
 
@@ -1301,90 +1338,186 @@ def _twitter_account_response(account) -> Dict[str, Any]:
 
 
 def _copy_mode_for_response(follow) -> str:
-    if follow.copy_mode == "notify":
-        return "notify"
+    if follow.copy_mode in ("notify", "paper"):
+        return follow.copy_mode
     return follow.copy_type or "fixed"
 
 
-def _apply_copy_settings(follow, settings: WebAppFollowSettings) -> None:
+def _current_copy_rules(follow) -> CopyRules:
+    return CopyRules(
+        automatic=follow.copy_mode == "auto",
+        paused=follow.paused_at is not None,
+        copy_type=follow.copy_type or "fixed",
+        copy_amount_usd=follow.copy_amount_usd,
+        copy_percentage=follow.copy_percentage,
+        max_trade_usd=follow.max_trade_usd,
+        daily_limit_usd=follow.daily_limit_usd,
+        total_limit_usd=follow.total_limit_usd,
+        stop_loss_usd=follow.stop_loss_usd,
+        max_slippage_percent=follow.max_slippage_percent,
+        chains=parse_chains(follow.chains_filter),
+    )
+
+
+def _requested_copy_rules(
+    settings: WebAppFollowSettings, current: Optional[CopyRules]
+) -> CopyRules:
+    return CopyRules(
+        automatic=settings.copyMode != "notify",
+        paused=bool(current and current.automatic and current.paused and not settings.resume),
+        copy_type="percentage" if settings.copyMode == "percentage" else "fixed",
+        copy_amount_usd=settings.fixedAmount,
+        copy_percentage=settings.percentageAmount,
+        max_trade_usd=settings.maxPerTrade,
+        daily_limit_usd=settings.dailyLimit,
+        total_limit_usd=settings.totalLimit,
+        stop_loss_usd=settings.stopLoss,
+        max_slippage_percent=settings.maxSlippage,
+        chains=frozenset(settings.chainFilter or ()),
+    )
+
+
+def _is_same_copy_request(follow, settings: WebAppFollowSettings) -> bool:
+    """Whether a repeated follow asks for exactly what is already saved."""
+    current = _current_copy_rules(follow)
+    if settings.copyMode == "notify":
+        return follow.copy_mode == "notify"
+    requested = _requested_copy_rules(settings, None)
+    return not adds_risk(current, requested) and not adds_risk(requested, current)
+
+
+def _apply_copy_settings(follow, settings: WebAppFollowSettings, *, starting: bool) -> None:
+    """Write one validated request onto a follow row.
+
+    ``starting`` is True for a new or reactivated follow. The total and loss
+    limits count from ``copy_started_at``, so it moves only when copying starts
+    or restarts after a loss-limit stop, never on an ordinary edit. A follow that
+    had no limits (made in the bot) starts counting when it gets its first ones,
+    so its older copies don't use them up.
+    """
+    if settings.chainFilter is not None:
+        follow.chains_filter = ",".join(sorted(set(settings.chainFilter)))
+
     if settings.copyMode == "notify":
         follow.copy_mode = "notify"
-        follow.copy_type = "fixed"
-    elif settings.copyMode == "percentage":
-        follow.copy_mode = "auto"
-        follow.copy_type = "percentage"
-    else:
-        follow.copy_mode = "auto"
-        follow.copy_type = "fixed"
+        follow.paused_at = None
+        follow.pause_reason = None
+        return
 
+    was_automatic = not starting and follow.copy_mode == "auto"
+    stopped_by_loss = follow.pause_reason == PAUSED_BY_LOSS_LIMIT
+    if not was_automatic or follow.total_limit_usd is None or (settings.resume and stopped_by_loss):
+        follow.copy_started_at = datetime.utcnow()
+    if not was_automatic or settings.resume:
+        follow.paused_at = None
+        follow.pause_reason = None
+
+    follow.copy_mode = "auto"
+    follow.copy_type = settings.copyMode
     if settings.fixedAmount is not None:
         follow.copy_amount_usd = settings.fixedAmount
     if settings.percentageAmount is not None:
         follow.copy_percentage = settings.percentageAmount
-    if settings.maxPerTrade is not None:
-        follow.max_trade_usd = settings.maxPerTrade
-    if settings.dailyLimit is not None:
-        follow.daily_limit_usd = settings.dailyLimit
-    if settings.maxSlippage is not None:
-        follow.max_slippage_percent = settings.maxSlippage
-    if settings.chainFilter is not None and hasattr(follow, "chains_filter"):
-        follow.chains_filter = ",".join(settings.chainFilter)
-    if settings.autoSellEnabled is not None and hasattr(follow, "auto_sell_enabled"):
-        follow.auto_sell_enabled = settings.autoSellEnabled
+    follow.max_trade_usd = settings.maxPerTrade
+    follow.daily_limit_usd = settings.dailyLimit
+    follow.total_limit_usd = settings.totalLimit
+    follow.stop_loss_usd = settings.stopLoss
+    follow.max_slippage_percent = settings.maxSlippage
 
 
 def _copy_settings_response(follow) -> Dict[str, Any]:
-    chains_filter = getattr(follow, "chains_filter", None)
     return {
         "copyMode": _copy_mode_for_response(follow),
         "fixedAmount": follow.copy_amount_usd,
         "percentageAmount": follow.copy_percentage,
         "maxPerTrade": follow.max_trade_usd,
         "dailyLimit": follow.daily_limit_usd,
-        "autoSellEnabled": getattr(follow, "auto_sell_enabled", True),
-        "chainFilter": chains_filter.split(",") if chains_filter else None,
+        "totalLimit": follow.total_limit_usd,
+        "stopLoss": follow.stop_loss_usd,
+        "chainFilter": sorted(parse_chains(follow.chains_filter)) or None,
         "maxSlippage": follow.max_slippage_percent,
     }
 
 
-async def _require_automatic_copy_access(
-    db: Session, auth_payload: Optional[Dict], user_id: int
-) -> None:
-    """Fail closed before persisting settings that can move funds later.
-
-    Notify-only follows are social state and may use any authenticated session.
-    Automatic copy is different: it authorizes a future server-side swap without
-    another browser signature, so it requires both a possession-backed session,
-    a wallet the server can actually sign with, and the existing Pro entitlement.
-    """
-    proven_user_id = require_proof_of_possession(auth_payload)
-    if proven_user_id != user_id:
-        raise HTTPException(status_code=403, detail="Copy-trading session mismatch")
-
-    wallet = _default_terminal_wallet(db, user_id)
-    if not wallet:
-        raise HTTPException(status_code=409, detail="Create a Suwappu signing wallet first")
-    try:
-        _require_server_signing_wallet(wallet)
-    except HTTPException as exc:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "Automatic copy needs a Suwappu signing wallet. External wallets can "
-                "follow signals and review each trade before signing."
-            ),
-        ) from exc
-
+async def _has_copy_tier(user_id: int) -> bool:
     from bot.models.subscription import SubscriptionTier
     from bot.services.x402_service import x402_service
 
     tier = await x402_service.get_tier(user_id)
-    if tier not in {
+    return tier in {
         SubscriptionTier.PRO,
         SubscriptionTier.PREMIUM,
         SubscriptionTier.ENTERPRISE,
-    }:
+    }
+
+
+async def _require_automatic_copy_access(
+    db: Session, auth_payload: Optional[Dict], user_id: int, chains: List[str]
+) -> None:
+    """Fail closed before persisting settings that can move more money later.
+
+    Notify-only follows are social state and may use any authenticated session.
+    Automatic copy is different: it authorizes future server-side swaps without
+    another browser signature. Starting or enlarging it needs the server flag, a
+    possession-backed session, a wallet the server can sign with on every chosen
+    chain, and the existing Pro entitlement.
+    """
+    if not settings.terminal_copy_trading_enabled:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Automatic copying is turned off right now. You can still follow traders, "
+                "and stop, pause or lower limits on copying you already have."
+            ),
+        )
+    proven_user_id = require_proof_of_possession(auth_payload)
+    if proven_user_id != user_id:
+        raise HTTPException(status_code=403, detail="Copy-trading session mismatch")
+
+    # One check per wallet family, using the same wallet the copy engine picks.
+    for family_chain in {_terminal_chain_type(chain): chain for chain in chains}.values():
+        wallet = _terminal_wallet_for_chain(db, user_id, family_chain)
+        if not wallet or not wallet.can_server_sign:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Automatic copy on {family_chain} needs a Suwappu signing wallet. "
+                    "External wallets can follow signals and review each trade before signing."
+                ),
+            )
+
+    if not await _has_copy_tier(user_id):
         raise HTTPException(status_code=403, detail="Automatic copy trading requires Pro")
+
+
+_COPY_REASON_PREFIXES = (
+    "Automatic copy ",
+    "Copied token has no price",
+    "Copy amount ",
+    "Copy chain ",
+    "Copy execution requires",
+    "Copy signing wallet",
+    "Copy slippage",
+    "Copying was paused",
+    "Cross-wallet-family",
+    "Current source-token USD price",
+    "Loss limit ",
+    "No active ",
+    "Trader follow is no longer active",
+    "Unsupported ",
+)
+
+
+def _public_copy_reason(trade) -> Optional[str]:
+    """Reason a copy did not go through, never raw provider or RPC text."""
+    reason = trade.failure_reason or ""
+    if trade.status != "failed" or not reason:
+        return None
+    if reason.startswith(_COPY_REASON_PREFIXES):
+        return reason
+    if "insufficient" in reason.lower():
+        return "Not enough balance in your wallet"
+    return "The swap could not be completed"
 
 
 def _trader_address(db: Session, user_id: int) -> str:
@@ -1470,7 +1603,7 @@ def _trader_track_record_days_by_user(db: Session, user_ids: List[int]) -> Dict[
     }
 
 
-def _public_trader_trade(trade) -> Dict[str, Any]:
+def _public_trader_trade_side(trade) -> str:
     stablecoins = {"USDC", "USDT", "DAI", "USDS", "USDG"}
     funding_assets = {
         "ETH",
@@ -1499,11 +1632,17 @@ def _public_trader_trade(trade) -> Dict[str, Any]:
         is_buy = True
     else:
         is_buy = False
+    return "buy" if is_buy else "sell"
+
+
+def _public_trader_trade(trade) -> Dict[str, Any]:
+    action = _public_trader_trade_side(trade)
+    is_buy = action == "buy"
     token = trade.to_token if is_buy else trade.from_token
     chain = trade.to_chain if is_buy else trade.from_chain
     return {
         "id": str(trade.id),
-        "action": "buy" if is_buy else "sell",
+        "action": action,
         "token": token,
         "tokenPair": f"{trade.from_token}/{trade.to_token}",
         "chain": chain,
@@ -2475,30 +2614,42 @@ def _windowed_trader_pnl(db, trader_user_ids):
     """Real realized 7d/30d PnL per trader, summed from TraderTrade.pnl_usd (now
     populated by the copy-trade settlement pipeline). One grouped query, no N+1."""
     from bot.models.copy_trading import TraderTrade
-    from sqlalchemy import func, case
+    from sqlalchemy import case, func, or_
 
     if not trader_user_ids:
         return {}
     now = datetime.utcnow()
     d7, d30 = now - timedelta(days=7), now - timedelta(days=30)
+    # No ``else_``: a window without a realized result sums to NULL (unknown),
+    # which is different from a trader who came out at exactly zero.
     rows = (
         db.query(
             TraderTrade.trader_id,
-            func.sum(case((TraderTrade.created_at >= d7, TraderTrade.pnl_usd), else_=0.0)).label(
-                "p7"
-            ),
-            func.sum(case((TraderTrade.created_at >= d30, TraderTrade.pnl_usd), else_=0.0)).label(
-                "p30"
-            ),
+            func.sum(case((TraderTrade.created_at >= d7, TraderTrade.pnl_usd))).label("p7"),
+            func.sum(TraderTrade.pnl_usd).label("p30"),
         )
         .filter(
             TraderTrade.trader_id.in_(trader_user_ids),
             TraderTrade.created_at >= d30,
+            or_(TraderTrade.is_closed == True, TraderTrade.pnl_usd != 0),  # noqa: E712
         )
         .group_by(TraderTrade.trader_id)
         .all()
     )
-    return {r.trader_id: (float(r.p7 or 0), float(r.p30 or 0)) for r in rows}
+    return {
+        r.trader_id: (
+            None if r.p7 is None else float(r.p7),
+            None if r.p30 is None else float(r.p30),
+        )
+        for r in rows
+    }
+
+
+def _trader_stat(profile, value) -> Optional[float]:
+    """A performance number, or None while the trader has no trades to base it on."""
+    if not profile.total_trades or value is None:
+        return None
+    return float(value)
 
 
 @router.get("/copy-trading/top-traders")
@@ -2593,9 +2744,9 @@ async def get_terminal_top_traders(
             "id": str(profile.id),
             "address": trader_addresses[profile.user_id],
             "name": _trader_name(profile, user),
-            "pnl7d": pnl_windows.get(profile.user_id, (0.0, 0.0))[0],
-            "pnl30d": pnl_windows.get(profile.user_id, (0.0, 0.0))[1],
-            "winRate": float(profile.win_rate or 0),
+            "pnl7d": pnl_windows.get(profile.user_id, (None, None))[0],
+            "pnl30d": pnl_windows.get(profile.user_id, (None, None))[1],
+            "winRate": _trader_stat(profile, profile.win_rate),
             "followers": int(profile.follower_count or 0),
             "copiers": int(profile.times_copied or 0),
             "totalTrades": int(profile.total_trades or 0),
@@ -2653,7 +2804,7 @@ async def get_terminal_trader_profile(
         profile.user_id, 0
     )
 
-    _pw = _windowed_trader_pnl(db, [profile.user_id]).get(profile.user_id, (0.0, 0.0))
+    _pw = _windowed_trader_pnl(db, [profile.user_id]).get(profile.user_id, (None, None))
     return {
         "id": str(profile.id),
         "address": _trader_address(db, profile.user_id),
@@ -2661,12 +2812,12 @@ async def get_terminal_trader_profile(
         "bio": profile.bio,
         "pnl7d": _pw[0],
         "pnl30d": _pw[1],
-        "winRate": float(profile.win_rate or 0),
+        "winRate": _trader_stat(profile, profile.win_rate),
         "followers": int(profile.follower_count or 0),
         "totalTrades": int(profile.total_trades or 0),
-        "bestTrade": float(profile.best_trade_pnl_usd or 0),
-        "worstTrade": float(profile.worst_trade_pnl_usd or 0),
-        "avgTradeSize": float(profile.avg_trade_size_usd or 0),
+        "bestTrade": _trader_stat(profile, profile.best_trade_pnl_usd),
+        "worstTrade": _trader_stat(profile, profile.worst_trade_pnl_usd),
+        "avgTradeSize": _trader_stat(profile, profile.avg_trade_size_usd),
         "isFollowing": bool(follow),
         "trackRecordDays": track_record_days,
         "recentTrades": [_public_trader_trade(trade) for trade in recent_trades],
@@ -2706,11 +2857,75 @@ async def get_terminal_trader_feed(
             "traderId": str(profile.id),
             "traderName": _trader_name(profile, user),
             "traderAddress": trader_addresses[profile.user_id],
-            "winRate": float(profile.win_rate or 0),
+            "winRate": _trader_stat(profile, profile.win_rate),
             **_jelly_claim_response(jelly_claims.get(profile.user_id)),
         }
         for trade, profile, user in rows
     ]
+
+
+@router.get("/copy-trading/access")
+async def get_terminal_copy_access(
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    """What this session may do with automatic copying, and the allowed limits.
+
+    Advisory: every write re-checks the same conditions.
+    """
+    from bot.services.copy_service import MAX_FOLLOWS
+
+    access: Dict[str, Any] = {
+        "enabled": settings.terminal_copy_trading_enabled,
+        "hasPro": None,
+        "signableChains": [],
+        "maxFollows": MAX_FOLLOWS,
+        "limits": {
+            name: {"min": minimum, "max": maximum, "default": default}
+            for name, (minimum, maximum, default) in COPY_SETTING_RANGES.items()
+        },
+    }
+    if not auth_payload or not auth_payload.get("user_id"):
+        return access
+
+    user_id = int(auth_payload["user_id"])
+    access["hasPro"] = await _has_copy_tier(user_id)
+    for chain_type in ("evm", "solana"):
+        wallet = _terminal_wallet_for_chain(
+            db, user_id, "solana" if chain_type == "solana" else "ethereum"
+        )
+        if wallet and wallet.can_server_sign:
+            access["signableChains"].append(chain_type)
+    return access
+
+
+def _copy_follow_for_update(db: Session, user_id: int, trader_user_id: int):
+    """The newest committed follow row, locked until this request commits.
+
+    The copy engine locks the same row before it reserves or spends, so a stop
+    or a lowered limit can never interleave with a copy being authorized.
+    """
+    from bot.models.copy_trading import CopyFollow
+
+    return (
+        db.query(CopyFollow)
+        .filter(CopyFollow.follower_id == user_id, CopyFollow.trader_id == trader_user_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+
+
+def _change_follower_count(db: Session, profile_id: int, change: int) -> None:
+    from sqlalchemy import case, func
+
+    from bot.models.copy_trading import TraderProfile
+
+    updated = func.coalesce(TraderProfile.follower_count, 0) + change
+    db.query(TraderProfile).filter(TraderProfile.id == profile_id).update(
+        {TraderProfile.follower_count: case((updated < 0, 0), else_=updated)},
+        synchronize_session=False,
+    )
 
 
 @router.post("/copy-trading/follow/{trader_id}")
@@ -2722,6 +2937,7 @@ async def follow_terminal_trader(
 ):
     user_id = _require_terminal_user(auth_payload)
     from bot.models.copy_trading import CopyFollow, TraderProfile
+    from bot.services.copy_service import MAX_FOLLOWS
 
     profile = (
         db.query(TraderProfile)
@@ -2733,30 +2949,56 @@ async def follow_terminal_trader(
     )
     if not profile:
         raise HTTPException(status_code=404, detail="Trader not found")
-    if profile.user_id == user_id:
+    trader_user_id = profile.user_id
+    if trader_user_id == user_id:
         raise HTTPException(status_code=400, detail="You cannot follow yourself")
     if settings.copyMode != "notify":
-        await _require_automatic_copy_access(db, auth_payload, user_id)
+        await _require_automatic_copy_access(db, auth_payload, user_id, settings.chainFilter or [])
 
-    follow = (
+    # Serialize this person's follows so a double tap or two tabs can neither
+    # create a second row nor slip past the follow limit. ``key_share`` keeps the
+    # copy engine free to insert this person's copy trades meanwhile; it holds the
+    # follow row at that point, so a full lock here could deadlock with it.
+    db.query(User.id).filter(User.id == user_id).with_for_update(key_share=True).first()
+    follow = _copy_follow_for_update(db, user_id, trader_user_id)
+    if follow and follow.is_active:
+        if _is_same_copy_request(follow, settings):
+            return {"success": True, "alreadyFollowing": True}
+        raise HTTPException(
+            status_code=409,
+            detail="Already following this trader. Change the settings from your Following list.",
+        )
+
+    active_follows = (
         db.query(CopyFollow)
         .filter(
             CopyFollow.follower_id == user_id,
-            CopyFollow.trader_id == profile.user_id,
+            CopyFollow.is_active == True,  # noqa: E712
         )
-        .first()
+        .count()
     )
-    if follow and follow.is_active:
-        raise HTTPException(status_code=409, detail="Already following this trader")
-    if not follow:
-        follow = CopyFollow(follower_id=user_id, trader_id=profile.user_id)
-        db.add(follow)
+    if active_follows >= MAX_FOLLOWS:
+        raise HTTPException(
+            status_code=409, detail=f"You can follow up to {MAX_FOLLOWS} traders at a time"
+        )
 
+    if not follow:
+        follow = CopyFollow(follower_id=user_id, trader_id=trader_user_id)
+        db.add(follow)
     follow.is_active = True
-    _apply_copy_settings(follow, settings)
-    profile.follower_count = int(profile.follower_count or 0) + 1
+    _apply_copy_settings(follow, settings, starting=True)
+    _change_follower_count(db, trader_id, 1)
     db.commit()
     return {"success": True}
+
+
+def _trader_user_id(db: Session, trader_id: int) -> int:
+    from bot.models.copy_trading import TraderProfile
+
+    row = db.query(TraderProfile.user_id).filter(TraderProfile.id == trader_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Trader not found")
+    return int(row.user_id)
 
 
 @router.post("/copy-trading/unfollow/{trader_id}")
@@ -2765,98 +3007,35 @@ async def unfollow_terminal_trader(
     auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
     db: Session = Depends(get_db),
 ):
+    """Stop following. Never depends on the feature flag, tier or wallet."""
     user_id = _require_terminal_user(auth_payload)
-    from bot.models.copy_trading import CopyFollow, TraderProfile
-
-    profile = db.query(TraderProfile).filter(TraderProfile.id == trader_id).first()
-    if not profile:
-        raise HTTPException(status_code=404, detail="Trader not found")
-
-    follow = (
-        db.query(CopyFollow)
-        .filter(
-            CopyFollow.follower_id == user_id,
-            CopyFollow.trader_id == profile.user_id,
-            CopyFollow.is_active == True,  # noqa: E712
-        )
-        .first()
-    )
-    if not follow:
-        raise HTTPException(status_code=404, detail="Not following this trader")
+    follow = _copy_follow_for_update(db, user_id, _trader_user_id(db, trader_id))
+    if not follow or not follow.is_active:
+        return {"success": True, "alreadyStopped": True}
 
     follow.is_active = False
-    profile.follower_count = max(0, int(profile.follower_count or 0) - 1)
+    _change_follower_count(db, trader_id, -1)
     db.commit()
     return {"success": True}
 
 
-@router.get("/copy-trading/following")
-async def get_terminal_following(
+@router.post("/copy-trading/follow/{trader_id}/pause")
+async def pause_terminal_copy(
+    trader_id: int,
     auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
     db: Session = Depends(get_db),
 ):
+    """Pause copying. Never depends on the feature flag, tier or wallet."""
     user_id = _require_terminal_user(auth_payload)
-    from bot.models.copy_trading import CopyFollow, TraderProfile
+    follow = _copy_follow_for_update(db, user_id, _trader_user_id(db, trader_id))
+    if not follow or not follow.is_active:
+        raise HTTPException(status_code=404, detail="Not following this trader")
 
-    rows = (
-        db.query(CopyFollow, TraderProfile)
-        .join(
-            TraderProfile,
-            CopyFollow.trader_id == TraderProfile.user_id,
-        )
-        .filter(
-            CopyFollow.follower_id == user_id,
-            CopyFollow.is_active == True,  # noqa: E712
-        )
-        .all()
-    )
-
-    return [
-        {
-            "traderId": str(profile.id),
-            "address": _trader_address(db, profile.user_id),
-            "name": _trader_name(profile),
-            "copyMode": _copy_mode_for_response(follow),
-            "dailyPnl": 0,
-            "totalPnl": float(follow.total_copy_pnl or 0),
-            "settings": _copy_settings_response(follow),
-        }
-        for follow, profile in rows
-    ]
-
-
-@router.get("/copy-trading/trades")
-async def get_terminal_copy_trades(
-    limit: int = Query(default=50, ge=1, le=200),
-    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
-    db: Session = Depends(get_db),
-):
-    user_id = _require_terminal_user(auth_payload)
-    from bot.models.copy_trading import CopyTrade
-
-    trades = (
-        db.query(CopyTrade)
-        .filter(
-            CopyTrade.copier_id == user_id,
-        )
-        .order_by(CopyTrade.created_at.desc())
-        .limit(limit)
-        .all()
-    )
-
-    return [
-        {
-            "id": str(trade.id),
-            "traderAddress": _trader_address(db, trade.trader_id),
-            "action": "buy" if trade.from_token.upper() in {"USDC", "USDT", "DAI"} else "sell",
-            "tokenPair": f"{trade.from_token}/{trade.to_token}",
-            "amount": float(trade.copy_amount_usd or 0),
-            "pnl": float(trade.pnl_usd or 0),
-            "status": trade.status,
-            "timestamp": trade.created_at.isoformat() if trade.created_at else "",
-        }
-        for trade in trades
-    ]
+    if follow.paused_at is None:
+        follow.paused_at = datetime.utcnow()
+        follow.pause_reason = PAUSED_BY_USER
+        db.commit()
+    return {"success": True}
 
 
 @router.put("/copy-trading/follow/{trader_id}/settings")
@@ -2869,27 +3048,177 @@ async def update_terminal_follow_settings(
     user_id = _require_terminal_user(auth_payload)
     from bot.models.copy_trading import CopyFollow, TraderProfile
 
-    profile = db.query(TraderProfile).filter(TraderProfile.id == trader_id).first()
-    if not profile:
-        raise HTTPException(status_code=404, detail="Trader not found")
-    if settings.copyMode != "notify":
-        await _require_automatic_copy_access(db, auth_payload, user_id)
-
-    follow = (
-        db.query(CopyFollow)
-        .filter(
-            CopyFollow.follower_id == user_id,
-            CopyFollow.trader_id == profile.user_id,
-            CopyFollow.is_active == True,  # noqa: E712
-        )
+    profile = (
+        db.query(TraderProfile.user_id, TraderProfile.is_public)
+        .filter(TraderProfile.id == trader_id)
         .first()
     )
-    if not follow:
-        raise HTTPException(status_code=404, detail="Not following this trader")
+    if not profile:
+        raise HTTPException(status_code=404, detail="Trader not found")
 
-    _apply_copy_settings(follow, settings)
+    def is_added_risk(follow) -> bool:
+        if not follow or not follow.is_active:
+            raise HTTPException(status_code=404, detail="Not following this trader")
+        current = _current_copy_rules(follow)
+        return adds_risk(current, _requested_copy_rules(settings, current))
+
+    # Lowering limits must stay possible with the flag off or Pro lapsed, so the
+    # access check runs only for a change that adds risk. It awaits other
+    # services, so decide without a lock first and re-check under the lock.
+    access_checked = is_added_risk(
+        db.query(CopyFollow)
+        .filter(CopyFollow.follower_id == user_id, CopyFollow.trader_id == profile.user_id)
+        .first()
+    )
+    if access_checked:
+        if not profile.is_public:
+            raise HTTPException(status_code=409, detail="This trader's profile is now private")
+        await _require_automatic_copy_access(db, auth_payload, user_id, settings.chainFilter or [])
+
+    follow = _copy_follow_for_update(db, user_id, profile.user_id)
+    if is_added_risk(follow) and not access_checked:
+        raise HTTPException(
+            status_code=409, detail="These settings changed elsewhere. Reload and try again."
+        )
+    _apply_copy_settings(follow, settings, starting=False)
     db.commit()
     return {"success": True}
+
+
+def _copy_pnl_by_follow(db: Session, follow_ids: List[int]) -> Dict[int, tuple]:
+    """(today, all time) realized result per follow; None where nothing was realized."""
+    from sqlalchemy import case, func
+
+    from bot.models.copy_trading import CopyTrade
+
+    if not follow_ids:
+        return {}
+    day_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    rows = (
+        db.query(
+            CopyTrade.follow_id,
+            func.sum(case((CopyTrade.copied_at >= day_start, CopyTrade.pnl_usd))).label("today"),
+            func.sum(CopyTrade.pnl_usd).label("total"),
+        )
+        .join(SwapTransaction, CopyTrade.copy_swap_id == SwapTransaction.id)
+        .filter(
+            CopyTrade.follow_id.in_(follow_ids),
+            CopyTrade.pnl_usd.isnot(None),
+            SwapTransaction.status.notin_(["failed", "cancelled"]),
+        )
+        .group_by(CopyTrade.follow_id)
+        .all()
+    )
+    return {
+        row.follow_id: (None if row.today is None else float(row.today), float(row.total))
+        for row in rows
+    }
+
+
+@router.get("/copy-trading/following")
+async def get_terminal_following(
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    user_id = _require_terminal_user(auth_payload)
+    from bot.models.copy_trading import CopyFollow, TraderProfile
+    from bot.services.copy_service import copy_service
+
+    rows = (
+        db.query(CopyFollow, TraderProfile)
+        .join(
+            TraderProfile,
+            CopyFollow.trader_id == TraderProfile.user_id,
+        )
+        .filter(
+            CopyFollow.follower_id == user_id,
+            CopyFollow.is_active == True,  # noqa: E712
+        )
+        .order_by(CopyFollow.id.asc())
+        .all()
+    )
+    pnl = _copy_pnl_by_follow(db, [follow.id for follow, _profile in rows])
+    addresses = _trader_addresses_by_user(db, [profile.user_id for _follow, profile in rows])
+
+    following = []
+    for follow, profile in rows:
+        total_used = None
+        limit_reached = False
+        if follow.copy_mode == "auto":
+            total_used = copy_service.committed_total_usd(db, follow)
+            if follow.total_limit_usd is not None:
+                next_copy = (
+                    follow.get_copy_amount(0) if follow.copy_type == "fixed" else MIN_COPY_USD
+                )
+                limit_reached = total_used + next_copy > follow.total_limit_usd
+        today_pnl, total_pnl = pnl.get(follow.id, (None, None))
+        following.append(
+            {
+                "traderId": str(profile.id),
+                "address": addresses[profile.user_id],
+                "name": _trader_name(profile),
+                "copyMode": _copy_mode_for_response(follow),
+                "isPublic": bool(profile.is_public),
+                "paused": follow.paused_at is not None,
+                "pauseReason": follow.pause_reason if follow.paused_at is not None else None,
+                "totalUsed": total_used,
+                "totalLimitReached": limit_reached,
+                "dailyPnl": today_pnl,
+                "totalPnl": total_pnl,
+                "settings": _copy_settings_response(follow),
+            }
+        )
+    return following
+
+
+@router.get("/copy-trading/trades")
+async def get_terminal_copy_trades(
+    limit: int = Query(default=50, ge=1, le=200),
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    user_id = _require_terminal_user(auth_payload)
+    from bot.models.copy_trading import CopyTrade, TraderProfile
+
+    rows = (
+        db.query(CopyTrade, SwapTransaction.status, TraderProfile.display_name)
+        .outerjoin(SwapTransaction, CopyTrade.copy_swap_id == SwapTransaction.id)
+        .outerjoin(TraderProfile, CopyTrade.trader_id == TraderProfile.user_id)
+        .filter(
+            CopyTrade.copier_id == user_id,
+        )
+        .order_by(CopyTrade.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+    addresses = _trader_addresses_by_user(db, [trade.trader_id for trade, _s, _n in rows])
+
+    trades = []
+    for trade, swap_status, trader_name in rows:
+        status = trade.status
+        if status == "copied":
+            if trade.copy_swap_id is None:
+                status = "paper"  # simulated: no swap was ever made
+            elif swap_status in ("failed", "cancelled"):
+                status = "failed"
+            elif swap_status == "completed":
+                status = "completed"
+        has_result = trade.pnl_usd is not None and status in ("copied", "completed")
+        trades.append(
+            {
+                "id": str(trade.id),
+                "traderAddress": addresses[trade.trader_id],
+                "traderName": trader_name,
+                "action": _public_trader_trade_side(trade),
+                "tokenPair": f"{trade.from_token}/{trade.to_token}",
+                "amount": float(trade.copy_amount_usd or 0),
+                "pnl": float(trade.pnl_usd) if has_result else None,
+                "status": status,
+                "reason": _public_copy_reason(trade),
+                "timestamp": trade.created_at.isoformat() if trade.created_at else "",
+            }
+        )
+    return trades
 
 
 @router.get("/alerts")

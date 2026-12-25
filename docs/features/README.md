@@ -38,7 +38,11 @@ instead of copying a number into an integration.
 
 - **Perpetuals** — HyperLiquid perps and position workflows. See
   [HyperLiquid](hyperliquid.md).
-- **Copy trading** — follow and mirror traders (`/traders`, `/following`).
+- **Copy trading** — follow and mirror traders (`/traders`, `/following`, and the
+  terminal's Copy Trading tab). In the terminal, starting or enlarging automatic
+  copying needs `TERMINAL_COPY_TRADING_ENABLED=true` on the Python API (off by
+  default), Pro and a Suwappu signing wallet. Pausing, stopping and lowering
+  limits always work. Limits live in `bot/utils/copy_limits.py`.
 - **Sniping** — launch/token-sniping workflows (`/snipe`).
 - **Prediction markets** — event-market discovery and trading (`/predict`).
 

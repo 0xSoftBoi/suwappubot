@@ -58,6 +58,7 @@ import type {
   TraderFeedItem,
   TraderProfile,
   FollowedTrader,
+  CopyAccess,
   CopyTrade,
   FollowSettings,
   PointsProfile,
@@ -788,6 +789,14 @@ export const api = {
 
   unfollowTrader(traderId: string) {
     return request<void>(`/webapp/copy-trading/unfollow/${traderId}`, { method: 'POST' })
+  },
+
+  pauseCopying(traderId: string) {
+    return request<void>(`/webapp/copy-trading/follow/${traderId}/pause`, { method: 'POST' })
+  },
+
+  getCopyAccess() {
+    return request<CopyAccess>('/webapp/copy-trading/access')
   },
 
   getFollowing() {
