@@ -1,4 +1,5 @@
 from sqlalchemy import create_engine, event, text, inspect
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker, DeclarativeBase, Session
 from contextlib import contextmanager
 from typing import Generator, TypeVar, Callable
@@ -1679,6 +1680,9 @@ def _add_performance_indexes(db_engine, inspector, is_sqlite: bool) -> None:
             tables = set(inspector.get_table_names())
             if table in tables:
                 with db_engine.begin() as conn:
+                    if db_engine.dialect.name == "postgresql":
+                        # Even when the index exists this waits for writers on the table.
+                        conn.execute(text("SET LOCAL lock_timeout = '3s'"))
                     conn.execute(
                         text(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {table}({columns})")
                     )
@@ -2737,6 +2741,12 @@ def _add_user_settings_trading_prefs(db_engine, inspector, is_sqlite: bool) -> N
                 conn.execute(text(ddl))
 
 
+def _is_lock_timeout(error: OperationalError) -> bool:
+    """True when Postgres gave up waiting for a lock (SQLSTATE 55P03)."""
+    # psycopg2 calls it pgcode, psycopg 3 sqlstate.
+    return "55P03" in (getattr(error.orig, "pgcode", None), getattr(error.orig, "sqlstate", None))
+
+
 def _add_advanced_order_columns(db_engine, inspector, is_sqlite: bool) -> None:
     """Add advanced order columns to limit_orders table idempotently."""
     cols = {c["name"] for c in inspector.get_columns("limit_orders")}
@@ -2759,8 +2769,21 @@ def _add_advanced_order_columns(db_engine, inspector, is_sqlite: bool) -> None:
                 ddl = f"ALTER TABLE limit_orders ADD COLUMN {col_name} {col_type} DEFAULT {default}"
             else:
                 ddl = f"ALTER TABLE limit_orders ADD COLUMN IF NOT EXISTS {col_name} {col_type} DEFAULT {default}"
-            with db_engine.begin() as conn:
-                conn.execute(text(ddl))
+            try:
+                with db_engine.begin() as conn:
+                    if db_engine.dialect.name == "postgresql":
+                        # A table _reconcile_cross_orm_tables found busy is still busy here.
+                        # Waiting for statement_timeout would fail the whole schema init.
+                        conn.execute(text("SET LOCAL lock_timeout = '3s'"))
+                    conn.execute(text(ddl))
+            except OperationalError as e:
+                if not _is_lock_timeout(e):
+                    raise
+                logger.warning(
+                    "limit_orders is locked by another transaction; its missing columns were "
+                    "not added. Features that read them fail until a restart adds them."
+                )
+                return
 
 
 def _add_prediction_redeem_columns(db_engine, inspector, is_sqlite: bool) -> None:
