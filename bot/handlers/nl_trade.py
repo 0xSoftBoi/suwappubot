@@ -30,7 +30,7 @@ from bot.services.nl_intent_service import TradeIntent, parse_trade_intent
 from bot.handlers.quickswap import quickswap_command
 from bot.handlers.balance import balance_command
 from bot.handlers.portfolio import portfolio_command
-from bot.handlers.paste_trade import on_freeform_text
+from bot.handlers.paste_trade import find_token_address, on_freeform_text
 
 logger = logging.getLogger(__name__)
 
@@ -311,6 +311,16 @@ async def handle_nl_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     try:
         text = update.message.text.strip()
         if not text:
+            return
+
+        # A contract address goes straight to the paste-to-trade token card.
+        # The trade parser only knows listed symbols, so it can never act on an
+        # address: letting one through costs a paid LLM call and ends in
+        # FALLBACK_MESSAGE. A half-finished clarification is dropped, because
+        # the user has moved on to a specific token.
+        if find_token_address(text):
+            _clear_pending_intent(context)
+            await on_freeform_text(update, context)
             return
 
         pending_intent = _load_pending_intent(context)
