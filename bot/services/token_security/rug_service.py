@@ -295,6 +295,18 @@ class RugService:
         # pools this process already knew about.
         self._pool_first_seen: Dict[str, Tuple[str, float]] = {}
 
+    @property
+    def is_running(self) -> bool:
+        """Whether the monitor is live in THIS process.
+
+        Settings screens use this, not the RUG_AUTO_SELL_ENABLED flag, to decide
+        whether Panic Sell may be offered: the flag alone starts nothing
+        (api/main.py never calls start()). If the service ever runs in a
+        different process from the one serving the settings screens, this needs
+        a shared signal instead.
+        """
+        return self._running and self._ws_task is not None and not self._ws_task.done()
+
     async def start(self, swap_engine: SwapEngine):
         """Start the rug monitoring service."""
         if not settings.rug_auto_sell_enabled:

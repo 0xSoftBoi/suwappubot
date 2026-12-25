@@ -15,6 +15,7 @@ from bot.models.user import User, Wallet
 from bot.models.favorites import UserSettings
 from bot.utils.validators import validate_slippage
 from bot.utils.telegram_safe import safe_md, send_md_safe
+from bot.services.token_security.rug_service import rug_service
 from bot.services.x402_service import x402_service
 from bot.models.subscription import SubscriptionTier
 from bot.config.settings import settings as global_settings
@@ -63,7 +64,15 @@ def _build_settings_text(user_settings: UserSettings) -> str:
     daily_limit = user_settings.daily_limit_usd
     require_2fa = user_settings.require_2fa_above_usd
     notify_complete = user_settings.notify_on_complete
-    panic_sell = user_settings.panic_sell_enabled
+    if rug_service.is_running:
+        panic_line = (
+            "Panic Sell (frontrun): "
+            f"{'Enabled' if user_settings.panic_sell_enabled else 'Disabled'}"
+        )
+    elif user_settings.panic_sell_enabled:
+        panic_line = "Panic Sell: Not active (you turned it on, but it isn't running)"
+    else:
+        panic_line = "Panic Sell: Unavailable"
     mev = getattr(user_settings, "mev_protection_enabled", True)
     speed = safe_md(getattr(user_settings, "tx_speed_preset", "normal") or "normal")
     output_tok = safe_md(
@@ -79,7 +88,7 @@ def _build_settings_text(user_settings: UserSettings) -> str:
         f"  Output token: {output_tok}\n"
         f"  Preferred chain: {chain}\n\n"
         "*Anti-Rug:*\n"
-        f"  Panic Sell (frontrun): {'Enabled' if panic_sell else 'Disabled'}\n"
+        f"  {panic_line}\n"
         f"  MEV Protection (Pro): {'Enabled' if mev else 'Disabled'}\n\n"
         "*Limits:*\n"
         f"  Per Swap: ${per_swap_limit:,.0f}\n"
@@ -93,7 +102,12 @@ def _build_settings_text(user_settings: UserSettings) -> str:
 
 
 def _build_settings_keyboard(user_settings: UserSettings) -> InlineKeyboardMarkup:
-    panic_sell = user_settings.panic_sell_enabled
+    if rug_service.is_running:
+        panic_label = f"{'Disable' if user_settings.panic_sell_enabled else 'Enable'} Panic Sell"
+    elif user_settings.panic_sell_enabled:
+        panic_label = "Turn off Panic Sell"
+    else:
+        panic_label = "Panic Sell: Unavailable"
     notify_complete = user_settings.notify_on_complete
     mev = getattr(user_settings, "mev_protection_enabled", True)
     proactive = getattr(user_settings, "proactive_alerts_enabled", False)
@@ -116,7 +130,7 @@ def _build_settings_keyboard(user_settings: UserSettings) -> InlineKeyboardMarku
         ],
         [
             InlineKeyboardButton(
-                f"{'Disable' if panic_sell else 'Enable'} Panic Sell",
+                panic_label,
                 callback_data="settings_toggle_panic",
             )
         ],
@@ -249,6 +263,33 @@ async def toggle_notify_callback(update: Update, context: ContextTypes.DEFAULT_T
 async def toggle_panic_sell_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Toggle Panic Sell protection (Pro tier required)."""
     query = update.callback_query
+    if not rug_service.is_running:
+        # Turning it off always works, on any plan: a stored "on" would arm
+        # Panic Sell by itself if the service is started later. Turning it on is
+        # refused. Re-render so an older message that still says "Enabled" is
+        # corrected.
+        turned_off = False
+        with get_session() as session:
+            db_user, user_settings = _get_or_create_settings(session, update.effective_user.id)
+            if user_settings and user_settings.panic_sell_enabled:
+                _toggle_synced_setting(
+                    db_user,
+                    user_settings,
+                    "panic_sell_enabled",
+                    also_user_field="panic_sell_enabled",
+                )
+                turned_off = True
+        await query.answer(
+            (
+                "Panic Sell is now off."
+                if turned_off
+                else "Panic Sell isn't available right now. Nothing will be sold for you. "
+                "Your setting was not changed."
+            ),
+            show_alert=True,
+        )
+        await settings_callback(update, context)
+        return
     await query.answer()
 
     user = update.effective_user
