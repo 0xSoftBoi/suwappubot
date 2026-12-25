@@ -7,11 +7,11 @@ import { Hono, type Context, type Next } from 'hono'
 import { z } from 'zod'
 import { createPublicClient, getAddress, http, isAddress } from 'viem'
 import openApiSpec from '../../openapi-agent.json'
-import { getRpcFallbackUrl, getRpcUrl, isStarknet } from '../config/chains'
+import { CHAIN_ID_TO_KEY, getRpcFallbackUrl, getRpcUrl, isStarknet } from '../config/chains'
 import { EnvService } from '../config/EnvService'
 import type { Agent } from '../db'
 import type { DbClient } from '../db/client'
-import { agents, agentCredits, agentCreditTopups, agentSubscriptions, auditLogs, organizations, policyKillSwitches, recurringSubscriptions, requireDb, swapTransactions, webhookEvents } from '../db'
+import { agents, agentCredits, agentCreditTopups, agentSubscriptions, auditLogs, organizations, policies, policyKillSwitches, recurringSubscriptions, requireDb, swapTransactions, webhookEvents } from '../db'
 import { agentLinkCodes } from '../db/schema/agentLinkCodes'
 import { type EconomicTerms, evmQuoteUsdValue, termsFromEvmQuote, termsFromSolanaQuote } from '../lib/approvalTerms'
 import { PURCHASABLE_TIERS, SUBSCRIPTION_PERIOD_DAYS, TIER_PRICES_USD } from '../config/constants'
@@ -60,6 +60,7 @@ import { fetchTokenPrices, SUPPORTED_PRICE_SYMBOLS } from '../lib/prices'
 import { buildEvmSimulationReport, buildSolanaSimulationReport } from '../lib/swapSimulation'
 import { verifyAuditChain, writeAuditLog } from '../services/audit'
 import type { PolicyIntent } from '../services'
+import { canonicalChain } from '../services/PolicyService'
 // HACKATHON (Tokyo 2026): trust-layer gates (Intercepta + ENSv2), merged into
 // the institutional verdict below. Flag-gated, default off; see
 // src/hackathon/gates.ts.
@@ -86,6 +87,7 @@ import {
 import { assertUrlSafeForFetch, safeFetch } from './ssrfGuard'
 import {
 	CreatePolicySchema,
+	CreateSpendPolicySchema,
 	CreateWalletSchema,
 	ExecuteCommandSchema,
 	ExecuteSwapSchema,
@@ -647,6 +649,8 @@ agentRoutes.use('/keys/*', agentFlexAuth())
 agentRoutes.use('/wallet/policy', agentFlexAuth())
 agentRoutes.use('/wallet/policy/*', agentFlexAuth())
 agentRoutes.use('/wallet/policies', agentFlexAuth())
+agentRoutes.use('/policies', agentFlexAuth())
+agentRoutes.use('/policies/*', agentFlexAuth())
 agentRoutes.use('/billing', agentFlexAuth())
 agentRoutes.use('/billing/*', agentFlexAuth())
 // agentFlexAuth authenticates EITHER an org API key (sets apiKeyAuth, leaves
@@ -684,6 +688,8 @@ for (const path of [
 	'/wallet/policy',
 	'/wallet/policy/*',
 	'/wallet/policies',
+	'/policies',
+	'/policies/*',
 	'/billing',
 	'/billing/*',
 	'/link/code',
@@ -699,6 +705,9 @@ agentRoutes.use('/approvals/:id', agentBearerAuth())
 agentRoutes.use('/approvals', requireProofOfPossession())
 agentRoutes.use('/approvals/:id/approve', requireProofOfPossession())
 agentRoutes.use('/approvals/:id/deny', requireProofOfPossession())
+// The linked owner's view of an agent's spend policies. Same rule: a signed-in
+// human only, never an agent key. '/*' also matches the bare path in Hono.
+agentRoutes.use('/owner/policies/*', requireProofOfPossession())
 // step-up/challenge landed on main after this branch was cut, on flexAuth().
 // It belongs to the same human maker-checker surface — it mints the challenge
 // /approve consumes when APPROVAL_STEP_UP_REQUIRED='true' — so it takes the same
@@ -740,6 +749,8 @@ agentRoutes.use('/keys/*', rateLimit())
 agentRoutes.use('/wallet/policy', rateLimit())
 agentRoutes.use('/wallet/policy/*', rateLimit())
 agentRoutes.use('/wallet/policies', rateLimit())
+agentRoutes.use('/policies', rateLimit())
+agentRoutes.use('/policies/*', rateLimit())
 agentRoutes.use('/billing', rateLimit())
 agentRoutes.use('/billing/*', rateLimit())
 agentRoutes.use('/reactivate', rateLimit())
@@ -749,6 +760,7 @@ agentRoutes.use('/approvals/:id/approve', rateLimit())
 agentRoutes.use('/approvals/:id/deny', rateLimit())
 agentRoutes.use('/approvals/:id/step-up/challenge', rateLimit())
 agentRoutes.use('/link/code', rateLimit())
+agentRoutes.use('/owner/policies/*', rateLimit())
 agentRoutes.use('/owner/audit', rateLimit())
 agentRoutes.use('/owner/audit/verify', rateLimit())
 // Extra per-IP throttle on the owner-facing (JWT) approval endpoints — these
@@ -757,6 +769,7 @@ agentRoutes.use('/owner/audit/verify', rateLimit())
 agentRoutes.use('/approvals', ipRateLimit(30))
 agentRoutes.use('/approvals/:id/approve', ipRateLimit(30))
 agentRoutes.use('/approvals/:id/deny', ipRateLimit(30))
+agentRoutes.use('/owner/policies/*', ipRateLimit(30))
 agentRoutes.use('/approvals/:id/step-up/challenge', ipRateLimit(30))
 
 // ===========================================
@@ -1460,6 +1473,42 @@ async function enforceAgentNativeCap(
 }
 
 /**
+ * The quote-derived policy inputs both evaluations need (first submit and
+ * approval resubmit). One helper so a rule can never bind on one path and be
+ * skipped on the other.
+ */
+function quotePolicyInputs(
+	quote: JupiterQuote | SwapQuote,
+	isSolana: boolean,
+): Pick<
+	PolicyIntent,
+	'toChain' | 'slippageBps' | 'gasUsd' | 'contractAddress' | 'destinationAddress' | 'valueUnpriced'
+> {
+	if (isSolana) {
+		// No contractAddress: allowedContracts is an EVM-only concept, so Solana
+		// must read as "not applicable" (undefined), not "unresolved" (null).
+		// Jupiter quotes carry no USD value, so USD limits fail closed.
+		const { slippageBps } = quote as JupiterQuote
+		return { slippageBps: Number.isFinite(slippageBps) ? slippageBps : null, valueUnpriced: true }
+	}
+	const q = quote as SwapQuote
+	const sender = q._rawQuote?.action?.fromAddress
+	const recipient = q._rawQuote?.action?.toAddress
+	return {
+		toChain: q.toChain == null ? null : String(q.toChain),
+		// Quote slippage is a fraction (0.01 = 1%); policies hold bps.
+		slippageBps: Number.isFinite(q.slippage) ? Math.round(q.slippage * 10_000) : null,
+		gasUsd: parseFloat(q.estimatedGasUsd ?? '0') || 0,
+		// The router/contract this trade would actually call. null (unresolved)
+		// fails closed when an allowedContracts list is set.
+		contractAddress: q.transactionRequest?.to ?? null,
+		// A payout back to the sending wallet is not a third-party destination.
+		// Read from the quote itself, never from a caller-supplied address.
+		destinationAddress: recipient && recipient.toLowerCase() !== sender?.toLowerCase() ? recipient : null,
+	}
+}
+
+/**
  * Institutional policy gate for a freshly fetched (never before submitted)
  * quote. Evaluates the trade intent against the org's policy rules + this
  * agent's spend profile + kill switches. On 'block' or 'require_approval' it
@@ -1507,9 +1556,10 @@ export async function enforcePolicyGateForFreshQuote(
 			chain: 'solana',
 			fromToken: jq.inputMint ?? null,
 			toToken: jq.outputMint ?? null,
-			// TODO: Solana quote carries no USD value; USD-based caps are
-			// skipped until we price the input mint. Chain/token rules apply.
+			// TODO: price the input mint. Until then the trade is marked unpriced
+			// and any policy with a USD limit blocks it; other rules apply.
 			valueUsd: 0,
+			...quotePolicyInputs(quote, true),
 		}
 	} else {
 		const evmQuote = quote as SwapQuote
@@ -1539,11 +1589,7 @@ export async function enforcePolicyGateForFreshQuote(
 			fromToken: evmQuote.fromToken?.address ?? null,
 			toToken: evmQuote.toToken?.address ?? null,
 			valueUsd,
-			gasUsd: parseFloat(evmQuote.estimatedGasUsd ?? '0') || 0,
-			// The router/contract this trade would actually call. Without it an
-			// operator's allowedContracts allowlist can never match — a configured
-			// control that silently enforces nothing.
-			contractAddress: evmQuote.transactionRequest?.to ?? null,
+			...quotePolicyInputs(quote, false),
 		}
 	}
 
@@ -1909,9 +1955,6 @@ async function resolveApprovalResubmit(
 	// neither an org nor an agent identity.
 	let reserve: ApprovalReserve = null
 	if (orgId || agentIdentifier) {
-		const freshGasUsd = isSolana
-			? undefined
-			: parseFloat((freshQuote as SwapQuote).estimatedGasUsd ?? '0') || 0
 		const policyIntent: PolicyIntent = {
 			organizationId: orgId,
 			agentId: agentIdentifier,
@@ -1919,16 +1962,7 @@ async function resolveApprovalResubmit(
 			fromToken: freshTerms.fromToken,
 			toToken: freshTerms.toToken,
 			valueUsd: freshTerms.valueUsd,
-			gasUsd: freshGasUsd,
-			// The router/contract this trade would actually call. Without it an
-			// operator's allowedContracts allowlist can never match on resubmit —
-			// mirrors the first evaluation above. `undefined` (not `null`) for
-			// Solana: allowedContracts is an EVM-only concept, so Solana intents
-			// must signal "not applicable" rather than "unresolved" (see
-			// PolicyService's fail-closed branch).
-			contractAddress: isSolana
-				? undefined
-				: ((freshQuote as SwapQuote).transactionRequest?.to ?? null),
+			...quotePolicyInputs(freshQuote, isSolana),
 		}
 		const verdict = await runEffectEither(
 			Effect.gen(function* () {
@@ -2029,7 +2063,26 @@ async function resolveApprovalResubmit(
 				}
 			}
 
-			reserve = { id: reserved.right.id, approvalId, created: reserved.right.created }
+			// Another request is already executing this approval and owns the cap
+			// row. Continuing would let it finish first, then lose its row when the
+			// slower request fails and releases: a real spend no cap would count.
+			// So only the request that made the reservation may go on. If that one
+			// died without releasing, the approval stays refused; ask for a new one.
+			if (!reserved.right.created) {
+				writeAuditLog({
+					userId: 0,
+					orgId,
+					agentId: agentIdentifier,
+					eventType: 'approval.already_executing',
+					details: { approvalId },
+				})
+				return {
+					kind: 'response',
+					response: c.json({ success: false, error: 'Approval is already being executed' }, 409),
+				}
+			}
+
+			reserve = { id: reserved.right.id, approvalId, created: true }
 		}
 	}
 
@@ -4342,6 +4395,276 @@ agentRoutes.delete('/wallet/policy/:policyId', async (c) => {
 	}
 
 	return c.json({ success: true, deleted: true })
+})
+
+// ===========================================
+// SPEND POLICIES (evaluated by this API, not by Turnkey)
+// ===========================================
+//
+// The org-less `policies` rows PolicyService evaluates for this agent. They sit
+// beside the wallet policies above and the on-chain wallet session: every layer
+// is checked, the strictest wins. What this one adds: USD limits (ERC-20 amounts
+// included), rolling totals, chain/token lists, slippage and human approval.
+//
+// Scope: rows on the calling agent only (organization_id IS NULL AND agent_id =
+// this agent). Organization rows are never listed or touched here.
+
+const SPEND_POLICY_ENFORCEMENT =
+	'Checked by the Suwappu API before a transaction is built, on POST /v1/agent/swap, POST /v1/agent/swap/execute, the MCP execute_swap tool, and Suwappu Bank transfers and currency exchange by this agent. ' +
+	'Hard limit for the managed wallet, whose swaps only this API can sign; advisory for a wallet you sign with yourself. ' +
+	'Not covered: prediction-market orders, Suwappu Bank earn and credit, and the unsigned transaction data that quote endpoints return. ' +
+	'Caps count transactions approved for building, whether or not they settle. Solana swaps have no USD price yet, so any USD limit blocks them. ' +
+	'An agent token can always add a policy. While the agent has no linked owner it can also remove or replace them, so they guard against runaway logic, not a compromised key. Once an owner is linked, only the owner can remove one.'
+
+/** Chain keys a policy may name; numeric EVM ids are accepted and stored as keys. */
+const KNOWN_CHAIN_KEYS = new Set<string>([...Object.values(CHAIN_ID_TO_KEY), 'solana'])
+
+type SpendPolicyRow = typeof policies.$inferSelect
+
+function spendPolicyView(p: SpendPolicyRow) {
+	return {
+		id: p.id,
+		name: p.name,
+		enabled: p.enabled,
+		priority: p.priority,
+		max_tx_usd: p.maxTxUsd,
+		max_slippage_bps: p.maxSlippageBps,
+		max_gas_usd: p.maxGasUsd,
+		daily_cap_usd: p.dailyCapUsd,
+		session_cap_usd: p.sessionCapUsd,
+		max_tx_per_hour: p.maxTxPerHour,
+		allowed_chains: p.allowedChains,
+		blocked_chains: p.blockedChains,
+		allowed_tokens: p.allowedTokens,
+		blocked_tokens: p.blockedTokens,
+		allowed_contracts: p.allowedContracts,
+		destination_allowlist: p.destinationAllowlist,
+		approval_mode: p.approvalMode,
+		require_approval_above_usd: p.requireApprovalAboveUsd,
+		expires_at: p.expiresAt ? p.expiresAt.toISOString() : null,
+		created_at: p.createdAt.toISOString(),
+		updated_at: p.updatedAt.toISOString(),
+	}
+}
+
+const ownSpendPolicies = (agentId: string) =>
+	and(isNull(policies.organizationId), eq(policies.agentId, agentId))
+
+/** 403 when an agent key tries to drop a limit its linked owner relies on. */
+function ownerOnlyPolicyChange(c: Context, agentId: string, policyIds: string[]) {
+	writeAuditLog({
+		userId: 0,
+		orgId: null,
+		agentId,
+		eventType: 'policy.spend_policy_change_refused',
+		details: { policyIds },
+	})
+	return agentError(c, 403, 'POLICY_VIOLATION', 'This agent has a linked owner, so its own key can add spend policies but not remove or replace them.', {
+		hint: 'The owner can remove one while signed in: DELETE /v1/agent/owner/policies/{id}. To tighten limits, add a policy without replaces; the strictest one wins.',
+	})
+}
+
+/** Log the cause server-side; never echo a database error to the caller. */
+function spendPolicyDbError(c: Context, agentId: string, op: string, error: unknown) {
+	logger.error({ event: 'spend_policy_failed', op, agentId, error: String(error) }, '[policy] spend policy request failed')
+	return agentError(c, 500, 'INTERNAL', 'Could not read or change spend policies. Nothing was changed; retry shortly.')
+}
+
+// GET /v1/agent/policies - This agent's own spend policies
+agentRoutes.get('/policies', async (c) => {
+	const agentId = agentIdentifierOf(c.get('agent'))
+	const result = await runEffectEither(
+		Effect.gen(function* () {
+			const db = yield* requireDb
+			return yield* Effect.tryPromise({
+				try: () =>
+					db.select().from(policies).where(ownSpendPolicies(agentId)).orderBy(policies.priority, desc(policies.createdAt)),
+				catch: (e) => new Error(String(e)),
+			})
+		}),
+	)
+	if (Either.isLeft(result)) return spendPolicyDbError(c, agentId, 'list', result.left)
+	return c.json({
+		success: true,
+		policies: result.right.map(spendPolicyView),
+		enforcement: SPEND_POLICY_ENFORCEMENT,
+	})
+})
+
+// POST /v1/agent/policies - Install a spend policy on this agent
+agentRoutes.post('/policies', async (c) => {
+	const agent = c.get('agent')
+	const agentId = agentIdentifierOf(agent)
+	const body = await c.req.json().catch(() => null)
+	const parsed = CreateSpendPolicySchema.safeParse(body)
+	if (!parsed.success) {
+		return agentError(c, 400, 'VALIDATION_ERROR', 'Invalid request', { details: formatZodErrors(parsed.error) })
+	}
+	const p = parsed.data
+	const list = (xs: string[] | undefined, map: (s: string) => string) =>
+		xs ? Array.from(new Set(xs.map(map))) : null
+	const lower = (s: string) => s.toLowerCase()
+	const allowedChains = list(p.allowed_chains, canonicalChain)
+	const blockedChains = list(p.blocked_chains, canonicalChain)
+	// A misspelled chain in an allow-list would block every trade; in a block-list
+	// it would block nothing. Refuse it instead of storing it.
+	const unknown = [...(allowedChains ?? []), ...(blockedChains ?? [])].filter((k) => !KNOWN_CHAIN_KEYS.has(k))
+	if (unknown.length > 0) {
+		return agentError(c, 400, 'CHAIN_UNSUPPORTED', `Unknown chain in allowed_chains/blocked_chains: ${unknown.join(', ')}`, {
+			hint: 'Use chain keys such as base, arbitrum, ethereum, solana, or a numeric EVM chain id',
+		})
+	}
+
+	const result = await runEffectEither(
+		Effect.gen(function* () {
+			const db = yield* requireDb
+			return yield* Effect.tryPromise({
+				try: () =>
+					db.transaction(async (tx) => {
+						// Serialize installs for this agent so the row limit holds.
+						await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`agent:${agentId}`})::bigint)`)
+						const existing = await tx.select({ id: policies.id }).from(policies).where(ownSpendPolicies(agentId))
+						const retiring = existing.filter((row) => p.replaces?.includes(row.id)).map((row) => row.id)
+						if (retiring.length > 0 && agent.ownerUserId != null) return { ownerOnly: retiring }
+						if (existing.length - retiring.length >= MAX_AGENT_POLICIES) return null
+						if (retiring.length > 0) {
+							await tx.delete(policies).where(and(ownSpendPolicies(agentId), inArray(policies.id, retiring)))
+						}
+						const [row] = await tx
+							.insert(policies)
+							.values({
+								organizationId: null,
+								agentId,
+								name: p.name,
+								priority: p.priority ?? 100,
+								maxTxUsd: p.max_tx_usd ?? null,
+								maxSlippageBps: p.max_slippage_bps ?? null,
+								maxGasUsd: p.max_gas_usd ?? null,
+								dailyCapUsd: p.daily_cap_usd ?? null,
+								sessionCapUsd: p.session_cap_usd ?? null,
+								maxTxPerHour: p.max_tx_per_hour ?? null,
+								allowedChains,
+								blockedChains,
+								allowedTokens: list(p.allowed_tokens, lower),
+								blockedTokens: list(p.blocked_tokens, lower),
+								allowedContracts: list(p.allowed_contracts, lower),
+								destinationAllowlist: list(p.destination_allowlist, lower),
+								approvalMode: p.approval_mode ?? 'above_limit',
+								requireApprovalAboveUsd: p.require_approval_above_usd ?? null,
+								expiresAt: p.expires_at ? new Date(p.expires_at) : null,
+							})
+							.returning()
+						if (!row) throw new Error('policy insert returned no row')
+						return { row, retired: retiring }
+					}),
+				catch: (e) => new Error(String(e)),
+			})
+		}),
+	)
+	if (Either.isLeft(result)) return spendPolicyDbError(c, agentId, 'create', result.left)
+	if (result.right === null) {
+		return agentError(c, 400, 'VALIDATION_ERROR', `At most ${MAX_AGENT_POLICIES} spend policies per agent. Remove or replace one first; if the agent has a linked owner, only the owner can.`)
+	}
+	if ('ownerOnly' in result.right && result.right.ownerOnly) return ownerOnlyPolicyChange(c, agentId, result.right.ownerOnly)
+	const { row, retired } = result.right
+	writeAuditLog({
+		userId: 0,
+		orgId: null,
+		agentId,
+		eventType: 'policy.spend_policy_created',
+		details: { policyId: row.id, retired, body: p },
+	})
+	return c.json({ success: true, policy: spendPolicyView(row), replaced: retired, enforcement: SPEND_POLICY_ENFORCEMENT }, 201)
+})
+
+// DELETE /v1/agent/policies/:id - Remove one of this agent's own spend policies
+agentRoutes.delete('/policies/:id', async (c) => {
+	const agent = c.get('agent')
+	const agentId = agentIdentifierOf(agent)
+	const id = c.req.param('id')
+	if (!z.string().uuid().safeParse(id).success) {
+		return agentError(c, 400, 'VALIDATION_ERROR', 'Policy id must be a UUID')
+	}
+	if (agent.ownerUserId != null) return ownerOnlyPolicyChange(c, agentId, [id])
+	const result = await runEffectEither(
+		Effect.gen(function* () {
+			const db = yield* requireDb
+			return yield* Effect.tryPromise({
+				try: () =>
+					db.delete(policies).where(and(ownSpendPolicies(agentId), eq(policies.id, id))).returning({ id: policies.id }),
+				catch: (e) => new Error(String(e)),
+			})
+		}),
+	)
+	if (Either.isLeft(result)) return spendPolicyDbError(c, agentId, 'delete', result.left)
+	if (result.right.length === 0) return agentError(c, 404, 'NOT_FOUND', 'No spend policy with that id on this agent')
+	writeAuditLog({
+		userId: 0,
+		orgId: null,
+		agentId,
+		eventType: 'policy.spend_policy_deleted',
+		details: { policyId: id },
+	})
+	return c.json({ success: true, deleted: true, id })
+})
+
+/** Agent-scoped rows of every agent linked to this user; never organization rows. */
+const ownedSpendPolicies = (db: DbClient, userId: number) =>
+	and(
+		isNull(policies.organizationId),
+		inArray(
+			policies.agentId,
+			db.select({ id: sql<string>`${agents.uuid}::text` }).from(agents).where(eq(agents.ownerUserId, userId)),
+		),
+	)
+
+// GET /v1/agent/owner/policies - owner (signed in) lists spend policies on their linked agents
+agentRoutes.get('/owner/policies', async (c) => {
+	const { userId } = c.get('authUser')
+	const result = await runEffectEither(
+		Effect.gen(function* () {
+			const db = yield* requireDb
+			return yield* Effect.tryPromise({
+				try: () => db.select().from(policies).where(ownedSpendPolicies(db, userId)).orderBy(policies.agentId, policies.priority),
+				catch: (e) => new Error(String(e)),
+			})
+		}),
+	)
+	if (Either.isLeft(result)) return spendPolicyDbError(c, `owner:${userId}`, 'owner_list', result.left)
+	return c.json({
+		success: true,
+		policies: result.right.map((p) => ({ agent_id: p.agentId, ...spendPolicyView(p) })),
+	})
+})
+
+// DELETE /v1/agent/owner/policies/:id - owner (signed in) removes a spend policy from an agent linked to them
+agentRoutes.delete('/owner/policies/:id', async (c) => {
+	const { userId } = c.get('authUser')
+	const id = c.req.param('id')
+	if (!z.string().uuid().safeParse(id).success) {
+		return agentError(c, 400, 'VALIDATION_ERROR', 'Policy id must be a UUID')
+	}
+	const result = await runEffectEither(
+		Effect.gen(function* () {
+			const db = yield* requireDb
+			return yield* Effect.tryPromise({
+				try: () =>
+					db.delete(policies).where(and(eq(policies.id, id), ownedSpendPolicies(db, userId))).returning({ agentId: policies.agentId }),
+				catch: (e) => new Error(String(e)),
+			})
+		}),
+	)
+	if (Either.isLeft(result)) return spendPolicyDbError(c, `owner:${userId}`, 'owner_delete', result.left)
+	const [removed] = result.right
+	if (!removed) return agentError(c, 404, 'NOT_FOUND', 'No spend policy with that id on an agent linked to you')
+	writeAuditLog({
+		userId,
+		orgId: null,
+		agentId: removed.agentId,
+		eventType: 'policy.spend_policy_deleted',
+		details: { policyId: id, by: 'owner' },
+	})
+	return c.json({ success: true, deleted: true, id })
 })
 
 // ===========================================
