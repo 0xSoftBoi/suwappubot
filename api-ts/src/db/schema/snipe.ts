@@ -38,6 +38,7 @@ export const snipeOrders = pgTable('snipe_orders', {
 	slot: integer('slot'),
 	retries: integer('retries').default(0),
 	errorMessage: varchar('error_message', { length: 500 }),
+	idempotencyKey: varchar('idempotency_key', { length: 64 }),
 	expiresAt: timestamp('expires_at'),
 	createdAt: timestamp('created_at').defaultNow(),
 	updatedAt: timestamp('updated_at').defaultNow(),

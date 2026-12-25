@@ -856,6 +856,10 @@ def _ensure_schema(db_engine) -> None:
     if "point_redemptions" in tables:
         _add_point_redemption_idempotency_key(db_engine, inspector, is_sqlite)
 
+    # --- snipe_orders: idempotency_key so one confirm is at most one buy ---
+    if "snipe_orders" in tables:
+        _add_snipe_order_idempotency_key(db_engine, inspector, is_sqlite)
+
     # --- Market data parity Phase 1: normalized OHLCV candles ---
     _create_market_candles_table(db_engine, inspector, is_sqlite)
 
@@ -1037,6 +1041,35 @@ def _add_point_redemption_idempotency_key(db_engine, inspector, is_sqlite: bool)
             )
     except Exception as e:
         logger.error("Could not add point_redemptions idempotency guard: %s", e)
+
+
+def _add_snipe_order_idempotency_key(db_engine, inspector, is_sqlite: bool) -> None:
+    """Add snipe_orders.idempotency_key + a partial UNIQUE(user_id, key) index.
+
+    MONEY-PATH: replay guard for ``POST /terminal/snipe/orders``. Additive +
+    idempotent; rows written by the bot and mobile API keep a NULL key.
+    """
+    try:
+        cols = {c["name"] for c in inspector.get_columns("snipe_orders")}
+        if "idempotency_key" not in cols:
+            exists_guard = "" if is_sqlite else "IF NOT EXISTS "
+            with db_engine.begin() as conn:
+                conn.execute(
+                    text(
+                        f"ALTER TABLE snipe_orders ADD COLUMN {exists_guard}"
+                        "idempotency_key VARCHAR(64)"
+                    )
+                )
+        with db_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ux_snipe_orders_user_idempotency_key "
+                    "ON snipe_orders(user_id, idempotency_key) "
+                    "WHERE idempotency_key IS NOT NULL"
+                )
+            )
+    except Exception as e:
+        logger.error("Could not add snipe_orders idempotency guard: %s", e)
 
 
 def _create_waitlist_signups_table(db_engine, inspector, is_sqlite: bool) -> None:

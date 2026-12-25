@@ -82,6 +82,12 @@ import type {
   TokenIntel,
   DevWatchEntry,
   DevWatchHit,
+  SnipeConfig,
+  SnipeConfigUpdate,
+  SnipeLaunch,
+  SnipeOrder,
+  SnipePreview,
+  SnipePreviewParams,
 } from '../types/api'
 import type {
   MarketDataStatus,
@@ -94,6 +100,11 @@ import type {
 } from '../types/marketData'
 
 const BASE_URL = import.meta.env.VITE_API_URL || ''
+
+/** Signal for calls that may use the whole 60s gateway window. */
+function slowRequestSignal(): AbortSignal | null {
+  return typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(58_000) : null
+}
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getAuthToken()
@@ -718,6 +729,54 @@ export const api = {
 
   getDevWatchHits(limit = 50) {
     return request<DevWatchHit[]>(`/terminal/intel/devwatch/hits?limit=${limit}`)
+  },
+
+  // Sniping — instant buys of new Solana launches, signed server-side.
+  getSnipeConfig() {
+    return request<SnipeConfig>('/terminal/snipe/config')
+  },
+
+  updateSnipeConfig(params: SnipeConfigUpdate) {
+    return request<SnipeConfig>('/terminal/snipe/config', {
+      method: 'PUT',
+      body: JSON.stringify(params),
+    })
+  },
+
+  getSnipeLaunches() {
+    return request<{ detectorRunning: boolean; launches: SnipeLaunch[] }>(
+      '/terminal/snipe/launches'
+    )
+  },
+
+  // Both calls below wait on Solana RPC and Jupiter, so they get the full
+  // gateway window (60s) instead of the default 20s.
+  previewSnipe(params: SnipePreviewParams) {
+    return request<SnipePreview>('/terminal/snipe/preview', {
+      method: 'POST',
+      body: JSON.stringify(params),
+      signal: slowRequestSignal(),
+    })
+  },
+
+  createSnipeOrder(params: {
+    previewId: string
+    idempotencyKey: string
+    acknowledgedRisk: boolean
+  }) {
+    return request<SnipeOrder>('/terminal/snipe/orders', {
+      method: 'POST',
+      body: JSON.stringify(params),
+      signal: slowRequestSignal(),
+    })
+  },
+
+  getSnipeOrders() {
+    return request<{ orders: SnipeOrder[] }>('/terminal/snipe/orders').then((r) => r.orders ?? [])
+  },
+
+  cancelSnipeOrder(orderId: number) {
+    return request<SnipeOrder>(`/terminal/snipe/orders/${orderId}`, { method: 'DELETE' })
   },
 
   // Copy Trading — Terminal-aware routes accept the same browser session used

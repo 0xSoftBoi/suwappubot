@@ -119,6 +119,7 @@ export function CommandPalette() {
       mode('predict', 'Predict', 'Polymarket prediction markets', '🎲'),
       tab('signals', 'Signals', 'Cross-market what-matters feed', '📡'),
       tab('discovery', 'Discovery', 'New & trending tokens', '🔭'),
+      tab('snipe', 'Snipe', 'Buy new Solana launches', '🎯'),
       tab('portfolio', 'Portfolio', 'Your holdings & PnL', '💼'),
       tab('watchlist', 'Watchlist', 'Your saved markets', '⭐'),
       tab('copy-trading', 'Copy Trading', 'Follow top traders', '🔁'),

@@ -18,6 +18,7 @@ class SnipeStatus(enum.Enum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     EXPIRED = "expired"
+    UNKNOWN = "unknown"  # May have been broadcast; outcome not proven yet
 
 
 class SnipeMode(enum.Enum):
@@ -82,6 +83,9 @@ class SnipeOrder(Base):
     slot = Column(Integer, nullable=True)
     retries = Column(Integer, default=0)
     error_message = Column(String(500), nullable=True)
+
+    # Client-chosen key: one key = one order (UNIQUE per user, see database/db.py)
+    idempotency_key = Column(String(64), nullable=True)
 
     # Expiration
     expires_at = Column(DateTime, nullable=True)
