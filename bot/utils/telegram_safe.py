@@ -74,3 +74,21 @@ async def send_md_safe(
                 await update.effective_message.reply_text(text, reply_markup=reply_markup)
         except Exception as e2:
             logger.warning(f"send_md_safe fallback failed: {e2}")
+
+
+async def edit_after_send(query, text: str, plain: str = "", **kwargs) -> None:
+    """Show the result of a step that can't be undone. Never raises.
+
+    The caller's error handler reports the step as failed, and an edit that Telegram
+    refuses or drops says nothing about whether the money moved. If ``text`` can't be
+    shown, ``plain`` (default: the same text) is tried once without formatting.
+    """
+    try:
+        await query.edit_message_text(text, **kwargs)
+        return
+    except Exception as e:
+        logger.warning("Result message not shown: %s", e)
+    try:
+        await query.edit_message_text(plain or text)
+    except Exception as e:
+        logger.warning("Plain result message not shown: %s", e)

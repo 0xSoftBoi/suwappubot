@@ -124,7 +124,15 @@ AAVE_POOL_ABI = [
 
 
 class SavingsError(Exception):
-    """User-safe savings error — message is safe to surface in the UI."""
+    """User-safe savings error — message is safe to surface in the UI.
+
+    ``tx_hash`` is set when a deposit's supply transaction was sent but its outcome
+    is unknown: the money may be in Savings.
+    """
+
+    def __init__(self, message: str, tx_hash: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.tx_hash = tx_hash
 
 
 class _SentTx(Exception):
@@ -360,8 +368,11 @@ class SavingsService:
         amount_wei = self._usdc_to_wei(amount)
         owner = Web3.to_checksum_address(wallet.address)
         pool_addr = Web3.to_checksum_address(AAVE_POOL_ADDRESS)
+        supplying = False
 
         def _op(web3: Web3) -> list[str]:
+            nonlocal supplying
+            supplying = False
             usdc = self._erc20(web3, USDC_ADDRESS)
             balance_wei = usdc.functions.balanceOf(owner).call()
             if balance_wei < amount_wei:
@@ -382,6 +393,7 @@ class SavingsService:
             supply_fn = self._pool(web3).functions.supply(
                 Web3.to_checksum_address(USDC_ADDRESS), amount_wei, owner, 0
             )
+            supplying = True
             supply_hash = self._build_and_send(web3, wallet, supply_fn)
             tx_hashes.append(supply_hash)
             logger.info(f"savings deposit: supplied {amount} USDC tx={supply_hash}")
@@ -394,7 +406,11 @@ class SavingsService:
         except _SentTx as e:
             # Tx was broadcast; treat optimistically but tell the user to check.
             logger.error(f"savings deposit post-send failure: {e}")
-            raise SavingsError(unconfirmed_message("deposit", e.tx_hash)) from e
+            # An unconfirmed approval moves no money, so it isn't a possible deposit.
+            raise SavingsError(
+                unconfirmed_message("deposit", e.tx_hash),
+                tx_hash=e.tx_hash if supplying else None,
+            ) from e
         except Exception as e:
             logger.error(f"savings deposit failed: {e}", exc_info=True)
             raise SavingsError(
