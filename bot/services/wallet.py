@@ -782,11 +782,13 @@ class WalletService:
             )
 
         with get_session() as session:
-            # Re-attach wallet to session for potential migration update
-            wallet = session.merge(wallet)
+            # Read the stored row; never session.merge() the caller's copy. Merge writes
+            # every stale attribute back on commit, which can undo another writer's
+            # key migration or re-wrap.
+            row = session.get(type(wallet), wallet.id) if wallet.id is not None else None
             return get_private_key_with_auto_migrate(
-                wallet_row=wallet,
-                session=session,
+                wallet_row=wallet if row is None else row,
+                session=None if row is None else session,
                 auto_migrate=auto_migrate,
             )
 
