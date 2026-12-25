@@ -68,6 +68,7 @@ import type {
   CreateDCAParams,
   LimitOrder,
   ReferralStats,
+  ReferralClaimResult,
   ReferralEntry,
   ReferralLeaderboardEntry,
   RewardsSummary,
@@ -554,6 +555,12 @@ export const api = {
   // Referrals
   getReferralStats() {
     return request<ReferralStats>('/webapp/referrals/stats')
+  },
+
+  // Claims every pending reward (authed, money path). No body: the server takes
+  // the user from the session and the amount from its own ledger.
+  claimReferralRewards() {
+    return request<ReferralClaimResult>('/webapp/referrals/claim', { method: 'POST' })
   },
 
   getReferralsList(limit = 50) {
