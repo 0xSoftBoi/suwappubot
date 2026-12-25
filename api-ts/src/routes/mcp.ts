@@ -20,7 +20,7 @@ import { bankAgentRoutes } from './bank'
 import { PolymarketService } from '../services/PolymarketService'
 import { HyperliquidService } from '../services/HyperliquidService'
 import { MorphoService } from '../services/MorphoService'
-import { PerpsQuoteSchema, SimulateSwapSchema } from './validators'
+import { McpGetQuoteSchema, PerpsQuoteSchema, SimulateSwapSchema } from './validators'
 import { runEffectEither } from '../runtime'
 import { ValidationError } from '../errors'
 import { agentBearerAuth, scanValueObserveOnly } from '../middleware'
@@ -644,10 +644,17 @@ export function buildSignUrl(p: {
 }
 
 async function handleGetQuote(args: Record<string, unknown>, agent: Agent | undefined) {
-	const { from_token, to_token, amount, chain, from_chain, to_chain, wallet_address, slippage } = args as {
-		from_token: string; to_token: string; amount: string; chain?: string
-		from_chain?: string; to_chain?: string; wallet_address?: string; slippage?: number
+	// Enforce the schema this tool publishes. Without it a slippage of 1 (meant as
+	// 1%) was a 100% tolerance. Agents often send null or "" for arguments they skip,
+	// and numbers for amounts; both used to work and still do.
+	const given = Object.fromEntries(Object.entries(args).filter(([, v]) => v !== null && v !== ''))
+	if (typeof given.amount === 'number') given.amount = String(given.amount)
+	const parsed = McpGetQuoteSchema.safeParse(given)
+	if (!parsed.success) {
+		const issues = parsed.error.issues.map((i) => (i.path.length ? `${i.path.join('.')}: ${i.message}` : i.message))
+		return { isError: true, content: [{ type: 'text', text: `Invalid arguments: ${issues.join('; ')}` }] }
 	}
+	const { from_token, to_token, amount, chain, from_chain, to_chain, wallet_address, slippage } = parsed.data
 
 	const chainKey = (from_chain || chain || 'ethereum') as string
 
