@@ -3,10 +3,10 @@
  * Gated by AGENT_SESSION_EXECUTION_ENABLED (default off => 404). Logic lives in
  * services/AgentSessionService.ts; delegation encoding in lib/sessionDelegation.ts.
  *
- * Timeout risk: POST does four Turnkey signatures + RPC reads inside one request. Bun.serve's default
- * idleTimeout is 10 s and no per-request extension helper exists in this codebase, so a slow Turnkey
- * can cause the client connection to drop while the handler continues; the row then stays truthful
- * ('pending' with a tx hash, or 'failed') and GET resolves it.
+ * Timeout risk: POST does four Turnkey signatures + RPC reads inside one request. The server's
+ * idleTimeout is 120 s (src/index.ts), so past that a slow Turnkey can cause the client connection to
+ * drop while the handler continues; the row then stays truthful ('pending' with a tx hash, or
+ * 'failed') and GET resolves it.
  */
 import { Effect, Either } from 'effect'
 import { Hono } from 'hono'
