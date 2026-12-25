@@ -1004,11 +1004,9 @@ class TurnkeyClient:
 
 # === Authentication Helpers ===
 
-import secrets  # noqa: E402
 from datetime import datetime, timezone, timedelta  # noqa: E402
 
-# Store for auth challenges (in production, use Redis/DB)
-_auth_challenges: Dict[str, Dict[str, Any]] = {}
+from bot.services import auth_challenge_store  # noqa: E402
 
 # EIP-1271: isValidSignature(bytes32,bytes) returns this selector when the
 # smart account accepts the signature.
@@ -1183,7 +1181,7 @@ async def _probe_smart_wallet_signature(
     return None
 
 
-def generate_auth_challenge(
+async def generate_auth_challenge(
     address: str,
     domain: str = "terminal.suwappu.bot",
     uri: Optional[str] = None,
@@ -1205,10 +1203,8 @@ def generate_auth_challenge(
     Returns:
         Dict with 'challenge', 'nonce', and 'expiresAt' fields
     """
-    # EIP-4361 requires an alphanumeric nonce. token_urlsafe() may emit '-'/'_'.
-    nonce = secrets.token_hex(16)
     issued_at = datetime.now(timezone.utc)
-    expires_at = issued_at + timedelta(minutes=10)
+    expires_at = issued_at + timedelta(seconds=auth_challenge_store.CHALLENGE_TTL_SECONDS)
     sign_in_uri = uri or f"https://{domain}"
     issued_at_rfc3339 = issued_at.isoformat().replace("+00:00", "Z")
     expires_at_rfc3339 = expires_at.isoformat().replace("+00:00", "Z")
@@ -1218,8 +1214,9 @@ def generate_auth_challenge(
     message_chain_id = _normalize_chain_id(chain_id)
     stored_chain_id = message_chain_id if chain_id is not None else None
 
-    # EIP-4361 SIWE-style message
-    challenge = f"""{domain} wants you to sign in with your Ethereum account:
+    def build(nonce: str) -> Dict[str, Any]:
+        # EIP-4361 SIWE-style message
+        challenge = f"""{domain} wants you to sign in with your Ethereum account:
 {address}
 
 Sign in to Suwappu
@@ -1230,36 +1227,32 @@ Chain ID: {message_chain_id}
 Nonce: {nonce}
 Issued At: {issued_at_rfc3339}
 Expiration Time: {expires_at_rfc3339}"""
+        return {
+            "address": address.lower(),
+            "challenge": challenge,
+            "expires_at": expires_at.timestamp(),
+            "chain_id": stored_chain_id,
+        }
 
-    # Store challenge for verification
-    _auth_challenges[nonce] = {
-        "address": address.lower(),
-        "challenge": challenge,
-        "expires_at": expires_at,
-        "chain_id": stored_chain_id,
-    }
+    nonce, record = await auth_challenge_store.issue(build)
 
     return {
-        "challenge": challenge,
+        "challenge": record["challenge"],
         "nonce": nonce,
         "expiresAt": expires_at_rfc3339,
     }
 
 
-def _lookup_evm_challenge(address: str, nonce: str) -> Optional[Dict[str, Any]]:
-    """Fetch + validate a stored EVM challenge WITHOUT consuming it.
+async def _take_evm_challenge(address: str, nonce: str) -> Optional[Dict[str, Any]]:
+    """Consume a stored EVM challenge and validate it.
 
-    Returns the challenge record, or None when the nonce is unknown, expired or
-    bound to a different address. Expired records are dropped on the way out.
+    Returns the challenge record, or None when the nonce is unknown, already used, expired
+    or bound to a different address. The nonce is spent whatever the outcome: a challenge
+    buys one verification attempt, so a failed one needs a fresh challenge.
     """
-    challenge_data = _auth_challenges.get(nonce)
+    challenge_data = await auth_challenge_store.take(nonce)
     if not challenge_data:
-        logger.warning("Auth verification failed: nonce not found")
-        return None
-
-    if datetime.now(timezone.utc) > challenge_data["expires_at"]:
-        del _auth_challenges[nonce]
-        logger.warning("Auth verification failed: challenge expired")
+        logger.warning("Auth verification failed: challenge not found or expired")
         return None
 
     if challenge_data.get("chain") == "solana":
@@ -1279,19 +1272,14 @@ async def verify_wallet_auth_signature(address: str, signature: str, nonce: str)
     Tries plain ECDSA recovery first (MetaMask, Ledger, Rainbow, …). If the
     signature is not a 65-byte ECDSA tuple — every ERC-4337 / passkey / Safe
     account — falls back to asking the account contract itself via EIP-1271.
-    Consumes the challenge on success so a signature is single-use.
+    Consumes the challenge first, so a signature is single-use.
     """
-    challenge_data = _lookup_evm_challenge(address, nonce)
+    challenge_data = await _take_evm_challenge(address, nonce)
     if challenge_data is None:
         return False
 
-    if verify_auth_signature(address, signature, nonce):
+    if _eoa_signature_matches(address, signature, challenge_data["challenge"]):
         return True
-
-    # The challenge survives a failed ECDSA attempt (verify_auth_signature only
-    # consumes it on success), so the smart-account path can still use it.
-    if nonce not in _auth_challenges:
-        return False
 
     is_valid = await _verify_smart_wallet_signature(
         address=address,
@@ -1300,7 +1288,6 @@ async def verify_wallet_auth_signature(address: str, signature: str, nonce: str)
         chain_id=challenge_data.get("chain_id"),
     )
     if is_valid:
-        _auth_challenges.pop(nonce, None)
         logger.info(f"Smart-account auth verification successful for {address}")
     return is_valid
 
@@ -1314,13 +1301,11 @@ async def verify_wallet_auth_signature_with_proof(
     tried FIRST, no RPC — or ("contract", chain_id) when the account contract accepted the
     signature (ERC-1271/6492) on that one chain. A contract proof is valid on that chain ONLY.
     """
-    challenge_data = _lookup_evm_challenge(address, nonce)
+    challenge_data = await _take_evm_challenge(address, nonce)
     if challenge_data is None:
         return (False, None, None)
-    if verify_auth_signature(address, signature, nonce):
+    if _eoa_signature_matches(address, signature, challenge_data["challenge"]):
         return (True, "eoa", None)
-    if nonce not in _auth_challenges:
-        return (False, None, None)
     chain_name = await _probe_smart_wallet_signature(
         address=address,
         message=challenge_data["challenge"],
@@ -1335,11 +1320,10 @@ async def verify_wallet_auth_signature_with_proof(
     cid = chain.chain_id if chain is not None and isinstance(chain.chain_id, int) else None
     if cid is None:
         return (False, None, None)  # cannot bind the proof to a chain: never treat as proven
-    _auth_challenges.pop(nonce, None)
     return (True, "contract", cid)
 
 
-def verify_auth_signature(address: str, signature: str, nonce: str) -> bool:
+async def verify_auth_signature(address: str, signature: str, nonce: str) -> bool:
     """
     Verify an EOA (65-byte ECDSA) wallet signature against a stored challenge.
 
@@ -1353,24 +1337,24 @@ def verify_auth_signature(address: str, signature: str, nonce: str) -> bool:
     Returns:
         True if signature is valid, False otherwise
     """
-    challenge_data = _lookup_evm_challenge(address, nonce)
+    challenge_data = await _take_evm_challenge(address, nonce)
     if challenge_data is None:
         return False
+    return _eoa_signature_matches(address, signature, challenge_data["challenge"])
 
-    # Verify signature using eth_account
+
+def _eoa_signature_matches(address: str, signature: str, challenge: str) -> bool:
+    """True when ``signature`` over ``challenge`` recovers to ``address`` (plain ECDSA)."""
     try:
         from eth_account.messages import encode_defunct
         from eth_account import Account
 
-        message = encode_defunct(text=challenge_data["challenge"])
+        message = encode_defunct(text=challenge)
         recovered_address = Account.recover_message(message, signature=signature)
 
         if recovered_address.lower() != address.lower():
             logger.warning("Auth verification failed: signature recovery mismatch")
             return False
-
-        # Clean up used challenge
-        del _auth_challenges[nonce]
 
         logger.info(f"Auth verification successful for {address}")
         return True
@@ -1379,11 +1363,11 @@ def verify_auth_signature(address: str, signature: str, nonce: str) -> bool:
         logger.error("eth_account package required for signature verification")
         return False
     except Exception as e:
-        logger.error(f"Auth verification error: {e}")
+        logger.error(f"Auth verification error: {type(e).__name__}")
         return False
 
 
-def generate_solana_auth_challenge(
+async def generate_solana_auth_challenge(
     address: str,
     domain: str = "terminal.suwappu.bot",
     uri: Optional[str] = None,
@@ -1395,15 +1379,14 @@ def generate_solana_auth_challenge(
     base58 pubkey (CASE-SENSITIVE — never lowercase it) and there is no EVM chain
     id. The wallet signs the returned ``challenge`` text with signMessage.
     """
-    # SIWS requires a nonce of at least eight alphanumeric characters.
-    nonce = secrets.token_hex(16)
     issued_at = datetime.now(timezone.utc)
-    expires_at = issued_at + timedelta(minutes=10)
+    expires_at = issued_at + timedelta(seconds=auth_challenge_store.CHALLENGE_TTL_SECONDS)
     sign_in_uri = uri or f"https://{domain}"
     issued_at_rfc3339 = issued_at.isoformat().replace("+00:00", "Z")
     expires_at_rfc3339 = expires_at.isoformat().replace("+00:00", "Z")
 
-    challenge = f"""{domain} wants you to sign in with your Solana account:
+    def build(nonce: str) -> Dict[str, Any]:
+        challenge = f"""{domain} wants you to sign in with your Solana account:
 {address}
 
 Sign in to Suwappu
@@ -1413,38 +1396,34 @@ Version: 1
 Nonce: {nonce}
 Issued At: {issued_at_rfc3339}
 Expiration Time: {expires_at_rfc3339}"""
+        # Store with the EXACT-case address + a chain marker so verify uses the right path.
+        return {
+            "address": address,
+            "challenge": challenge,
+            "expires_at": expires_at.timestamp(),
+            "chain": "solana",
+        }
 
-    # Store with the EXACT-case address + a chain marker so verify uses the right path.
-    _auth_challenges[nonce] = {
-        "address": address,
-        "challenge": challenge,
-        "expires_at": expires_at,
-        "chain": "solana",
-    }
+    nonce, record = await auth_challenge_store.issue(build)
 
     return {
-        "challenge": challenge,
+        "challenge": record["challenge"],
         "nonce": nonce,
         "expiresAt": expires_at_rfc3339,
     }
 
 
-def verify_solana_auth_signature(address: str, signature: str, nonce: str) -> bool:
+async def verify_solana_auth_signature(address: str, signature: str, nonce: str) -> bool:
     """
     Verify a Solana (ed25519) wallet signature against a stored challenge.
 
     ``signature`` is base58-encoded (Phantom's signMessage output, base58'd by the
     client). ``address`` is the base58 pubkey. Never lowercases the address
-    (base58 is case-sensitive).
+    (base58 is case-sensitive). Consumes the challenge whatever the outcome.
     """
-    challenge_data = _auth_challenges.get(nonce)
+    challenge_data = await auth_challenge_store.take(nonce)
     if not challenge_data:
-        logger.warning("Solana auth verification failed: nonce not found")
-        return False
-
-    if datetime.now(timezone.utc) > challenge_data["expires_at"]:
-        del _auth_challenges[nonce]
-        logger.warning("Solana auth verification failed: challenge expired")
+        logger.warning("Solana auth verification failed: challenge not found or expired")
         return False
 
     if challenge_data.get("chain") != "solana" or challenge_data["address"] != address:
@@ -1470,8 +1449,6 @@ def verify_solana_auth_signature(address: str, signature: str, nonce: str) -> bo
             logger.warning("Solana auth verification failed: signature mismatch")
             return False
 
-        # Clean up used challenge
-        del _auth_challenges[nonce]
         logger.info(f"Solana auth verification successful for {address[:8]}...")
         return True
 
@@ -1479,22 +1456,18 @@ def verify_solana_auth_signature(address: str, signature: str, nonce: str) -> bo
         logger.error("base58 + cryptography required for Solana signature verification")
         return False
     except Exception as e:
-        logger.error(f"Solana auth verification error: {e}")
+        logger.error(f"Solana auth verification error: {type(e).__name__}")
         return False
 
 
 def cleanup_expired_challenges() -> int:
     """
-    Remove expired auth challenges from storage.
+    Remove expired auth challenges from the in-process fallback store.
 
     Returns:
         Number of challenges removed
     """
-    now = datetime.now(timezone.utc)
-    expired = [nonce for nonce, data in _auth_challenges.items() if now > data["expires_at"]]
-    for nonce in expired:
-        del _auth_challenges[nonce]
-    return len(expired)
+    return auth_challenge_store.purge_expired()
 
 
 class TurnkeyAPIError(Exception):
