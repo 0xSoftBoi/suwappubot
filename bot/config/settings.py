@@ -1199,6 +1199,33 @@ class Settings(BaseSettings):
         description="Max LLM fallback calls (deterministic-parse misses) globally per day",
     )
 
+    # Social trading feed. OFF by default: no events are published and every
+    # /webapp/social feed route answers 404. Turning it on publishes nothing by
+    # itself, because each trader has to switch sharing on for their own trades.
+    SOCIAL_FEED_ENABLED: bool = Field(
+        default=False, description="Master switch for the social trading feed and event stream"
+    )
+    # Paper trading from feed cards. Simulated balances only: nothing behind this
+    # flag can sign, submit or build a transaction. Needs SOCIAL_FEED_ENABLED too.
+    SOCIAL_PAPER_TRADING_ENABLED: bool = Field(
+        default=False, description="Enable paper trading from the social feed"
+    )
+    # Alerts about trades people follow. Needs SOCIAL_FEED_ENABLED too. Everyone
+    # starts with in-app alerts only and has to pick Telegram or push themselves.
+    SOCIAL_NOTIFICATIONS_ENABLED: bool = Field(
+        default=False, description="Follow preferences, inbox and delivery of social-trade alerts"
+    )
+    # Asking for comments or live video is not enough to switch them on: every
+    # launch gate in docs/architecture/SOCIAL_SAFETY.md must also be recorded as
+    # passed. See bot/services/social_feed/gates.py.
+    SOCIAL_COMMENTS_ENABLED: bool = Field(
+        default=False,
+        description="Request feed comments (no effect until every launch gate passes)",
+    )
+    SOCIAL_LIVE_ENABLED: bool = Field(
+        default=False, description="Request live video (no effect until every launch gate passes)"
+    )
+
     # Multi-provider LLM (direct provider keys, no aggregator) + credit
     # metering. OFF by default: with the flag off, NL parsing keeps today's
     # single env-provider behavior and no credits are debited. See

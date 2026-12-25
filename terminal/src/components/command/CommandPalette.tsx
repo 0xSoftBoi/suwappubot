@@ -4,6 +4,8 @@ import { usePair } from '../../contexts/PairContext'
 import { useTrading, type TradingMode } from '../../contexts/TradingContext'
 import { useBottomTab, type BottomTab } from '../../contexts/BottomTabContext'
 import { usePopularTokens, useSearchTokens } from '../../hooks/useTokens'
+import { useSocialFeedEnabled } from '../../hooks/useSocialFeedEnabled'
+import { requestMobileTab } from '../layout/TradingLayout'
 import type { SwapToken } from '../../types/api'
 
 // Custom event other components dispatch to open the palette (no extra context).
@@ -60,6 +62,7 @@ export function CommandPalette() {
   const { selectedChain, setSelectedChain, selectedPair, setSelectedPair, recentPairs } = usePair()
   const { setTradingMode } = useTrading()
   const { setActiveTab } = useBottomTab()
+  const feedEnabled = useSocialFeedEnabled()
 
   // Open via ⌘K / Ctrl+K (anywhere) or the custom event from the header button.
   useEffect(() => {
@@ -117,6 +120,18 @@ export function CommandPalette() {
       mode('spot', 'Spot', 'Cross-chain swaps', '💱'),
       mode('perps', 'Perps', 'HyperLiquid perpetuals', '📈'),
       mode('predict', 'Predict', 'Polymarket prediction markets', '🎲'),
+      ...(feedEnabled
+        ? [
+            {
+              ...tab('feed', 'Feed', 'Trades people share, live', '💬'),
+              run: () => {
+                goSpotTab('feed')
+                // The phone layout may only mount once spot mode is back.
+                setTimeout(() => requestMobileTab('feed'))
+              },
+            },
+          ]
+        : []),
       tab('signals', 'Signals', 'Cross-market what-matters feed', '📡'),
       tab('discovery', 'Discovery', 'New & trending tokens', '🔭'),
       tab('portfolio', 'Portfolio', 'Your holdings & PnL', '💼'),
@@ -127,7 +142,7 @@ export function CommandPalette() {
       tab('curve', 'Curve', 'Curve Finance pools, TVL & APR', '🌀'),
       tab('copilot', 'AI Co-Pilot', 'Ask the trading assistant', '🤖'),
     ]
-  }, [setTradingMode, goSpotTab])
+  }, [setTradingMode, goSpotTab, feedEnabled])
 
   const trimmed = query.trim()
   const { data: popular } = usePopularTokens(chain)

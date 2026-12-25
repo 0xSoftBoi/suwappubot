@@ -66,6 +66,10 @@ Use the two architecture layers for different jobs:
 
 - [`ARCHITECTURE.md`](../ARCHITECTURE.md) — **normative** boundaries, decision taxonomy,
   auth/config contracts, standing rules.
+- [architecture/SOCIAL_FEED.md](architecture/SOCIAL_FEED.md) — social trading feed: consent
+  rules, event stream contract, and how to read it. Off by default.
+- [architecture/SOCIAL_SAFETY.md](architecture/SOCIAL_SAFETY.md) — feed rules, blocks, reports,
+  moderation calls and runbooks, launch gates for comments and live video.
 - [architecture/OVERVIEW.md](architecture/OVERVIEW.md) — **descriptive** runtime map,
   request/data flows, background work, routing and key-handling boundaries.
 

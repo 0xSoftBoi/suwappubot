@@ -479,6 +479,23 @@ async def lifespan(app: FastAPI):
         await asyncio.sleep(2)
         await tx_poller.start(bot=bot_app.bot if bot_initialized else None)
         await asyncio.sleep(2)
+        # Social trading feed: publishes settled swaps of traders who share them.
+        # No-op unless SOCIAL_FEED_ENABLED. Optional, so it never blocks startup.
+        with _track_degraded("social_event_publisher", "⚠️ Social event publisher failed"):
+            from bot.services.social_feed.publisher import social_event_publisher
+
+            await social_event_publisher.start()
+        # Notes which later swap a tap on a card likely led to. Reads swaps only.
+        with _track_degraded("social_intent_linker", "⚠️ Social intent linker failed"):
+            from bot.services.social_feed.intents import social_intent_linker
+
+            await social_intent_linker.start()
+
+        # Alerts about followed trades. Also needs SOCIAL_NOTIFICATIONS_ENABLED.
+        with _track_degraded("social_notifier", "⚠️ Social notifier failed"):
+            from bot.services.social_feed.notifier import social_notifier
+
+            await social_notifier.start(bot=bot_app.bot if bot_initialized else None)
         # Resolves PENDING custodial withdrawal placeholders left behind by
         # crashes or ambiguous post-broadcast send failures (see
         # bot/services/withdraw_reconciler.py + PostBroadcastAmbiguous in
@@ -644,6 +661,24 @@ async def lifespan(app: FastAPI):
         await approval_notifier.stop()
         await webhook_dispatcher.stop()
         await execution_scorer.stop()
+        try:
+            from bot.services.social_feed.publisher import social_event_publisher
+
+            await social_event_publisher.stop()
+        except Exception as e:  # noqa: BLE001 - shutdown must not raise
+            logger.warning(f"Social event publisher stop failed: {e}")
+        try:
+            from bot.services.social_feed.intents import social_intent_linker
+
+            await social_intent_linker.stop()
+        except Exception as e:  # noqa: BLE001 - shutdown must not raise
+            logger.warning(f"Social intent linker stop failed: {e}")
+        try:
+            from bot.services.social_feed.notifier import social_notifier
+
+            await social_notifier.stop()
+        except Exception as e:  # noqa: BLE001 - shutdown must not raise
+            logger.warning(f"Social notifier stop failed: {e}")
         await perps_monitor.stop()
         await hl_ecosystem_monitor.stop()
         await predict_monitor.stop()
@@ -886,6 +921,30 @@ app.include_router(mobile_router)
 from api.routes.social import router as social_router  # noqa: E402
 
 app.include_router(social_router)
+
+# Social trading feed (404s unless SOCIAL_FEED_ENABLED).
+from api.routes.social_feed import router as social_feed_router  # noqa: E402
+
+app.include_router(social_feed_router)
+
+# Paper trading and trade attribution for feed cards.
+from api.routes.social_paper import router as social_paper_router  # noqa: E402
+
+app.include_router(social_paper_router)
+
+# Follow preferences and the alert inbox (404s unless SOCIAL_NOTIFICATIONS_ENABLED).
+from api.routes.social_notifications import (  # noqa: E402
+    router as social_notifications_router,
+)
+
+app.include_router(social_notifications_router)
+
+# Blocks, reports and the operator routes for the feed.
+from api.routes.social_safety import admin_router as social_admin_router  # noqa: E402
+from api.routes.social_safety import router as social_safety_router  # noqa: E402
+
+app.include_router(social_safety_router)
+app.include_router(social_admin_router)
 
 try:
     from api.routes.internal import router as internal_router
