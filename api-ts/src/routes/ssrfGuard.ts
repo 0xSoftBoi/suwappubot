@@ -56,6 +56,10 @@ function isPrivateIpv4(ip: string): boolean {
 	const [a, b, c3] = octets
 	if (a === 198 && (b === 18 || b === 19)) return true // 198.18.0.0/15 benchmarking
 	if (a === 192 && b === 0 && c3 === 0) return true // 192.0.0.0/24 IETF protocol assignments
+	if (a === 192 && b === 0 && c3 === 2) return true // 192.0.2.0/24 documentation
+	if (a === 192 && b === 88 && c3 === 99) return true // 192.88.99.0/24 deprecated 6to4 relay
+	if (a === 198 && b === 51 && c3 === 100) return true // 198.51.100.0/24 documentation
+	if (a === 203 && b === 0 && c3 === 113) return true // 203.0.113.0/24 documentation
 	if (a === 0) return true // 0.0.0.0/8 "this host" / unspecified
 	if (a === 127) return true // 127.0.0.0/8 loopback
 	if (a === 10) return true // 10.0.0.0/8
@@ -112,10 +116,12 @@ function expandIpv6(input: string): number[] | null {
 }
 
 /**
- * Classify a raw IPv6 string as loopback / unspecified / ULA (fc00::/7) /
- * link-local (fe80::/10) / multicast, plus ALL spellings of IPv4-mapped
- * (::ffff:0:0/96) and the deprecated IPv4-compatible (::/96) forms — expanded
- * or compressed, dotted or hex. Fails closed on malformed input.
+ * True unless the IPv6 address is ordinary public space. Works as an allowlist:
+ * only global unicast (2000::/3) minus its special-purpose blocks is public, so
+ * ULA, link-local, site-local, multicast, discard-only and any embedded-IPv4
+ * form not handled below are refused without having to be listed. The common
+ * embedded-IPv4 forms (mapped, compatible, NAT64, 6to4, Teredo) are classified
+ * by the IPv4 address they carry. Fails closed on malformed input.
  */
 function isPrivateIpv6(ip: string): boolean {
 	const h = expandIpv6(ip)
@@ -151,13 +157,13 @@ function isPrivateIpv6(ip: string): boolean {
 	// Teredo 2001:0000::/32: server in hextets 2-3, client = bitwise NOT of hextets 6-7
 	if (h[0] === 0x2001 && h[1] === 0) return isPrivateIpv4(v4of(h[2], h[3])) || isPrivateIpv4(v4of(~h[6] & 0xffff, ~h[7] & 0xffff))
 
-	// Prefix checks on the first hextet.
-	const first = h[0]
-	const highByte = first >> 8
-	if (highByte === 0xfc || highByte === 0xfd) return true // ULA fc00::/7
-	if (first >= 0xfe80 && first <= 0xfebf) return true // link-local fe80::/10
-	if (highByte === 0xff) return true // multicast ff00::/8
-	return false
+	// Special-purpose blocks inside global unicast space.
+	if (h[0] === 0x2001 && h[1] < 0x0200) return true // 2001::/23 IETF protocol assignments
+	if (h[0] === 0x2001 && h[1] === 0x0db8) return true // 2001:db8::/32 documentation
+	if (h[0] === 0x3fff && h[1] < 0x1000) return true // 3fff::/20 documentation
+
+	// Everything outside 2000::/3 is not public.
+	return (h[0] & 0xe000) !== 0x2000
 }
 
 /**
@@ -268,6 +274,9 @@ export interface SafeFetchInit {
 	maxRedirects?: number
 }
 
+/** Response bodies are discarded, so stop reading after this many bytes. */
+const MAX_DISCARDED_BODY_BYTES = 256 * 1024
+
 /** Result of a single hop: the status plus (if a redirect) the raw Location. */
 interface HopResult {
 	status: number
@@ -313,34 +322,59 @@ function fetchOneHop(
 	}
 
 	return new Promise<HopResult>((resolve, reject) => {
-		const req = transport.request(
-			{
-				protocol: parsed.protocol,
-				hostname: parsed.hostname.replace(/^\[|\]$/g, ''),
-				port: parsed.port || (isHttps ? 443 : 80),
-				path: `${parsed.pathname}${parsed.search}`,
-				method,
-				headers,
-				lookup: pinnedLookup,
-				// SNI + cert hostname stay the original host (node derives servername
-				// from `hostname`), so TLS validation is unaffected by the IP pin.
-			},
-			(res) => {
-				const status = res.statusCode ?? 0
-				const loc = res.headers.location
-				const location = Array.isArray(loc) ? loc[0] : loc
-				// Drain and discard the body; we only surface the status code.
-				res.on('data', () => {})
-				res.on('end', () => resolve({ status, location }))
-				res.on('error', reject)
-			},
-		)
-		req.setTimeout(timeoutMs, () => {
-			req.destroy(new Error('The operation timed out.'))
-		})
-		req.on('error', reject)
-		if (body !== undefined) req.write(body)
-		req.end()
+		// A plain timer, not req.setTimeout: the socket timeout restarts on every
+		// byte, so a slow trickle would outlive the documented total deadline.
+		const timer = setTimeout(() => fail(new Error('The operation timed out.')), timeoutMs)
+		const finish = (result: HopResult) => {
+			clearTimeout(timer)
+			resolve(result)
+		}
+		let req: http.ClientRequest | undefined
+		const fail = (err: Error) => {
+			clearTimeout(timer)
+			reject(err)
+			req?.destroy()
+		}
+		// request() throws synchronously on an invalid header; fail() must still clear the timer.
+		try {
+			req = transport.request(
+				{
+					protocol: parsed.protocol,
+					hostname: parsed.hostname.replace(/^\[|\]$/g, ''),
+					port: parsed.port || (isHttps ? 443 : 80),
+					path: `${parsed.pathname}${parsed.search}`,
+					method,
+					headers,
+					lookup: pinnedLookup,
+					agent: false, // fresh connection per hop, never a pooled one
+					// SNI + cert hostname stay the original host (node derives servername
+					// from `hostname`), so TLS validation is unaffected by the IP pin.
+				},
+				(res) => {
+					const status = res.statusCode ?? 0
+					const loc = res.headers.location
+					const location = Array.isArray(loc) ? loc[0] : loc
+					// Drain and discard the body; we only surface the status code.
+					let size = 0
+					res.on('data', (chunk: Buffer) => {
+						size += chunk.length
+						if (size > MAX_DISCARDED_BODY_BYTES) {
+							finish({ status, location })
+							req?.destroy()
+						}
+					})
+					res.on('end', () => finish({ status, location }))
+					res.on('error', fail)
+					res.on('close', () => {
+						if (!res.complete) fail(new Error('The connection closed before the response finished.'))
+					})
+				},
+			)
+			req.on('error', fail)
+			req.end(body)
+		} catch (e) {
+			fail(e as Error)
+		}
 	})
 }
 

@@ -291,7 +291,7 @@ export const BankPartnerServiceLive: Layer.Layer<BankPartnerService> = Layer.suc
 				else {
 					const body = JSON.stringify({ id: ev.id, type: ev.event, createdAt: ev.createdAt.toISOString(), data: ev.payload })
 					const ts = Math.floor(Date.now() / 1000)
-					const r = yield* Effect.either(Effect.tryPromise({ try: () => guardedFetch(cfg.webhookUrl!, { method: 'POST', body, timeoutMs: 10_000, headers: { 'content-type': 'application/json', 'x-suwappu-event': ev.event, 'x-suwappu-signature': signWebhook(cfg.webhookSecret!, ts, body) } }), catch: (e) => e as BankError }))
+					const r = yield* Effect.either(Effect.tryPromise({ try: () => guardedFetch(cfg.webhookUrl!, { method: 'POST', body, timeoutMs: 10_000, totalTimeoutMs: 10_000, headers: { 'content-type': 'application/json', 'x-suwappu-event': ev.event, 'x-suwappu-signature': signWebhook(cfg.webhookSecret!, ts, body) } }), catch: (e) => e as BankError }))
 					if (r._tag === 'Left') err = r.left.message
 					else if (r.right.status < 200 || r.right.status >= 300) err = `HTTP ${r.right.status}`
 				}

@@ -269,7 +269,7 @@ describe('safeFetch — safe redirect following (re-vet + re-pin every hop)', ()
 		// Hop 2: second.example (public) → 204 terminal.
 		dnsAnswers = [
 			[{ address: '93.184.216.34', family: 4 }],
-			[{ address: '198.51.100.7', family: 4 }],
+			[{ address: '9.9.9.9', family: 4 }],
 		]
 		httpResponses = [
 			{ statusCode: 302, location: 'http://second.example/next' },
@@ -294,7 +294,7 @@ describe('safeFetch — safe redirect following (re-vet + re-pin every hop)', ()
 				err ? reject(err) : resolve(addrs),
 			)
 		})
-		expect(pinnedFinal).toEqual([{ address: '198.51.100.7', family: 4 }])
+		expect(pinnedFinal).toEqual([{ address: '9.9.9.9', family: 4 }])
 	})
 
 	it('fails closed when the redirect chain exceeds the max', async () => {
@@ -337,7 +337,7 @@ describe('safeFetch — safe redirect following (re-vet + re-pin every hop)', ()
 		connectAttempts = []
 		dnsAnswers = [
 			[{ address: '93.184.216.34', family: 4 }],
-			[{ address: '198.51.100.7', family: 4 }],
+			[{ address: '9.9.9.9', family: 4 }],
 		]
 		// Use 307 so method/body are preserved — proving the header drop is driven
 		// by the host change, not by the method-downgrade path.

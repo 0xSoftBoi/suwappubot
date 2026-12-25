@@ -36,7 +36,7 @@ import { registerBankJob } from './jobs'
 import { type BankOwner, bankDb, newId } from './db'
 import { type BankError, bankErr } from './errors'
 import { assertSpendable } from './systemDebit'
-import { guardedFetch } from './ssrfFetch'
+import { guardedFetch, isTransportHeader } from './ssrfFetch'
 import { signDigestForAccount } from './typedSigning'
 import { type X402Requirement, authorizationDigest, buildChallenge, decodePayment, decodeSettlement, encodePayment, encodeSettlement, parsePaymentRequired, validatePaymentForResource } from './x402Codec'
 
@@ -93,6 +93,10 @@ export class BankAgentPayService extends Context.Tag('BankAgentPayService')<Bank
 // ------------------------------------------------------------ helpers
 
 const UINT = /^[1-9][0-9]{0,77}$/
+/** Payment headers this service signs and sets itself; a caller copy would conflict with them. */
+const PAYMENT_HEADERS = new Set(['x-payment', 'payment-signature'])
+/** Once a call is paid for, allow a slow streamed answer longer than the default cap so the buyer still receives it. */
+const PAID_RESPONSE_TIMEOUT_MS = 300_000
 // MONEY-PATH: must be a typed Effect failure (a sync throw inside Effect.gen is a defect -> HTTP 500, not 403).
 const requireAgent = (o: BankOwner) =>
 	o.ownerType !== 'agent' ? Effect.fail(bankErr('FORBIDDEN', 'Agent payments require an agent bearer token')) : Effect.void
@@ -269,6 +273,9 @@ export const BankAgentPayServiceLive = Layer.succeed(BankAgentPayService, {
 				const prior = yield* bankDb(async (db) => (await db.select().from(bankAgentSpend).where(and(eq(bankAgentSpend.agentId, owner.ownerId), eq(bankAgentSpend.idemKey, idem0.key))).limit(1))[0])
 				if (prior) return yield* replayPay(prior, idem0.hash)
 			}
+			// MONEY-PATH: the mandate is checked against the URL's host, so the caller cannot also choose a Host; payment headers are ours to set.
+			const reserved0 = Object.keys(i.headers ?? {}).find((k) => isTransportHeader(k) || PAYMENT_HEADERS.has(k.trim().toLowerCase()))
+			if (reserved0) return yield* Effect.fail(bankErr('VALIDATION', `Header '${reserved0}' is set by the payment service and cannot be supplied`))
 			const first = yield* Effect.tryPromise({ try: () => guardedFetch(i.url, reqInit), catch: (e) => (e as BankError) })
 			if (first.status !== 402) return { paid: false, status: first.status, body: first.body, contentType: first.headers['content-type'] ?? null }
 
@@ -333,7 +340,7 @@ export const BankAgentPayServiceLive = Layer.succeed(BankAgentPayService, {
 			// Persist 'auth_unsettled' BEFORE the header leaves the process; it counts toward caps and is only ever resolved
 			// by the authorizationState job (or a confirmed settlement) - never released on a mere 402/error response.
 			yield* patchSpend(spendId, { status: 'auth_unsettled', authNonce: nonce, authValidBefore: Number(auth.validBefore), transferId })
-			const second = yield* Effect.either(Effect.tryPromise({ try: () => guardedFetch(i.url, { ...reqInit, headers: { ...(i.headers ?? {}), [header.name]: header.value } }), catch: (e) => e as BankError }))
+			const second = yield* Effect.either(Effect.tryPromise({ try: () => guardedFetch(i.url, { ...reqInit, headers: { ...(i.headers ?? {}), [header.name]: header.value }, totalTimeoutMs: PAID_RESPONSE_TIMEOUT_MS }), catch: (e) => e as BankError }))
 			if (second._tag === 'Left') {
 				// Ambiguous: the signed authorization may have been presented. Keep funds reserved in clearing.
 				yield* bankDb((db) => db.update(bankTransfers).set({ status: 'submitted', metadata: sql`${bankTransfers.metadata} || ${JSON.stringify({ ambiguous: true, error: second.left.message })}::jsonb`, updatedAt: new Date() }).where(eq(bankTransfers.id, transferId)))
@@ -441,7 +448,7 @@ export const BankAgentPayServiceLive = Layer.succeed(BankAgentPayService, {
 					// The payer is in this request: hand them a fresh random retrieval token (only its sha256 is stored).
 					const retrievalToken = randomBytes(32).toString('hex')
 					const revert = () => bankDb((db) => db.update(bankAgentResourceSales).set({ txHash: `unserved:${ref}`, retrievalHash: createHash('sha256').update(retrievalToken).digest('hex') }).where(eq(bankAgentResourceSales.id, saleId))).pipe(Effect.ignore)
-					const up = yield* Effect.tryPromise({ try: () => guardedFetch(res.upstreamUrl, { method: req.method === 'POST' ? 'POST' : 'GET', body: req.method === 'POST' ? req.body : undefined, headers: req.method === 'POST' ? { 'content-type': req.headers['content-type'] ?? 'application/json' } : undefined }), catch: (e) => e as BankError }).pipe(Effect.either)
+					const up = yield* Effect.tryPromise({ try: () => guardedFetch(res.upstreamUrl, { method: req.method === 'POST' ? 'POST' : 'GET', body: req.method === 'POST' ? req.body : undefined, headers: req.method === 'POST' ? { 'content-type': req.headers['content-type'] ?? 'application/json' } : undefined, totalTimeoutMs: PAID_RESPONSE_TIMEOUT_MS }), catch: (e) => e as BankError }).pipe(Effect.either)
 					if (up._tag === 'Left' || up.right.status >= 500) {
 						yield* revert()
 						return { status: 502, headers: { 'content-type': 'application/json', 'x-retrieval-token': retrievalToken, ...encodeSettlement({ success: true, transaction: ref.startsWith('nonce:') ? undefined : ref, network, payer: payerAddr }) }, body: JSON.stringify({ error: 'upstream_failed_after_settlement', retrievalToken, note: 'payment settled; present the same payment header plus this token in the X-Retrieval-Token header to receive the resource once without paying again' }) }
