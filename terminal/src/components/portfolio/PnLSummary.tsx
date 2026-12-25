@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { usePortfolio } from '../../hooks/usePortfolio'
 import { useSwaps } from '../../hooks/useSwaps'
+import { portfolioGaps } from '../../lib/portfolioGaps'
 import type { TerminalSwap } from '../../types/api'
 import { TerminalSkeleton } from '../foundation'
 import { PnlShareCard } from './PnlShareCard'
@@ -95,7 +96,10 @@ export function PnLSummary() {
     ? `$${portfolio.totalUsdValue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
     : null
 
-  const canShare = !!portfolio && allTime.tradeCount > 0
+  const gaps = portfolio ? portfolioGaps(portfolio) : []
+
+  // The share card prints the total, so it needs a complete one.
+  const canShare = !!portfolio && gaps.length === 0 && allTime.tradeCount > 0
 
   return (
     <div className="space-y-2">
@@ -109,7 +113,13 @@ export function PnLSummary() {
           disabled={!canShare}
           className="terminal-button-secondary flex items-center gap-1 px-2 py-1 text-[11px] disabled:cursor-not-allowed disabled:opacity-40"
           aria-label="Share PnL card"
-          title={canShare ? 'Share PnL card' : 'Trade first to unlock sharing'}
+          title={
+            canShare
+              ? 'Share PnL card'
+              : gaps.length > 0
+                ? 'Sharing is off while the total is incomplete'
+                : 'Trade first to unlock sharing'
+          }
         >
           <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2} aria-hidden="true">
             <path strokeLinecap="round" strokeLinejoin="round" d="M8.684 13.342a4.5 4.5 0 100-2.684m0 2.684a4.502 4.502 0 010-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a4.5 4.5 0 108.632-2.658 4.5 4.5 0 00-8.632 2.658zm0 9.316a4.5 4.5 0 108.632 2.658 4.5 4.5 0 00-8.632-2.658z" />
@@ -130,6 +140,9 @@ export function PnLSummary() {
               totalValue ?? '—'
             )}
           </div>
+          {gaps.length > 0 && (
+            <div className="mt-1 text-[11px] text-terminal-text-muted">{gaps.join(' ')}</div>
+          )}
         </div>
         <div className="terminal-panel p-3 text-center">
           <div className="terminal-theme-caption mb-1 text-[10px] uppercase text-terminal-text-muted">

@@ -1,5 +1,6 @@
 import asyncio
 import os
+import time
 
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test-token")
 os.environ.setdefault("ENCRYPTION_KEY", "test-encryption-key")
@@ -15,7 +16,12 @@ from fastapi.testclient import TestClient  # noqa: E402
 from api.webapp import router  # noqa: E402
 from bot.models.portfolio_snapshot import PortfolioValueSnapshot  # noqa: E402
 from bot.models.user import User, Wallet  # noqa: E402
-from bot.services.portfolio_value import price_service  # noqa: E402
+from bot.services import portfolio_value  # noqa: E402
+from bot.services.balance_readings import (  # noqa: E402
+    ChainReading,
+    chains_for,
+    save_readings,
+)
 from database.db import get_session, init_db  # noqa: E402
 
 _SECRET = "test-secret"
@@ -56,6 +62,23 @@ def _patch_jwt_secret(monkeypatch):
     import api.main as main_mod
 
     monkeypatch.setattr(main_mod, "JWT_SECRET", _SECRET)
+
+
+def _seed_readings(balances):
+    """Every EVM chain read just now, holding only ``balances``."""
+    readings = {c: ChainReading(time.time(), balances.get(c, {}), []) for c in chains_for("evm")}
+    asyncio.run(save_readings("0xportfoliowallet", "evm", readings))
+
+
+def _pin_prices(monkeypatch):
+    """Price everything at $1, so totals equal balances."""
+
+    async def fake_fetch(coingecko_ids):
+        return {coin_id: 1.0 for coin_id in coingecko_ids}
+
+    monkeypatch.setattr(portfolio_value.price_service, "fetch_prices_by_id", fake_fetch)
+    monkeypatch.setattr(portfolio_value, "_prices_at", float("-inf"))
+    monkeypatch.setattr(portfolio_value, "_prices_tried_at", float("-inf"))
 
 
 def _seed_snapshot(user_id: int, total_usd: float, when: datetime):
@@ -150,18 +173,8 @@ def test_terminal_portfolio_endpoint_returns_real_balances(tmp_path, monkeypatch
     seed_user_wallet()
     _patch_jwt_secret(monkeypatch)
 
-    async def fake_get_balances(self, address, chain_type):
-        return {"ethereum": {"ETH": 1.5}}
-
-    monkeypatch.setattr(
-        "bot.services.wallet.WalletService.get_balances_by_address", fake_get_balances
-    )
-
-    async def fake_get_prices(tokens):
-        # Pin every symbol at $1 so totals equal balances in this test.
-        return {t.upper(): 1.0 for t in tokens}
-
-    monkeypatch.setattr(price_service, "get_prices", fake_get_prices)
+    _seed_readings({"ethereum": {"ETH": 1.5}})
+    _pin_prices(monkeypatch)
 
     client = app_client()
     response = client.get("/webapp/portfolio", headers=auth_headers())
@@ -170,23 +183,18 @@ def test_terminal_portfolio_endpoint_returns_real_balances(tmp_path, monkeypatch
     assert body["totalUsdValue"] == 1.5
     assert len(body["tokens"]) == 1
     assert body["tokens"][0]["symbol"] == "ETH"
+    assert body["partial"] is False
 
 
 def test_snapshotter_writes_a_row(tmp_path, monkeypatch):
     assert init_db(f"sqlite:///{tmp_path / 'history-snapshotter.db'}")
     seed_user_wallet()
 
-    from bot.services import wallet as wallet_mod
     from bot.services.portfolio_snapshotter import PortfolioSnapshotter
 
-    # The snapshotter only values balances the refresher has already confirmed.
-    monkeypatch.setattr(wallet_mod, "_verified_balances", {})
-    wallet_mod._note_verified_balances("0xportfoliowallet", "evm", "ethereum", {"ETH": 2.0})
-
-    async def fake_get_prices(tokens):
-        return {t.upper(): 1.0 for t in tokens}
-
-    monkeypatch.setattr(price_service, "get_prices", fake_get_prices)
+    # The snapshotter only values balances the refresher has already read.
+    _seed_readings({"ethereum": {"ETH": 2.0}})
+    _pin_prices(monkeypatch)
 
     asyncio.run(PortfolioSnapshotter()._snapshot_all())
 

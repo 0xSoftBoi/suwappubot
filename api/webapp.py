@@ -17,7 +17,7 @@ import uuid
 from urllib.parse import parse_qs, unquote
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Optional, Dict, List, Any, Literal, Set, Tuple
+from typing import Optional, Dict, List, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Header, Depends, Request, Cookie, Query
 from fastapi.responses import JSONResponse
@@ -35,8 +35,13 @@ from bot.models.portfolio_snapshot import PortfolioValueSnapshot
 from bot.models.user import User, Wallet
 from bot.models.swap import SwapTransaction
 from bot.models.support import SupportTicket, TicketKind, TicketStatus
-from bot.services.portfolio_value import Holding, get_usd_prices, holdings_from_balances
-from bot.utils.cache import AsyncCache
+from bot.services.portfolio_value import (
+    Holding,
+    WalletRef,
+    holdings_from_balances,
+    price_holdings,
+    read_wallets,
+)
 from database.db import get_session
 
 logger = logging.getLogger(__name__)
@@ -346,7 +351,7 @@ class WebAppPortfolioToken(BaseModel):
     address: str
     chain: str
     balance: str
-    usdValue: float
+    usdValue: Optional[float]  # None: no price, so it is not in totalUsdValue
     logoUrl: Optional[str] = None
     decimals: Optional[int] = None
 
@@ -355,6 +360,9 @@ class WebAppPortfolio(BaseModel):
     totalUsdValue: float
     tokens: List[WebAppPortfolioToken]
     lastUpdated: str
+    # Something could not be read or priced just now, so the total may be low.
+    partial: bool = False
+    unreadChains: List[str] = []
 
 
 class WebAppPortfolioHistoryPoint(BaseModel):
@@ -3486,13 +3494,13 @@ async def get_my_portfolio(
             continue
 
     return WebAppPortfolio(
-        totalUsdValue=sum(t.usdValue for t in tokens),
+        totalUsdValue=sum(t.usdValue or 0.0 for t in tokens),
         tokens=tokens,
         lastUpdated=datetime.utcnow().isoformat(),
     )
 
 
-def _portfolio_token(holding: Holding, usd_value: float) -> WebAppPortfolioToken:
+def _portfolio_token(holding: Holding, usd_value: Optional[float]) -> WebAppPortfolioToken:
     return WebAppPortfolioToken(
         symbol=holding.symbol,
         name=holding.symbol,
@@ -3504,41 +3512,26 @@ def _portfolio_token(holding: Holding, usd_value: float) -> WebAppPortfolioToken
     )
 
 
-# The terminal polls once a minute and a balance scan reads every chain, so the
-# answer is reused for that long even when part of the scan failed (in that case
-# the wallet service's own cache keeps nothing and would rescan on every poll).
-_terminal_portfolio_cache = AsyncCache(default_ttl=60)
-_terminal_portfolio_scans: Dict[int, "asyncio.Task[WebAppPortfolio]"] = {}
+# One build per user at a time: a second tab waits for the first one's answer.
+_terminal_portfolio_builds: Dict[int, "asyncio.Task[Optional[WebAppPortfolio]]"] = {}
 # Under the terminal's 20s request timeout.
-_TERMINAL_PORTFOLIO_TIMEOUT_SECONDS = 15
+_TERMINAL_PORTFOLIO_TIMEOUT_SECONDS = 16
 
 
-async def _scan_terminal_portfolio(user_id: int, wallets: Set[Tuple[str, str]]) -> WebAppPortfolio:
-    """Read and price every (address, chain_type) wallet, and cache the answer."""
-    from bot.services.wallet import WalletService
-
-    wallet_service = WalletService()
-    scans = await asyncio.gather(
-        *(wallet_service.get_balances_by_address(a, t) for a, t in wallets),
-        return_exceptions=True,
+async def _build_terminal_portfolio(wallets: List[WalletRef]) -> Optional[WebAppPortfolio]:
+    """Balances and values for these wallets, or None if nothing could be read."""
+    read = await read_wallets(wallets)
+    if wallets and read.read_at is None:
+        return None
+    priced = await price_holdings(read.holdings)
+    as_of = time.time() if read.read_at is None else read.read_at
+    return WebAppPortfolio(
+        totalUsdValue=sum(usd or 0.0 for _, usd in priced.rows),
+        tokens=[_portfolio_token(h, usd) for h, usd in priced.rows],
+        lastUpdated=datetime.fromtimestamp(as_of, timezone.utc).isoformat(),
+        partial=bool(read.unread_chains) or priced.prices_missing,
+        unreadChains=sorted(CHAINS[c].display_name for c in read.unread_chains),
     )
-    holdings: List[Holding] = []
-    for scan in scans:
-        if isinstance(scan, BaseException):
-            logger.warning("Portfolio wallet scan failed for user %s: %s", user_id, type(scan))
-        else:
-            holdings.extend(holdings_from_balances(scan))
-    prices, _ = await get_usd_prices(h.symbol for h in holdings)
-
-    # A token with no known price is listed with its balance and counts as $0.
-    tokens = [_portfolio_token(h, h.balance * prices.get(h.symbol.upper(), 0.0)) for h in holdings]
-    portfolio = WebAppPortfolio(
-        totalUsdValue=sum(t.usdValue for t in tokens),
-        tokens=tokens,
-        lastUpdated=datetime.utcnow().isoformat(),
-    )
-    await _terminal_portfolio_cache.set(str(user_id), portfolio)
-    return portfolio
 
 
 @router.get("/portfolio", response_model=WebAppPortfolio)
@@ -3556,30 +3549,32 @@ async def get_terminal_portfolio(
         raise HTTPException(status_code=401, detail="Not authenticated")
 
     user_id = user.id
-    cached = await _terminal_portfolio_cache.get(str(user_id))
-    if cached is not None:
-        return cached
-
-    scan = _terminal_portfolio_scans.get(user_id)
-    if scan is None:
-        wallets = {
+    build = _terminal_portfolio_builds.get(user_id)
+    if build is None:
+        wallets = [
             (address, chain_type)
-            for address, chain_type in db.query(Wallet.address, Wallet.chain_type).filter(
-                Wallet.user_id == user_id, Wallet.is_active == True  # noqa: E712
-            )
+            for address, chain_type in db.query(Wallet.address, Wallet.chain_type)
+            .filter(Wallet.user_id == user_id, Wallet.is_active == True)  # noqa: E712
+            .order_by(Wallet.is_default.desc(), Wallet.id)
             if address
-        }
-        scan = asyncio.create_task(_scan_terminal_portfolio(user_id, wallets))
-        _terminal_portfolio_scans[user_id] = scan
-        scan.add_done_callback(lambda _: _terminal_portfolio_scans.pop(user_id, None))
-    # Hand the connection back to the pool before the slow balance reads.
+        ]
+        build = asyncio.create_task(_build_terminal_portfolio(wallets))
+        _terminal_portfolio_builds[user_id] = build
+        build.add_done_callback(lambda _: _terminal_portfolio_builds.pop(user_id, None))
+    # Hand the connection back to the pool before any slow balance read.
     db.commit()
 
     try:
-        # Shielded: a slow scan still finishes and answers the next poll.
-        return await asyncio.wait_for(asyncio.shield(scan), _TERMINAL_PORTFOLIO_TIMEOUT_SECONDS)
+        # Shielded: another tab may be waiting for the same build.
+        portfolio = await asyncio.wait_for(
+            asyncio.shield(build), _TERMINAL_PORTFOLIO_TIMEOUT_SECONDS
+        )
     except asyncio.TimeoutError as exc:
         raise HTTPException(status_code=503, detail="Balances are still loading") from exc
+    if portfolio is None:
+        # Never an empty portfolio: that would tell the user their money is gone.
+        raise HTTPException(status_code=503, detail="Balances could not be read right now")
+    return portfolio
 
 
 _PORTFOLIO_HISTORY_PERIODS: Dict[str, Optional[timedelta]] = {

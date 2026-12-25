@@ -1,11 +1,10 @@
 """Records each user's total wallet value over time for the terminal's chart.
 
-Makes no RPC calls. It values the balances balance_refresher already read in
-this process, and one batched price lookup covers every user in a pass.
+Makes no RPC calls. It values the balances balance_refresher already read (see
+balance_readings), and one batched price lookup covers every user in a pass.
 
 A missing row is a gap in a line chart; a wrong row says money vanished. So a
-user is skipped whenever a balance they are known to hold could not be read, or
-a token they hold could not be priced.
+user gets no row while any balance they hold cannot be read or has no price.
 
 Runs only where background services run (python-worker), so there is one writer.
 """
@@ -19,12 +18,22 @@ from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
 from sqlalchemy import func, select
 
-from bot.config.chains import CHAINS
 from bot.config.settings import settings
 from bot.models.portfolio_snapshot import PortfolioValueSnapshot
 from bot.models.user import Wallet
-from bot.services.portfolio_value import Holding, get_usd_prices, holdings_from_balances
-from bot.services.wallet import get_verified_balances
+from bot.services.balance_readings import (
+    ChainReading,
+    chains_for,
+    load_readings,
+    normalize_address,
+)
+from bot.services.portfolio_value import (
+    Holding,
+    WalletRef,
+    holdings_from_balances,
+    price_holdings,
+    unread_symbols,
+)
 from database.db import get_session, run_in_db
 
 logger = logging.getLogger(__name__)
@@ -33,20 +42,9 @@ logger = logging.getLogger(__name__)
 _WARMUP_SECONDS = 600
 # Oldest balance reading that still counts as current.
 _MAX_BALANCE_AGE_SECONDS = 1800
-# Below this a chain is dust: an outage there does not hold up the user's chart.
-_MIN_CHAIN_USD = 1.0
-# After this long, stop waiting for a chain that will not answer.
-_MAX_GAP = timedelta(days=3)
 # Every row is kept this long, then one per day.
 _FULL_RESOLUTION = timedelta(days=31)
 _PRUNE_INTERVAL_SECONDS = 86400
-
-# Chain types that must have been read at least once before a user gets a row.
-# Tron is absent: its balance reader reports a failed call as 0, so Tron
-# balances are never verified and are left out of the total.
-_REQUIRED_CHAIN_TYPES = {"evm", "solana"}
-
-WalletRef = Tuple[str, str]  # (address, chain_type)
 
 
 class _LastSnapshot(NamedTuple):
@@ -69,7 +67,7 @@ def _load_users() -> Tuple[Dict[int, Set[WalletRef]], Dict[int, _LastSnapshot]]:
             Wallet.is_active == True
         ):  # noqa: E712
             if address:
-                wallets[user_id].add((address, chain_type))
+                wallets[user_id].add((normalize_address(address, chain_type), chain_type))
 
         newest = select(func.max(PortfolioValueSnapshot.id)).group_by(
             PortfolioValueSnapshot.user_id
@@ -109,32 +107,42 @@ def _prune(now: datetime) -> int:
         )
 
 
-class _Holdings(NamedTuple):
-    current: List[Holding]
-    # Held at the last good read, but that read is too old to value.
-    stale: List[Holding]
+Readings = Dict[str, ChainReading]
 
 
-def _read_holdings(wallets: Set[WalletRef], must_read: Set[str]) -> Optional[_Holdings]:
-    """Holdings from verified reads, or None if a chain that must be read was not."""
-    now = time.monotonic()
-    result = _Holdings([], [])
-    for address, chain_type in wallets:
-        current = {}
-        for chain, (read_at, balances) in get_verified_balances(address, chain_type).items():
-            age = now - read_at
-            if age <= _MAX_BALANCE_AGE_SECONDS:
-                current[chain] = balances
-            elif age < _MAX_GAP.total_seconds():
-                result.stale.extend(holdings_from_balances({chain: balances}))
-        if not current and chain_type in _REQUIRED_CHAIN_TYPES:
-            return None
-        for chain in must_read - current.keys():
-            config = CHAINS.get(chain)
-            if config and config.chain_type.value == chain_type:
+def _is_current(chain: str, reading: Optional[ChainReading]) -> bool:
+    return (
+        reading is not None
+        and time.time() - reading.read_at <= _MAX_BALANCE_AGE_SECONDS
+        and not unread_symbols(chain, reading)
+    )
+
+
+def _read_holdings(
+    wallets: Set[WalletRef],
+    readings: Dict[WalletRef, Readings],
+    working_chains: Set[str],
+    held_chains: Set[str],
+) -> Optional[List[Holding]]:
+    """Everything these wallets hold, or None if some of it could not be read.
+
+    A chain on which nobody's balance could be read is down. It only holds up
+    users known to have held something there: one dead chain must not stop every
+    chart.
+    """
+    holdings: List[Holding] = []
+    for ref in wallets:
+        current: Dict[str, Dict[str, float]] = {}
+        for chain in chains_for(ref[1]):
+            reading = readings[ref].get(chain)
+            if _is_current(chain, reading):
+                current[chain] = reading.balances
+            elif chain in working_chains or chain in held_chains:
                 return None
-        result.current.extend(holdings_from_balances(current))
-    return result
+            elif reading and (reading.balances or reading.unread):
+                return None
+        holdings.extend(holdings_from_balances(current))
+    return holdings
 
 
 class PortfolioSnapshotter:
@@ -183,41 +191,36 @@ class PortfolioSnapshotter:
         # A restart must not add a second row right after the previous one.
         min_gap = timedelta(seconds=self._interval / 2)
 
-        pending: Dict[int, _Holdings] = {}
-        unreadable = 0
-        for user_id, wallets in users.items():
-            prev = last.get(user_id)
-            age = now - prev.captured_at if prev else None
-            if age is not None and age < min_gap:
-                continue
-            must_read = prev.chains if prev and age < _MAX_GAP else set()
-            holdings = _read_holdings(wallets, must_read)
-            if holdings is None:
-                unreadable += 1
-            else:
-                pending[user_id] = holdings
-
-        prices, failed = await get_usd_prices(
-            h.symbol for hs in pending.values() for h in hs.current + hs.stale
-        )
-
-        def usd(h: Holding) -> float:
-            return h.balance * prices.get(h.symbol.upper(), 0.0)
+        due = {
+            user_id: wallets
+            for user_id, wallets in users.items()
+            if user_id not in last or now - last[user_id].captured_at >= min_gap
+        }
+        readings = {
+            ref: await load_readings(*ref) for ref in {r for refs in due.values() for r in refs}
+        }
+        working_chains = {
+            chain
+            for by_chain in readings.values()
+            for chain, reading in by_chain.items()
+            if _is_current(chain, reading)
+        }
 
         rows: List[PortfolioValueSnapshot] = []
-        unpriced = 0
-        for user_id, holdings in pending.items():
-            if any(h.symbol.upper() in failed for h in holdings.current + holdings.stale):
-                unpriced += 1
-                continue
-            if sum(map(usd, holdings.stale)) >= _MIN_CHAIN_USD:
+        unreadable = unpriced = 0
+        for user_id, wallets in due.items():
+            prev = last.get(user_id)
+            holdings = _read_holdings(
+                wallets, readings, working_chains, prev.chains if prev else set()
+            )
+            if holdings is None:
                 unreadable += 1
                 continue
-            by_chain: Dict[str, float] = defaultdict(float)
-            for h in holdings.current:
-                by_chain[h.chain] += usd(h)
-            total = sum(by_chain.values())
-            prev = last.get(user_id)
+            values = [usd for _, usd in (await price_holdings(holdings)).rows]
+            if None in values:
+                unpriced += 1
+                continue
+            total = sum(values)
             # A wallet emptied to zero gets one zero row. A wallet that never
             # held anything gets none, or idle signups would fill the table.
             if total <= 0 and (prev is None or prev.total_usd <= 0):
@@ -226,7 +229,7 @@ class PortfolioSnapshotter:
                 PortfolioValueSnapshot(
                     user_id=user_id,
                     total_usd=total,
-                    chains=",".join(sorted(c for c, v in by_chain.items() if v >= _MIN_CHAIN_USD)),
+                    chains=",".join(sorted({h.chain for h in holdings})),
                     captured_at=now,
                 )
             )
@@ -234,7 +237,7 @@ class PortfolioSnapshotter:
         if rows:
             await run_in_db(_write, rows)
         logger.info(
-            "Portfolio snapshots: wrote %d, skipped %d with unreadable balances, %d unpriced",
+            "Portfolio snapshots: wrote %d, skipped %d with unread balances, %d unpriced",
             len(rows),
             unreadable,
             unpriced,

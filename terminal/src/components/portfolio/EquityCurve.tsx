@@ -119,7 +119,7 @@ export function EquityCurve() {
           </div>
         ) : data.length === 0 ? (
           <div className="absolute inset-0 z-10 flex items-center justify-center px-6 text-center text-sm text-terminal-text-muted">
-            No history for this period yet. A point is added about once an hour while your wallets hold a balance.
+            No history for this period yet. A point is added about once an hour, whenever everything you hold can be read and priced.
           </div>
         ) : null}
       </div>

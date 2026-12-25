@@ -492,8 +492,7 @@ async def lifespan(app: FastAPI):
         await asyncio.sleep(2)
         await balance_refresher.start()
         await asyncio.sleep(2)
-        # Terminal portfolio chart. Must run in the same process as
-        # balance_refresher: it reads the balances that service just fetched.
+        # Terminal portfolio chart. Values the balances balance_refresher reads.
         await portfolio_snapshotter.start()
         await asyncio.sleep(2)
         # Agent control-plane approval notifier: DMs the owning Telegram user
