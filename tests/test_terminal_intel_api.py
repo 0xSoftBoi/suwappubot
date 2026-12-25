@@ -91,15 +91,13 @@ def _sample_report(chain="ethereum", address="0x" + "ab" * 20) -> TokenIntelRepo
 
 @pytest.fixture(autouse=True)
 def _reset_intel_rate_limiter():
-    """The per-IP limiter is cached on the route function, so it would otherwise
-    leak spent budget between tests and 429 unrelated cases."""
-    from api.routes.terminal import terminal_token_intel
+    """The limiter is module state, so it would otherwise leak spent budget
+    between tests and 429 unrelated cases."""
+    from bot.utils import visitor_limit
 
-    if hasattr(terminal_token_intel, "_limiter"):
-        delattr(terminal_token_intel, "_limiter")
+    visitor_limit._limiters.clear()
     yield
-    if hasattr(terminal_token_intel, "_limiter"):
-        delattr(terminal_token_intel, "_limiter")
+    visitor_limit._limiters.clear()
 
 
 class TestIntelReport:
