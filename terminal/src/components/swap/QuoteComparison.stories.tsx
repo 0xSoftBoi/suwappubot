@@ -87,3 +87,74 @@ export const UnknownVenueFallback: Story = {
     } as SwapQuote,
   },
 };
+
+/** Bridge then swap: the route opens into a timeline with a dashed bridge leg. */
+export const CrossChainRoute: Story = {
+  args: {
+    quote: {
+      ...baseQuote,
+      route: "lifi",
+      fromToken: { ...baseQuote.toToken, chain: "base" },
+      toToken: { ...baseQuote.toToken, symbol: "ARB", chain: "arbitrum" },
+      estimatedDuration: 6,
+      routeFeeUsd: 0.5,
+      routeSteps: [
+        {
+          kind: "bridge",
+          provider: "Across",
+          fromToken: "USDC",
+          toToken: "USDC",
+          fromChain: "base",
+          toChain: "arbitrum",
+          fromAmount: "99.6",
+          toAmount: "99.5",
+          estimatedSeconds: 4,
+          feeUsd: 0.1,
+        },
+        {
+          kind: "swap",
+          provider: "Uniswap",
+          fromToken: "USDC",
+          toToken: "ARB",
+          fromChain: "arbitrum",
+          toChain: "arbitrum",
+          fromAmount: "99.5",
+          toAmount: "123.45",
+          estimatedSeconds: 2,
+          feeUsd: 0,
+        },
+      ],
+    } as SwapQuote,
+  },
+};
+
+/** One token split across two venues; fees and time unknown, so shown as "—". */
+export const SplitRoute: Story = {
+  args: {
+    quote: {
+      ...baseQuote,
+      route: "kyberswap",
+      routeFeeUsd: null,
+      routeSteps: [
+        {
+          kind: "swap",
+          provider: "Uniswap V3",
+          fromToken: "WETH",
+          toToken: "USDC",
+          fromChain: "ethereum",
+          toChain: "ethereum",
+          percent: 60,
+        },
+        {
+          kind: "swap",
+          provider: "Curve",
+          fromToken: "WETH",
+          toToken: "USDC",
+          fromChain: "ethereum",
+          toChain: "ethereum",
+          percent: 40,
+        },
+      ],
+    } as SwapQuote,
+  },
+};
