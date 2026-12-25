@@ -57,7 +57,10 @@ def sharing_state(session: Session, user_id: int) -> dict:
 def feed_name(session: Session, user_id: int) -> str:
     pref = session.get(SocialPreference, user_id)
     profile = session.query(TraderProfile).filter(TraderProfile.user_id == user_id).first()
-    return public_name(profile, pref) if profile else "Trader"
+    if profile is None:
+        return "Trader"
+    # The chosen name belongs to the feed; someone who isn't sharing is a number.
+    return public_name(profile, pref if pref and pref.share_trades else None)
 
 
 def set_sharing(
