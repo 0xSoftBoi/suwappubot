@@ -593,7 +593,8 @@ async def earn_execute_callback(update: Update, context: ContextTypes.DEFAULT_TY
     except Exception as e:
         logger.error(f"Earn {action} unexpected error for user {user_id}: {e}", exc_info=True)
         await query.edit_message_text(
-            "❌ Something went wrong. Your funds were not moved. Please try again.",
+            "❌ Something went wrong. Check your wallet before trying again: "
+            "the transaction may already have gone through.",
             reply_markup=back_keyboard,
         )
     return EARN_MENU

@@ -41,6 +41,7 @@ from telegram.ext import (
 
 from bot.models.user import User, Wallet
 from bot.models.p2p import P2POfferType, P2POfferStatus
+from bot.services.hot_wallet import PostBroadcastAmbiguous
 from bot.services.p2p_providers import P2POfferQuote
 from bot.services.p2p_service import (
     p2p_service,
@@ -700,6 +701,17 @@ async def payment_method_callback(update: Update, context: ContextTypes.DEFAULT_
         # Depends on the on-chain signer that is NOT yet wired.
         if data.get("taker_action") == "buy":
             await p2p_service.lock_escrow(trade_id=trade.id)
+    except PostBroadcastAmbiguous as e:
+        logger.error("P2P escrow lock outcome unknown: trade %s, tx %s", trade.id, e.tx_hash)
+        await query.edit_message_text(
+            f"*Trade #{trade.id}: escrow not confirmed*\n\n"
+            "The seller's crypto was sent to escrow but we couldn't confirm it arrived. "
+            "Don't send any fiat for this trade.\n\n"
+            f"Contact support with this transaction: `{e.tx_hash}`",
+            parse_mode="Markdown",
+        )
+        context.user_data.pop("p2p", None)
+        return ConversationHandler.END
     except (EscrowNotConfiguredError, P2PError) as e:
         logger.info(f"Native P2P trade not completed (escrow/validation): {e}")
         await query.edit_message_text(

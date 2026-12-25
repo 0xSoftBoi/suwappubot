@@ -30,7 +30,8 @@ from web3 import Web3
 from bot.config.chains import get_chain_by_name
 from bot.config.settings import settings
 from bot.config.tokens import get_token_address, get_token_decimals
-from bot.services.hot_wallet import hot_wallet_service
+from bot.services.evm_broadcast import broadcast_signed_tx
+from bot.services.hot_wallet import PostBroadcastAmbiguous, hot_wallet_service
 from bot.services.p2p_service import P2PError
 from bot.services.rpc_manager import rpc_manager
 from bot.services.wallet import WalletService
@@ -114,8 +115,13 @@ async def _lock_from_seller(
     raw = bytes.fromhex(signed_hex.replace("0x", ""))
 
     def _broadcast() -> str:
-        tx_hash = web3.eth.send_raw_transaction(raw)
-        receipt = web3.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
+        tx_hash = broadcast_signed_tx(web3, raw, chain)
+        try:
+            receipt = web3.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
+        except Exception as e:
+            raise PostBroadcastAmbiguous(
+                f"No receipt yet for escrow lock on {chain}: {e}", tx_hash=Web3.to_hex(tx_hash)
+            ) from e
         if receipt.get("status") != 1:
             raise EscrowConfigError(f"Escrow lock tx reverted on-chain: {tx_hash.hex()}")
         return tx_hash.hex()

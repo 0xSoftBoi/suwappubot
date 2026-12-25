@@ -32,6 +32,8 @@ from bot.models.p2p import (
     P2POfferStatus,
     P2PTradeStatus,
 )
+from bot.services.evm_broadcast import is_definite_rejection
+from bot.services.hot_wallet import PostBroadcastAmbiguous
 from bot.services.p2p_providers import (
     P2POfferQuote,
     noones_client,
@@ -48,6 +50,11 @@ class P2PError(Exception):
 
 class EscrowNotConfiguredError(P2PError):
     """Raised when a native escrow lock/release is attempted with no executor."""
+
+
+def _may_have_been_sent(error: Exception) -> bool:
+    """True when an escrow payout failed in a way that may still have paid out."""
+    return isinstance(error, PostBroadcastAmbiguous) and not is_definite_rejection(error.__cause__)
 
 
 def _restricted_regions() -> set[str]:
@@ -595,18 +602,24 @@ class P2PService:
         # Atomic compare-and-set: only one caller can reserve the trade for release.
         # Guards against double-release (admin retry / two operators) draining the
         # omnibus escrow wallet. Reservation is keyed on escrow_release_tx being NULL,
-        # so a recorded release can never be repeated; a transient on-chain failure
-        # leaves the trade RELEASED-but-unrecorded and is safely retryable.
+        # so a recorded release can never be repeated; a failure before anything was
+        # sent leaves the trade RELEASED-but-unrecorded and is safely retryable. A
+        # payout whose outcome is unknown is held instead (_hold_unconfirmed_payout).
         if not await self._reserve_for_release(trade_id):
             raise P2PError(
                 "Trade is not in a releasable state (already released, cancelled, "
                 "or not yet escrowed)."
             )
-        tx_hash = await self.escrow.release(
-            buyer_address=buyer_address,
-            amount=trade.crypto_amount,
-            chain=trade.crypto_chain,
-        )
+        try:
+            tx_hash = await self.escrow.release(
+                buyer_address=buyer_address,
+                amount=trade.crypto_amount,
+                chain=trade.crypto_chain,
+            )
+        except Exception as e:
+            if _may_have_been_sent(e):
+                raise await self._hold_unconfirmed_payout(trade_id, e) from e
+            raise
         completed = await self._update_trade(
             trade_id,
             status=P2PTradeStatus.COMPLETED.value,
@@ -685,11 +698,16 @@ class P2PService:
             seller_address = self._resolve_payout(trade.seller_address, seller_address, "seller")
             if not await self._reserve_for_cancel(trade_id):
                 raise P2PError("Trade is not in a refundable state (already settled or cancelled).")
-            await self.escrow.refund(
-                seller_address=seller_address,
-                amount=trade.crypto_amount,
-                chain=trade.crypto_chain,
-            )
+            try:
+                await self.escrow.refund(
+                    seller_address=seller_address,
+                    amount=trade.crypto_amount,
+                    chain=trade.crypto_chain,
+                )
+            except Exception as e:
+                if _may_have_been_sent(e):
+                    raise await self._hold_unconfirmed_payout(trade_id, e) from e
+                raise
             return await self.get_trade(trade_id)
         return await self._update_trade(trade_id, status=P2PTradeStatus.CANCELLED.value)
 
@@ -783,7 +801,9 @@ class P2PService:
                     seller_address=payout, amount=trade.crypto_amount, chain=trade.crypto_chain
                 )
                 final_status = P2PTradeStatus.CANCELLED.value
-        except Exception:
+        except Exception as e:
+            if _may_have_been_sent(e):
+                raise await self._hold_unconfirmed_payout(trade_id, e) from e
             # On-chain move failed (no funds moved — escrow_release_tx still NULL).
             # Revert the reservation so the dispute stays resolvable/retryable rather
             # than stranding the escrow in a terminal state.
@@ -903,6 +923,24 @@ class P2PService:
         if not trade:
             raise P2PError(f"Trade {trade_id} not found.")
         return trade
+
+    async def _hold_unconfirmed_payout(self, trade_id: int, error: Exception) -> P2PError:
+        """Park a trade whose escrow payout may already be on-chain.
+
+        RESOLVING plus a recorded hash is a state no money-moving path accepts,
+        so the payout can't be repeated until someone has checked the hash.
+        Returns the error for the caller to raise.
+        """
+        tx_hash = getattr(error, "tx_hash", None)
+        await self._update_trade(
+            trade_id, status=P2PTradeStatus.RESOLVING.value, escrow_release_tx=tx_hash
+        )
+        logger.error("P2P trade %s: escrow payout outcome unknown, tx %s", trade_id, tx_hash)
+        return P2PError(
+            f"The payout for trade {trade_id} was sent but its result is unknown. "
+            f"Check transaction {tx_hash} before doing anything else. The trade is on "
+            "hold so it can't be paid twice."
+        )
 
     async def _reserve_for_release(self, trade_id: int) -> bool:
         """Atomically move a native trade to RELEASED iff it is releasable.
