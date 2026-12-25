@@ -74,8 +74,8 @@ const PERPS_POSITIONS = [
 ]
 
 const PERPS_ORDERS = [
-  { orderId: '88213', market: 'BTC-USD', side: 'buy', size: 0.05, price: 65000, orderType: 'Limit', reduceOnly: false, isTrigger: false, triggerPrice: null },
-  { orderId: '88214', market: 'ETH-USD', side: 'sell', size: 4.2, price: 3500, orderType: 'Take Profit Market', reduceOnly: true, isTrigger: true, triggerPrice: 3500 },
+  { orderId: '88213', market: 'BTC-USD', side: 'buy', size: 0.05, price: 65000, orderType: 'Limit', reduceOnly: false, isTrigger: false, triggerPrice: null, tpsl: null, wholePosition: false },
+  { orderId: '88214', market: 'ETH-USD', side: 'sell', size: 4.2, price: 3500, orderType: 'Take Profit Market', reduceOnly: true, isTrigger: true, triggerPrice: 3500, tpsl: 'tp', wholePosition: false },
 ]
 
 const PREDICT_MARKETS = [

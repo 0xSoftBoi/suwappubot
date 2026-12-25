@@ -655,8 +655,8 @@ async def perps_tpsl_input_handler(update: Update, context: ContextTypes.DEFAULT
                 tp_price=tp,
                 sl_price=sl,
             )
-            tp_str = f"${tp:,.2f}" if tp is not None else "cleared"
-            sl_str = f"${sl:,.2f}" if sl is not None else "cleared"
+            tp_str = f"${tp:,.2f}" if tp is not None else "unchanged"
+            sl_str = f"${sl:,.2f}" if sl is not None else "unchanged"
             await update.message.reply_text(
                 f"✅ *TP/SL updated*\n\nTake Profit: {safe_md(tp_str)}\nStop Loss: {safe_md(sl_str)}",
                 parse_mode="Markdown",

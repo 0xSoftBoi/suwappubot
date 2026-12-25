@@ -91,8 +91,9 @@ class PerpsMonitor:
 
             hl_address = account.hl_address
 
-        # Get live positions from HyperLiquid
-        hl_positions = await hyperliquid_client.get_open_positions(hl_address)
+        # A failed read must raise (the caller logs and retries next tick): an
+        # empty list below would close every position and tell the user so.
+        hl_positions = await hyperliquid_client.get_open_positions(hl_address, raise_on_error=True)
 
         with get_session() as session:
             local_positions = (
@@ -114,13 +115,15 @@ class PerpsMonitor:
                     old_pnl = float(local_pos.unrealized_pnl or 0)  # noqa: F841
                     new_pnl = float(hl_match.get("unrealized_pnl", 0))
 
-                    local_pos.mark_price = Decimal(str(hl_match.get("entry_price", 0)))
+                    live_mark = hl_match.get("mark_price")
+                    if live_mark:
+                        local_pos.mark_price = Decimal(str(live_mark))
                     local_pos.unrealized_pnl = Decimal(str(new_pnl))
                     local_pos.liquidation_price = Decimal(str(hl_match.get("liquidation_price", 0)))
                     local_pos.size = Decimal(str(hl_match.get("size", float(local_pos.size))))
 
                     # Check TP/SL triggers (if not handled by exchange)
-                    mark = float(local_pos.mark_price or 0)
+                    mark = float(live_mark or 0)
                     if local_pos.tp_price and mark > 0:
                         tp = float(local_pos.tp_price)
                         if (local_pos.side == "long" and mark >= tp) or (

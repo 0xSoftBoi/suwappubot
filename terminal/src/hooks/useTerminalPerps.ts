@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../lib/api'
 import { useAuth } from '../contexts/AuthContext'
-import type { PerpsExecuteParams } from '../types/api'
+import type { PerpsExecuteParams, PerpsTpSlParams } from '../types/api'
 
 // HyperLiquid connection status for the signed-in user. Gates the perps order
 // ticket: until the user connects their HL API wallet, execution is unavailable
@@ -81,10 +81,9 @@ export function useCancelPerpsOrder() {
 export function useSetPerpsTpSl() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (params: { positionId: number; takeProfit?: number; stopLoss?: number }) =>
-      api.setPerpsTpSl(params),
-    onSuccess: () => {
-      // Both the resting triggers and the position's stored prices moved.
+    mutationFn: (params: PerpsTpSlParams) => api.setPerpsTpSl(params),
+    // Settled, not success: a failed change may have moved one of two levels.
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ['terminal-perps-orders'] })
       queryClient.invalidateQueries({ queryKey: ['terminal-perps-positions'] })
     },
@@ -97,6 +96,8 @@ export function useClosePerps() {
     mutationFn: ({ positionId, percent }: { positionId: number; percent?: number }) =>
       api.closePerps(positionId, percent),
     onSuccess: () => {
+      // A full close also cancels the position's TP/SL triggers.
+      queryClient.invalidateQueries({ queryKey: ['terminal-perps-orders'] })
       queryClient.invalidateQueries({ queryKey: ['terminal-perps-positions'] })
     },
   })

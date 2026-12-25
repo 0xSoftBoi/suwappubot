@@ -1,146 +1,77 @@
-import { Fragment, useState } from 'react'
+import { Fragment, useId, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import toast from 'react-hot-toast'
 import { api } from '../../lib/api'
 import type { HLMarket, TerminalPerpsPosition } from '../../types/api'
 import { useAuth } from '../../contexts/AuthContext'
+import { useIsMobile } from '../../hooks/useIsMobile'
 import {
   useTerminalPerpsPositions,
+  useTerminalPerpsOrders,
   useClosePerps,
-  useSetPerpsTpSl,
 } from '../../hooks/useTerminalPerps'
-import { perpsRoutesAvailable } from '../../lib/perpsApi'
-import { TerminalEmptyState, TerminalSkeletonRows } from '../foundation'
+import {
+  formatPerpPrice,
+  formatSignedUsd,
+  pnlAt,
+  protectionLevel,
+  type ProtectionKind,
+  type ProtectionLevel,
+} from '../../lib/perpsProtection'
+import { TerminalButton, TerminalEmptyState, TerminalSkeletonRows } from '../foundation'
+import { TpSlEditor } from './TpSlEditor'
 
 const CLOSE_STEPS = [25, 50, 100]
+const TH = 'terminal-theme-caption px-3 py-2 text-[10px] uppercase'
+const EXTERNAL_NOTE = 'Not opened through Suwappu. Manage it on HyperLiquid.'
 
 // Number of columns in the positions table — drives the inline editor's colSpan.
 const COL_COUNT = 10
 
-// TP/SL editor state, keyed by row. Each level submits to /terminal/perps/tpsl,
-// which rests a reduce-only trigger on HyperLiquid for the whole position —
-// there is no partial-size trigger, so the editor only asks for prices.
-interface TpSlDraft {
-  takeProfitPrice: string
-  stopLossPrice: string
-}
+type Levels = Record<ProtectionKind, ProtectionLevel | null>
 
-const EMPTY_DRAFT: TpSlDraft = {
-  takeProfitPrice: '',
-  stopLossPrice: '',
+function usd(price: number | null): string {
+  const text = formatPerpPrice(price)
+  return text === '—' ? text : `$${text}`
 }
-
-const TPSL_DISABLED_TOOLTIP = 'Perps routes are offline right now'
 
 // Live perp positions for the signed-in user. Mark price is overlaid from the
-// live markets feed (the HL open-positions endpoint doesn't return a mark), so
-// PnL/mark stay fresh. Each row can be closed 25/50/100% and has an inline
-// TP/SL editor.
+// live markets feed so PnL stays fresh between position polls. Each position can
+// be closed 25/50/100% and has an inline TP/SL editor. Narrow screens get cards
+// because ten columns cannot fit a phone.
 export function PerpsPositions() {
   const { isAuthenticated } = useAuth()
-  const { data: positions, isLoading } = useTerminalPerpsPositions()
+  const isMobile = useIsMobile()
+  const editorBaseId = useId()
+  const { data: positions, isLoading, isError, refetch } = useTerminalPerpsPositions()
+  const { data: orders, isError: ordersFailed } = useTerminalPerpsOrders()
   const close = useClosePerps()
   const [closingId, setClosingId] = useState<number | null>(null)
+  const [openEditor, setOpenEditor] = useState<string | null>(null)
 
-  // Which row's TP/SL editor is open, and the in-progress drafts per row.
-  const [openTpSl, setOpenTpSl] = useState<string | null>(null)
-  const [drafts, setDrafts] = useState<Record<string, TpSlDraft>>({})
-  const getDraft = (key: string): TpSlDraft => drafts[key] ?? EMPTY_DRAFT
-  const updateDraft = (key: string, patch: Partial<TpSlDraft>) =>
-    setDrafts((prev) => ({ ...prev, [key]: { ...getDraft(key), ...patch } }))
-
-  const setTpSl = useSetPerpsTpSl()
-  const [tpSlError, setTpSlError] = useState<string | null>(null)
-  const [tpSlErrorKey, setTpSlErrorKey] = useState<string | null>(null)
-
-  async function submitTpSl(pos: TerminalPerpsPosition, key: string, draft: TpSlDraft) {
-    setTpSlError(null)
-    setTpSlErrorKey(key)
-
-    // Positions opened outside Suwappu have no local row to attach triggers to.
-    if (pos.id === null) {
-      setTpSlError(
-        'This position was opened outside Suwappu, so levels cannot be set here. Manage it on HyperLiquid.',
-      )
-      return
-    }
-
-    // Parse before sending: a typo should be caught here, not by the exchange.
-    const parse = (raw: string, label: string): number | undefined => {
-      const trimmed = raw.trim()
-      if (!trimmed) return undefined
-      const value = Number(trimmed)
-      if (!Number.isFinite(value) || value <= 0) {
-        throw new Error(`Enter a ${label} price greater than zero.`)
-      }
-      return value
-    }
-
-    let takeProfit: number | undefined
-    let stopLoss: number | undefined
-    try {
-      takeProfit = parse(draft.takeProfitPrice, 'take profit')
-      stopLoss = parse(draft.stopLossPrice, 'stop loss')
-    } catch (e) {
-      setTpSlError((e as Error).message)
-      return
-    }
-
-    // A stop on the wrong side of the mark triggers the moment it rests, which
-    // closes the position instantly — catch it before it costs the user.
-    const mark = markFor(pos)
-    if (mark) {
-      const long = pos.side === 'long'
-      if (stopLoss !== undefined && (long ? stopLoss >= mark : stopLoss <= mark)) {
-        setTpSlError(
-          `A ${pos.side} stop must sit ${long ? 'below' : 'above'} the mark price of ${mark}.`,
-        )
-        return
-      }
-      if (takeProfit !== undefined && (long ? takeProfit <= mark : takeProfit >= mark)) {
-        setTpSlError(
-          `A ${pos.side} take profit must sit ${long ? 'above' : 'below'} the mark price of ${mark}.`,
-        )
-        return
-      }
-    }
-
-    try {
-      await setTpSl.mutateAsync({ positionId: pos.id, takeProfit, stopLoss })
-      toast.success(`Levels set on ${pos.market}`)
-      setOpenTpSl(null)
-    } catch (e) {
-      const detail = (e as { detail?: string })?.detail
-      setTpSlError(detail ?? 'The levels could not be set. Your existing protection is unchanged.')
-    }
-  }
-
-  // Live marks to overlay onto positions (backend returns mark == entry).
   const { data: markets } = useQuery({
     queryKey: ['perps-markets'],
     queryFn: () => api.getPerpsMarkets(),
     enabled: isAuthenticated,
     staleTime: 15_000,
+    refetchInterval: 20_000,
   })
 
-  function markFor(pos: TerminalPerpsPosition): number {
+  function markFor(pos: TerminalPerpsPosition): number | null {
     const m = markets?.find((mk: HLMarket) => mk.name === pos.market)
-    return m?.markPrice || pos.markPrice
-  }
-
-  // Recompute unrealized PnL from the live mark so it doesn't look stale.
-  function pnlFor(pos: TerminalPerpsPosition): number {
-    const mark = markFor(pos)
-    if (!mark || !pos.entryPrice) return pos.unrealizedPnl
-    const dir = pos.side === 'long' ? 1 : -1
-    return dir * (mark - pos.entryPrice) * pos.size
+    return m?.markPrice || pos.markPrice || null
   }
 
   async function doClose(positionId: number, percent: number) {
     setClosingId(positionId)
     try {
-      await close.mutateAsync({ positionId, percent })
-      toast.success(percent === 100 ? 'Position closed' : `Closed ${percent}%`)
+      const { result } = await close.mutateAsync({ positionId, percent })
+      const closed = result?.percent_closed ?? percent
+      if (closed < percent) {
+        toast(`Only ${closed.toFixed(1)}% filled. The rest of the position is still open.`)
+      } else {
+        toast.success(percent === 100 ? 'Position closed' : `Closed ${percent}%`)
+      }
     } catch (e) {
       toast.error((e as { detail?: string })?.detail || 'Could not close position')
     } finally {
@@ -162,8 +93,24 @@ export function PerpsPositions() {
   if (isLoading) {
     return (
       <div className="p-3">
-        <TerminalSkeletonRows rows={4} columns={6} label="Loading positions" />
+        <TerminalSkeletonRows rows={4} columns={isMobile ? 3 : 6} label="Loading positions" />
       </div>
+    )
+  }
+
+  if (isError && !positions) {
+    return (
+      <TerminalEmptyState
+        className="h-full"
+        kicker="Perps"
+        title="Your positions could not be loaded"
+        description="HyperLiquid did not answer. Any open positions and their levels are not affected."
+        action={
+          <TerminalButton variant="secondary" onClick={() => refetch()}>
+            Try again
+          </TerminalButton>
+        }
+      />
     )
   }
 
@@ -178,95 +125,234 @@ export function PerpsPositions() {
     )
   }
 
+  const rows = positions.map((pos) => {
+    const mark = markFor(pos)
+    const key = pos.id != null ? String(pos.id) : `${pos.market}-${pos.side}`
+    const levels: Levels | undefined = orders && {
+      tp: protectionLevel(orders, pos, 'tp'),
+      sl: protectionLevel(orders, pos, 'sl'),
+    }
+    return {
+      pos,
+      key,
+      mark,
+      levels,
+      pnl:
+        mark && pos.entryPrice
+          ? pnlAt(pos.side, pos.entryPrice, mark, pos.size)
+          : pos.unrealizedPnl,
+      isOpen: openEditor === key,
+      editorId: `${editorBaseId}-${key}`,
+    }
+  })
+  type Row = (typeof rows)[number]
+
+  const sideTag = (side: TerminalPerpsPosition['side']) => (
+    <span
+      className={`font-mono text-[11px] font-semibold ${side === 'long' ? 'text-bull' : 'text-bear'}`}
+    >
+      <span aria-hidden="true">{side === 'long' ? '▲' : '▼'}</span> {side.toUpperCase()}
+    </span>
+  )
+
+  const pnlText = (pnl: number) => (
+    <span className={`font-mono font-semibold tnum ${pnl >= 0 ? 'text-bull' : 'text-bear'}`}>
+      <span aria-hidden="true">{pnl >= 0 ? '▲' : '▼'}</span> {formatSignedUsd(pnl)}
+    </span>
+  )
+
+  const levelText = (kind: ProtectionKind, { levels }: Row) => {
+    const level = levels?.[kind]
+    const name = kind === 'tp' ? 'TP' : 'SL'
+    return (
+      <span className="block whitespace-nowrap font-mono text-[11px] tnum">
+        <span className="text-terminal-text-muted">{name}</span>{' '}
+        {level ? (
+          <span className="text-terminal-text">
+            {usd(level.price)}
+            {level.count > 1 && ` +${level.count - 1}`}
+            {!level.coversPosition && <span className="text-terminal-warn"> partial</span>}
+          </span>
+        ) : levels ? (
+          <span className="text-terminal-text-secondary">not set</span>
+        ) : (
+          <span
+            className="text-terminal-text-muted"
+            title={ordersFailed ? 'Could not load your levels from HyperLiquid' : 'Loading'}
+          >
+            —
+          </span>
+        )}
+      </span>
+    )
+  }
+
+  const editButton = ({ key, pos, isOpen, editorId }: Row, className = '') => (
+    <button
+      type="button"
+      onClick={() => setOpenEditor(isOpen ? null : key)}
+      data-testid="perps-tpsl-toggle"
+      aria-expanded={isOpen}
+      aria-controls={isOpen ? editorId : undefined}
+      aria-label={`Edit take profit and stop loss for ${pos.market}`}
+      className={`rounded-terminal-control border px-2 py-1 text-[11px] transition-colors ${
+        isOpen
+          ? 'accent-wash border-terminal-border-active text-terminal-accent'
+          : 'border-terminal-border text-terminal-text-secondary hover:text-terminal-text'
+      } ${className}`}
+    >
+      Edit TP/SL
+    </button>
+  )
+
+  const closeButtons = ({ pos }: Row, className: string) =>
+    CLOSE_STEPS.map((pct) => {
+      const busy = closingId === pos.id && close.isPending
+      return (
+        <button
+          key={pct}
+          type="button"
+          onClick={() => doClose(pos.id as number, pct)}
+          disabled={busy}
+          aria-label={pct === 100 ? `Close ${pos.market}` : `Close ${pct}% of ${pos.market}`}
+          className={`rounded-terminal-control border border-terminal-border font-mono text-[10px] tnum text-terminal-text-secondary transition-colors hover:border-bear hover:text-terminal-text disabled:cursor-not-allowed disabled:opacity-50 ${className}`}
+        >
+          {busy ? '…' : pct === 100 ? 'Close' : `${pct}%`}
+        </button>
+      )
+    })
+
+  const editor = ({ pos, mark, levels }: Row) => (
+    <TpSlEditor
+      position={pos}
+      mark={mark}
+      levels={levels}
+      onClose={() => setOpenEditor(null)}
+    />
+  )
+
+  if (isMobile) {
+    return (
+      <ul className="divide-y divide-terminal-border text-xs" data-testid="perps-positions-list">
+        {rows.map((row) => {
+          const { pos, mark, pnl } = row
+          return (
+            <li key={row.key} className="space-y-3 px-3 py-3" data-testid="perps-position-row">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-semibold text-terminal-text">
+                    {pos.market}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {sideTag(pos.side)}
+                    <span className="font-mono text-[11px] tnum text-terminal-text-secondary">
+                      {pos.leverage}×
+                    </span>
+                  </div>
+                </div>
+                <div className="shrink-0 text-right text-sm">{pnlText(pnl)}</div>
+              </div>
+
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5">
+                {[
+                  ['Size', String(pos.size)],
+                  ['Entry', usd(pos.entryPrice)],
+                  ['Mark', usd(mark)],
+                  ['Liq. price', usd(pos.liquidationPrice)],
+                ].map(([label, value]) => (
+                  <div key={label} className="flex justify-between gap-2">
+                    <dt className="text-terminal-text-muted">{label}</dt>
+                    <dd className="font-mono tnum text-terminal-text">{value}</dd>
+                  </div>
+                ))}
+              </dl>
+
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  {levelText('tp', row)}
+                  {levelText('sl', row)}
+                </div>
+                {pos.id != null && editButton(row, 'min-h-[36px] px-3')}
+              </div>
+
+              {pos.id != null ? (
+                <div className="grid grid-cols-3 gap-2">
+                  {closeButtons(row, 'min-h-[36px] px-2 text-[12px]')}
+                </div>
+              ) : (
+                <p className="text-[11px] text-terminal-text-muted">{EXTERNAL_NOTE}</p>
+              )}
+
+              {row.isOpen && (
+                <div
+                  id={row.editorId}
+                  data-testid="perps-tpsl-editor"
+                  className="hairline rounded-terminal-inset bg-terminal-bg/40 p-3"
+                >
+                  {editor(row)}
+                </div>
+              )}
+            </li>
+          )
+        })}
+      </ul>
+    )
+  }
+
   return (
     <table className="w-full text-xs" data-testid="perps-positions-table">
       <thead>
         <tr className="hairline-b text-terminal-text-muted">
-          <th className="terminal-theme-caption px-3 py-2 text-left text-[10px] uppercase">Market</th>
-          <th className="terminal-theme-caption px-3 py-2 text-left text-[10px] uppercase">Side</th>
-          <th className="terminal-theme-caption px-3 py-2 text-right text-[10px] uppercase">Size</th>
-          <th className="terminal-theme-caption px-3 py-2 text-right text-[10px] uppercase">Lev</th>
-          <th className="terminal-theme-caption px-3 py-2 text-right text-[10px] uppercase">Entry</th>
-          <th className="terminal-theme-caption px-3 py-2 text-right text-[10px] uppercase">Mark</th>
-          <th className="terminal-theme-caption px-3 py-2 text-right text-[10px] uppercase">PnL</th>
-          <th className="terminal-theme-caption px-3 py-2 text-right text-[10px] uppercase">
-            Liq. price
-          </th>
-          <th className="terminal-theme-caption px-3 py-2 text-right text-[10px] uppercase">TP/SL</th>
-          <th className="terminal-theme-caption px-3 py-2 text-right text-[10px] uppercase">Close</th>
+          <th className={`${TH} text-left`}>Market</th>
+          <th className={`${TH} text-left`}>Side</th>
+          <th className={`${TH} text-right`}>Size</th>
+          <th className={`${TH} text-right`}>Lev</th>
+          <th className={`${TH} text-right`}>Entry</th>
+          <th className={`${TH} text-right`}>Mark</th>
+          <th className={`${TH} text-right`}>PnL</th>
+          <th className={`${TH} text-right`}>Liq. price</th>
+          <th className={`${TH} text-right`}>TP/SL</th>
+          <th className={`${TH} text-right`}>Close</th>
         </tr>
       </thead>
       <tbody>
-        {positions.map((pos) => {
-          const mark = markFor(pos)
-          const pnl = pnlFor(pos)
-          const closeable = pos.id != null
-          const busy = closingId === pos.id && close.isPending
-          const rowKey = pos.id != null ? String(pos.id) : `${pos.market}-${pos.side}`
-          const isOpen = openTpSl === rowKey
-          const draft = getDraft(rowKey)
+        {rows.map((row) => {
+          const { pos, mark, pnl } = row
           return (
-            <Fragment key={rowKey}>
+            <Fragment key={row.key}>
               <tr className="hairline-b terminal-row" data-testid="perps-position-row">
                 <td className="px-3 py-2 font-medium text-terminal-text">{pos.market}</td>
-                <td className="px-3 py-2">
-                  <span
-                    className={`font-mono text-[11px] font-semibold ${pos.side === 'long' ? 'text-bull' : 'text-bear'}`}
-                  >
-                    <span aria-hidden="true">{pos.side === 'long' ? '▲' : '▼'}</span>{' '}
-                    {pos.side.toUpperCase()}
-                  </span>
-                </td>
-                <td className="px-3 py-2 text-right font-mono tnum">{pos.size.toFixed(4)}</td>
+                <td className="px-3 py-2">{sideTag(pos.side)}</td>
+                <td className="px-3 py-2 text-right font-mono tnum">{pos.size}</td>
                 <td className="px-3 py-2 text-right">
                   <span className="rounded bg-terminal-bg-tertiary/70 px-1.5 py-0.5 font-mono text-[10px] tnum text-terminal-text-secondary">
-                    {pos.leverage.toFixed(1)}×
+                    {pos.leverage}×
                   </span>
                 </td>
-                <td className="px-3 py-2 text-right font-mono tnum">${pos.entryPrice.toFixed(2)}</td>
-                <td className="px-3 py-2 text-right font-mono tnum">${mark.toFixed(2)}</td>
-                <td
-                  className={`px-3 py-2 text-right font-mono font-semibold tnum ${pnl >= 0 ? 'text-bull' : 'text-bear'}`}
-                >
-                  <span aria-hidden="true">{pnl >= 0 ? '▲' : '▼'}</span> {pnl >= 0 ? '+' : '−'}$
-                  {Math.abs(pnl).toFixed(2)}
-                </td>
+                <td className="px-3 py-2 text-right font-mono tnum">{usd(pos.entryPrice)}</td>
+                <td className="px-3 py-2 text-right font-mono tnum">{usd(mark)}</td>
+                <td className="px-3 py-2 text-right">{pnlText(pnl)}</td>
                 <td className="px-3 py-2 text-right font-mono tnum text-terminal-text-secondary">
-                  ${pos.liquidationPrice.toFixed(2)}
-                </td>
-                <td className="px-3 py-2 text-right">
-                  <button
-                    onClick={() => setOpenTpSl(isOpen ? null : rowKey)}
-                    data-testid="perps-tpsl-toggle"
-                    aria-expanded={isOpen}
-                    className={`rounded-terminal-control border px-2 py-1 text-[11px] transition-colors
-                      ${
-                        isOpen
-                          ? 'accent-wash border-terminal-border-active text-terminal-accent'
-                          : 'border-terminal-border text-terminal-text-secondary hover:text-terminal-text'
-                      }`}
-                  >
-                    TP/SL
-                  </button>
+                  {usd(pos.liquidationPrice)}
                 </td>
                 <td className="px-3 py-2">
-                  {closeable ? (
+                  <div className="flex items-center justify-end gap-2 text-right">
+                    <div>
+                      {levelText('tp', row)}
+                      {levelText('sl', row)}
+                    </div>
+                    {pos.id != null && editButton(row)}
+                  </div>
+                </td>
+                <td className="px-3 py-2">
+                  {pos.id != null ? (
                     <div className="flex items-center justify-end gap-1">
-                      {CLOSE_STEPS.map((pct) => (
-                        <button
-                          key={pct}
-                          onClick={() => doClose(pos.id as number, pct)}
-                          disabled={busy}
-                          className="rounded-terminal-control border border-terminal-border px-1.5 py-1 font-mono text-[10px] tnum text-terminal-text-secondary transition-colors hover:border-bear hover:text-terminal-text disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          {busy ? '…' : pct === 100 ? 'Close' : `${pct}%`}
-                        </button>
-                      ))}
+                      {closeButtons(row, 'px-1.5 py-1')}
                     </div>
                   ) : (
                     <span
                       className="block text-right text-[10px] text-terminal-text-muted"
-                      title="Opened outside Suwappu — manage on HyperLiquid"
+                      title={EXTERNAL_NOTE}
                     >
                       external
                     </span>
@@ -274,96 +360,14 @@ export function PerpsPositions() {
                 </td>
               </tr>
 
-              {/* Inline TP/SL editor row. Full UI; the "Set" action is gated the
-                  same honest way execution is — disabled with a clear tooltip
-                  while /webapp/me/perps/tpsl does not exist. */}
-              {isOpen && (
-                <tr className="hairline-b bg-terminal-bg/40" data-testid="perps-tpsl-editor">
+              {row.isOpen && (
+                <tr
+                  id={row.editorId}
+                  className="hairline-b bg-terminal-bg/40"
+                  data-testid="perps-tpsl-editor"
+                >
                   <td colSpan={COL_COUNT} className="px-3 py-3">
-                    <div className="mb-2.5 flex items-center gap-2">
-                      <span className="terminal-theme-caption text-[10px] uppercase">
-                        TP / SL — {pos.market}
-                      </span>
-                      {!perpsRoutesAvailable() && (
-                        <span
-                          aria-disabled="true"
-                          title={TPSL_DISABLED_TOOLTIP}
-                          className="hairline rounded-terminal-pill px-2 py-0.5 text-[10px] font-medium text-terminal-text-muted"
-                        >
-                          Unavailable — perps routes are offline
-                        </span>
-                      )}
-                    </div>
-                    <div className="grid grid-cols-2 gap-4">
-                      {/* Take Profit */}
-                      <div className="space-y-1.5">
-                        <span className="text-[11px] font-medium text-bull">Take Profit</span>
-                        <div className="flex gap-1.5">
-                          <input
-                            type="text"
-                            inputMode="decimal"
-                            value={draft.takeProfitPrice}
-                            onChange={(e) => updateDraft(rowKey, { takeProfitPrice: e.target.value })}
-                            placeholder="Trigger price"
-                            data-testid="perps-tp-price"
-                            className="terminal-input w-full py-1 font-mono text-xs tnum"
-                          />
-                        </div>
-                      </div>
-
-                      {/* Stop Loss */}
-                      <div className="space-y-1.5">
-                        <span className="text-[11px] font-medium text-bear">Stop Loss</span>
-                        <div className="flex gap-1.5">
-                          <input
-                            type="text"
-                            inputMode="decimal"
-                            value={draft.stopLossPrice}
-                            onChange={(e) => updateDraft(rowKey, { stopLossPrice: e.target.value })}
-                            placeholder="Trigger price"
-                            data-testid="perps-sl-price"
-                            className="terminal-input w-full py-1 font-mono text-xs tnum"
-                          />
-                        </div>
-                      </div>
-                    </div>
-
-                    {tpSlError && rowKey === tpSlErrorKey ? (
-                      <p
-                        role="alert"
-                        data-testid="perps-tpsl-error"
-                        className="mt-2.5 text-[11px] leading-[1.45] text-bear"
-                      >
-                        {tpSlError}
-                      </p>
-                    ) : null}
-
-                    <div className="mt-3 flex items-center justify-end gap-2">
-                      <span className="mr-auto text-[10px] text-terminal-text-muted">
-                        Each level rests on HyperLiquid as a reduce-only trigger for the full
-                        position. Leave a field blank to keep that level as it is.
-                      </span>
-                      <button
-                        onClick={() => setOpenTpSl(null)}
-                        data-testid="perps-tpsl-cancel"
-                        className="rounded-terminal-control border border-terminal-border px-3 py-1 text-[11px] text-terminal-text-secondary transition-colors hover:text-terminal-text"
-                      >
-                        Hide
-                      </button>
-                      <button
-                        onClick={() => submitTpSl(pos, rowKey, draft)}
-                        data-testid="perps-tpsl-set"
-                        disabled={
-                          !perpsRoutesAvailable() ||
-                          setTpSl.isPending ||
-                          (!draft.takeProfitPrice.trim() && !draft.stopLossPrice.trim())
-                        }
-                        title={perpsRoutesAvailable() ? undefined : TPSL_DISABLED_TOOLTIP}
-                        className="rounded-terminal-control bg-terminal-accent px-3 py-1 text-[11px] font-semibold text-terminal-on-accent transition-colors hover:bg-terminal-accent-bright active:translate-y-px disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        {setTpSl.isPending ? 'Setting…' : 'Set levels'}
-                      </button>
-                    </div>
+                    <div className="max-w-3xl">{editor(row)}</div>
                   </td>
                 </tr>
               )}

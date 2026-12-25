@@ -3,13 +3,13 @@ import toast from 'react-hot-toast'
 import type { TerminalPerpsOrder } from '../../types/api'
 import { useAuth } from '../../contexts/AuthContext'
 import { useTerminalPerpsOrders, useCancelPerpsOrder } from '../../hooks/useTerminalPerps'
-import { TerminalEmptyState, TerminalSkeletonRows } from '../foundation'
+import { TerminalButton, TerminalEmptyState, TerminalSkeletonRows } from '../foundation'
 
 // Resting HyperLiquid orders (limit entries + TP/SL triggers) for the signed-in
 // user, each cancellable. Pairs with the positions table in the perps desk.
 export function PerpsOpenOrders() {
   const { isAuthenticated } = useAuth()
-  const { data: orders, isLoading } = useTerminalPerpsOrders()
+  const { data: orders, isLoading, isError, refetch } = useTerminalPerpsOrders()
   const cancel = useCancelPerpsOrder()
   const [cancellingId, setCancellingId] = useState<string | null>(null)
 
@@ -41,6 +41,22 @@ export function PerpsOpenOrders() {
       <div className="p-3">
         <TerminalSkeletonRows rows={4} columns={5} label="Loading orders" />
       </div>
+    )
+  }
+
+  if (isError && !orders) {
+    return (
+      <TerminalEmptyState
+        className="h-full"
+        kicker="Perps"
+        title="Your open orders could not be loaded"
+        description="HyperLiquid did not answer. Resting orders and TP/SL levels are not affected."
+        action={
+          <TerminalButton variant="secondary" onClick={() => refetch()}>
+            Try again
+          </TerminalButton>
+        }
+      />
     )
   }
 
