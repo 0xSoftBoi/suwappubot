@@ -2693,7 +2693,9 @@ agentRoutes.post('/execute', async (c) => {
 			const gateResponse = await enforcePolicyGateForFreshQuote(
 				c,
 				agentIdentifierOf(agent),
-				null, // requireAgentKey: an organisation key never reaches this route
+				// requireAgentKey: an organisation key never reaches this route, so the
+				// org can only come from the agent's own link (as in MCP execute_swap).
+				agent.organizationId ?? null,
 				quote,
 				false,
 				wallet_address,

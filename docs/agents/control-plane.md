@@ -78,9 +78,10 @@ is flagged here rather than asserted as working — verify against the current
 
 `orgId` for the REST swap routes comes from `apiKeyCtx.orgId` (org API key
 auth), else from `agent.organizationId` (the agent's own
-`agents.organization_id`, set independently of any API key). MCP `execute_swap`
-uses `agent.organizationId` — see `routes/mcp.ts::handleExecuteSwap`. With org
-context the org's rows apply together with the agent's own org-less rows.
+`agents.organization_id`, set independently of any API key). `POST /execute`
+(agent keys only) and MCP `execute_swap` use `agent.organizationId` — see
+`routes/mcp.ts::handleExecuteSwap`. With org context the org's rows apply
+together with the agent's own org-less rows.
 
 ## 3. Approval lifecycle
 
