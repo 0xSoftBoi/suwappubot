@@ -1051,6 +1051,9 @@ class HotWalletService:
                 CustodialBalance.chain == chain,
                 CustodialBalance.token_symbol == token_symbol,
             )
+            # Row lock (no-op on SQLite): this is a read-modify-write, so
+            # without it a concurrent debit of the same row could be overwritten.
+            .with_for_update()
             .first()
         )
 

@@ -5145,7 +5145,8 @@ async def get_stocks(
 
 
 # ---------------------------------------------------------------------------
-# Referral endpoints (read-only display; writes/claims stay in the Telegram bot)
+# Referral endpoints. Claiming from the web is off unless WEB_REFERRAL_CLAIM_ENABLED
+# is set; the Telegram bot's /ref claim works either way.
 # ---------------------------------------------------------------------------
 
 
@@ -5153,7 +5154,13 @@ async def get_stocks(
 async def webapp_referral_stats(
     auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
 ):
-    from bot.services.referral_service import referral_service
+    from bot.services.referral_service import (
+        CLAIM_PAYOUT_CHAIN,
+        CLAIM_PAYOUT_TOKEN,
+        CLAIM_REVIEW_THRESHOLD_USD,
+        MIN_CLAIM_USD,
+        referral_service,
+    )
     from bot.config.settings import settings
 
     user_id = _require_terminal_user(auth_payload)
@@ -5177,7 +5184,72 @@ async def webapp_referral_stats(
         "code_times_used": stats.get("code_times_used", 0),
         "tier": tier,
         "reward_rate_pct": reward_rate_pct,
+        "claim_enabled": settings.web_referral_claim_enabled,
+        "min_claim_usd": MIN_CLAIM_USD,
+        "claim_review_threshold_usd": CLAIM_REVIEW_THRESHOLD_USD,
+        "claim_token": CLAIM_PAYOUT_TOKEN,
+        "claim_chain": CLAIM_PAYOUT_CHAIN,
+        "held_for_review_usd": stats.get("held_for_review_usd", 0.0),
+        "last_claim": stats.get("last_claim"),
     }
+
+
+# Statuses that moved (or parked) money answer 200. The refusals change nothing
+# and answer 409, so a double click or a retry after a lost response is safe: the
+# rewards were already marked paid, and the second call finds none left.
+_REFERRAL_CLAIM_REFUSALS = {
+    "nothing_to_claim": (409, "There are no pending rewards to claim."),
+    "below_minimum": (409, "Your pending rewards are below the minimum claim."),
+    "error": (503, "Your balance could not be credited. Your rewards are still pending."),
+}
+
+
+@router.post("/referrals/claim")
+async def webapp_referral_claim(
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+):
+    """Claim every pending referral reward into the caller's custodial balance.
+
+    Takes no body on purpose: the user comes from the session and the amount from
+    the ledger, so nothing the client sends can influence either.
+    """
+    from bot.config.settings import settings
+    from bot.services.referral_service import (
+        CLAIM_PAYOUT_CHAIN,
+        CLAIM_PAYOUT_TOKEN,
+        referral_service,
+    )
+    from database.db import run_in_db
+
+    user_id = require_proof_of_possession(auth_payload)
+    if not settings.web_referral_claim_enabled:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "disabled",
+                "message": "Claiming here is turned off. Use /ref in the Telegram bot.",
+            },
+        )
+
+    try:
+        result = await run_in_db(referral_service.claim_rewards_result, user_id)
+    except Exception:
+        # The claim may have stopped part-way, so don't say the rewards are safe.
+        logger.exception("web referral claim failed for user %s", user_id)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "unknown",
+                "message": "We could not confirm this claim. Check your balance before retrying.",
+            },
+        )
+
+    payload = {**result, "token": CLAIM_PAYOUT_TOKEN, "chain": CLAIM_PAYOUT_CHAIN}
+    refusal = _REFERRAL_CLAIM_REFUSALS.get(result["status"])
+    if refusal:
+        status_code, message = refusal
+        raise HTTPException(status_code=status_code, detail={**payload, "message": message})
+    return payload
 
 
 @router.get("/referrals")
