@@ -92,7 +92,7 @@
   }
 }
 
-/* ── MarketProof skeleton (streamed fallback for the live-price fetch) ──── */
+/* ── Live-price skeleton (streamed fallback for the live-price fetch) ───── */
 .proofSkeleton {
   display: grid;
   gap: 14px;
