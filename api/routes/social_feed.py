@@ -351,7 +351,7 @@ async def add_signal(body: SignalRequest, user_id: int = Depends(current_user_id
                 if target_user == user_id:
                     raise HTTPException(status_code=400, detail="You can't mute yourself")
                 target = str(target_user)
-                label = preferences.feed_name(session, target_user)
+                label = preferences.feed_name(session, user_id, target_user)
             elif body.kind == MUTE_TOKEN:
                 if not body.chain or not body.token:
                     raise HTTPException(status_code=422, detail="chain and token are required")

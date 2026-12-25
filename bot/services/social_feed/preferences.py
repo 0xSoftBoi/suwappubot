@@ -13,7 +13,7 @@ from bot.models.copy_trading import TraderProfile
 from bot.models.social_feed import SocialPreference
 from bot.services.social_feed import names
 from bot.services.social_feed.serialize import iso, public_name
-from bot.services.social_feed.visibility import suspension_until
+from bot.services.social_feed.visibility import sharing_trader, suspension_until
 
 WEB_RECORD_LAG = timedelta(seconds=60)
 
@@ -61,13 +61,17 @@ def sharing_state(session: Session, user_id: int) -> dict:
     }
 
 
-def feed_name(session: Session, user_id: int) -> str:
-    pref = session.get(SocialPreference, user_id)
+def feed_name(session: Session, viewer_id: int, user_id: int) -> str:
+    """What this viewer may call a trader.
+
+    The chosen name belongs to the feed. Someone who isn't sharing, or who blocked
+    the viewer, is a number, and nothing tells those cases apart.
+    """
     profile = session.query(TraderProfile).filter(TraderProfile.user_id == user_id).first()
     if profile is None:
         return "Trader"
-    # The chosen name belongs to the feed; someone who isn't sharing is a number.
-    return public_name(profile, pref if pref and pref.share_trades else None)
+    seen = sharing_trader(session, viewer_id, profile.id)
+    return public_name(profile, seen[1] if seen else None)
 
 
 def set_sharing(
