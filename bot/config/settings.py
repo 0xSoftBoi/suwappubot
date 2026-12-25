@@ -30,6 +30,15 @@ class Settings(BaseSettings):
     webhook_secret_token: Optional[str] = Field(
         default=None, description="Secret token for webhook verification"
     )
+    # Hosted white-label bots (bot/services/tenant_bot_runtime.py)
+    tenant_bots_enabled: bool = Field(
+        default=False,
+        description="Answer messages for hosted white-label Telegram bots. Also set it on api-ts, which serves their dashboard API.",
+    )
+    tenant_bot_enc_key: Optional[str] = Field(
+        default=None,
+        description="Decrypts hosted bots' Telegram tokens. Must equal api-ts's TENANT_BOT_ENC_KEY.",
+    )
     bot_concurrent_updates: int = Field(
         default=256,
         description=(
