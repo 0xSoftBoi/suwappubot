@@ -1702,6 +1702,9 @@ export async function enforcePolicyGateForFreshQuote(
 			// operator's allowedContracts allowlist can never match — a configured
 			// control that silently enforces nothing.
 			contractAddress: evmQuote.transactionRequest?.to ?? null,
+			// A Tron leg pays an address other than the sender, so an operator's
+			// destination allowlist has to see it. Every other route pays the sender.
+			...(quoteTouchesTron(evmQuote) ? { destinationAddress: evmQuote._rawQuote?.action?.toAddress ?? null } : {}),
 		}
 	}
 
