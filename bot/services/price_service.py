@@ -1,5 +1,8 @@
 """Price fetching service using CoinGecko and caching."""
 
+import asyncio
+import logging
+
 import aiohttp
 from typing import Optional
 
@@ -8,6 +11,12 @@ from bot.utils.retry import async_retry
 from bot.utils.rate_limiter import api_limiter
 from bot.utils.performance import track_time, MetricNames
 from bot.utils.http_client import get_session as get_http_session
+
+logger = logging.getLogger(__name__)
+
+# Ceiling on one shared background fetch (see PriceService.get_price_within), so
+# that an in-flight entry always goes away even if the rate limiter is backed up.
+SHARED_FETCH_TIMEOUT = 30.0
 
 # Token to CoinGecko ID mapping
 TOKEN_TO_COINGECKO = {
@@ -56,7 +65,8 @@ class PriceService:
     COINGECKO_API = "https://api.coingecko.com/api/v3"
 
     def __init__(self):
-        pass
+        # One running fetch per (event loop, token); see get_price_within.
+        self._inflight: dict[tuple[asyncio.AbstractEventLoop, str], asyncio.Task] = {}
 
     async def _get_session(self) -> aiohttp.ClientSession:
         return await get_http_session()
@@ -90,6 +100,43 @@ class PriceService:
                 await price_cache.set(cache_key, price)
             return price
         except Exception:
+            return None
+
+    async def get_price_within(self, token: str, timeout: float) -> Optional[float]:
+        """Like get_price, but wait at most ``timeout`` seconds, then return None.
+
+        A plain ``wait_for(get_price(...))`` cancels the fetch when it times out,
+        so while the oracle is slow the cache never fills and every caller waits
+        the full timeout again. Here the fetch keeps running after the caller
+        gives up and fills the cache, and callers for the same token share it.
+        """
+        loop = asyncio.get_running_loop()
+        key = (loop, token.upper())
+        task = self._inflight.get(key)
+        if task is None or task.done():
+            # A loop closed with a fetch still running never ran its callback.
+            for stale in [k for k in self._inflight if k[0].is_closed()]:
+                del self._inflight[stale]
+            task = loop.create_task(self._fetch_shared(token))
+            self._inflight[key] = task
+
+            def _forget(done: asyncio.Task) -> None:
+                if self._inflight.get(key) is done:
+                    del self._inflight[key]
+
+            task.add_done_callback(_forget)
+
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except asyncio.TimeoutError:
+            return None
+
+    async def _fetch_shared(self, token: str) -> Optional[float]:
+        """get_price for a task that may outlive its callers: bounded, never raises."""
+        try:
+            return await asyncio.wait_for(self.get_price(token), timeout=SHARED_FETCH_TIMEOUT)
+        except Exception as e:
+            logger.debug("Shared price fetch for %s failed: %s", token, type(e).__name__)
             return None
 
     async def get_prices(self, tokens: list[str]) -> dict[str, Optional[float]]:
