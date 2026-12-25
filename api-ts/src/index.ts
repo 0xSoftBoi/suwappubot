@@ -84,8 +84,14 @@ async function main() {
 	// handler used by GET /v1/data/live (routes/data.ts's upgradeWebSocket()) —
 	// without it Bun.serve has no `websocket` handler to hand upgraded
 	// connections off to and hono's upgradeWebSocket() would throw at request time.
+	//
+	// idleTimeout: Bun drops a connection that has sent no bytes for 10 s by
+	// default. A swap broadcast can legitimately stay silent longer (15 s per RPC
+	// endpoint, then by-hash lookups), and a dropped reply to a swap that landed
+	// invites the caller to send it again.
 	const server = Bun.serve({
 		port: env.PORT,
+		idleTimeout: 120,
 		fetch: app.fetch,
 		websocket,
 	})
