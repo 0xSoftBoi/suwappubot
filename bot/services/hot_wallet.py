@@ -1732,8 +1732,7 @@ class HotWalletService:
         """Send native SOL from hot wallet. Returns transaction signature."""
         from solders.keypair import Keypair
         from solders.pubkey import Pubkey
-        from solders.system_program import transfer, TransferParams
-        from bot.utils.solana_send import solana_client
+        from bot.utils.solana_send import sol_transfer_instructions, solana_client
 
         # Decrypt private key and restore keypair
         private_key = self.get_private_key(wallet)
@@ -1745,17 +1744,15 @@ class HotWalletService:
 
         # Create async client
         async with solana_client() as client:
-            # Build transfer instruction
-            transfer_ix = transfer(
-                TransferParams(
-                    from_pubkey=keypair.pubkey(),
-                    to_pubkey=Pubkey.from_string(to_address),
-                    lamports=lamports,
-                )
+            instructions = await sol_transfer_instructions(
+                client,
+                sender=keypair.pubkey(),
+                recipient=Pubkey.from_string(to_address),
+                lamports=lamports,
             )
 
             signature = await self._sign_and_send_solana(
-                client, keypair, [transfer_ix], claimed_tx_id
+                client, keypair, instructions, claimed_tx_id
             )
 
             logger.info(f"Sent {amount} SOL to {to_address}, signature: {signature}")

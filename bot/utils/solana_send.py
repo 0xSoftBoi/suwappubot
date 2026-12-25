@@ -8,6 +8,7 @@ from solana.exceptions import SolanaRpcException
 from solana.rpc.async_api import AsyncClient
 from solana.rpc.commitment import Finalized
 from solana.rpc.core import RPCException
+from solders.account import Account
 from solders.instruction import Instruction
 from solders.pubkey import Pubkey
 from solders.rpc.errors import (
@@ -22,6 +23,7 @@ from solders.rpc.errors import (
 )
 from solders.signature import Signature
 from solders.system_program import ID as SYSTEM_PROGRAM_ID
+from solders.system_program import TransferParams, transfer
 from solders.transaction_status import TransactionErrorFieldless
 from spl.token.constants import TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID
 from spl.token.instructions import (
@@ -31,11 +33,15 @@ from spl.token.instructions import (
 )
 from spl.token.models import TransferCheckedParams
 
+from bot.utils.exceptions import WithdrawalRejected
+
 logger = logging.getLogger(__name__)
 
 # In the notes of a withdrawal that paid for the recipient's token account.
 FUNDED_ACCOUNT_NOTE = "solana_token_account_funded"
 _EXPIRY_NOTE = "solana_last_valid_block_height:"
+_TOKEN_PROGRAMS = (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID)
+_TOKEN_ACCOUNT_OWNER = slice(32, 64)  # after the mint, same in both programs
 _BLOCKHASH_LIFETIME = 150  # blocks
 # One more lifetime, for a height reported a little low or a node that lags.
 _EXPIRY_MARGIN = 150
@@ -175,6 +181,30 @@ async def can_never_land(signature: str, last_valid_block_height: int) -> bool:
     return agreed > 0
 
 
+def _check_wallet(address: Pubkey, account: Optional[Account]) -> None:
+    """Raise WithdrawalRejected unless ``address`` can move what it is sent. An address
+    without an account yet must at least be one that a key can sign for."""
+    if account is None:
+        is_wallet = address.is_on_curve()
+    else:
+        is_wallet = account.owner == SYSTEM_PROGRAM_ID and not account.executable
+    if is_wallet:
+        return
+    if account is not None and account.owner in _TOKEN_PROGRAMS:
+        raise WithdrawalRejected("That is a token address, not a wallet address")
+    raise WithdrawalRejected("That address is not a wallet, so what it receives could be lost")
+
+
+async def sol_transfer_instructions(
+    client: AsyncClient, *, sender: Pubkey, recipient: Pubkey, lamports: int
+) -> list[Instruction]:
+    """Instructions that move SOL. Raises like ``spl_transfer_instructions``."""
+    if lamports <= 0:
+        raise WithdrawalRejected("Amount is too small to send")
+    _check_wallet(recipient, (await client.get_account_info(recipient)).value)
+    return [transfer(TransferParams(from_pubkey=sender, to_pubkey=recipient, lamports=lamports))]
+
+
 async def spl_transfer_instructions(
     client: AsyncClient,
     *,
@@ -188,34 +218,32 @@ async def spl_transfer_instructions(
     and whether they open a token account at the sender's expense.
 
     A recipient that never held the token gets its token account created first; the
-    sender pays the rent (about 0.002 SOL). Raises ValueError, before anything is
-    signed, for a destination from which the tokens could not be moved again.
+    sender pays the rent (about 0.002 SOL). Raises WithdrawalRejected, before anything
+    is signed, for a destination from which the tokens could not be moved again.
+
+    The account is created only if it is missing now. If it is closed before the
+    transfer lands, the transfer fails; creating it anyway would pay that rent without
+    the caller's limits on it.
     """
     if amount_raw <= 0:
-        raise ValueError("Amount is too small to send")
+        raise WithdrawalRejected("Amount is too small to send")
 
     mint_account, recipient_account = (await client.get_multiple_accounts([mint, recipient])).value
-    token_programs = (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID)
-    if mint_account is None or mint_account.owner not in token_programs:
-        raise ValueError("Token not found on Solana")
-    if recipient_account is not None and recipient_account.owner in token_programs:
-        raise ValueError("That is a token address, not a wallet address")
+    if mint_account is None or mint_account.owner not in _TOKEN_PROGRAMS:
+        raise WithdrawalRejected("Token not found on Solana")
+    _check_wallet(recipient, recipient_account)
 
     program_id = mint_account.owner
     source = get_associated_token_address(sender, mint, program_id)
     dest = get_associated_token_address(recipient, mint, program_id)
 
     instructions = []
-    opens_account = (await client.get_account_info(dest)).value is None
+    dest_account = (await client.get_account_info(dest)).value
+    opens_account = dest_account is None
+    if dest_account is not None and dest_account.data[_TOKEN_ACCOUNT_OWNER] != bytes(recipient):
+        # Token accounts can be handed over to another owner.
+        raise WithdrawalRejected("That wallet no longer controls its account for this token")
     if opens_account:
-        # Never create a token account for an address that no key can sign for.
-        is_wallet = (
-            recipient_account.owner == SYSTEM_PROGRAM_ID
-            if recipient_account is not None
-            else recipient.is_on_curve()
-        )
-        if not is_wallet:
-            raise ValueError("That address is not a wallet and can't receive this token")
         instructions.append(
             create_idempotent_associated_token_account(sender, recipient, mint, program_id)
         )

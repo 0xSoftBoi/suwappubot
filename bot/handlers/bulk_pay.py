@@ -408,9 +408,12 @@ async def _execute_solana_sequential(
     import base58 as _base58
     from solders.keypair import Keypair
     from solders.pubkey import Pubkey
-    from solders.system_program import TransferParams, transfer as sol_transfer
 
-    from bot.utils.solana_send import solana_client, spl_transfer_instructions
+    from bot.utils.solana_send import (
+        sol_transfer_instructions,
+        solana_client,
+        spl_transfer_instructions,
+    )
 
     private_key_str = wallet_service.get_private_key(wallet)
     try:
@@ -426,15 +429,13 @@ async def _execute_solana_sequential(
         async with solana_client() as client:
             for r in recipients:
                 try:
-                    lamports = int(r.amount * Decimal(10**9))
-                    ix = sol_transfer(
-                        TransferParams(
-                            from_pubkey=keypair.pubkey(),
-                            to_pubkey=Pubkey.from_string(r.address),
-                            lamports=lamports,
-                        )
+                    instructions = await sol_transfer_instructions(
+                        client,
+                        sender=keypair.pubkey(),
+                        recipient=Pubkey.from_string(r.address),
+                        lamports=int(r.amount * Decimal(10**9)),
                     )
-                    await _send_solana_payment(client, keypair, [ix], r, signatures)
+                    await _send_solana_payment(client, keypair, instructions, r, signatures)
                 except Exception as exc:
                     r.status = "failed"
                     r.error = str(exc)[:120]
