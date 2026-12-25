@@ -1649,7 +1649,7 @@ async def submit_enterprise_lead(payload: EnterpriseLeadRequest):
 
 
 @router.post("/mobile-waitlist", response_model=MobileWaitlistResponse)
-async def submit_mobile_waitlist(payload: MobileWaitlistRequest):
+async def submit_mobile_waitlist(payload: MobileWaitlistRequest, request: Request):
     """Capture a mobile-app (iOS/Android + Suwappu Card by Rain) waitlist signup
     from the marketing site.
 
@@ -1658,6 +1658,8 @@ async def submit_mobile_waitlist(payload: MobileWaitlistRequest):
     the support group, and Linear within its poll interval. Returns
     ``{ok: true, id}`` on success.
     """
+    await limit_visitor("mobile_waitlist", request, 10, network_max=30)
+
     # Honeypot: bots fill the hidden "website" field; humans never see it.
     if (payload.website or "").strip():
         # Pretend success so the bot doesn't retry, but persist nothing.
@@ -1790,7 +1792,7 @@ async def waitlist_reserve(payload: WaitlistReserveRequest, request: Request):
     honeypot (same pattern as /mobile-waitlist): a non-empty value returns a
     fake success and persists nothing.
     """
-    await limit_visitor("waitlist_reserve", request, 10)
+    await limit_visitor("waitlist_reserve", request, 10, network_max=30)
 
     if (payload.website or "").strip():
         return WaitlistReserveResponse(ok=True)
