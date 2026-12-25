@@ -1591,6 +1591,57 @@ class HotWalletService:
                 tx_hash=precomputed_hash,
             ) from e
 
+    async def _sign_and_send_solana(
+        self, client, keypair, instructions: list, claimed_tx_id: Optional[int] = None
+    ) -> str:
+        """Sign and submit a Solana transaction. Returns its signature.
+
+        Like _broadcast_evm_raw_tx: the signature is known from the signed bytes,
+        so it is stamped onto the claimed placeholder BEFORE the node is called.
+        If the node refuses the transaction, nothing was sent and a plain error is
+        raised, which callers may refund. Any other failure may have reached the
+        network and raises PostBroadcastAmbiguous, which they must not."""
+        from solders.message import Message
+        from solders.transaction import Transaction
+        from bot.utils.solana_send import solana_refusal_reason
+
+        blockhash = (await client.get_latest_blockhash()).value.blockhash
+        message = Message.new_with_blockhash(instructions, keypair.pubkey(), blockhash)
+        tx = Transaction([keypair], message, blockhash)
+
+        signature = str(tx.signatures[0])
+        if claimed_tx_id is not None:
+            self.stamp_pending_tx_hash(claimed_tx_id, signature)
+            # Same recipient, amount and blockhash give the same transaction, which
+            # the network runs once: a second withdrawal must not be paid by it.
+            with get_session() as session:
+                duplicate = (
+                    session.query(CustodialTransaction.id)
+                    .filter(
+                        CustodialTransaction.tx_hash == signature,
+                        CustodialTransaction.id != claimed_tx_id,
+                    )
+                    .first()
+                )
+            if duplicate:
+                raise RuntimeError(
+                    "An identical withdrawal was just sent. Try this one again in a minute."
+                )
+        # ``from None``: the chained HTTP error carries the RPC URL and its key.
+        try:
+            await client.send_transaction(tx)
+        except Exception as e:
+            reason = solana_refusal_reason(e)
+            if reason is not None:
+                raise RuntimeError(
+                    f"Solana refused the transfer, nothing was sent: {reason}"
+                ) from None
+            raise PostBroadcastAmbiguous(
+                f"Solana send_transaction failed ambiguously (tx may already be broadcast): {e}",
+                tx_hash=signature,
+            ) from None
+        return signature
+
     async def _send_sol_native(
         self,
         wallet: HotWallet,
@@ -1599,17 +1650,10 @@ class HotWalletService:
         claimed_tx_id: Optional[int] = None,
     ) -> str:
         """Send native SOL from hot wallet. Returns transaction signature."""
-        from solana.rpc.async_api import AsyncClient
         from solders.keypair import Keypair
         from solders.pubkey import Pubkey
         from solders.system_program import transfer, TransferParams
-        from solders.transaction import Transaction
-        from solders.message import Message
-
-        # Get Solana RPC URL
-        rpc_url = getattr(settings, "solana_rpc_url", None)
-        if not rpc_url:
-            raise ValueError("Solana RPC URL not configured")
+        from bot.utils.solana_send import solana_send_client
 
         # Decrypt private key and restore keypair
         private_key = self.get_private_key(wallet)
@@ -1620,7 +1664,7 @@ class HotWalletService:
         lamports = int(amount * Decimal(10**9))
 
         # Create async client
-        async with AsyncClient(rpc_url) as client:
+        async with solana_send_client() as client:
             # Build transfer instruction
             transfer_ix = transfer(
                 TransferParams(
@@ -1630,38 +1674,9 @@ class HotWalletService:
                 )
             )
 
-            # Get recent blockhash
-            blockhash_resp = await client.get_latest_blockhash()
-            recent_blockhash = blockhash_resp.value.blockhash
-
-            # Create and sign transaction
-            message = Message.new_with_blockhash(
-                [transfer_ix],
-                keypair.pubkey(),
-                recent_blockhash,
+            signature = await self._sign_and_send_solana(
+                client, keypair, [transfer_ix], claimed_tx_id
             )
-            tx = Transaction.new_unsigned(message)
-            tx.sign([keypair], recent_blockhash)
-
-            # The signature is deterministic from the signed tx — derive and
-            # stamp it onto the claimed idempotency placeholder BEFORE
-            # sending, same rationale as the EVM path: an ambiguous send
-            # failure must always leave a resolvable hash behind.
-            precomputed_sig = str(tx.signatures[0])
-            if claimed_tx_id is not None:
-                self.stamp_pending_tx_hash(claimed_tx_id, precomputed_sig)
-
-            # Send transaction. Any exception here is ambiguous — the RPC node
-            # may have already accepted/relayed the transaction even if this
-            # call raised. Do not let callers treat this as safe-to-refund.
-            try:
-                result = await client.send_transaction(tx)
-            except Exception as e:
-                raise PostBroadcastAmbiguous(
-                    f"Solana send_transaction failed ambiguously (tx may already be broadcast): {e}",
-                    tx_hash=precomputed_sig,
-                ) from e
-            signature = str(result.value)
 
             logger.info(f"Sent {amount} SOL to {to_address}, signature: {signature}")
             return signature
@@ -1676,85 +1691,32 @@ class HotWalletService:
         claimed_tx_id: Optional[int] = None,
     ) -> str:
         """Send SPL token from hot wallet. Returns transaction signature."""
-        from solana.rpc.async_api import AsyncClient
         from solders.keypair import Keypair
         from solders.pubkey import Pubkey
-        from solders.transaction import Transaction
-        from solders.message import Message
-        from spl.token.instructions import (
-            transfer_checked,
-            TransferCheckedParams,
-            get_associated_token_address,
-        )
-
-        # Get Solana RPC URL
-        rpc_url = getattr(settings, "solana_rpc_url", None)
-        if not rpc_url:
-            raise ValueError("Solana RPC URL not configured")
+        from bot.utils.solana_send import solana_send_client, spl_transfer_instructions
 
         # Decrypt private key and restore keypair
         private_key = self.get_private_key(wallet)
         key_bytes = base58.b58decode(private_key)
         keypair = Keypair.from_bytes(key_bytes)
 
-        # Convert token addresses to Pubkey
-        mint_pubkey = Pubkey.from_string(token_address)
-        dest_pubkey = Pubkey.from_string(to_address)
-
-        # Get associated token accounts
-        source_ata = get_associated_token_address(keypair.pubkey(), mint_pubkey)
-        dest_ata = get_associated_token_address(dest_pubkey, mint_pubkey)
-
         # Convert amount to token units
         amount_raw = int(amount * Decimal(10**decimals))
 
         # Create async client
-        async with AsyncClient(rpc_url) as client:
-            # Build transfer_checked instruction (validates decimals for safety)
-            transfer_ix = transfer_checked(
-                TransferCheckedParams(
-                    program_id=Pubkey.from_string(
-                        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-                    ),  # SPL Token program
-                    source=source_ata,
-                    mint=mint_pubkey,
-                    dest=dest_ata,
-                    owner=keypair.pubkey(),
-                    amount=amount_raw,
-                    decimals=decimals,
-                )
+        async with solana_send_client() as client:
+            instructions = await spl_transfer_instructions(
+                client,
+                sender=keypair.pubkey(),
+                mint=Pubkey.from_string(token_address),
+                recipient=Pubkey.from_string(to_address),
+                amount_raw=amount_raw,
+                decimals=decimals,
             )
 
-            # Get recent blockhash
-            blockhash_resp = await client.get_latest_blockhash()
-            recent_blockhash = blockhash_resp.value.blockhash
-
-            # Create and sign transaction
-            message = Message.new_with_blockhash(
-                [transfer_ix],
-                keypair.pubkey(),
-                recent_blockhash,
+            signature = await self._sign_and_send_solana(
+                client, keypair, instructions, claimed_tx_id
             )
-            tx = Transaction.new_unsigned(message)
-            tx.sign([keypair], recent_blockhash)
-
-            # See _send_sol_native: stamp the deterministic signature onto the
-            # claimed idempotency placeholder BEFORE sending.
-            precomputed_sig = str(tx.signatures[0])
-            if claimed_tx_id is not None:
-                self.stamp_pending_tx_hash(claimed_tx_id, precomputed_sig)
-
-            # Send transaction. Any exception here is ambiguous — see
-            # _send_sol_native for why this must not be treated as safe to
-            # refund/release by callers.
-            try:
-                result = await client.send_transaction(tx)
-            except Exception as e:
-                raise PostBroadcastAmbiguous(
-                    f"Solana send_transaction failed ambiguously (tx may already be broadcast): {e}",
-                    tx_hash=precomputed_sig,
-                ) from e
-            signature = str(result.value)
 
             logger.info(
                 f"Sent {amount} of token {token_address} to {to_address}, signature: {signature}"
@@ -1786,6 +1748,11 @@ class HotWalletService:
         _assert_withdrawals_enabled()
         _assert_recipient_compliant(to_address, chain_name, token_address)
         if wallet.chain_type == "solana":
+            # The token list gives SOL the wrapped-SOL mint. The ledger owes plain SOL.
+            if token_address == "So11111111111111111111111111111111111111112":
+                return await self._send_sol_native(
+                    wallet, to_address, amount, claimed_tx_id=claimed_tx_id
+                )
             return await self._send_spl_token(
                 wallet, token_address, to_address, amount, decimals, claimed_tx_id=claimed_tx_id
             )

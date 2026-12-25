@@ -157,7 +157,7 @@ class WithdrawReconciler:
         if row["tx_hash"]:
             # Every ambiguous send now stamps a deterministic hash onto the
             # placeholder BEFORE broadcasting (see hot_wallet._broadcast_evm_raw_tx
-            # / _send_sol_native / _send_spl_token, plus the request-path
+            # / _sign_and_send_solana, plus the request-path
             # record_pending_tx_hash backstop). So any row that reaches here
             # with a hash is resolved purely via chain lookup — never by age.
             confirmed = await self._check_chain_status(row["chain"], row["tx_hash"])
@@ -297,34 +297,34 @@ class WithdrawReconciler:
         return None
 
     async def _check_solana_status(self, signature: str) -> Optional[bool]:
-        from bot.config.settings import settings
-
-        rpc_url = getattr(settings, "solana_rpc_url", None)
-        if not rpc_url:
-            return None
-
+        """Only a finalized result counts: until then the block can still be dropped,
+        and a transaction that failed in it could yet succeed in another one."""
         from solana.rpc.async_api import AsyncClient
+        from solders.signature import Signature
+        from solders.transaction_status import TransactionConfirmationStatus
+
+        from bot.services.rpc_manager import rpc_manager
 
         try:
-            async with AsyncClient(rpc_url) as client:
-                resp = await client.get_signature_statuses([signature])
-        except Exception:
+            async with AsyncClient(rpc_manager.get_rpc_url("solana")) as client:
+                # Without the history search a node only knows the last couple of
+                # minutes, and rows are not looked at before they are older than that.
+                resp = await client.get_signature_statuses(
+                    [Signature.from_string(signature)], search_transaction_history=True
+                )
+        except Exception as e:
+            # Type only: HTTP errors carry the RPC URL and its key.
+            logger.warning(
+                "Withdraw reconciler could not read Solana status of %s: %s",
+                signature,
+                type(e).__name__,
+            )
             return None
 
-        try:
-            value = resp.value[0]
-        except (AttributeError, IndexError, TypeError):
+        status = resp.value[0]
+        if status is None or status.confirmation_status != TransactionConfirmationStatus.Finalized:
             return None
-        if value is None:
-            return None
-        err = getattr(value, "err", None)
-        if err is not None:
-            return False
-        confirmation_status = getattr(value, "confirmation_status", None)
-        if confirmation_status is not None:
-            # confirmed/finalized with no error -> success
-            return True
-        return None
+        return status.err is None
 
 
 class _ReconciliationServiceGroup:
