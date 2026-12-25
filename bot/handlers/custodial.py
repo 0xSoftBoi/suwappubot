@@ -773,6 +773,61 @@ def _clear_withdraw_context(context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("withdraw_in_flight", None)
 
 
+async def _finish_sent_withdrawal(
+    query,
+    *,
+    claimed_tx_id: int,
+    tx_hash: str,
+    from_address: str,
+    amount: float,
+    token: str,
+    to_address: str,
+) -> None:
+    """Record and announce a withdrawal that was already broadcast.
+
+    Never raises an ordinary exception: the caller refunds on one, and a refund
+    after a send pays the user twice.
+    """
+    # Balance was already debited by the reservation; finalize the claimed
+    # idempotency placeholder.
+    try:
+        hot_wallet_service.finalize_claimed_transaction(
+            tx_id=claimed_tx_id, tx_hash=tx_hash, from_address=from_address
+        )
+    except Exception:
+        logger.exception(
+            "withdrawal %s was sent (tx_hash=%s) but could not be finalized; left for reconciler",
+            claimed_tx_id,
+            tx_hash,
+        )
+        try:
+            hot_wallet_service.record_pending_tx_hash(claimed_tx_id, tx_hash)
+        except Exception:
+            logger.exception("could not record tx_hash=%s on tx_id=%s", tx_hash, claimed_tx_id)
+
+    keyboard = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🏦 Custodial", callback_data="custodial_menu")]]
+    )
+    try:
+        await query.edit_message_text(
+            f"✅ *Withdrawal Submitted\\!*\n\n"
+            f"Amount: {_md2(format_amount(amount, symbol=token))}\n"
+            f"To: `{to_address[:10]}...{to_address[-8:]}`\n"
+            f"Tx: `{tx_hash[:20]}...`\n\n"
+            f"⏳ Please wait for blockchain confirmation\\.",
+            parse_mode="MarkdownV2",
+            reply_markup=keyboard,
+        )
+    except Exception as exc:
+        logger.warning("withdrawal %s: success message failed: %s", claimed_tx_id, exc)
+        try:
+            await query.edit_message_text(
+                f"✅ Withdrawal submitted.\nTx: {tx_hash}", reply_markup=keyboard
+            )
+        except Exception as retry_exc:
+            logger.warning("withdrawal %s: plain message failed: %s", claimed_tx_id, retry_exc)
+
+
 async def withdraw_execute(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Execute the on-chain send after the user confirms via the inline button."""
     query = update.callback_query
@@ -920,22 +975,17 @@ async def withdraw_execute(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                     claimed_tx_id=claimed_tx_id,
                 )
 
-            # Balance was already debited by the reservation above; finalize
-            # the claimed idempotency placeholder.
-            hot_wallet_service.finalize_claimed_transaction(
-                tx_id=claimed_tx_id, tx_hash=tx_hash, from_address=hot_wallet.address
-            )
-
-            await query.edit_message_text(
-                f"✅ *Withdrawal Submitted\\!*\n\n"
-                f"Amount: {format_amount(amount, symbol=token)}\n"
-                f"To: `{to_address[:10]}...{to_address[-8:]}`\n"
-                f"Tx: `{tx_hash[:20]}...`\n\n"
-                f"⏳ Please wait for blockchain confirmation\\.",
-                parse_mode="MarkdownV2",
-                reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton("🏦 Custodial", callback_data="custodial_menu")]]
-                ),
+            # From here on the transfer is on its way. Nothing below may fall
+            # through to the refunding handlers: a database or Telegram error
+            # after the send says nothing about whether the money moved.
+            await _finish_sent_withdrawal(
+                query,
+                claimed_tx_id=claimed_tx_id,
+                tx_hash=tx_hash,
+                from_address=hot_wallet.address,
+                amount=amount,
+                token=token,
+                to_address=to_address,
             )
 
         except PostBroadcastAmbiguous as exc:
