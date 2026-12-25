@@ -229,13 +229,14 @@ async def sign_solana_with_fallback(wallet_service, wallet, transaction_bytes: b
 
 
 def _get_backup_private_key(wallet) -> str:
-    """Decrypt the backup private key from a Turnkey wallet."""
-    from bot.utils.envelope_crypto import get_private_key_with_auto_migrate
+    """Decrypt the backup private key from a Turnkey wallet.
 
-    if not wallet.encrypted_private_key or wallet.encrypted_private_key == "turnkey_managed":
-        raise ValueError(f"No backup key for wallet {wallet.id}")
+    Logged by the backup-key access guard but not capped (enforce=False), so signing
+    keeps working for as long as Turnkey is down.
+    """
+    from bot.services.wallet import decrypt_backup_key
 
-    return get_private_key_with_auto_migrate(wallet, auto_migrate=False)
+    return decrypt_backup_key(wallet, source="turnkey_fallback", enforce=False)
 
 
 def _sign_evm_local(wallet_service, wallet, transaction: dict) -> str:

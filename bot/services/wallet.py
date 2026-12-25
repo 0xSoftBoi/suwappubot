@@ -97,6 +97,10 @@ SOLANA_TOKEN_PROGRAM_IDS = (
 # repeatedly triggering decryptions to dump every key). Limits are deliberately
 # generous so they never trip legitimate signing; with WALLET_PROVIDER=turnkey the
 # backup/fallback decrypt path is rarely hit at all.
+#
+# The automatic Turnkey-outage fallback is logged but never blocked: it returns a
+# signature, not the key, and it signs once per transaction, so a cap would stop a
+# large bulk payment (up to 100 recipients) partway through.
 # ---------------------------------------------------------------------------
 try:
     from bot.utils.rate_limiter import RateLimitExceeded
@@ -132,27 +136,56 @@ class _BackupKeyAccessGuard:
         self._recent: dict[str, list] = {}
         self._lock = threading.Lock()
 
-    def check(self, key_id: str) -> None:
+    def check(
+        self,
+        key_id: str,
+        *,
+        source: str = "raw_signer",
+        wallet_id: Optional[int] = None,
+        enforce: bool = True,
+    ) -> None:
         """Log + anomaly-cap a backup-key decryption. Raises RateLimitExceeded on
-        a burst far above any legitimate signing rate (likely exfiltration)."""
+        a burst far above any legitimate signing rate (likely exfiltration).
+
+        With enforce=False a burst is logged but never blocked. Those calls have their
+        own count, so they can't use up the budget of the enforced ones.
+        """
         now = time.monotonic()
+        bucket = key_id if enforce else f"{key_id}:unenforced"
         with self._lock:
             window_start = now - self.burst_window_seconds
-            recent = [t for t in self._recent.get(key_id, []) if t > window_start]
-            if len(recent) >= self.max_burst:
+            recent = [t for t in self._recent.get(bucket, []) if t > window_start]
+            if enforce and len(recent) >= self.max_burst:
                 logger.error(
                     "ANOMALY: backup key %s decrypted %d times in %.0fs — possible "
-                    "key exfiltration attempt; blocking.",
+                    "key exfiltration attempt; blocking. (source=%s, wallet=%s)",
                     key_id,
                     len(recent),
                     self.burst_window_seconds,
+                    source,
+                    wallet_id,
                 )
                 raise RateLimitExceeded(
                     "Backup key access blocked: too many decryptions in a short window."
                 )
             recent.append(now)
-            self._recent[key_id] = recent
-        logger.info("Backup private key decrypted (key=%s)", key_id)
+            self._recent[bucket] = recent
+        if not enforce and len(recent) == self.max_burst + 1:
+            logger.warning(
+                "Backup key %s decrypted more than %d times in %.0fs; not blocked. "
+                "(source=%s, wallet=%s)",
+                key_id,
+                self.max_burst,
+                self.burst_window_seconds,
+                source,
+                wallet_id,
+            )
+        logger.info(
+            "Backup private key decrypted (key=%s, source=%s, wallet=%s)",
+            key_id,
+            source,
+            wallet_id,
+        )
 
 
 _backup_key_guard = _BackupKeyAccessGuard()
@@ -161,6 +194,28 @@ _backup_key_guard = _BackupKeyAccessGuard()
 def _key_fingerprint(encrypted_private_key: str) -> str:
     """Stable per-wallet id for the access guard (hash of the ciphertext, not the key)."""
     return hashlib.sha256((encrypted_private_key or "").encode("utf-8")).hexdigest()[:16]
+
+
+def decrypt_backup_key(wallet: Wallet, *, source: str, enforce: bool = True) -> str:
+    """Decrypt a Turnkey wallet's stored backup key, through the access guard.
+
+    Use this for every backup-key read in a running service. Pass enforce=False only for
+    automatic signing that never hands the key to its caller.
+
+    Raises:
+        ValueError: If no backup key exists for this wallet
+        RateLimitExceeded: If enforce is set and this wallet is over the burst limit
+    """
+    if not wallet.encrypted_private_key or wallet.encrypted_private_key == "turnkey_managed":
+        raise ValueError(f"No backup key for wallet {wallet.id}")
+
+    _backup_key_guard.check(
+        _key_fingerprint(wallet.encrypted_private_key),
+        source=source,
+        wallet_id=wallet.id,
+        enforce=enforce,
+    )
+    return get_private_key_with_auto_migrate(wallet, auto_migrate=False)
 
 
 # ERC20 ABI for balance checking
@@ -807,11 +862,9 @@ class WalletService:
 
         Raises:
             ValueError: If no backup key exists for this wallet
+            RateLimitExceeded: If this wallet's backup key is read too often
         """
-        if not wallet.encrypted_private_key or wallet.encrypted_private_key == "turnkey_managed":
-            raise ValueError(f"No backup key for wallet {wallet.id}")
-
-        return get_private_key_with_auto_migrate(wallet, auto_migrate=False)
+        return decrypt_backup_key(wallet, source="get_backup_private_key")
 
     def get_tron_private_key(self, wallet: Wallet) -> str:
         """Get the private key for a TRON wallet (handles Turnkey backup fallback).
