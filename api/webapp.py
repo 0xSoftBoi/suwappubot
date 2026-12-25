@@ -4063,6 +4063,25 @@ def _bridge_transfer_response(db, transfer) -> WebAppBridgeTransferResponse:
     )
 
 
+_SWAP_ENGINE = None
+
+
+def _swap_engine():
+    """Process-wide SwapEngine, like the Telegram handlers use.
+
+    The engine's in-flight quote de-duplication and per-wallet locks only work
+    when callers share one instance.
+    """
+    global _SWAP_ENGINE
+    from bot.services.swap_engine import SwapEngine
+
+    # Rebuild if the class was swapped (tests monkeypatch it), so an instance of
+    # the previous class never leaks across.
+    if _SWAP_ENGINE is None or type(_SWAP_ENGINE) is not SwapEngine:
+        _SWAP_ENGINE = SwapEngine()
+    return _SWAP_ENGINE
+
+
 @router.post("/swap/quote", response_model=WebAppSwapQuoteResponse)
 async def create_terminal_swap_quote(
     body: WebAppSwapQuoteRequest,
@@ -4072,7 +4091,7 @@ async def create_terminal_swap_quote(
     """
     Create a live swap quote for the terminal.
     """
-    from bot.services.swap_engine import SwapEngine, SwapError
+    from bot.services.swap_engine import SwapError
 
     try:
         amount = float(body.amount)
@@ -4094,7 +4113,7 @@ async def create_terminal_swap_quote(
             from_address = wallet.address
 
     try:
-        quote = await SwapEngine().get_quote(
+        quote = await _swap_engine().get_quote(
             from_chain=body.fromChain,
             to_chain=body.toChain,
             from_token=from_symbol,
@@ -4186,7 +4205,7 @@ async def execute_terminal_swap(
     """
     Execute a previously created terminal quote for the authenticated user.
     """
-    from bot.services.swap_engine import SwapEngine, SwapError
+    from bot.services.swap_engine import SwapError
 
     user_id = require_proof_of_possession(auth_payload)
 
@@ -4223,7 +4242,7 @@ async def execute_terminal_swap(
     _require_server_signing_wallet(wallet)
 
     try:
-        swap = await SwapEngine().execute_swap(
+        swap = await _swap_engine().execute_swap(
             quote=quote,
             wallet_id=wallet.id,
             user_id=user_id,
@@ -4264,7 +4283,7 @@ async def build_terminal_swap(
     client-side; the server never holds the key. Returns the unsigned swap tx plus
     an optional ERC-20 approval tx. Pair with POST /swap/record after broadcast.
     """
-    from bot.services.swap_engine import SwapEngine, SwapError
+    from bot.services.swap_engine import SwapError
 
     try:
         amount = float(body.amount)
@@ -4288,7 +4307,7 @@ async def build_terminal_swap(
             tier = _SOLANA_PRIORITY_TIERS.get(
                 (body.priority or "normal").lower(), _SOLANA_PRIORITY_TIERS["normal"]
             )
-            quote, payload = await SwapEngine().build_external_solana_swap(
+            quote, payload = await _swap_engine().build_external_solana_swap(
                 from_token=from_symbol,
                 to_token=to_symbol,
                 amount=amount,
@@ -4303,7 +4322,7 @@ async def build_terminal_swap(
                 ),
             )
         else:
-            quote, payload = await SwapEngine().build_external_evm_swap(
+            quote, payload = await _swap_engine().build_external_evm_swap(
                 from_chain=body.fromChain,
                 to_chain=body.toChain,
                 from_token=from_symbol,

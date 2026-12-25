@@ -3,6 +3,7 @@
 import logging
 import asyncio
 from telegram import Update, MenuButtonWebApp, WebAppInfo, BotCommand
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -369,8 +370,27 @@ configure_logging()
 logger = logging.getLogger(__name__)
 
 
+# Telegram BadRequests that mean "nothing to do", not "something broke": re-rendering identical
+# content, editing or deleting a message that is gone, answering a callback after its window.
+_BENIGN_TELEGRAM_ERRORS = (
+    "message is not modified",
+    "message to edit not found",
+    "query is too old",
+    "message can't be deleted",
+)
+
+
+def _is_benign_telegram_error(error: BaseException) -> bool:
+    text = str(error).lower()
+    return isinstance(error, BadRequest) and any(m in text for m in _BENIGN_TELEGRAM_ERRORS)
+
+
 async def error_handler(update: Update, context) -> None:
     """Handle errors with user-friendly messages."""
+    if _is_benign_telegram_error(context.error):
+        logger.debug(f"Ignoring benign Telegram error: {context.error}")
+        return
+
     logger.error(f"Exception while handling an update: {context.error}")
 
     if update and update.effective_message:
