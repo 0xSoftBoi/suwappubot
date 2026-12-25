@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm'
 import crypto from 'node:crypto'
 import { Effect, Either } from 'effect'
 import type { Context, MiddlewareHandler, Next } from 'hono'
@@ -5,11 +6,13 @@ import { EnvService } from '../config/EnvService'
 import { requireDb } from '../db/DrizzleService'
 import { agents } from '../db/schema'
 import { runEffectEither } from '../runtime'
-import { decodePayment, type X402ServiceEnv } from '../services/X402ResourceService'
+import { isFacilitatorEnabled } from '../services/FacilitatorService'
+import { buildPaymentRequired, decodePayment, type X402ServiceEnv } from '../services/X402ResourceService'
 import { ipRateLimit } from './ipRateLimit'
 import {
 	buildX402Challenge,
 	costForEndpoint,
+	creditsToUsdcBaseUnits,
 	extractPayerAddress,
 	setX402Headers,
 } from './x402Payment'
@@ -98,6 +101,20 @@ export function withX402Keyless(
 				description: `Suwappu ${endpoint} — keyless x402 (${cost} credit${cost === 1 ? '' : 's'})`,
 				error: header ? 'invalid_payment' : 'payment_required',
 			})
+			// Upgrade batch-settlement entries with receiverAuthorizer / withdrawDelay /
+			// minDeposit (same as chargeAgentForCall); falls back to static on failure.
+			if (isFacilitatorEnabled(env.right)) {
+				const enriched = await buildPaymentRequired(env.right as unknown as X402ServiceEnv, {
+					amount: creditsToUsdcBaseUnits(cost),
+					resource: c.req.path,
+					description: challenge.resource.description,
+					error: challenge.error,
+					paymentPayload: payload ?? undefined,
+				})
+				challenge.accepts = enriched.accepts
+				challenge.resource = { ...challenge.resource, ...enriched.resource }
+				challenge.extensions = enriched.extensions
+			}
 			setX402Headers(c, env.right, challenge)
 			return c.json({ ...challenge, keyless: true }, 402)
 		}
@@ -119,7 +136,12 @@ export function withX402Keyless(
 			name: `x402:${payer.toLowerCase()}`,
 			rateLimitTier: 'free',
 			isActive: true,
-			metadata: { wallet: payer.toLowerCase(), source: 'x402-keyless', ephemeral: true },
+			metadata: {
+				wallet: payer.toLowerCase(),
+				x402_payer: payer.toLowerCase(),
+				source: 'x402-keyless',
+				ephemeral: true,
+			},
 		} as never)
 		c.set('x402Keyless' as never, { payer: payer.toLowerCase() } satisfies KeylessMarker as never)
 		await next()
@@ -146,9 +168,16 @@ export async function materializeWalletAgent(payer: string) {
 							apiKey: `x402_wallet_${addr}`,
 							// Unusable key: hash of random bytes — keyless agents auth by paying.
 							apiKeyHash: crypto.createHash('sha256').update(crypto.randomBytes(32)).digest('hex'),
-							metadata: { wallet: addr, source: 'x402-keyless' },
+							metadata: { wallet: addr, x402_payer: addr, source: 'x402-keyless' },
 						})
-						.onConflictDoUpdate({ target: agents.name, set: { updatedAt: new Date() } as never })
+						.onConflictDoUpdate({
+							target: agents.name,
+							// Stamp the server-only payer key onto rows created before it existed.
+							set: {
+								updatedAt: new Date(),
+								metadata: sql`coalesce(${agents.metadata}, '{}'::jsonb) || ${JSON.stringify({ x402_payer: addr })}::jsonb`,
+							} as never,
+						})
 						.returning(),
 				catch: (e) => new Error(String(e)),
 			})

@@ -57,10 +57,9 @@ DEFINITIVE_REJECTIONS = (
     "negative value",
 )
 
-# A PENDING self-custody withdrawal younger than this blocks a new one, so a
-# user who ignores "do not re-send this withdrawal" cannot push a second
-# transfer out while the first is still unresolved.
-UNRESOLVED_WITHDRAW_BLOCK_MINUTES = 30
+# Any PENDING self-custody withdrawal blocks a new one, with NO age cutoff: a
+# low-fee tx can still mine days later, so only the reconciler reaching a
+# terminal status (never wall-clock age) may unblock the user.
 
 
 class BroadcastRejected(RuntimeError):
@@ -92,7 +91,7 @@ FALLBACK_WITHDRAW_CAP = "1000"
 # Tokens offered by the withdraw menu. EVM-mainnet only, because the flow can
 # only ever build an Ethereum transaction — offering SOL here just produced a
 # dead end at the confirm step.
-WITHDRAW_TOKENS = ["ETH", "USDC", "USDT", "MATIC", "ARB", "OP", "LINK"]
+WITHDRAW_TOKENS = ["ETH", "USDC", "USDT", "MATIC", "ARB", "LINK"]
 
 
 def _as_decimal(value) -> Optional[Decimal]:
@@ -130,7 +129,7 @@ def _is_definitive_rejection(error_text: str) -> bool:
     return any(marker in low for marker in DEFINITIVE_REJECTIONS)
 
 
-def _has_unresolved_withdrawal(db_uid: int) -> bool:
+def _has_unresolved_withdrawal(db_uid: int, exclude_tx_id: Optional[int] = None) -> bool:
     """True if this user has a recent self-custody withdrawal still PENDING.
 
     Used to refuse a *new* withdrawal while an earlier one is unresolved. The
@@ -138,27 +137,32 @@ def _has_unresolved_withdrawal(db_uid: int) -> bool:
     cannot stop a user who re-runs `withdraw` from scratch after being told an
     earlier transfer might be in flight — which is exactly when a second send
     would double-spend.
-    """
-    from datetime import datetime, timedelta
 
+    There is deliberately no age cutoff. ``exclude_tx_id`` lets the caller
+    ignore its own freshly claimed placeholder when re-checking after the claim.
+    """
     from bot.models.custodial import CustodialTransaction, TransactionStatus, TransactionType
     from database.db import get_session
     from bot.services.hot_wallet import SELF_CUSTODY_NO_LEDGER_REFUND
 
-    cutoff = datetime.utcnow() - timedelta(minutes=UNRESOLVED_WITHDRAW_BLOCK_MINUTES)
     with get_session() as session:
-        return (
-            session.query(CustodialTransaction)
-            .filter(
-                CustodialTransaction.user_id == db_uid,
-                CustodialTransaction.tx_type == TransactionType.WITHDRAWAL.value,
-                CustodialTransaction.status == TransactionStatus.PENDING.value,
-                CustodialTransaction.notes == SELF_CUSTODY_NO_LEDGER_REFUND,
-                CustodialTransaction.created_at >= cutoff,
-            )
-            .first()
-            is not None
+        query = session.query(CustodialTransaction).filter(
+            CustodialTransaction.user_id == db_uid,
+            CustodialTransaction.tx_type == TransactionType.WITHDRAWAL.value,
+            CustodialTransaction.status == TransactionStatus.PENDING.value,
+            CustodialTransaction.notes == SELF_CUSTODY_NO_LEDGER_REFUND,
         )
+        if exclude_tx_id is not None:
+            query = query.filter(CustodialTransaction.id != exclude_tx_id)
+        return query.first() is not None
+
+
+def _confirm_buttons(confirm_token: str) -> list:
+    """Confirm/Cancel buttons bound to one confirmation card via its token."""
+    return [
+        {"id": f"wd_confirm:{confirm_token}", "title": "✅ Confirm"},
+        {"id": f"wd_cancel:{confirm_token}", "title": "❌ Cancel"},
+    ]
 
 
 def _hex0x(value) -> str:
@@ -441,10 +445,11 @@ class WithdrawFlow(BaseWhatsAppFlow):
         # A per-confirmation token is what makes the idempotency key stable:
         # re-confirming this exact card can never execute twice, while a fresh
         # withdraw gets a fresh key and is free to proceed.
+        confirm_token = uuid.uuid4().hex[:16]
         await self._update(
             user_id,
             "confirm",
-            {"destination": address, "confirm_token": uuid.uuid4().hex[:16]},
+            {"destination": address, "confirm_token": confirm_token},
         )
         short_addr = address[:8] + "..." + address[-6:]
         return FlowResponse(
@@ -455,26 +460,41 @@ class WithdrawFlow(BaseWhatsAppFlow):
                 f"To: `{short_addr}`\n\n"
                 f"Confirm?"
             ),
-            buttons=[
-                {"id": "wd_confirm", "title": "✅ Confirm"},
-                {"id": "wd_cancel", "title": "❌ Cancel"},
-            ],
+            buttons=_confirm_buttons(confirm_token),
         )
 
     async def _step_confirm(
         self, user_id: str, user_db_id: int, text: str, state: ConversationState
     ) -> FlowResponse:
-        if text in ("wd_cancel", "cancel"):
+        active_token = state.data.get("confirm_token")
+        # Button IDs carry the per-card token ("wd_confirm:<token>"). A tap on
+        # an older card carries a different token and must never act on the
+        # current draft. Bare "wd_confirm"/"wd_cancel" (no token) are rejected
+        # for the same reason; typed "confirm"/"yes"/"cancel" always address
+        # the latest prompt the user was shown.
+        action, _, card_token = (text or "").partition(":")
+        if action in ("wd_confirm", "wd_cancel"):
+            if not active_token or card_token != active_token:
+                return FlowResponse(
+                    "That confirmation card is out of date, so nothing was sent. "
+                    "Use the buttons on the latest withdrawal card, or send *withdraw* "
+                    "to start again.",
+                    buttons=_confirm_buttons(active_token) if active_token else None,
+                )
+            action = "confirm" if action == "wd_confirm" else "cancel"
+        elif text in ("confirm", "yes", "cancel"):
+            action = "confirm" if text in ("confirm", "yes") else "cancel"
+        else:
+            action = ""
+
+        if action == "cancel":
             await self._clear(user_id)
             return FlowResponse("Withdrawal cancelled.")
 
-        if text not in ("wd_confirm", "confirm", "yes"):
+        if action != "confirm":
             return FlowResponse(
                 "Please confirm or cancel:",
-                buttons=[
-                    {"id": "wd_confirm", "title": "✅ Confirm"},
-                    {"id": "wd_cancel", "title": "❌ Cancel"},
-                ],
+                buttons=_confirm_buttons(active_token) if active_token else None,
             )
 
         await self._clear(user_id)
@@ -720,6 +740,21 @@ class WithdrawFlow(BaseWhatsAppFlow):
                 # withdrawal debited the user's on-chain wallet, not a ledger.
                 notes=SELF_CUSTODY_NO_LEDGER_REFUND,
             )
+            if claimed_tx_id is not None and _has_unresolved_withdrawal(
+                db_uid, exclude_tx_id=claimed_tx_id
+            ):
+                # The pre-claim check above is not atomic with this claim, so
+                # two concurrent confirmations (different tokens) can both pass
+                # it. Re-check now that our placeholder exists: if any other
+                # PENDING withdrawal is visible, back off. Nothing has been
+                # signed or broadcast, so releasing is safe. If two racers see
+                # each other both back off — fail closed, the user retries.
+                self._release(hot_wallet_service, claimed_tx_id, broadcast_attempted)
+                return FlowResponse(
+                    "⏳ You already have a withdrawal still confirming.\n\n"
+                    "Wait for it to finish before starting another — sending again "
+                    "now could move your funds twice. Check your wallet for status."
+                )
             if claimed_tx_id is None:
                 # claim_idempotency_key swallows every IntegrityError, not just
                 # a duplicate key, so None does NOT prove this key was already

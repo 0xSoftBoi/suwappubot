@@ -124,6 +124,9 @@ class TransactionPoller:
             )
             await asyncio.sleep(interval)
 
+    # Max in-flight provider/RPC status lookups per poll pass.
+    STATUS_CHECK_CONCURRENCY = 8
+
     async def _check_pending_transactions(self) -> bool:
         """Check all pending/submitted transactions using Phase 1/2/3 pattern.
 
@@ -256,14 +259,27 @@ class TransactionPoller:
             self._maybe_start_ws_watcher(tx_dict)
 
         # Phase 2 — async RPC calls, no session open
+        # Bounded concurrency rather than a serial loop: a provider outage
+        # (each Li.Fi/0x lookup can burn its full timeout) must not make every
+        # unrelated row in the batch wait behind the stuck bridges.
+        check_gate = asyncio.Semaphore(self.STATUS_CHECK_CONCURRENCY)
+
+        async def _check_one(tx_dict: dict):
+            async with check_gate:
+                try:
+                    return await self._check_tx_status_dict(tx_dict)
+                except Exception as e:
+                    logger.error(f"Error checking tx {tx_dict['id']}: {e}")
+                    return None
+
+        results = await asyncio.gather(*(_check_one(d) for d in tx_data))
         updates = []
-        for tx_dict in tx_data:
-            try:
-                new_status, dest_tx_hash = await self._check_tx_status_dict(tx_dict)
-                if new_status and new_status != tx_dict["status"]:
-                    updates.append((tx_dict, new_status, dest_tx_hash))
-            except Exception as e:
-                logger.error(f"Error checking tx {tx_dict['id']}: {e}")
+        for tx_dict, result in zip(tx_data, results):
+            if result is None:
+                continue
+            new_status, dest_tx_hash = result
+            if new_status and new_status != tx_dict["status"]:
+                updates.append((tx_dict, new_status, dest_tx_hash))
 
         # Phase 3 — write results back
         for tx_dict, new_status, dest_tx_hash in updates:
@@ -490,7 +506,14 @@ class TransactionPoller:
                         ]
                     ),
                     SwapTransaction.created_at >= cutoff,
-                    SwapTransaction.created_at <= settle_after,
+                    # Staleness is measured from the last write, not from
+                    # creation: a DCA/limit retry reclaims the SAME row (see
+                    # SwapEngine's idempotency reclaim), so created_at says
+                    # nothing about when the live attempt started. Reclaim
+                    # bumps updated_at, which keeps a fresh retry out of this
+                    # pass until it has been quiet for the settle window.
+                    func.coalesce(SwapTransaction.updated_at, SwapTransaction.created_at)
+                    <= settle_after,
                 )
                 .limit(self.HASHLESS_RESOLVE_BATCH)
                 .all()
@@ -562,6 +585,16 @@ class TransactionPoller:
                     tx_dict["from_chain"],
                     result.detail,
                 )
+                # The RPC round-trip above can outlast a retry reclaiming this
+                # row. NOT_MINED describes the attempt we looked up, so
+                # re-check the row is still quiet before declaring it safe to
+                # resend.
+                if not await self._hashless_row_still_stale(tx_dict["id"], settle_after):
+                    logger.info(
+                        "Swap %s was written to during nonce resolution; not marking FAILED",
+                        tx_dict["id"],
+                    )
+                    continue
                 tx_dict["error_message"] = self.NONCE_UNSPENT_REASON
                 await self._apply_status_update(tx_dict, SwapStatus.FAILED.value)
 
@@ -639,6 +672,34 @@ class TransactionPoller:
                     result.verdict,
                     result.detail,
                 )
+
+    async def _hashless_row_still_stale(self, swap_id: int, settle_after) -> bool:
+        """True only if the row is still hashless, non-terminal and quiet."""
+        try:
+            with get_db_session() as session:
+                row = (
+                    session.query(
+                        SwapTransaction.status,
+                        SwapTransaction.tx_hash,
+                        SwapTransaction.updated_at,
+                        SwapTransaction.created_at,
+                    )
+                    .filter(SwapTransaction.id == swap_id)
+                    .first()
+                )
+        except Exception as e:
+            logger.warning("Staleness recheck failed for swap %s: %s", swap_id, e)
+            return False
+        if row is None or row.tx_hash is not None:
+            return False
+        if row.status not in (SwapStatus.UNKNOWN.value, SwapStatus.EXECUTING.value):
+            return False
+        last_write = row.updated_at or row.created_at
+        if last_write is None:
+            return False
+        if last_write.tzinfo is None:
+            last_write = last_write.replace(tzinfo=timezone.utc)
+        return last_write <= settle_after
 
     async def _resolve_from_intended_hash(self, tx_dict: dict) -> bool:
         """Settle a hashless row from the hash recorded at signing.
@@ -1379,7 +1440,15 @@ class TransactionPoller:
             amount = Decimal(str(raw))
         except (InvalidOperation, TypeError, ValueError):
             return None
-        if not amount.is_finite() or amount <= 0 or amount != amount.to_integral_value():
+        if not amount.is_finite() or amount <= 0:
+            return None
+        # Bound the magnitude BEFORE any expansion: Decimal("1e999999999")
+        # would otherwise be materialised by format(..., "f") into a ~1 GB
+        # string. The column holds 78 characters (uint256), so anything with
+        # more integer digits cannot be a valid amount anyway.
+        if amount.adjusted() >= 78:
+            return None
+        if amount != amount.to_integral_value():
             return None
         return format(amount, "f")
 
@@ -1432,6 +1501,17 @@ class TransactionPoller:
                     "destination funds arrived in a different token than quoted"
                 )
                 return SwapStatus.COMPLETED.value, status.receiving_tx_hash or None
+
+            if status.status == "DONE" and substatus not in ("", "COMPLETED"):
+                # Fail closed: only an explicit COMPLETED (or an absent
+                # substatus) proves the destination leg settled. Any other
+                # DONE substatus is an outcome we do not understand, so it
+                # stays non-terminal rather than being reported as a fill.
+                logger.warning(
+                    f"Li.Fi DONE with unsupported substatus {substatus!r} for tx "
+                    f"{tx_dict.get('id')}; leaving CONFIRMING"
+                )
+                return SwapStatus.CONFIRMING.value, None
 
             if status.status == "DONE":
                 # Realized output — the amount that actually settled on the

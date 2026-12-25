@@ -24,7 +24,7 @@ stamps `positions_backfilled_at`, that was one-shot and unrecoverable.
 """
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from database.db import get_session, run_in_db
 from bot.models.user import User
@@ -39,11 +39,12 @@ logger = logging.getLogger(__name__)
 # deliberately excluded: it includes swaps that were never broadcast (hashless
 # orphans, approval-only), and this backfill runs once, so replaying them would
 # write permanent phantom holdings/basis that nothing reverses if they resolve FAILED.
-_REPLAY_STATUSES = (
-    SwapStatus.SUBMITTED.value,
-    SwapStatus.CONFIRMING.value,
-    SwapStatus.COMPLETED.value,
-)
+_REPLAY_STATUSES = (SwapStatus.COMPLETED.value,)
+# Broadcast but not yet verified. Their amounts are still quote-time numbers and
+# the swap may yet resolve FAILED, so they are NOT replayed (the replay is
+# durable and nothing reverses it). While any exist the backfill is left
+# un-stamped so a later Positions load rebuilds once they have settled.
+_IN_FLIGHT_STATUSES = (SwapStatus.SUBMITTED.value, SwapStatus.CONFIRMING.value)
 _MAX_REPLAY = 1000  # bound one-time latency for heavy traders
 
 
@@ -67,6 +68,8 @@ async def backfill_user_positions(user_id: int) -> bool:
     """Reconstruct the user's spot cost basis from swap history. Idempotent:
     clears existing rows and replays from scratch, then stamps
     User.positions_backfilled_at. Best-effort — returns False on failure."""
+
+    in_flight = {"n": 0}
 
     def _load():
         with get_session() as session:
@@ -95,6 +98,17 @@ async def backfill_user_positions(user_id: int) -> bool:
                 logger.warning(
                     f"backfill: skipped {n_unknown} unverified (UNKNOWN) swaps for user {user_id}"
                 )
+            in_flight["n"] = (
+                session.query(SwapTransaction)
+                .filter(
+                    SwapTransaction.user_id == user_id,
+                    SwapTransaction.status.in_(_IN_FLIGHT_STATUSES),
+                    # Only rows the poller can still resolve. It stops polling after
+                    # 24h, so an older stuck row must not force a rebuild forever.
+                    SwapTransaction.created_at >= datetime.utcnow() - timedelta(hours=24),
+                )
+                .count()
+            )
             return [
                 (
                     s.from_token,
@@ -218,7 +232,7 @@ async def backfill_user_positions(user_id: int) -> bool:
                 )
 
             u = session.query(User).filter(User.id == user_id).first()
-            if u:
+            if u and in_flight["n"] == 0:
                 u.positions_backfilled_at = datetime.utcnow()
             session.commit()
 

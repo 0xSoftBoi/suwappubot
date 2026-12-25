@@ -32,7 +32,7 @@ Not every withdraw surface is ledger-funded. A row tagged
 SELF_CUSTODY_NO_LEDGER_REFUND in ``notes`` was funded straight from the user's
 OWN on-chain wallet (the WhatsApp custodial_flow withdraw), so no
 reserve_custodial_balance debit stands behind it. Those rows still get
-resolved and still get marked FAILED, but the ledger credit is skipped —
+resolved and (on a definitive revert) marked FAILED, but the ledger credit is skipped —
 crediting one would create balance the user never had reserved.
 
 This mirrors the fee_sweeper / tx_poller background-task pattern already used
@@ -68,9 +68,8 @@ class WithdrawReconciler:
         self._poll_interval = poll_interval_seconds
         self._stale_after = timedelta(minutes=stale_after_minutes)
         self._never_broadcast_after = timedelta(minutes=never_broadcast_after_minutes)
-        # Only ever applied to SELF_CUSTODY_NO_LEDGER_REFUND rows, which have
-        # no ledger credit at stake — see _resolve_one. Generous on purpose: a
-        # transaction still absent from chain after this long cannot be mined.
+        # Escalation threshold only (log at ERROR for manual review) — it never
+        # terminalizes a hashed row; see _resolve_one.
         self._abandon_hashed_after = timedelta(hours=abandon_hashed_after_hours)
         logger.info(
             "Withdraw reconciler initialized (interval=%ss, stale_after=%sm, refund_after=%sm, "
@@ -183,29 +182,22 @@ class WithdrawReconciler:
             if await self._can_never_land(row):
                 self._refund_and_fail(row)
                 return
-            # Unknown/still pending/RPC error — never refund a row with a
-            # recorded hash purely on age; leave it for the next cycle.
-            #
-            # Exception: a SELF_CUSTODY_NO_LEDGER_REFUND row has no ledger
-            # credit at stake, so the double-spend risk that makes age-based
-            # resolution unsafe does not apply to it. Those rows can otherwise
-            # sit PENDING forever (a definitively-rejected broadcast leaves a
-            # hash for a tx that will never appear on chain), re-queried every
-            # cycle for good. After a long grace period, give up and mark it
-            # FAILED — no funds move either way; this only stops the row and
-            # the RPC churn accumulating without end.
-            if (
-                SELF_CUSTODY_NO_LEDGER_REFUND in (row.get("notes") or "")
-                and age >= self._abandon_hashed_after
-            ):
-                logger.warning(
-                    "Withdraw reconciler abandoning self-custody tx_id=%s (hash %s never "
-                    "appeared on-chain after %s) — marking FAILED, no ledger refund",
+            # Unknown/still pending/RPC error — never refund OR fail a row with
+            # a recorded hash on age. "Unknown" conflates a still-pending tx, a
+            # provider that has not seen it, and an RPC outage; an Ethereum tx
+            # has no expiry and can mine days later, and the user is blocked
+            # from re-sending while the row is PENDING. Only a definitive
+            # on-chain outcome (receipt status) may terminalize it. Stale rows
+            # are surfaced loudly for manual resolution instead.
+            if age >= self._abandon_hashed_after:
+                logger.error(
+                    "Withdraw reconciler: tx_id=%s hash %s still unresolved after %s — "
+                    "left PENDING (needs manual review; not marking FAILED without "
+                    "definitive chain evidence)",
                     row["id"],
                     row["tx_hash"],
                     age,
                 )
-                self._refund_and_fail(row)
             return
 
         # No tx_hash was ever recorded. With the pre-broadcast stamping above,

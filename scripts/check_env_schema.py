@@ -34,7 +34,7 @@ SETTINGS_PY = REPO_ROOT / "bot" / "config" / "settings.py"
 ENV_SERVICE_TS = REPO_ROOT / "api-ts" / "src" / "config" / "EnvService.ts"
 SCHEMA_PATH = REPO_ROOT / ".env.schema"
 
-SENSITIVE_RE = re.compile(r"(?i)(key|secret|token|password|dsn|private|mnemonic|seed)")
+SENSITIVE_RE = re.compile(r"(?i)(key|secret|token|password|dsn|private|mnemonic|seed|_pk(_|$))")
 
 HEADER = """\
 # ============================================================================

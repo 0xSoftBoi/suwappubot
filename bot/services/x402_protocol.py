@@ -299,8 +299,11 @@ def cross_check_signed_requirements(payload: Any, expected: ExpectedPayment) -> 
     if (acc.pay_to or "").lower() != expected.pay_to.lower():
         return f"Recipient mismatch: expected {expected.pay_to}, got {acc.pay_to}"
     try:
-        if int(acc.amount) != int(expected.amount_atomic):
-            return f"Amount mismatch: expected {expected.amount_atomic}, got {acc.amount}"
+        # Same contract as api-ts crossCheckSignedRequirements: reject only an
+        # underpayment. An overpay settles for the value the payer signed: the
+        # excess is the payer's own loss, never ours, and is not refunded.
+        if int(acc.amount) < int(expected.amount_atomic):
+            return f"Amount below required: expected {expected.amount_atomic}, got {acc.amount}"
     except (TypeError, ValueError):
         return f"Invalid signed amount: {acc.amount!r}"
     return None
@@ -319,6 +322,10 @@ class SettlementResult:
     tx_hash: Optional[str] = None
     network: Optional[str] = None  # CAIP-2 (v2) or short name (v1), as settled
     x402_version: int = 2
+    # True when funds MAY have moved despite success=False (settle raised after
+    # a possible broadcast, or success without a tx hash). Callers must not
+    # record such a payment FAILED / re-creditable.
+    ambiguous: bool = False
 
 
 def _facilitator_config():
@@ -443,6 +450,7 @@ class X402ResourceServerService:
                 error=f"Settlement failed: {e}",
                 payer=verified.verify.payer,
                 x402_version=version,
+                ambiguous=True,
             )
 
         if not settled.success or not settled.transaction:
@@ -452,6 +460,8 @@ class X402ResourceServerService:
                 error=f"Settlement failed: {reason}",
                 payer=settled.payer or verified.verify.payer,
                 x402_version=version,
+                # success=True without a hash cannot be reconciled: ambiguous.
+                ambiguous=bool(settled.success),
             )
 
         return SettlementResult(

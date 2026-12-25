@@ -242,15 +242,38 @@ async function build(env: X402ServiceEnv): Promise<Runtime> {
 	return rt
 }
 
-/** Lazy, process-wide resource server. A failed build is retried next call. */
+/** Retry window for a runtime whose facilitator initialize() failed. */
+const INIT_RETRY_MS = 30_000
+let runtimeBuiltAt = 0
+
+/**
+ * Lazy, process-wide resource server. A failed build is retried next call, and a
+ * runtime built with initialized=false (facilitator /supported unreachable) is
+ * rebuilt after INIT_RETRY_MS so a transient outage heals without a restart
+ * (batch challenges + settlement workers only start on an initialized runtime).
+ */
 export function getX402Runtime(env: X402ServiceEnv): Promise<Runtime> {
 	if (!runtime) {
-		runtime = build(env).catch((e) => {
-			runtime = null
-			throw e
-		})
+		const p: Promise<Runtime> = build(env)
+			.then((rt) => {
+				runtimeBuiltAt = Date.now()
+				return rt
+			})
+			.catch((e) => {
+				if (runtime === p) runtime = null
+				throw e
+			})
+		runtime = p
+		return p
 	}
-	return runtime
+	const cur = runtime
+	return cur.then((rt) => {
+		if (!rt.initialized && runtime === cur && Date.now() - runtimeBuiltAt >= INIT_RETRY_MS) {
+			runtime = null
+			return getX402Runtime(env)
+		}
+		return rt
+	})
 }
 
 /** Flush unclaimed vouchers on shutdown so a redeploy never strands money. */

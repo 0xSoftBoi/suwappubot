@@ -16,7 +16,9 @@ from bot.utils.envelope_crypto import run_key_op
 
 
 def _zeroize_str(value: str) -> None:
-    """Best-effort scrub of a secret string after use (defense-in-depth).
+    """Best-effort, NOT a guarantee: Python ``str`` is immutable, so this cannot
+    erase the original key string or copies derived from it (they live until GC).
+    Treat it as defense-in-depth only.
 
     Delegates to wallet.py's implementation, imported lazily so this module
     (which wallet.py itself imports from inside its signing functions) stays
@@ -253,9 +255,9 @@ def _sign_evm_local(wallet_service, wallet, transaction: dict) -> str:
         signed = Account.sign_transaction(transaction, private_key)
         return signed.raw_transaction.hex()
     finally:
-        # Scrub the decrypted backup key even if signing raises, matching
-        # wallet.py::_sign_evm_local. Without this the plaintext key from a
-        # KMS-encrypted backup outlives the signing call on every fallback.
+        # Best-effort only (str is immutable): this does NOT wipe the key from
+        # memory, it just mirrors wallet.py::_sign_evm_local. The plaintext key
+        # lives until GC regardless.
         _zeroize_str(private_key)
 
 

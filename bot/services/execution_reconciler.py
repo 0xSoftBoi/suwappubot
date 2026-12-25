@@ -223,13 +223,27 @@ class ExecutionReconciler:
 
         if status.status != "DONE" or status.receiving_amount in (None, ""):
             return None
+        # Fail closed on the settlement kind. DONE/REFUNDED means the funds
+        # went back to the origin chain; DONE/PARTIAL means a different token
+        # was delivered. In both cases receiving.amount is NOT an amount of the
+        # quoted output token, so only an explicit COMPLETED (or an absent
+        # substatus) may resolve a fill. Anything else stays reconciling.
+        substatus = (getattr(status, "substatus", None) or "").strip().upper()
+        if substatus not in ("", "COMPLETED"):
+            return None
         try:
             amount = Decimal(str(status.receiving_amount))
         except (InvalidOperation, TypeError, ValueError):
             return None
         # Li.Fi receiving.amount is a smallest-unit integer. Fractional,
         # non-finite, zero, or negative values are not safe fill evidence.
-        if not amount.is_finite() or amount <= 0 or amount != amount.to_integral_value():
+        if not amount.is_finite() or amount <= 0:
+            return None
+        # Reject absurd magnitudes before format() expands scientific notation
+        # (the column holds 78 chars; "1e999999999" would allocate ~1 GB).
+        if amount.adjusted() >= 78:
+            return None
+        if amount != amount.to_integral_value():
             return None
         return format(amount, "f")
 
@@ -249,6 +263,14 @@ class ExecutionReconciler:
 
         normalized_left = cls._normalize_tx_identity(left)
         normalized_right = cls._normalize_tx_identity(right)
+        # EVM/Starknet hex hashes are persisted under both a bare (legacy) and
+        # a 0x spelling, and Li.Fi echoes the prefixed one. Treat the spellings
+        # as one identity. Non-hex identities (Solana base58) stay exact and
+        # case-sensitive, and genuinely different hashes still do not match.
+        left_variants = tx_hash_variants(normalized_left)
+        right_variants = tx_hash_variants(normalized_right)
+        if len(left_variants) > 1 and len(right_variants) > 1:
+            return bool(left_variants & right_variants)
         return (
             normalized_left is not None
             and normalized_right is not None

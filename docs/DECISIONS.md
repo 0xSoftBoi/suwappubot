@@ -300,8 +300,10 @@ ADRs 0001–0005.
   v1 short names only.
 - **Decision**: `bot/services/x402_protocol.py` wraps `x402.server.x402ResourceServer`
   + `x402.http.HTTPFacilitatorClient` (exact EVM scheme). CAIP-2 ids
-  (`eip155:8453`) are accepted at every boundary and normalized to the short
-  chain name (`base`) internally via `normalize_network()`. The internal verify
+  (`eip155:8453`) are accepted in x402 payloads and by `X402Service`, and
+  normalized to the short chain name (`base`) via `normalize_network()`. The
+  internal verify endpoint is the exception: it takes short names only (see
+  the review fixes below). The internal verify
   contract is additive only: `tx_hash` still works; `payment_payload` is the new
   alternative and is verified **and settled**.
 - **Gotchas**: requirements are server-built, never taken from the payload's
@@ -317,8 +319,12 @@ ADRs 0001–0005.
   names only** until api-ts consumes under the returned canonical `chain`. Settled
   payloads are re-confirmed on-chain (facilitator's word isn't enough). The
   internal endpoint takes short names on BOTH paths (a payload's settlement tx
-  also passes the tx_hash path). Receipt-lag after settle is retried and the
-  settlement hash is always surfaced. The internal payload path requires
+  also passes the tx_hash path). Receipt-lag after settle is retried. A
+  settlement hash the facilitator returned is recorded on the payment row, which
+  stays PENDING (never FAILED) while the outcome is unverified. A facilitator
+  timeout returns no hash at all: only the signer and nonce survive, in the log
+  and the `x402-settle-intent` marker on `payment.receipt`, and that row needs
+  manual reconciliation — no job resolves it yet. The internal payload path requires
   `expected_payers` and binds the signer before
   settling. Open: api-ts's 15s verify timeout is below the facilitator's 90s
   settle timeout — raise it before api-ts starts sending payloads.
