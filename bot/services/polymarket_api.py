@@ -962,3 +962,28 @@ class PolymarketClient:
 
 # Singleton instance
 polymarket_client = PolymarketClient()
+
+
+# Shown when an order was sent but Polymarket gave no clear answer.
+ORDER_UNCONFIRMED = (
+    "We sent this order but couldn't confirm the result, so it may have gone through. "
+    "Check your wallet on polymarket.com before trying again."
+)
+
+
+def record_sent_order(order_id: int, result: OrderResult) -> None:
+    """Best effort: correct our row after saving a sent order's outcome failed. Never raises."""
+    from bot.models.predict import PredictionOrder
+    from database.db import get_session
+
+    status = "placed" if result.success else "unconfirmed"
+    logger.error("Order %s: %s at Polymarket (%s) but not saved", order_id, status, result.order_id)
+    try:
+        with get_session() as session:
+            row = session.query(PredictionOrder).filter(PredictionOrder.id == order_id).first()
+            if row:
+                row.status = status
+                row.clob_order_id = result.order_id or None
+                row.error_message = result.error or None
+    except Exception:
+        logger.exception("Row %s is still not marked %s", order_id, status)

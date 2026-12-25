@@ -52,6 +52,7 @@ from bot.services.token_security.address_gate import check_address_gate
 from bot.services.wallet import WalletService
 from bot.utils.envelope_crypto import run_key_op
 from bot.utils.rate_limiter import UserRateLimiter
+from bot.utils.telegram_safe import edit_after_send
 from bot.utils.tos_utils import enforce_tos
 from bot.utils.gating import require_tier
 from bot.models.subscription import SubscriptionTier
@@ -522,6 +523,7 @@ async def confirm_snipe_callback(update: Update, context: ContextTypes.DEFAULT_T
         session.commit()
         order_id = order.id
 
+    result = None
     try:
         # Get wallet and decrypt private key for signing
         import base58
@@ -594,18 +596,34 @@ async def confirm_snipe_callback(update: Update, context: ContextTypes.DEFAULT_T
                     order.tx_signature = result.signature or ""
                     order.tokens_received = str(int(result.tokens_received))
                     order.executed_at = datetime.now(timezone.utc)
+                elif result.signature:
+                    order.status = SnipeStatus.SUBMITTED.value
+                    order.tx_signature = result.signature
+                    order.error_message = "Not confirmed in time"
                 else:
                     order.status = SnipeStatus.FAILED.value
                     order.error_message = result.error or "Execution failed"
                 session.commit()
 
         if result.success:
-            await query.edit_message_text(
+            await edit_after_send(
+                query,
                 f"*Snipe Successful!*\n\n"
                 f"Token: `{token_mint[:8]}...{token_mint[-4:]}`\n"
                 f"Spent: {format_sol(result.sol_spent)} SOL\n"
                 f"Received: ~{format_token_amount(int(result.tokens_received))} tokens\n"
                 f"Execution: {result.execution_time_ms:.0f}ms\n\n"
+                f"[View on Solscan](https://solscan.io/tx/{result.signature})",
+                plain=f"Snipe successful. Tx: {result.signature}",
+                parse_mode="Markdown",
+                disable_web_page_preview=True,
+            )
+        elif result.signature:
+            await query.edit_message_text(
+                f"*Snipe Not Confirmed*\n\n"
+                f"Token: `{token_mint[:8]}...{token_mint[-4:]}`\n\n"
+                f"We sent the buy but couldn't confirm the result. It may still go "
+                f"through. Check it before you try again, or you could buy twice.\n\n"
                 f"[View on Solscan](https://solscan.io/tx/{result.signature})",
                 parse_mode="Markdown",
                 disable_web_page_preview=True,
@@ -621,6 +639,46 @@ async def confirm_snipe_callback(update: Update, context: ContextTypes.DEFAULT_T
 
     except Exception as e:
         logger.error(f"Snipe execution error: {e}")
+
+        if result is not None and result.success:
+            logger.error(
+                "Snipe order %s went through (%s) but wasn't saved", order_id, result.signature
+            )
+            try:
+                with get_session() as session:
+                    order = session.query(SnipeOrder).filter(SnipeOrder.id == order_id).first()
+                    if order:
+                        order.status = SnipeStatus.CONFIRMED.value
+                        order.tx_signature = result.signature or ""
+            except Exception:
+                logger.exception("Snipe order %s is still not marked confirmed", order_id)
+            await edit_after_send(
+                query,
+                "⚠️ Your snipe went through, but we couldn't save it, so it may be missing from "
+                f"your history. Check your wallet before you buy again.\nTx: {result.signature}",
+            )
+            context.user_data.pop("snipe", None)
+            return ConversationHandler.END
+
+        if result is not None and result.signature:
+            try:
+                with get_session() as session:
+                    order = session.query(SnipeOrder).filter(SnipeOrder.id == order_id).first()
+                    if order:
+                        order.status = SnipeStatus.SUBMITTED.value
+                        order.tx_signature = result.signature
+                        order.error_message = "Not confirmed in time"
+            except Exception:
+                logger.exception(
+                    "Snipe order %s (%s) is not marked submitted", order_id, result.signature
+                )
+            await edit_after_send(
+                query,
+                "⚠️ We sent the buy but couldn't confirm the result. It may still go through. "
+                f"Check it before you try again, or you could buy twice.\nTx: {result.signature}",
+            )
+            context.user_data.pop("snipe", None)
+            return ConversationHandler.END
 
         # Update order as failed
         with get_session() as session:
