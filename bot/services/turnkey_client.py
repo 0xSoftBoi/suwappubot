@@ -260,8 +260,8 @@ class TurnkeyClient:
 
         if status == "ACTIVITY_STATUS_COMPLETED":
             return activity.get("result", {})
-        elif status == "ACTIVITY_STATUS_FAILED":
-            raise TurnkeyActivityError(activity.get("id"), "Activity failed")
+        elif status in TURNKEY_REFUSED_STATUSES:
+            raise TurnkeyRefusedError(activity.get("id"), TURNKEY_REFUSED_STATUSES[status])
 
         # Poll for completion if needed
         activity_id = activity.get("id")
@@ -292,8 +292,8 @@ class TurnkeyClient:
 
             if status == "ACTIVITY_STATUS_COMPLETED":
                 return activity.get("result", {})
-            elif status == "ACTIVITY_STATUS_FAILED":
-                raise TurnkeyActivityError(activity_id, "Activity failed")
+            elif status in TURNKEY_REFUSED_STATUSES:
+                raise TurnkeyRefusedError(activity_id, TURNKEY_REFUSED_STATUSES[status])
 
             await asyncio.sleep(delay_ms / 1000)
 
@@ -1507,6 +1507,29 @@ class TurnkeyActivityError(Exception):
         self.activity_id = activity_id
         self.message = message
         super().__init__(f"Turnkey activity {activity_id} failed: {message}")
+
+
+# Statuses that are Turnkey's answer, not a delay: polling longer changes nothing.
+TURNKEY_REFUSED_STATUSES = {
+    "ACTIVITY_STATUS_FAILED": "Request refused (failed)",
+    "ACTIVITY_STATUS_REJECTED": "Request refused (rejected)",
+    "ACTIVITY_STATUS_CONSENSUS_NEEDED": "Request refused (needs consensus)",
+    "ACTIVITY_STATUS_AUTHENTICATORS_NEEDED": "Request refused (needs authenticators)",
+}
+
+
+class TurnkeyRefusedError(TurnkeyActivityError):
+    """Turnkey answered and did not complete the activity. Final: never sign another way."""
+
+
+def is_turnkey_refusal(error: Optional[BaseException]) -> bool:
+    """True when Turnkey was reachable and said no, False for an outage.
+
+    408 and 429 are capacity answers, so they count as an outage like a 5xx does.
+    """
+    if isinstance(error, TurnkeyAPIError):
+        return error.status_code < 500 and error.status_code not in (408, 429)
+    return isinstance(error, TurnkeyRefusedError)
 
 
 # === Global client instance ===

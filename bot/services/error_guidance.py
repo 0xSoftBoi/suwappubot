@@ -46,6 +46,7 @@ CAT_ALLOWANCE_MISSING = "allowance_missing"
 CAT_RPC_TIMEOUT = "rpc_timeout"
 CAT_BRIDGE_TIMEOUT = "bridge_timeout"
 CAT_SIMULATION_REVERT = "simulation_revert"
+CAT_SIGNING_REFUSED = "signing_refused"
 CAT_USER_REJECTED = "user_rejected"
 CAT_NO_ROUTE = "no_route"
 CAT_UNSUPPORTED = "unsupported"
@@ -186,6 +187,16 @@ _CATEGORY_COPY: dict[str, dict[str, Any]] = {
         "explanation": "You declined this transaction, so nothing was spent.",
         "next_action": "Start the swap again whenever you're ready.",
         "action_payload": {"retry": True, "button_text": "🔄 Try again"},
+        "is_fund_loss": False,
+    },
+    CAT_SIGNING_REFUSED: {
+        "title": "This transaction was not signed",
+        "explanation": (
+            "The service that protects your wallet's key did not accept this "
+            "transaction, so it was not sent."
+        ),
+        "next_action": "Check the amount and details. If they look right, contact support.",
+        "action_payload": {"retry": False},
         "is_fund_loss": False,
     },
     CAT_NO_ROUTE: {
@@ -355,6 +366,20 @@ def _extract_message(exc_or_message: Any) -> str:
     return str(exc_or_message)
 
 
+def _is_signing_refusal(exc_or_message: Any) -> bool:
+    """True when Turnkey refused to sign, looking through ``raise ... from``."""
+    from bot.services.turnkey_client import is_turnkey_refusal
+
+    seen: set[int] = set()
+    cur = exc_or_message if isinstance(exc_or_message, BaseException) else None
+    while cur is not None and id(cur) not in seen:
+        if is_turnkey_refusal(cur):
+            return True
+        seen.add(id(cur))
+        cur = cur.__cause__
+    return False
+
+
 def _classify_category(exc_or_message: Any, message: str) -> str:
     """Decide the category from ErrorCode (preferred) then substrings."""
     # 1. Trust an explicit ErrorCode when present and meaningful.
@@ -363,7 +388,12 @@ def _classify_category(exc_or_message: Any, message: str) -> str:
         if isinstance(code, ErrorCode) and code in _CODE_TO_CATEGORY:
             return _CODE_TO_CATEGORY[code]
 
-    # 2. Fall back to ordered substring matching on the message text.
+    # 2. A signer refusal, also when the swap engine wrapped it: its text can
+    #    hold words that match an unrelated rule below.
+    if _is_signing_refusal(exc_or_message):
+        return CAT_SIGNING_REFUSED
+
+    # 3. Fall back to ordered substring matching on the message text.
     lowered = message.lower()
     for category, needles in _SUBSTRING_RULES:
         if any(needle in lowered for needle in needles):
@@ -564,6 +594,12 @@ def user_facing_error(
 
             text = escape_markdown(text)
         return f"{prefix}{text}"
+
+    if _is_signing_refusal(exc_or_message):
+        return (
+            f"{prefix}The wallet service did not accept this request, so nothing was signed or "
+            f"sent. Contact support if it looks right. _Reference: `{reference_id}`_"
+        )
 
     lowered = message.lower()
     if any(needle in lowered for needle in _GENERIC_RATE_LIMIT_NEEDLES):
