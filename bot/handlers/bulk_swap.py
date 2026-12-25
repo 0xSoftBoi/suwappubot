@@ -918,7 +918,11 @@ async def _run_bulk_swap(edit, ctx: ContextTypes.DEFAULT_TYPE) -> int:
         swap_tx = item["tx"]
         if swap_tx is None:
             continue
-        if swap_tx.status not in (SwapStatus.SUBMITTED.value, SwapStatus.COMPLETED.value):
+        if swap_tx.status not in (
+            SwapStatus.SUBMITTED.value,
+            SwapStatus.CONFIRMING.value,
+            SwapStatus.COMPLETED.value,
+        ):
             continue
 
         any_success = True
