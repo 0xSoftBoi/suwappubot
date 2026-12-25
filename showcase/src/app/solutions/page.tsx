@@ -52,8 +52,9 @@ const client = new Suwappu({ apiKey: process.env.SUWAPPU_API_KEY });
 const quote = await client.getQuote({
   from: "USDC", to: "ETH", chain: "base", amount: "500",
 });
-const tx = await client.swap(quote);
-console.log(tx.txHash, tx.status);   // -> 0x… "filled"`,
+const tx = await client.executeManagedSwap(quote);
+console.log(tx.swapId, tx.status);   // -> 4812 "pending"
+const { status } = await client.getSwapStatus(tx.swapId);`,
     cta: { label: 'Read the API docs', href: '/docs/api-reference/overview' },
   },
   {
@@ -63,11 +64,12 @@ console.log(tx.txHash, tx.status);   // -> 0x… "filled"`,
     body: 'Pull live token prices and cross-chain portfolio balances your agent can reason over, decide when a position has drifted, then rebalance in the same session: no separate data provider to stitch in.',
     flow: ['Get portfolio', 'Get prices', 'Decide & quote', 'Execute rebalance'],
     file: 'portfolio-check.sh',
-    code: `curl https://api.suwappu.bot/v1/agent/portfolio \\
+    code: `# wallet_address must be your agent's own managed wallet
+curl "https://api.suwappu.bot/v1/agent/portfolio?wallet_address=0xYOUR_WALLET" \\
   -H "Authorization: Bearer suwappu_sk_YOUR_KEY"
-# { "success": true, "chains": [...], "total_usd": "12,480.55" }
+# { "success": true, "total_usd": "12480.55", "balances": [...] }
 
-curl https://api.suwappu.bot/v1/agent/prices?tokens=ETH,SOL,BTC \\
+curl "https://api.suwappu.bot/v1/agent/prices?symbols=ETH,SOL,BTC" \\
   -H "Authorization: Bearer suwappu_sk_YOUR_KEY"`,
     cta: { label: 'Portfolio rebalancer guide', href: '/docs/guides/portfolio-rebalancer' },
   },
@@ -92,14 +94,18 @@ curl -X POST https://api.suwappu.bot/v1/agent/billing/topup \\
     id: 'wallets',
     eyebrow: "For apps that don't want to touch keys",
     title: 'Embedded wallets',
-    body: 'Provision a server-side wallet signed via Turnkey for your users or your agent, with per-key spend limits and allowed chains/pairs: your app or agent never handles a private key. Prefer full self-custody instead? Request an unsigned transaction and sign it yourself.',
+    body: 'Provision a server-side wallet signed via Turnkey for your agent, then cap the native-token value of each managed transaction (the cap does not limit ERC-20 amounts, and the same key can remove it). Your app or agent never handles a private key. Prefer full self-custody instead? Request an unsigned transaction and sign it yourself.',
     flow: ['Create wallet', 'Set policy', 'Get quote', 'Execute via quote_id'],
     file: 'create-wallet.sh',
     code: `curl -X POST https://api.suwappu.bot/v1/agent/wallets \\
+  -H "Authorization: Bearer suwappu_sk_YOUR_KEY"
+# { "success": true, "wallet": { "address": "0x...", "chain_type": "evm", ... } }
+
+# Refuse any managed transaction that sends more than 0.1 native token
+curl -X POST https://api.suwappu.bot/v1/agent/wallet/policy \\
   -H "Authorization: Bearer suwappu_sk_YOUR_KEY" \\
   -H "Content-Type: application/json" \\
-  -d '{"chain":"base","policy":{"max_spend_usd":"1000","allowed_pairs":["USDC/ETH"]}}'
-# { "success": true, "wallet_id": "w_abc123", "address": "0x..." }`,
+  -d '{"type":"spending_limit","params":{"maxAmountWei":"100000000000000000"}}'`,
     cta: { label: 'Managed wallets guide', href: '/docs/guides/managed-wallets' },
   },
 ];
