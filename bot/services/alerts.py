@@ -42,10 +42,8 @@ class AlertService:
                 percent_threshold=percent_threshold,
             )
 
-            # For percent change alerts, get current price as base
-            if alert_type == AlertType.PERCENT_CHANGE.value:
-                # Will be set on first check
-                alert.base_price = None
+            # base_price for percent-change alerts is set by the first
+            # check_alerts pass, within a minute of creation.
 
             session.add(alert)
             session.flush()
@@ -146,6 +144,7 @@ class AlertService:
         # Phase 3: Evaluate triggers
         triggered_updates = []  # (alert_id, triggered_price, deactivate)
         triggered_results = []
+        base_prices = {}  # percent-change alerts seen for the first time
 
         for ad in alert_data:
             current_price = prices.get(ad["token_symbol"])
@@ -159,9 +158,13 @@ class AlertService:
                 should_trigger = current_price <= ad["target_price"]
             elif ad["alert_type"] == AlertType.PERCENT_CHANGE.value:
                 bp = ad["base_price"]
-                if bp and bp > 0:
+                threshold = ad["percent_threshold"] or 0
+                if not bp:
+                    if current_price > 0:
+                        base_prices[ad["id"]] = current_price
+                elif bp > 0 and threshold > 0:
                     change_pct = ((current_price - bp) / bp) * 100
-                    should_trigger = abs(change_pct) >= (ad["percent_threshold"] or 0)
+                    should_trigger = abs(change_pct) >= threshold
 
             if should_trigger and current_price > 0:
                 triggered_updates.append((ad["id"], current_price, ad["notify_once"]))
@@ -177,6 +180,18 @@ class AlertService:
                         "percent_threshold": ad["percent_threshold"],
                     }
                 )
+
+        if base_prices:
+
+            def _set_base_prices():
+                with get_session() as session:
+                    for aid, price in base_prices.items():
+                        session.query(PriceAlert).filter(
+                            PriceAlert.id == aid,
+                            PriceAlert.base_price.is_(None),
+                        ).update({PriceAlert.base_price: price}, synchronize_session=False)
+
+            await run_in_db(_set_base_prices)
 
         # Phase 4: Write trigger updates to DB (non-blocking). Each alert is
         # claimed with a conditional UPDATE and only claimed ones are returned:

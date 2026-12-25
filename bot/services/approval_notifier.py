@@ -294,6 +294,24 @@ class ApprovalNotifier:
         approval_id = row["id"]
         telegram_id = row.get("user_telegram_id")
 
+        # Claim before sending: old and new workers overlap during a deploy and
+        # both read the same un-notified row.
+        try:
+            with get_session() as session:
+                claimed = session.execute(
+                    text(
+                        "UPDATE approval_requests SET notified_at = CURRENT_TIMESTAMP "
+                        "WHERE id = :id AND status = 'pending' AND notified_at IS NULL"
+                    ),
+                    {"id": approval_id},
+                ).rowcount
+                session.commit()
+        except SQLAlchemyError as e:
+            logger.error("Failed to claim approval %s for notification: %s", approval_id, e)
+            return
+        if not claimed:
+            return
+
         chat_id = None
         message_id = None
         if self._bot is not None and telegram_id:
@@ -320,11 +338,13 @@ class ApprovalNotifier:
                 approval_id,
             )
 
+        if message_id is None:
+            return
         try:
             with get_session() as session:
                 session.execute(
                     text(
-                        "UPDATE approval_requests SET notified_at = CURRENT_TIMESTAMP, "
+                        "UPDATE approval_requests SET "
                         "notify_chat_id = :chat_id, notify_message_id = :message_id "
                         "WHERE id = :id"
                     ),
@@ -332,7 +352,9 @@ class ApprovalNotifier:
                 )
                 session.commit()
         except SQLAlchemyError as e:
-            logger.error("Failed to stamp notified_at for approval %s: %s", approval_id, e)
+            logger.error(
+                "Failed to record the notification message for approval %s: %s", approval_id, e
+            )
 
 
 # Module-level singleton (mirrors support_notifier / alert_service).
