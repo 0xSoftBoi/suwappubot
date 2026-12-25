@@ -35,6 +35,7 @@ from bot.models.social_notifications import (
 )
 from bot.models.user import User
 from bot.services.social_feed.feed import MAX_FOLLOWS, visible_cards
+from bot.services.social_feed.preferences import feed_name
 from bot.services.social_feed.serialize import iso, public_name
 from bot.services.social_feed.visibility import (
     MUTE_TOKEN,
@@ -42,7 +43,6 @@ from bot.services.social_feed.visibility import (
     TOKEN_MOMENTUM,
     blocked_ids,
     on_feed,
-    sharing_trader,
     token_key,
 )
 
@@ -559,10 +559,8 @@ def telegram_action(
     if event is None or action != "mute":
         return "This alert can't be muted."
     if event.actor_user_id is not None:
-        profile = session.query(TraderProfile).filter_by(user_id=event.actor_user_id).first()
-        seen = sharing_trader(session, note.user_id, profile.id) if profile else None
         kind, target = MUTE_TRADER, str(event.actor_user_id)
-        label = public_name(*seen) if seen else f"Trader {profile.id}" if profile else "Trader"
+        label = feed_name(session, note.user_id, event.actor_user_id)
         said = "Trader muted. You won't see their trades."
     else:
         kind, target = MUTE_TOKEN, token_key(event.chain, event.token)
