@@ -658,7 +658,9 @@ class TerminalSnipeService:
         # Consume the preview: one preview is one order, whatever the key.
         if self._previews.pop(preview_id, None) is None:
             raise SnipeRejected(
-                "This preview was already used.", status=409, code="preview_expired"
+                "This preview was already used. Check your orders before buying again.",
+                status=409,
+                code="preview_expired",
             )
         order_id, created = await run_in_db(self._insert_order, user_id, preview, idempotency_key)
         if created:
@@ -815,8 +817,43 @@ class TerminalSnipeService:
             )
             return {by_key[row.idempotency_key]: row for row in rows}
 
+    @staticmethod
+    async def _missing_on_chain(signatures: List[str]) -> set:
+        """Signatures Solana has no record of. Empty when it can't be asked."""
+        from bot.services.rpc_manager import rpc_manager
+        from bot.utils.http_client import get_session as get_http_session
+
+        if not signatures:
+            return set()
+        try:
+            session = await get_http_session()
+            async with session.post(
+                rpc_manager.get_rpc_url("solana"),
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "getSignatureStatuses",
+                    "params": [signatures, {"searchTransactionHistory": True}],
+                },
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as response:
+                statuses = (await response.json())["result"]["value"]
+        except Exception as exc:
+            logger.warning("snipe: signature status read failed: %s", type(exc).__name__)
+            return set()
+        if len(statuses) != len(signatures):
+            return set()
+        return {sig for sig, status in zip(signatures, statuses) if status is None}
+
     async def _reconcile(self, user_id: int) -> None:
-        """Copy outcomes from swap_transactions (kept current by tx_poller)."""
+        """Copy outcomes from swap_transactions (kept current by tx_poller).
+
+        tx_poller can only settle a transaction that landed. One that was dropped
+        (usual for an outbid Jito bundle) stays open there for good, so it is
+        settled here: its blockhash is long dead after STALE_DISPATCH, and an
+        order that turns out to have landed after all still moves to its real
+        outcome, because expired orders are read again too.
+        """
 
         def _open_orders():
             with get_session() as session:
@@ -825,8 +862,10 @@ class TerminalSnipeService:
                     .filter(
                         SnipeOrder.user_id == user_id,
                         SnipeOrder.idempotency_key.isnot(None),
-                        SnipeOrder.status.in_(_IN_FLIGHT),
+                        SnipeOrder.status.in_((*_IN_FLIGHT, SnipeStatus.EXPIRED.value)),
                     )
+                    .order_by(SnipeOrder.id.desc())
+                    .limit(100)
                     .all()
                 )
 
@@ -834,8 +873,31 @@ class TerminalSnipeService:
         if not orders:
             return
         swaps = await run_in_db(self._swap_rows, [order.id for order in orders])
+        now = datetime.utcnow()
+        missing = await self._missing_on_chain(
+            [
+                swap.tx_hash
+                for order in orders
+                if (swap := swaps.get(order.id))
+                and swap.tx_hash
+                and order.status != SnipeStatus.EXPIRED.value
+                and swap.status not in (SwapStatus.COMPLETED.value, SwapStatus.FAILED.value)
+                and now - swap.created_at > STALE_DISPATCH
+            ]
+        )
         for order in orders:
-            outcome = self._outcome(order, swaps.get(order.id))
+            swap = swaps.get(order.id)
+            outcome = self._outcome(order, swap)
+            if swap and swap.tx_hash in missing:
+                outcome = (
+                    SnipeStatus.EXPIRED,
+                    "It never reached Solana and can't any more. Your SOL was not spent.",
+                    swap.tx_hash,
+                )
+            elif order.status == SnipeStatus.EXPIRED.value and (
+                not outcome or outcome[0] not in (SnipeStatus.CONFIRMED, SnipeStatus.FAILED)
+            ):
+                continue
             if outcome and outcome[0].value != order.status:
                 status, message, tx_hash = outcome
                 await run_in_db(

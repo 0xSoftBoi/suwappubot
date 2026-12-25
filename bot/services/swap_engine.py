@@ -279,6 +279,9 @@ class SwapQuote:
     # lower-gross winner, and that's never shown as a negative "savings".
     runner_up_provider: Optional[str] = None
     price_improvement_usd: Optional[float] = None
+    # Solana only: record a send whose answer was lost as UNKNOWN + signature
+    # instead of FAILED. Set only by callers that settle UNKNOWN swaps themselves.
+    track_lost_broadcast: bool = False
 
 
 @dataclass
@@ -2627,6 +2630,7 @@ class SwapEngine:
             platform_fee_bps=platform_fee_bps,
         )
         quote = await self._correct_destination_decimals(quote, mint, "solana", lamports / 1e9)
+        quote.track_lost_broadcast = True
         if jito_tip_lamports > 0:
             quote.provider = "jito"
             quote.raw_quote = {
@@ -5676,6 +5680,9 @@ class SwapEngine:
         tx_bytes = base64.b64decode(swap_tx.swap_transaction)
         signed_tx = await self.wallet_service.sign_solana_transaction(wallet, tx_bytes)
 
+        if quote.track_lost_broadcast:
+            return await self._send_tracked_solana_tx(signed_tx)
+
         # Submit to Solana
         session = await get_http_session()
         payload = {
@@ -5687,16 +5694,45 @@ class SwapEngine:
                 {"encoding": "base64", "skipPreflight": False},
             ],
         }
+        async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
+            result = await resp.json()
+            if "error" in result:
+                raise SwapError(f"Transaction failed: {result['error']}")
+            return result["result"]
+
+    async def _send_tracked_solana_tx(self, signed_tx: bytes) -> str:
+        """Send a signed transaction once and never report a lost answer as a failure.
+
+        A refusal (connection never opened, 4xx except 408, JSON-RPC error) raises SwapError:
+        nothing was sent. Any other missing answer raises SwapBroadcastUnknown with
+        the signature. Only used for quotes with ``track_lost_broadcast`` set,
+        because the caller must be able to settle an UNKNOWN swap.
+        """
+        signature = self._solana_signature(signed_tx)
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "sendTransaction",
+            "params": [
+                base64.b64encode(signed_tx).decode(),
+                {"encoding": "base64", "skipPreflight": False},
+            ],
+        }
         try:
+            session = await get_http_session()
             async with session.post(rpc_manager.get_rpc_url("solana"), json=payload) as resp:
+                if 400 <= resp.status < 500 and resp.status != 408:
+                    raise SwapError(f"Solana RPC refused the transaction (HTTP {resp.status})")
                 result = await resp.json()
+        except aiohttp.ClientConnectorError as e:
+            raise SwapError(f"Could not reach the Solana RPC: {type(e).__name__}") from e
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
-            # The node's answer was lost, so the signed tx may be live. Record
-            # its signature instead of reporting a failure that invites a retry.
-            raise SwapBroadcastUnknown(self._solana_signature(signed_tx), type(e).__name__) from e
-        if "error" in result:
+            raise SwapBroadcastUnknown(signature, type(e).__name__) from e
+        if isinstance(result, dict) and "error" in result:
             raise SwapError(f"Transaction failed: {result['error']}")
-        return result["result"]
+        if not isinstance(result, dict) or not result.get("result"):
+            raise SwapBroadcastUnknown(signature, "no result in the node's answer")
+        return signature
 
     @staticmethod
     def _solana_signature(signed_tx: bytes) -> str:
@@ -5994,9 +6030,10 @@ class SwapEngine:
                 tip_amount=jito_tip,
             )
         except Exception as e:
-            # A JSON-RPC error body means Jito refused the bundle. Anything else
-            # (timeout, 5xx) leaves the outcome open.
-            if isinstance(e, JitoError) and e.data:
+            # A 4xx or a JSON-RPC error body means Jito refused the bundle, and a
+            # connection that never opened sent nothing. Anything else (timeout,
+            # 5xx) leaves the outcome open.
+            if (isinstance(e, JitoError) and e.data) or isinstance(e, aiohttp.ClientConnectorError):
                 raise SwapError(f"Jito rejected the bundle: {e}") from e
             raise SwapBroadcastUnknown(signature, type(e).__name__) from e
 

@@ -212,8 +212,10 @@ function SnipeReview({
     return () => clearTimeout(timer)
   }, [preview.expiresInSeconds])
 
-  // No status means the answer never arrived, so the order may exist.
-  const answerLost = create.isError && !(create.error as { status?: number } | null)?.status
+  // No status, or a 5xx (which the gateway also sends when it loses the server's
+  // answer), means the order may exist.
+  const errorStatus = (create.error as { status?: number } | null)?.status
+  const answerLost = create.isError && (!errorStatus || errorStatus >= 500)
   const mustReviewAgain = (expired && !answerLost) || (create.isError && !answerLost)
 
   const confirm = () => {
@@ -314,7 +316,7 @@ function SnipeReview({
       {create.isError && (
         <p role="alert" className="text-[12px] leading-[1.5] text-bear">
           {answerLost
-            ? 'We lost the connection before the answer came back. Check Your orders. Pressing Buy again here won’t buy twice.'
+            ? 'We couldn’t confirm this order. Check Your orders. Pressing Buy again here won’t buy twice.'
             : snipeErrorText(create.error, "The order wasn't placed. Nothing was sent.")}
         </p>
       )}
