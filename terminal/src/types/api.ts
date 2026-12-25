@@ -694,6 +694,7 @@ export interface FollowedTrader {
   address: string
   name?: string
   copyMode: CopyMode
+  autoCopyPaused?: boolean
   dailyPnl: number
   totalPnl: number
   settings: FollowSettings

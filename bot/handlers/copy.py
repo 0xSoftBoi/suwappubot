@@ -163,9 +163,15 @@ async def view_trader_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
     # Check if already following
     following = copy_service.get_following(user_id)
-    is_following = any(f["trader_id"] == trader_id for f in following)
+    follow = next((f for f in following if f["trader_id"] == trader_id), None)
+    auto_paused = bool(follow and follow["auto_paused"])
+    if auto_paused:
+        msg += (
+            "\n⏸ *Auto-copy paused* after repeated failures. Exits are still copied within your limits. "
+            "Check your wallet balance, then resume.\n"
+        )
 
-    if is_following:
+    if follow:
         # NOTE: the previous "⚙️ Settings" button emitted callback_data
         # "copy_settings_<id>", which has NO registered CallbackQueryHandler in
         # bot/main.py — it was a dead button (Telegram spinner would hang). Removed
@@ -176,6 +182,15 @@ async def view_trader_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 InlineKeyboardButton("⚙️ Filters", callback_data=f"copy_filters_{trader_id}"),
             ]
         ]
+        if auto_paused:
+            buttons.insert(
+                0,
+                [
+                    InlineKeyboardButton(
+                        "▶️ Resume auto-copy", callback_data=f"copy_resume_{trader_id}"
+                    )
+                ],
+            )
     else:
         buttons = [
             [
@@ -266,6 +281,24 @@ async def unfollow_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if success:
         # Refresh the trader view
         await view_trader_callback(update, context)
+
+
+@require_tier(SubscriptionTier.PRO)
+@enforce_tos
+async def resume_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Resume auto-copy after the failure breaker paused it. PRO+ feature (copy trading)."""
+    query = update.callback_query
+
+    trader_id = int(query.data.split("_")[-1])
+    user_id = get_user_db_id(update.effective_user.id)
+    if not user_id:
+        await query.answer("Please /start first!", show_alert=True)
+        return
+
+    _, message = copy_service.resume_auto_copy(user_id, trader_id)
+
+    await query.answer(message, show_alert=True)
+    await view_trader_callback(update, context)
 
 
 # ============== /follow Command (Following List) ==============
@@ -960,6 +993,7 @@ follow_callback_handler = CallbackQueryHandler(
     follow_callback, pattern=r"^copy_follow_\d+_(notify|auto|paper)$"
 )
 unfollow_callback_handler = CallbackQueryHandler(unfollow_callback, pattern=r"^copy_unfollow_\d+$")
+resume_callback_handler = CallbackQueryHandler(resume_callback, pattern=r"^copy_resume_\d+$")
 following_callback_handler = CallbackQueryHandler(following_callback, pattern="^copy_following$")
 profile_callback_handler = CallbackQueryHandler(profile_callback, pattern="^copy_profile$")
 toggle_public_callback_handler = CallbackQueryHandler(

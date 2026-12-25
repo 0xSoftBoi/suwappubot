@@ -1221,6 +1221,9 @@ class TransactionPoller:
                 SwapStatus.FAILED.value,
             ):
                 await self._invalidate_balance_cache_dict(tx_dict)
+                from bot.services.copy_service import copy_service
+
+                copy_service.record_copy_settlement(tx_dict["id"])
             await self._notify_user_dict(tx_dict, old_status, new_status)
         except Exception as e:
             logger.error(f"Error writing tx {tx_dict['id']} result: {e}")
