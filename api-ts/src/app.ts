@@ -569,7 +569,8 @@ Authenticated calls use \`Authorization: Bearer suwappu_sk_...\`. Get one from P
 - POST /billing/crypto — Crypto-native subscription for human users (Telegram-authed)
 
 ## Perpetual Futures — HyperLiquid (/v1/agent/perps)
-- GET /v1/agent/perps/markets — List perp markets (live mark/funding, Suwappu quote max, venue max leverage)
+- GET /v1/agent/perps/markets — List perp markets (live mark/funding, Suwappu quote max, venue max leverage). ?dex=<name> or ?includeBuilderDexs=true also lists Hyperliquid builder markets (equities, FX, commodities); those cannot be quoted here
+- GET /v1/agent/perps/dexs — List Hyperliquid perp dexs (default venue plus builder dexs)
 - POST /v1/agent/perps/quote — Quote a leveraged long/short position
 - GET /v1/agent/perps/positions?address= — Open positions for a wallet
 
