@@ -978,7 +978,7 @@
       "post": {
         "summary": "Execute natural language command",
         "operationId": "executeCommand",
-        "description": "Parse and act on a natural-language command (e.g. \"swap 0.5 ETH to USDC on Base\"). If a `wallet_address` is supplied it must be the agent's own managed wallet. Authenticated and rate-limited by tier; may be metered (x402).",
+        "description": "Parse and act on a natural-language command (e.g. \"swap 0.5 ETH to USDC on Base\"). If a `wallet_address` is supplied it must be the agent's own managed wallet, and a swap is checked against the agent's spend policies before its transaction is returned. Authenticated and rate-limited by tier; may be metered (x402).",
         "requestBody": {
           "required": true,
           "content": {
@@ -1018,6 +1018,16 @@
               }
             }
           },
+          "202": {
+            "description": "A spend policy requires approval. No transaction is returned. Poll GET /approvals/{id}, then call POST /swap or POST /swap/execute with approval_id set.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "400": {
             "description": "Invalid JSON body, validation error, or unparseable command details",
             "content": {
@@ -1043,10 +1053,27 @@
             "$ref": "#/components/responses/PaymentRequired"
           },
           "403": {
-            "$ref": "#/components/responses/WalletOwnership"
+            "description": "The supplied wallet_address is not the agent's managed wallet, or a spend policy blocked the trade (POLICY_VIOLATION).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"
+          },
+          "503": {
+            "description": "POLICY_CHECK_UNAVAILABLE: the spend-policy check is temporarily unavailable. No transaction is returned. Retry later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }

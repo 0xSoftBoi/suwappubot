@@ -1522,13 +1522,17 @@ function quotePolicyInputs(
  * infra error — fail open, logged) it returns null and the caller proceeds
  * to build the transaction.
  *
- * Shared by POST /swap (quote_id path) and POST /swap/execute (custodial
- * sign+broadcast path) — both are the SAME swap-execution action and MUST be
- * gated identically. /swap/execute forwarding straight to the internal
- * signer with no gate here was the money-path bypass this closes.
+ * Shared by POST /swap (quote_id path), POST /execute (when it returns a
+ * transaction) and POST /swap/execute (custodial sign+broadcast path) — all are
+ * the SAME swap-execution action and MUST be gated identically. /swap/execute
+ * forwarding straight to the internal signer with no gate here was the
+ * money-path bypass this closes.
  * Exported so routes/mcp.ts's execute_swap tool can reuse the exact same gate
  * (including approval-request creation) instead of a parallel implementation
  * — it converts the returned Response into the MCP isError envelope.
+ *
+ * An allowed trade counts toward the rolling limits unless `countAllow` is false.
+ * Only pass false when nothing can execute the trade without passing this gate again.
  */
 export async function enforcePolicyGateForFreshQuote(
 	c: Context,
@@ -1537,6 +1541,7 @@ export async function enforcePolicyGateForFreshQuote(
 	quote: JupiterQuote | SwapQuote,
 	isSolana: boolean,
 	walletAddress: string,
+	{ countAllow = true }: { countAllow?: boolean } = {},
 ): Promise<Response | null> {
 	// Every caller of this function is an agent-authenticated route, so
 	// agentIdentifier is always present — but guard anyway rather than assume.
@@ -1604,7 +1609,7 @@ export async function enforcePolicyGateForFreshQuote(
 	const verdict = await runEffectEither(
 		Effect.gen(function* () {
 			const policy = yield* PolicyService
-			return yield* policy.evaluate(policyIntent)
+			return yield* policy.evaluate(policyIntent, { countAllow })
 		}),
 	)
 
@@ -1751,7 +1756,7 @@ export async function enforcePolicyGateForFreshQuote(
 				reason: reason ?? null,
 				approval_id: created.right.id,
 				expires_at: created.right.expiresAt.toISOString(),
-				hint: 'Poll GET /v1/agent/approvals/:id until status is "approved", then re-submit with approval_id set (quote_id not required — the trade is re-quoted server-side).',
+				hint: 'Poll GET /v1/agent/approvals/:id until status is "approved", then call POST /v1/agent/swap or POST /v1/agent/swap/execute with approval_id set (quote_id not required — the trade is re-quoted server-side).',
 			},
 			202,
 		)
@@ -2702,7 +2707,7 @@ agentRoutes.post('/execute', async (c) => {
 
 				const toAmountHuman = parseFloat(quote.toAmount) / 10 ** toTokenInfo.decimals
 
-				return {
+				const response = {
 					quote_id: quote.quoteId,
 					from_token: fromTokenInfo.symbol,
 					to_token: toTokenInfo.symbol,
@@ -2723,6 +2728,7 @@ agentRoutes.post('/execute', async (c) => {
 							}
 						: undefined,
 				}
+				return { quote, response }
 			}),
 		)
 
@@ -2739,12 +2745,38 @@ agentRoutes.post('/execute', async (c) => {
 			return c.json({ success: false, ...body }, status)
 		}
 
+		const { quote, response } = result.right
+
+		// MONEY-PATH. A response that carries a transaction goes through the same
+		// policy gate as POST /swap, POST /swap/execute and MCP execute_swap.
+		// Without wallet_address this is only a price quote, so nothing is gated.
+		// An allowed trade is not counted here: wallet_address is always the agent's
+		// managed wallet (checked above), which only POST /swap/execute signs for,
+		// and that route checks and counts the trade before signing.
+		if (wallet_address) {
+			const gateResponse = await enforcePolicyGateForFreshQuote(
+				c,
+				agentIdentifierOf(agent),
+				// requireAgentKey: an organisation key never reaches this route, so the
+				// org can only come from the agent's own link (as in MCP execute_swap).
+				agent.organizationId ?? null,
+				quote,
+				false,
+				wallet_address,
+				{ countAllow: false },
+			)
+			if (gateResponse) {
+				await refundSwapExecuteCharge(c, agent, 'blocked or deferred by org policy')
+				return gateResponse
+			}
+		}
+
 		return c.json({
 			success: true,
 			action: 'swap',
 			status: 'quoted',
-			message: `Quote ready: ${amount} ${fromToken.toUpperCase()} -> ${result.right.amount_out} ${toToken.toUpperCase()} on ${result.right.chain}`,
-			...result.right,
+			message: `Quote ready: ${amount} ${fromToken.toUpperCase()} -> ${response.amount_out} ${toToken.toUpperCase()} on ${response.chain}`,
+			...response,
 			next_step: wallet_address
 				? 'Sign and submit the transaction to execute the swap'
 				: 'Add wallet_address to get executable transaction data',
@@ -3120,7 +3152,8 @@ agentRoutes.post('/wallets', async (c) => {
 })
 
 // Refund a pay-per-call charge for POST /v1/agent/swap/execute when the request
-// fails before (or without) actually executing a swap. Mirrors the MCP tool-dispatch
+// fails before (or without) actually executing a swap, and for POST /v1/agent/execute
+// when the policy gate stops it. Mirrors the MCP tool-dispatch
 // refund guard in mcp.ts (refundChargedCall call sites there) — only refund when the
 // charge actually deducted prepaid credits (kind === 'ok'); a facilitator-settled
 // on-chain payment ('settled') is never refunded here, matching that guard.

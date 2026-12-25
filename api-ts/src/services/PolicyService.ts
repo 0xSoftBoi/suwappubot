@@ -78,8 +78,15 @@ export interface PolicyDecisionResult {
 export type ReserveResult = { id: number; created: boolean } | { blocked: true; reason: string }
 
 export interface PolicyServiceInterface {
+	/**
+	 * An `allow` is written to policy_decisions, and those rows ARE the daily,
+	 * session and velocity usage. Pass `countAllow: false` only where the trade
+	 * cannot execute without a later evaluate() that does count it: the verdict is
+	 * the same, but an `allow` leaves no row. Blocks and approvals are always logged.
+	 */
 	readonly evaluate: (
 		intent: PolicyIntent,
+		options?: { countAllow?: boolean },
 	) => Effect.Effect<PolicyDecisionResult, DatabaseError, DrizzleService>
 
 	/**
@@ -356,7 +363,7 @@ const usageFor = (p: Policy, u: { org: CapUsage; agent: CapUsage }): CapUsage =>
 export const PolicyServiceLive = Layer.succeed(
 	PolicyService,
 	PolicyService.of({
-		evaluate: (intent) =>
+		evaluate: (intent, { countAllow = true } = {}) =>
 			Effect.gen(function* () {
 				const db = yield* requireDb
 
@@ -452,7 +459,8 @@ export const PolicyServiceLive = Layer.succeed(
 				const activeRows = rows.filter((p) => !p.expiresAt || p.expiresAt.getTime() > Date.now())
 
 				if (activeRows.length === 0) {
-					return yield* log({ decision: 'allow', reason: 'no active policies configured' })
+					const verdict: PolicyDecisionResult = { decision: 'allow', reason: 'no active policies configured' }
+					return countAllow ? yield* log(verdict) : verdict
 				}
 
 				// 3. Stateless evaluation — first BLOCK wins; remember any approval.
@@ -537,6 +545,7 @@ export const PolicyServiceLive = Layer.succeed(
 							}
 
 							computedVerdict = verdict
+							if (verdict.decision === 'allow' && !countAllow) return verdict
 
 							const inserted = await tx
 								.insert(policyDecisions)
