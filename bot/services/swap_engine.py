@@ -82,6 +82,7 @@ from bot.services.swap_nonce import (
     SWAP_LEG,
     enter_swap_nonce_scope,
     exit_swap_nonce_scope,
+    expired_without_landing,
     record_intended_hash,
     record_intended_nonce,
 )
@@ -786,14 +787,18 @@ class _TempoSponsoredTxRejected(SwapError):
 
     Carries the refused transaction's nonce and hash so the user-paid fallback
     can reuse that nonce: only one of the two can then ever be mined. The signed
-    payload is kept so the swap row can point back at it if the fallback fails.
+    payload is kept so the swap row can point back at it if the fallback fails,
+    and the expiry because until then another node may still mine it.
     """
 
-    def __init__(self, nonce: int, tx_hash: str, raw: bytes, reason: str) -> None:
+    def __init__(
+        self, nonce: int, tx_hash: str, raw: bytes, valid_before: int, reason: str
+    ) -> None:
         super().__init__(f"Tempo sponsored tx rejected by node: {reason}")
         self.nonce = nonce
         self.tx_hash = tx_hash
         self.raw = raw
+        self.valid_before = valid_before
 
 
 class SwapEngine:
@@ -5624,8 +5629,11 @@ class SwapEngine:
 
         - ``"replaced"``: our approval or permit succeeded at the shared nonce, so
           the gasless swap can never be mined and the fallback may go on.
-        - ``"not_sent"``: the chain answered every question, and nothing of ours
-          has used the nonce (or our approval used it and reverted).
+        - ``"not_sent"``: the gasless swap can never be mined. Our approval used
+          the nonce and reverted, or the transaction's expiry has provably passed.
+        - ``"still_valid"``: the nonce is unused, so nothing has landed, but the
+          signed transaction has not expired and a node that took it can still
+          mine it. Outcome-unknown: tx_poller settles it after the expiry.
         - ``"unknown"``: anything else, a query that failed included. An RPC that
           cannot answer is not evidence that the transaction is missing.
 
@@ -5655,7 +5663,7 @@ class SwapEngine:
                 web3.eth.get_transaction_count(account, block) == rejected.nonce
                 for block in ("latest", "pending")
             )
-            return ("not_sent" if unused else "unknown"), False
+            return ("still_valid" if unused else "unknown"), False
 
         fate = "unknown"
         for i in range(4):
@@ -5669,6 +5677,10 @@ class SwapEngine:
                 fate, final = "unknown", False
             if final:
                 break
+        if fate == "still_valid" and await expired_without_landing(
+            "tempo", rejected.tx_hash, rejected.valid_before
+        ):
+            return "not_sent"
         return fate
 
     @staticmethod
@@ -6345,8 +6357,8 @@ class SwapEngine:
             """Decide a failed fallback after a refused gasless swap.
 
             True: our own approval or permit landed, carry on with the swap.
-            False: neither swap was sent, so the plain failure (retryable) is right.
-            Raises SwapBroadcastUnknown when the gasless swap may have landed.
+            False: neither swap can happen, so the plain failure (retryable) is right.
+            Raises SwapBroadcastUnknown when the gasless swap landed or still can.
             """
             assert rejected is not None
             fate = await self._refused_sponsored_tx_fate(web3, sender, rejected, prep_hashes, cause)
@@ -6357,13 +6369,21 @@ class SwapEngine:
             await record_intended_hash(rejected.raw, leg=SWAP_LEG)
             if fate == "not_sent":
                 return False
-            _record_sponsored(rejected.tx_hash)
-            raise SwapBroadcastUnknown(
-                rejected.tx_hash,
-                "The Tempo gasless swap was refused by a node, but the chain does not rule "
-                "out that it landed.",
-                leg="swap",
-            ) from cause
+            if fate == "still_valid":
+                # Not counted against the user's few sponsored swaps: a node refused
+                # it and nothing has landed, so it will most likely just expire.
+                reason = (
+                    "A node refused the gasless swap and it has not been mined, but it stays "
+                    f"valid until {rejected.valid_before} (Unix time). It is marked failed "
+                    "once that has passed without it landing."
+                )
+            else:
+                _record_sponsored(rejected.tx_hash)
+                reason = (
+                    "The Tempo gasless swap was refused by a node, but the chain does not "
+                    "rule out that it landed."
+                )
+            raise SwapBroadcastUnknown(rejected.tx_hash, reason, leg="swap") from cause
 
         if rejected is not None:
             # Same nonce as the refused sponsored tx, never a fresh one. If a node
@@ -6703,7 +6723,7 @@ class SwapEngine:
                 # The node answered and refused it, so the user-paid fallback may
                 # run, but at this same nonce in case another node took it.
                 raise _TempoSponsoredTxRejected(
-                    nonce, precomputed_hash, raw, str(send_exc)[:200]
+                    nonce, precomputed_hash, raw, valid_before, str(send_exc)[:200]
                 ) from send_exc
             else:
                 raise SwapBroadcastUnknown(
@@ -9334,12 +9354,29 @@ class SwapEngine:
         # Note: exceptions are captured so one failure doesn't stop others
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
+        from bot.services.error_guidance import is_outcome_unknown
+
+        def _load(key: str):
+            with get_session() as session:
+                return (
+                    session.query(SwapTransaction)
+                    .filter(SwapTransaction.idempotency_key == key)
+                    .first()
+                )
+
         swap_transactions = []
-        for res in results:
+        for i, res in enumerate(results):
             if isinstance(res, SwapTransaction):
                 swap_transactions.append(res)
-            else:
-                # Log the error but keep the successful ones
-                logger.error(f"Multi-swap sub-task failed: {res}")
+                continue
+            # Log the error but keep the successful ones
+            logger.error(f"Multi-swap sub-task failed: {res}")
+            if is_outcome_unknown(res):
+                # Not a failure: return its UNKNOWN row so the caller can say so.
+                wallet_id = quotes_with_wallets[i][1]
+                key = f"multi:{user_id}:{wallet_id}:{attempt_id}:{i}"
+                row = await run_in_db(lambda k=key: _load(k))
+                if row is not None:
+                    swap_transactions.append(row)
 
         return swap_transactions

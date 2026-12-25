@@ -42,6 +42,11 @@ from bot.services.twofa import twofa_service
 from bot.services.wallet import WalletService
 from bot.services.x402_service import x402_service
 from bot.services.swap_engine import SwapEngine, SwapQuote
+from bot.services.error_guidance import (
+    SWAP_UNCONFIRMED_NEXT,
+    SWAP_UNCONFIRMED_TEXT,
+    is_outcome_unknown,
+)
 from bot.utils.exceptions import SwapError
 from bot.utils.formatters import format_amount, format_usd
 from bot.utils.quote_validator import quote_validator
@@ -901,7 +906,14 @@ async def _run_bulk_swap(edit, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
         except SwapError as exc:
             logger.error(f"Bulk swap leg {i} failed for user {user_id}: {exc}", exc_info=True)
-            results.append({"leg": leg, "tx": None, "error": str(exc)})
+            results.append(
+                {
+                    "leg": leg,
+                    "tx": None,
+                    "error": str(exc),
+                    "unconfirmed": is_outcome_unknown(exc),
+                }
+            )
         except Exception as exc:
             logger.error(
                 f"Bulk swap leg {i} unexpected error for user {user_id}: {exc}", exc_info=True
@@ -974,7 +986,8 @@ async def _run_bulk_swap(edit, ctx: ContextTypes.DEFAULT_TYPE) -> int:
 
     # ── Build the result card ─────────────────────────────────────────────────
     successes = [r for r in results if r["tx"] is not None and r["error"] is None]
-    failures = [r for r in results if r["error"] is not None]
+    unconfirmed = [r for r in results if r.get("unconfirmed")]
+    failures = [r for r in results if r["error"] is not None and not r.get("unconfirmed")]
     skipped = failed_legs  # legs that couldn't be quoted
 
     chain_name = bulk.get("chain", "")
@@ -996,6 +1009,16 @@ async def _run_bulk_swap(edit, ctx: ContextTypes.DEFAULT_TYPE) -> int:
                 f"  + {leg['from_token']} → {leg['to_token']}"
                 f" ({format_amount(leg['amount'])}){tx_info}"
             )
+
+    if unconfirmed:
+        lines.append("")
+        lines.append("Not confirmed yet:")
+        for r in unconfirmed:
+            leg = r["leg"]
+            lines.append(
+                f"  ~ {leg['from_token']} → {leg['to_token']}" f" ({format_amount(leg['amount'])})"
+            )
+        lines.append(f"{SWAP_UNCONFIRMED_TEXT} {SWAP_UNCONFIRMED_NEXT}")
 
     if failures:
         lines.append("")
