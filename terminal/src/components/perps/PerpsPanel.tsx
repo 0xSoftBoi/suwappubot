@@ -8,6 +8,12 @@ import { usePerpsAccount, useExecutePerps } from '../../hooks/useTerminalPerps'
 import { ConnectHyperliquid } from './ConnectHyperliquid'
 import { usePersistentState } from '../../lib/persist'
 import type { MarginMode } from '../../types/perps'
+import {
+  formatSignedUsd,
+  levelProblem,
+  pnlAt,
+  type ProtectionKind,
+} from '../../lib/perpsProtection'
 import { clampLeverage, isLeverageValid, normalizeMaxLeverage } from '../../lib/perpsRisk'
 import { WalletConnect } from '../auth/WalletConnect'
 
@@ -59,13 +65,30 @@ export function PerpsPanel({ markets, selectedMarket, onSelectMarket }: Props) {
   const connected = !!account?.connected
   const sizeNum = parseFloat(size)
   const limitNum = parseFloat(limitPrice)
-  const tpNum = parseFloat(tpPrice)
-  const slNum = parseFloat(slPrice)
   const isLimit = orderType === 'limit'
   const limitValid = !isLimit || limitNum > 0
   // Reference price for the order summary — the limit price for a limit order,
   // otherwise the live mark.
   const refPrice = isLimit && limitNum > 0 ? limitNum : market?.markPrice ?? 0
+
+  // TP/SL ride along with a market entry only. Checked here against the mark and
+  // again on the server before the entry goes out.
+  const levels = (
+    [
+      { kind: 'tp', label: 'Take profit', raw: tpPrice, set: setTpPrice },
+      { kind: 'sl', label: 'Stop loss', raw: slPrice, set: setSlPrice },
+    ] as { kind: ProtectionKind; label: string; raw: string; set: (v: string) => void }[]
+  ).map((l) => {
+    const active = !isLimit && l.raw.trim() !== ''
+    const problem = active ? levelProblem(l.kind, side, l.raw, market?.markPrice || null) : null
+    const price = active && !problem ? Number(l.raw) : undefined
+    const pnl =
+      price !== undefined && sizeNum > 0 && refPrice > 0
+        ? pnlAt(side, refPrice, price, sizeNum)
+        : null
+    return { ...l, problem, price, pnl }
+  })
+  const levelsValid = levels.every((l) => !l.problem)
 
   // DISPLAY-ONLY estimate. Never sent with the order; nothing below feeds
   // submit().
@@ -113,12 +136,15 @@ export function PerpsPanel({ markets, selectedMarket, onSelectMarket }: Props) {
     sizeNum > 0 &&
     leverageValid &&
     limitValid &&
+    levelsValid &&
     !execute.isPending
 
   async function submit() {
     if (!market || !(sizeNum > 0)) return
     if (!leverageValid) return
     if (isLimit && !(limitNum > 0)) return
+    if (!levelsValid) return
+    const [tp, sl] = levels
     try {
       const res = await execute.mutateAsync({
         market: selectedMarket,
@@ -128,8 +154,8 @@ export function PerpsPanel({ markets, selectedMarket, onSelectMarket }: Props) {
         marginMode,
         orderType,
         limitPrice: isLimit ? limitNum : undefined,
-        tpPrice: !isLimit && tpNum > 0 ? tpNum : undefined,
-        slPrice: !isLimit && slNum > 0 ? slNum : undefined,
+        tpPrice: tp.price,
+        slPrice: sl.price,
       })
       if (res.kind === 'order' && res.order) {
         toast.success(
@@ -139,6 +165,16 @@ export function PerpsPanel({ markets, selectedMarket, onSelectMarket }: Props) {
         toast.success(
           `${side === 'long' ? 'Long' : 'Short'} ${res.position.size} ${market.asset} @ $${res.position.entryPrice.toFixed(2)}`,
         )
+        const missing = [
+          tp.price !== undefined && res.position.takeProfit == null && 'take profit',
+          sl.price !== undefined && res.position.stopLoss == null && 'stop loss',
+        ].filter(Boolean)
+        if (missing.length > 0) {
+          toast.error(
+            `Your position is open, but the ${missing.join(' and ')} was not confirmed. Check TP/SL under Positions.`,
+            { duration: 12_000 },
+          )
+        }
       }
       setSize('')
       setLimitPrice('')
@@ -319,36 +355,41 @@ export function PerpsPanel({ markets, selectedMarket, onSelectMarket }: Props) {
 
       {/* Take profit / stop loss — market orders only (a limit entry has no
           position yet to attach reduce-only triggers to). Both optional. */}
-      {!isLimit && (
+      {isLimit ? (
+        <p className="text-[11px] leading-[1.45] text-terminal-text-secondary">
+          Take profit and stop loss are not attached to a limit order. You can set them under
+          Positions once it fills.
+        </p>
+      ) : (
         <div className="grid grid-cols-2 gap-2">
-          <div>
-            <label className="terminal-theme-caption mb-1 block text-[10px] uppercase">
-              Take profit
-            </label>
-            <input
-              type="text"
-              inputMode="decimal"
-              value={tpPrice}
-              onChange={(e) => setTpPrice(numeric(e.target.value))}
-              placeholder="Optional"
-              aria-label="Take profit price"
-              className="terminal-input w-full font-mono tnum"
-            />
-          </div>
-          <div>
-            <label className="terminal-theme-caption mb-1 block text-[10px] uppercase">
-              Stop loss
-            </label>
-            <input
-              type="text"
-              inputMode="decimal"
-              value={slPrice}
-              onChange={(e) => setSlPrice(numeric(e.target.value))}
-              placeholder="Optional"
-              aria-label="Stop loss price"
-              className="terminal-input w-full font-mono tnum"
-            />
-          </div>
+          {levels.map((l) => (
+            <div key={l.kind}>
+              <label
+                htmlFor={`perps-ticket-${l.kind}`}
+                className="terminal-theme-caption mb-1 block text-[10px] uppercase"
+              >
+                {l.label}
+              </label>
+              <input
+                id={`perps-ticket-${l.kind}`}
+                type="text"
+                inputMode="decimal"
+                autoComplete="off"
+                value={l.raw}
+                onChange={(e) => l.set(numeric(e.target.value))}
+                placeholder="Optional"
+                aria-invalid={!!l.problem}
+                aria-describedby={`perps-ticket-${l.kind}-hint`}
+                className="terminal-input w-full font-mono tnum"
+              />
+              <p
+                id={`perps-ticket-${l.kind}-hint`}
+                className={`mt-1 text-[11px] leading-[1.45] ${l.problem ? 'text-bear' : 'text-terminal-text-secondary'}`}
+              >
+                {l.problem ?? (l.pnl !== null ? `Est. ${formatSignedUsd(l.pnl)} before fees` : '')}
+              </p>
+            </div>
+          ))}
         </div>
       )}
 

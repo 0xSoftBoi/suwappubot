@@ -14,6 +14,7 @@
 
 import { RPC_ENDPOINT_LISTS, getRpcFallbackUrl, getRpcUrl, getRpcUrls, rpcFetch } from '../config/chains'
 import { SOLANA_TOKENS } from '../services/JupiterService'
+import { TRON_LIFI_CHAIN_ID } from './tron'
 
 export interface SimulationCheck {
 	name: string
@@ -34,7 +35,7 @@ export interface SimulationReport {
 	success: boolean
 	would_execute: boolean
 	quote_id: string
-	chain_type: 'evm' | 'solana'
+	chain_type: 'evm' | 'solana' | 'tron'
 	expected_output: {
 		token: string
 		amount: string
@@ -376,7 +377,10 @@ export async function runEvmChecks(input: EvmCheckInput): Promise<SimulationChec
 			name,
 			status: 'warn',
 			unverified,
-			detail: `unavailable: no RPC endpoint configured for chain ${input.chainId}`,
+			detail:
+				input.chainId === TRON_LIFI_CHAIN_ID
+					? 'unavailable: on-chain checks are not supported on Tron yet; verify balance, allowance and energy on Tronscan'
+					: `unavailable: no RPC endpoint configured for chain ${input.chainId}`,
 		})
 		return [
 			unavailable('balance_sufficient', true),
@@ -791,7 +795,7 @@ export async function buildEvmSimulationReport(params: BuildEvmReportParams): Pr
 		success: true,
 		would_execute: computeWouldExecute(checks),
 		quote_id: params.quoteId,
-		chain_type: 'evm',
+		chain_type: params.chainId === TRON_LIFI_CHAIN_ID ? 'tron' : 'evm',
 		expected_output: {
 			token: params.toTokenSymbol,
 			amount: params.toAmount,

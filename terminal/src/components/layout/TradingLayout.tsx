@@ -6,6 +6,7 @@ import { OrderBookPanel } from '../orderbook/OrderBookPanel'
 import { RecentTradesPanel } from '../orderbook/RecentTradesPanel'
 import { SwapPanel } from '../trade/SwapPanel'
 import { PortfolioPanel } from '../portfolio/PortfolioPanel'
+import { hasFilterParams } from '../../lib/swapHistoryFilters'
 import { ErrorBoundary } from '../ErrorBoundary'
 import { useLayoutSizes } from '../../hooks/useLayoutSizes'
 import { useBottomTab, type BottomTab } from '../../contexts/BottomTabContext'
@@ -72,6 +73,9 @@ const PendingApprovalsPanel = lazy(() =>
 const AuditLogPanel = lazy(() =>
   import('../agent-control/AuditLogPanel').then((m) => ({ default: m.AuditLogPanel })),
 )
+const SnipePanel = lazy(() =>
+  import('../snipe/SnipePanel').then((m) => ({ default: m.SnipePanel })),
+)
 const MarketDataPanel = lazy(() =>
   import('../market-data/MarketDataPanel').then((m) => ({ default: m.MarketDataPanel })),
 )
@@ -87,6 +91,7 @@ const BOTTOM_TABS: { id: BottomTab; label: string }[] = [
   { id: 'portfolio', label: 'Portfolio' },
   { id: 'signals', label: 'Signals' },
   { id: 'discovery', label: 'Discovery' },
+  { id: 'snipe', label: 'Snipe' },
   { id: 'watchlist', label: 'Watchlist' },
   { id: 'intel', label: 'Token Intel' },
   { id: 'data', label: 'Data' },
@@ -166,7 +171,10 @@ const MOBILE_NAV_TABS: { id: MobileTab; label: string; icon: JSX.Element }[] = [
 const MOBILE_MORE_TABS = BOTTOM_TABS.filter((t) => t.id !== 'curve' && t.id !== 'portfolio')
 
 function MobileLayout() {
-  const [mobileTab, setMobileTab] = useState<MobileTab>('chart')
+  const [mobileTab, setMobileTab] = useState<MobileTab>(() =>
+    // Reloading a filtered swap history should land back on it.
+    hasFilterParams(new URLSearchParams(window.location.search)) ? 'portfolio' : 'chart',
+  )
   const { activeTab: persistedBottomTab, setActiveTab: setBottomTab } = useBottomTab()
   // Curve and Portfolio live in the main mobile nav, not the More strip; if the
   // persisted tab is one of those (e.g. the 'portfolio' default), fall back to
@@ -244,6 +252,11 @@ function MobileLayout() {
                 {bottomTab === 'discovery' && (
                   <ErrorBoundary label="Discovery">
                     <DiscoveryPanel />
+                  </ErrorBoundary>
+                )}
+                {bottomTab === 'snipe' && (
+                  <ErrorBoundary label="Snipe">
+                    <SnipePanel />
                   </ErrorBoundary>
                 )}
                 {bottomTab === 'watchlist' && <WatchlistPanel />}
@@ -411,6 +424,11 @@ function DesktopLayout() {
                   <DiscoveryPanel />
                 </ErrorBoundary>
               )}
+              {bottomTab === 'snipe' && (
+                <ErrorBoundary label="Snipe">
+                  <SnipePanel />
+                </ErrorBoundary>
+              )}
               {bottomTab === 'watchlist' && <WatchlistPanel />}
               {bottomTab === 'intel' && (
                 <ErrorBoundary label="Token Intel">
@@ -421,7 +439,7 @@ function DesktopLayout() {
               {bottomTab === 'wallet-tracker' && <WalletTrackerPanel />}
               {bottomTab === 'tweets' && <TweetMonitorPanel />}
               {bottomTab === 'defi' && (
-                <div className="h-full grid grid-cols-3 divide-x divide-terminal-border">
+                <div className="h-full grid grid-cols-3 grid-rows-1 divide-x divide-terminal-border">
                   <AlertsPanel />
                   <DCAManager />
                   <LendingPanel />

@@ -3,6 +3,7 @@
 from datetime import datetime
 from sqlalchemy import (
     Column,
+    Index,
     Integer,
     String,
     Float,
@@ -196,6 +197,30 @@ class DCAExecution(Base):
     tx_hash = Column(String(100), nullable=True)
 
     executed_at = Column(DateTime, default=datetime.utcnow)
+
+
+class DCAPlanDetail(Base):
+    """Facts about a DCA plan that the executor does not need in order to run it.
+
+    A separate table on purpose: ``dca_orders`` is read by the money-moving
+    scanner, and a column it selects but the live table lacks would stop every
+    plan.
+    """
+
+    __tablename__ = "dca_plan_details"
+    __table_args__ = (
+        Index("ux_dca_plan_details_user_key", "user_id", "idempotency_key", unique=True),
+    )
+
+    id = Column(Integer, primary_key=True)
+    dca_order_id = Column(Integer, ForeignKey("dca_orders.id"), nullable=False, unique=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    # Null for plans that were not created by an idempotent request.
+    idempotency_key = Column(String(128), nullable=True)
+    # Why the last buy did not go through, in words the user can read.
+    last_error = Column(String(300), nullable=True)
+    last_error_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 
 # ============ REFERRALS ============

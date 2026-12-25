@@ -88,7 +88,7 @@ See [Solana](solana.md) for token details.
 
 ### TRON
 
-TRON uses Base58Check addresses (starting with `T`), the TRC-20 token standard, and routes swaps through Li.Fi. TRON wallets are separate from EVM and Solana wallets.
+TRON uses Base58Check addresses (starting with `T`), the TRC-20 token standard, and routes cross-chain swaps through Li.Fi. TRON wallets are separate from EVM and Solana wallets. In the agent API, TRON is cross-chain only and self-signed only: you get an unsigned transaction, and managed wallets are not available. See [Quote](../api-reference/quote.md#tron-cross-chain-only).
 
 ### Starknet
 

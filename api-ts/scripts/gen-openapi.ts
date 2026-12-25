@@ -142,11 +142,10 @@ const SCHEMA_MAP: Record<
 				amount: {
 					description: 'Positive decimal string, max 1,000,000 units.',
 				},
-				// evmAddressSchema .refine() (zero-address) dropped — re-state pattern + note.
+				// address .refine()s (zero address, Tron checksum) dropped — re-state in prose.
 				wallet_address: {
-					pattern: '^0x[0-9a-fA-F]{40}$',
 					description:
-						'EVM address (0x + 40 hex). Must not be the zero address. When provided, the response includes executable transaction data.',
+						'Sender on the source chain: EVM (0x + 40 hex, not the zero address), Solana (base58) or Tron (T..., valid checksum). When provided, the response includes executable transaction data.',
 				},
 			},
 		},
@@ -159,7 +158,7 @@ const SCHEMA_MAP: Record<
 					description: 'A quote_id from POST /quote.',
 				},
 				wallet_address: {
-					description: "Must be the agent's own managed wallet.",
+					description: 'Address that will sign. Must match the wallet_address the quote was requested with.',
 				},
 			},
 		},
@@ -173,9 +172,8 @@ const SCHEMA_MAP: Record<
 				quote_id: { description: 'A quote_id from POST /quote. Overrides from_token/to_token/amount if provided.' },
 				amount: { description: 'Positive decimal string, max 1,000,000 units. Required unless quote_id is provided.' },
 				wallet_address: {
-					pattern: '^0x[0-9a-fA-F]{40}$',
 					description:
-						'EVM address (0x + 40 hex). Must not be the zero address. Strongly recommended — without it, balance/allowance/gas/eth_call checks are skipped (reported as warn/unavailable).',
+						'Sender on the source chain: EVM (0x + 40 hex, not the zero address), Solana (base58) or Tron (T..., valid checksum). Strongly recommended — without it, balance/allowance/gas/eth_call checks are skipped (reported as warn/unavailable).',
 				},
 			},
 		},

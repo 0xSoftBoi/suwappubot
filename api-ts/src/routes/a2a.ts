@@ -1,5 +1,6 @@
 import crypto from 'crypto'
 import { isStarknet } from '../config/chains'
+import { isTronChain } from '../lib/tron'
 import { Effect, Either, Option } from 'effect'
 import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
@@ -220,6 +221,13 @@ export async function processMessage(
 				return {
 					parts: [{ type: 'text', text: 'Starknet transactions are handled by the bot backend' }],
 					metadata: { action: 'unsupported_chain', chain: 'starknet' },
+				}
+			}
+			// A2A quotes one chain at a time, and Tron has no same-chain route.
+			if (isTronChain(chainKey)) {
+				return {
+					parts: [{ type: 'text', text: 'Same-chain swaps on Tron are not available. For cross-chain swaps to or from Tron, use POST /v1/agent/quote or the MCP get_quote tool with from_chain and to_chain.' }],
+					metadata: { action: 'unsupported_chain', chain: 'tron' },
 				}
 			}
 			if (isSolanaChain(chainKey)) {

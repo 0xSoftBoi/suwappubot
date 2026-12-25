@@ -864,6 +864,74 @@ class ReferralService:
             claimed_usd,
         )
 
+    def claim_rewards_result(self, user_id: int) -> dict:
+        """Run ``claim_rewards`` and describe the outcome as data, not prose.
+
+        ``claim_rewards`` returns (success, message, usd). The usd figure tells the
+        refusals apart: it is the held amount above the review threshold, the
+        pending amount below the minimum, and 0 both when there was nothing to
+        claim and when the credit failed. A failed credit puts the rewards back,
+        so a claimable balance afterwards means "failed", an empty one "nothing".
+
+        Returns:
+            ``{"status", "amount_usd"}`` with status one of credited,
+            held_for_review, below_minimum, nothing_to_claim, error. amount_usd is
+            a plain decimal string.
+        """
+        success, _message, amount = self.claim_rewards(user_id)
+        if success:
+            status = "credited"
+        elif amount > CLAIM_REVIEW_THRESHOLD_USD:
+            status = "held_for_review"
+        else:
+            if amount <= 0:
+                amount, _count = self.get_pending_rewards(user_id)
+            if amount >= MIN_CLAIM_USD:
+                status = "error"
+            elif amount > 0:
+                status = "below_minimum"
+            else:
+                status = "nothing_to_claim"
+        return {"status": status, "amount_usd": format(Decimal(str(amount)), "f")}
+
+    def get_claim_overview(self, user_id: int) -> dict:
+        """Amount waiting on manual review, plus the user's most recent claim.
+
+        ``last_claim`` lets a client that lost the response to a claim find out
+        what happened to it instead of guessing.
+        """
+        with get_session() as session:
+            held = (
+                session.query(func.sum(ReferralPayout.amount_usd))
+                .filter(
+                    ReferralPayout.user_id == user_id,
+                    ReferralPayout.status.in_(("pending_review", "approving")),
+                )
+                .scalar()
+            )
+            last = (
+                session.query(ReferralPayout)
+                .filter(ReferralPayout.user_id == user_id)
+                .order_by(ReferralPayout.id.desc())
+                .first()
+            )
+            return {
+                "held_for_review_usd": float(held or 0),
+                "last_claim": (
+                    {
+                        "status": last.status,
+                        "amount_usd": format(Decimal(str(last.amount_usd or 0)), "f"),
+                        "created_at": (
+                            last.created_at.replace(tzinfo=timezone.utc).isoformat()
+                            if last.created_at
+                            else None
+                        ),
+                    }
+                    if last
+                    else None
+                ),
+            }
+
     # -----------------------------------------------------------------------
     # Admin approval / rejection path for held claims (>$500)
     # TODO(referral-v2-admin-cmd): wire approve_referral_claim and
@@ -1503,6 +1571,7 @@ class ReferralService:
             "pending_rewards_count": pending_count,
             "code_times_used": code.times_used if code else 0,
             "next_milestone": next_milestone,  # (count, bonus_usd, needed) or None
+            **self.get_claim_overview(user_id),
         }
 
     def get_referrals_list(self, user_id: int, limit: int = 10) -> List[dict]:

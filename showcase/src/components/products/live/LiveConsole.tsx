@@ -26,7 +26,7 @@ type Sim = {
 };
 const ADDR = /^0x[0-9a-fA-F]{40}$/;
 const SOL_ADDR = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-/** The quote route handles EVM and Solana; Sui, TON and the rest are rejected by it. */
+/** Chain types this form can quote. Tron also needs a recipient address, which the form does not ask for; the route rejects Sui and TON. */
 const QUOTABLE = new Set(['evm', 'solana']);
 
 /** raw integer string -> decimal string using the token's decimals; without trusted decimals the integer is labelled, never scaled. */

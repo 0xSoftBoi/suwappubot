@@ -1,6 +1,6 @@
 # Quote
 
-Get a swap quote with pricing, route, and a `quote_id` you can hand to the swap endpoints. Quotes work for same-chain and cross-chain swaps across EVM chains (via Li.Fi) and Solana (via Jupiter), and are valid for 60 seconds.
+Get a swap quote with pricing, route, and a `quote_id` you can hand to the swap endpoints. Quotes work for same-chain and cross-chain swaps across EVM chains (via Li.Fi) and Solana (via Jupiter), and for cross-chain swaps to and from Tron. They are valid for 60 seconds.
 
 ## POST /v1/agent/quote
 
@@ -16,7 +16,8 @@ Requires authentication.
 | `chain` | string | No | Chain key for a same-chain swap (e.g. `base`). Defaults to `ethereum` |
 | `from_chain` | string | No | Source chain for a cross-chain swap |
 | `to_chain` | string | No | Destination chain for a cross-chain swap |
-| `wallet_address` | string | No | Your managed EVM wallet. When provided, the response includes executable `transaction` data |
+| `wallet_address` | string | No | The sender, on the source chain. When provided, the response includes executable `transaction` data |
+| `to_wallet_address` | string | No | The recipient, on the destination chain. Needed for a transaction when the two chains use different address formats (EVM, Solana, Tron) |
 | `slippage` | number | No | Slippage tolerance as a decimal (e.g. `0.03` = 3%), 0–0.5. Defaults to 3% |
 
 ### Same-chain (EVM)
@@ -124,6 +125,41 @@ Pass `from_chain` and `to_chain` instead of `chain`:
   "to_chain": "base"
 }
 ```
+
+### Tron (cross-chain only)
+
+Tron works as a source or a destination with the key `tron` (or `trx`). Supported tokens are `TRX`, `USDT`, and `USDC`. Swaps from Tron to Tron are not available and return `CHAIN_UNSUPPORTED`.
+
+Tron, EVM, and Solana addresses are different formats, so send both `wallet_address` (sender, on the source chain) and `to_wallet_address` (recipient, on the destination chain):
+
+```json
+{
+  "from_token": "USDC",
+  "to_token": "USDT",
+  "amount": "100",
+  "from_chain": "base",
+  "to_chain": "tron",
+  "wallet_address": "0xYourBaseWallet",
+  "to_wallet_address": "TYourTronWallet"
+}
+```
+
+```json
+{
+  "from_token": "USDT",
+  "to_token": "USDC",
+  "amount": "100",
+  "from_chain": "tron",
+  "to_chain": "solana",
+  "wallet_address": "TYourTronWallet",
+  "to_wallet_address": "YourSolanaWallet"
+}
+```
+
+- Without `to_wallet_address` you get a price only: `recipient_required` is `true` and there is no `transaction`.
+- Tron addresses are Base58 (`T...`) and case-sensitive. The checksum is verified, and the hex `41...` form is rejected.
+- For a Tron source, `chain_type` is `"tron"` and `transaction.tron_transaction` is the object to sign. See [Swap](swap.md#response-tron).
+- Circle no longer issues or redeems USDC on Tron. Quotes that use it carry a note in `warnings`; `USDT` is the actively issued stablecoin there.
 
 ### Notes
 

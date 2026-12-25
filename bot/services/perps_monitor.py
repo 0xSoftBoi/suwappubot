@@ -21,6 +21,9 @@ class PerpsMonitor:
         self._running = False
         self._task = None
         self._bot = None  # Telegram bot for notifications
+        # Levels already announced, so a position that stays open past its level
+        # is not announced again on every poll.
+        self._announced: set[tuple[int, str, float]] = set()
 
     async def start(self, bot=None):
         """Start the position monitor."""
@@ -91,8 +94,9 @@ class PerpsMonitor:
 
             hl_address = account.hl_address
 
-        # Get live positions from HyperLiquid
-        hl_positions = await hyperliquid_client.get_open_positions(hl_address)
+        # A failed read must raise (the caller logs and retries next tick): an
+        # empty list below would close every position and tell the user so.
+        hl_positions = await hyperliquid_client.get_open_positions(hl_address, raise_on_error=True)
 
         with get_session() as session:
             local_positions = (
@@ -114,32 +118,38 @@ class PerpsMonitor:
                     old_pnl = float(local_pos.unrealized_pnl or 0)  # noqa: F841
                     new_pnl = float(hl_match.get("unrealized_pnl", 0))
 
-                    local_pos.mark_price = Decimal(str(hl_match.get("entry_price", 0)))
+                    live_mark = hl_match.get("mark_price")
+                    if live_mark:
+                        local_pos.mark_price = Decimal(str(live_mark))
                     local_pos.unrealized_pnl = Decimal(str(new_pnl))
                     local_pos.liquidation_price = Decimal(str(hl_match.get("liquidation_price", 0)))
                     local_pos.size = Decimal(str(hl_match.get("size", float(local_pos.size))))
 
                     # Check TP/SL triggers (if not handled by exchange)
-                    mark = float(local_pos.mark_price or 0)
+                    mark = float(live_mark or 0)
                     if local_pos.tp_price and mark > 0:
                         tp = float(local_pos.tp_price)
-                        if (local_pos.side == "long" and mark >= tp) or (
-                            local_pos.side == "short" and mark <= tp
-                        ):
+                        if (
+                            (local_pos.side == "long" and mark >= tp)
+                            or (local_pos.side == "short" and mark <= tp)
+                        ) and self._first_time(local_pos.id, "tp", tp):
                             await self._notify_user(
                                 user_id,
-                                f"Take profit triggered for {local_pos.market} {local_pos.side}! "
+                                f"Take profit level reached for {local_pos.market} {local_pos.side}, "
+                                f"which still shows as open. "
                                 f"Mark: ${mark:,.2f}, TP: ${tp:,.2f}",
                             )
 
                     if local_pos.sl_price and mark > 0:
                         sl = float(local_pos.sl_price)
-                        if (local_pos.side == "long" and mark <= sl) or (
-                            local_pos.side == "short" and mark >= sl
-                        ):
+                        if (
+                            (local_pos.side == "long" and mark <= sl)
+                            or (local_pos.side == "short" and mark >= sl)
+                        ) and self._first_time(local_pos.id, "sl", sl):
                             await self._notify_user(
                                 user_id,
-                                f"Stop loss triggered for {local_pos.market} {local_pos.side}! "
+                                f"Stop loss level reached for {local_pos.market} {local_pos.side}, "
+                                f"which still shows as open. "
                                 f"Mark: ${mark:,.2f}, SL: ${sl:,.2f}",
                             )
 
@@ -152,6 +162,13 @@ class PerpsMonitor:
                         user_id,
                         f"Position {local_pos.market} {local_pos.side} has been liquidated/closed on HyperLiquid.",
                     )
+
+    def _first_time(self, position_id: int, kind: str, level: float) -> bool:
+        key = (position_id, kind, level)
+        if key in self._announced:
+            return False
+        self._announced.add(key)
+        return True
 
     async def _notify_user(self, user_id: int, message: str):
         """Send notification to user via Telegram."""

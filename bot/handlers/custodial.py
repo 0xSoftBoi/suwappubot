@@ -25,7 +25,7 @@ from bot.services.hot_wallet import (
     quantize_to_decimals,
 )
 from bot.config.chains import get_chain_by_name
-from bot.config.tokens import TOKENS, get_token_address
+from bot.config.tokens import get_token_address, get_token_decimals
 from bot.utils.formatters import format_amount
 from bot.utils.validators import validate_amount
 from bot.utils.qr_code import generate_wallet_qr
@@ -830,7 +830,8 @@ async def withdraw_execute(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         is_native = not (
             token_address and token_address != "0x0000000000000000000000000000000000000000"
         )
-        decimals = TOKENS[token].decimals if (token in TOKENS and not is_native) else 18
+        # Per chain, not per symbol: BSC USDC and USDT use 18 decimals, not 6.
+        decimals = get_token_decimals(token, chain) if not is_native else 18
         withdraw_amount = quantize_to_decimals(Decimal(str(amount)), decimals)
 
         # Idempotency key ties this specific confirmation card to a single

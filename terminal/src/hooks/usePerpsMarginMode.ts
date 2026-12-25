@@ -2,8 +2,8 @@ import { useCallback, useState } from 'react'
 import type { MarginMode } from '../types/perps'
 
 // Cross/isolated margin preference, persisted to localStorage so it survives
-// reloads. This is a UI preference only — execution stays gated until the
-// /webapp/me/perps/margin-mode route exists (see src/lib/perpsApi.ts).
+// reloads. The order ticket sends it with every entry (`marginMode`), and the
+// server applies it on HyperLiquid before placing the order.
 
 const STORAGE_KEY = 'suwappu_perps_margin_mode'
 const DEFAULT_MODE: MarginMode = 'cross'

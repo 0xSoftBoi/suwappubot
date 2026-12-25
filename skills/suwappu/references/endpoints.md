@@ -23,18 +23,18 @@ exact parameters when you need them.
 
 | Method & path | Notes |
 |---|---|
-| `GET /chains` | All supported chains: `{id, key, name, native_token, type}`. `type` is `evm`, `solana`, `move` (Sui), or `ton`. |
+| `GET /chains` | All supported chains: `{id, key, name, native_token, type}`. `type` is `evm`, `solana`, `tron`, `move` (Sui), or `ton`. |
 | `GET /openapi` | Full OpenAPI 3.1 spec. |
 
 ## Quotes & swaps
 
 | Method & path | Body / query | Notes |
 |---|---|---|
-| `GET /tokens?chain=base&search=USD` | — | `chain` required (or `solana`); `search` filters by symbol substring. |
+| `GET /tokens?chain=base&search=USD` | — | `chain` required (or `solana`, `tron`); `search` filters by symbol substring. |
 | `GET /prices?symbols=ETH,SOL,USDC&chain=base` | — | 1-20 comma-separated symbols; 60s cache. `chain` optional/unused for pricing scope. |
-| `POST /quote` | `{from_token, to_token, amount, chain?, from_chain?, to_chain?, wallet_address?, slippage?}` | `amount` is human units (e.g. `"0.5"`), not wei. `slippage` is a fraction (0-0.5), default 0.03. Solana detected via chain name. Returns `quote_id`, valid 60s. |
+| `POST /quote` | `{from_token, to_token, amount, chain?, from_chain?, to_chain?, wallet_address?, to_wallet_address?, slippage?}` | `amount` is human units (e.g. `"0.5"`), not wei. `slippage` is a fraction (0-0.5), default 0.03. Solana detected via chain name. Tron is cross-chain only and needs `to_wallet_address` for a transaction. Returns `quote_id`, valid 60s. |
 | `POST /swap/simulate` | `{quote_id, wallet_address?}` or `{from_token, to_token, amount, ...}` | Dry-run only. Returns `would_execute`, checks, warnings, expected output and fees; never signs or broadcasts. |
-| `POST /swap` | `{quote_id, wallet_address}` | Self-custody path. `wallet_address` is the address that will sign. Returns an unsigned EVM transaction or base64 serialized Solana transaction; Suwappu does not broadcast it. |
+| `POST /swap` | `{quote_id, wallet_address}` | Self-custody path. `wallet_address` is the address that will sign. Returns an unsigned EVM transaction, a base64 serialized Solana transaction, or a `tron_transaction` object; Suwappu does not broadcast it. |
 | `GET /swap/status/{swapId}` | — | Only for swaps executed via `/swap/execute` (managed path). |
 | `GET /swaps?status=&limit=20&offset=0` | — | Paginated history, `limit` capped at 100. |
 | `POST /execute` | `{command, wallet_address?}` | Natural-language shim: parses `"swap 0.5 ETH to USDC on base"` etc. into a quote. Prefer `/quote` directly for anything programmatic. |

@@ -10,6 +10,7 @@ import {
   TerminalEmptyState,
   TerminalEyebrow,
 } from '../foundation/TerminalPrimitives'
+import { ReferralClaim } from './ReferralClaim'
 
 type Tab = 'overview' | 'referrals' | 'leaderboard'
 
@@ -151,10 +152,7 @@ function OverviewTab() {
         />
       </div>
 
-      {/* Claim note */}
-      <div className="text-[12px] text-terminal-text-muted text-center border border-terminal-border/50 rounded px-3 py-2">
-        Claim pending rewards in the Telegram bot with <span className="font-mono text-sakura-400">/ref</span>
-      </div>
+      <ReferralClaim stats={stats} />
     </div>
   )
 }

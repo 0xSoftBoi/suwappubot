@@ -1,28 +1,6 @@
 import { useTraderFeed } from '../../hooks/useCopyTrading'
 import type { TraderActivity, TraderFeedItem } from '../../types/api'
-
-function truncateAddress(address: string): string {
-  if (address.length <= 12) return address
-  return `${address.slice(0, 6)}...${address.slice(-4)}`
-}
-
-function formatPnl(value: number): string {
-  const prefix = value >= 0 ? '+' : '-'
-  return `${prefix}$${Math.abs(value).toLocaleString(undefined, {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`
-}
-
-function timeAgo(timestamp: string): string {
-  const seconds = Math.max(0, Math.floor((Date.now() - new Date(timestamp).getTime()) / 1000))
-  if (seconds < 60) return `${seconds}s ago`
-  const minutes = Math.floor(seconds / 60)
-  if (minutes < 60) return `${minutes}m ago`
-  const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours}h ago`
-  return `${Math.floor(hours / 24)}d ago`
-}
+import { formatPnl, formatRate, pnlClass, timeAgo, truncateAddress } from './format'
 
 interface TraderFeedProps {
   onSelectTrader: (traderId: string) => void
@@ -91,14 +69,14 @@ export function TraderFeed({ onSelectTrader, onTrade }: TraderFeedProps) {
                     @{trade.jellyUsername}
                   </a>
                 )}
-                <span className="text-[10px] text-terminal-text-muted">{trade.winRate.toFixed(1)}% win</span>
+                <span className="text-[10px] text-terminal-text-muted">{formatRate(trade.winRate)} win</span>
               </div>
               <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[10px] text-terminal-text-muted">
                 <span className="font-mono tnum text-xs text-terminal-text">{trade.tokenPair}</span>
                 <span>{trade.chain}</span>
                 <span>${trade.amountUsd.toLocaleString()}</span>
                 {trade.pnlUsd !== 0 && (
-                  <span className={`font-mono tnum ${trade.pnlUsd >= 0 ? 'text-bull' : 'text-bear'}`}>
+                  <span className={`font-mono tnum ${pnlClass(trade.pnlUsd)}`}>
                     {formatPnl(trade.pnlUsd)}
                   </span>
                 )}

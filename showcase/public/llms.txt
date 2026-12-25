@@ -1,6 +1,6 @@
 # Suwappu API
 
-> Cross-chain DeFi API built for AI agents: swaps routed across 21 venues, HyperLiquid market research, and sponsored-gas trades. 45 chains on the platform (18 on the Agent API), through one REST API, an MCP server, and a TypeScript SDK.
+> Cross-chain DeFi API built for AI agents: swaps routed across 21 venues, HyperLiquid market research, and sponsored-gas trades. 45 chains on the platform (19 on the Agent API), through one REST API, an MCP server, and a TypeScript SDK.
 
 Base URL: https://api.suwappu.bot/v1/agent
 Auth: Bearer token — `Authorization: Bearer suwappu_sk_...` (get a key from `POST /register`, no auth required).

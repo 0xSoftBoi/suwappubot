@@ -77,7 +77,9 @@ curl -X POST https://api.suwappu.bot/v1/agent/quote \
 For a **cross-chain** quote, pass `from_chain`/`to_chain` instead of (or in addition to) `chain`.
 Response includes `quote_id`, the route, price impact, gas/bridge fee estimate, and
 `expires_in_seconds` (60s — quotes are single-use and short-lived, re-quote if it expires). Solana
-uses Jupiter under the hood; EVM chains use Li.Fi. Both return the same shape.
+uses Jupiter under the hood; EVM chains use Li.Fi. Both return the same shape. Tron (`tron`) is
+cross-chain only. When the two chains use different address formats (EVM, Solana, Tron), also send
+`to_wallet_address`, the recipient; without it the quote is price only.
 
 Add `wallet_address` to the quote request to get back ready-to-sign `transaction` data in the same
 call (skips the separate `POST /swap` round trip below).
@@ -121,6 +123,8 @@ Returns `status: "ready"`, a swap summary, and:
   EVM wallet (ethers/viem/web3.py) and submit to the chain's RPC.
 - **Solana**: `transaction: {serialized_transaction}` (base64) — deserialize, sign, and
   `sendTransaction`.
+- **Tron**: `transaction: {tron_transaction}` — sign it unmodified (e.g. TronWeb `trx.sign`) and
+  broadcast before `transaction_expires_at`. Check `approval_required` first for TRC-20 sources.
 
 Then track the swap on-chain yourself. Suwappu never sees a self-custody broadcast, so managed
 swap status/history must not be used as proof that this transaction landed.

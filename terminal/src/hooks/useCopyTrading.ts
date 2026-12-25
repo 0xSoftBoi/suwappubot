@@ -42,6 +42,24 @@ export function useFollowTrader() {
   })
 }
 
+/** Whether this session may start automatic copying, and the allowed limits. */
+export function useCopyAccess() {
+  const { userId } = useAuth()
+  return useQuery({
+    queryKey: ['copy-access', userId],
+    queryFn: () => api.getCopyAccess(),
+    staleTime: 60_000,
+  })
+}
+
+export function usePauseCopying() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (traderId: string) => api.pauseCopying(traderId),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['following'] }),
+  })
+}
+
 export function useUnfollowTrader() {
   const queryClient = useQueryClient()
   return useMutation({
@@ -61,6 +79,7 @@ export function useFollowing() {
     queryFn: () => api.getFollowing(),
     enabled: isAuthenticated,
     staleTime: 15_000,
+    refetchInterval: 30_000,
   })
 }
 
@@ -71,6 +90,7 @@ export function useCopyTrades(limit?: number) {
     queryFn: () => api.getCopyTrades(limit),
     enabled: isAuthenticated,
     staleTime: 10_000,
+    refetchInterval: 30_000,
   })
 }
 

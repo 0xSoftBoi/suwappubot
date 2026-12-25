@@ -141,6 +141,14 @@ class Settings(BaseSettings):
         description="Enable session-key (EIP-7702 delegation) execution of agent swaps",
     )
 
+    # Lets signed-in terminal users create and resume recurring buys, which spend
+    # from their Suwappu wallet without a confirmation per buy. When False
+    # (default) existing plans keep running and can still be paused or cancelled.
+    terminal_dca_enabled: bool = Field(
+        default=False,
+        description="Allow creating and resuming DCA plans from the terminal",
+    )
+
     turnkey_base_url: str = Field(
         default="https://api.turnkey.com", description="Turnkey API base URL"
     )
@@ -1139,6 +1147,38 @@ class Settings(BaseSettings):
         default="https://terminal.suwappu.bot",
         description="Base URL for the Suwappu terminal web app (client-side signing surface)",
     )
+    terminal_send_enabled: bool = Field(
+        default=False,
+        description=(
+            "Let terminal users send custodial balances to outside addresses. Off by default; "
+            "TERMINAL_WITHDRAW_ENABLED=false still pauses every withdraw surface regardless."
+        ),
+    )
+    # MONEY-PATH: gates only starting automatic copying in the terminal, or making
+    # it spend more. Stopping, pausing and lowering limits never depend on it.
+    terminal_copy_trading_enabled: bool = Field(
+        default=False,
+        description="Let terminal users start, resume or enlarge automatic copy trading",
+    )
+
+    # Terminal sniping (Solana instant buys from the terminal's Snipe tab).
+    # MONEY-PATH: OFF by default. Reading, cancelling and switching off
+    # auto-snipe rules keep working while this is off.
+    terminal_snipe_enabled: bool = Field(
+        default=False, description="Allow terminal users to buy new Solana launches (Snipe tab)"
+    )
+    terminal_snipe_max_sol_per_order: float = Field(
+        default=1.0, description="Hard cap on SOL spent per terminal snipe order"
+    )
+    terminal_snipe_max_sol_per_day: float = Field(
+        default=3.0, description="Hard cap on SOL one user can commit to snipes in 24 hours"
+    )
+    terminal_snipe_max_slippage_bps: int = Field(
+        default=2500, description="Highest slippage (bps) a terminal snipe may use"
+    )
+    terminal_snipe_max_tip_lamports: int = Field(
+        default=10_000_000, description="Highest Jito tip (lamports) a terminal snipe may pay"
+    )
 
     # Agent Interoperability
     agent_api_key: Optional[str] = Field(
@@ -1723,6 +1763,14 @@ class Settings(BaseSettings):
     approval_step_up_required: bool = Field(
         default=False,
         description="Require re-confirmation before Telegram/web approve decisions are honored",
+    )
+
+    # Money path: lets Terminal users claim referral rewards into their custodial
+    # USDC balance (POST /webapp/referrals/claim). Off = the route refuses and the
+    # Terminal keeps pointing at the bot's /ref. The bot flow is never affected.
+    web_referral_claim_enabled: bool = Field(
+        default=False,
+        description="Enable referral reward claims from the web Terminal",
     )
 
     def starknet_rpc_endpoints(self) -> list[tuple[str, str]]:

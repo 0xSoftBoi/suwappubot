@@ -43,6 +43,22 @@ export interface SwapQuoteRequest {
   slippage?: number
 }
 
+/** One leg of a quoted route. A field is null when the provider didn't state it. */
+export interface SwapRouteStep {
+  kind: 'swap' | 'bridge'
+  provider?: string | null
+  fromToken?: string | null
+  toToken?: string | null
+  fromChain?: string | null
+  toChain?: string | null
+  fromAmount?: string | null
+  toAmount?: string | null
+  estimatedSeconds?: number | null
+  feeUsd?: number | null
+  /** Share of `fromToken` taking this leg; only set where the route splits. */
+  percent?: number | null
+}
+
 export interface SwapQuote {
   id: string
   fromToken: SwapToken
@@ -64,6 +80,10 @@ export interface SwapQuote {
   priceImprovementUsd?: number | null
   /** Provider id of the runner-up this edge is measured against. */
   runnerUpProvider?: string | null
+  /** Leg-by-leg route, null when the provider returned only a venue. */
+  routeSteps?: SwapRouteStep[] | null
+  /** All provider-listed route fees; null unless every one is known in USD. */
+  routeFeeUsd?: number | null
 }
 
 export interface SwapExecuteRequest {
@@ -152,23 +172,110 @@ export interface SwapRecordResult {
   explorerUrl?: string
 }
 
-export interface TerminalSwap {
+export type SwapHistoryStatus = 'completed' | 'pending' | 'failed' | 'cancelled' | 'unverified'
+export type SwapHistorySort = 'newest' | 'oldest' | 'largest' | 'best_pnl'
+
+/** Why a swap has no realized PnL figure. */
+export type SwapPnlUnknownReason =
+  | 'not_completed'
+  | 'purchase'
+  | 'no_cost_basis'
+  | 'partial_cost_basis'
+  | 'unpriced_cost_basis'
+  | 'no_usd_value'
+  | 'history_too_long'
+
+/** One swap from GET /webapp/swaps/history. null always means "not known". */
+export interface SwapHistoryItem {
+  id: string
+  status: string
+  fromChain: string
+  fromChainName: string
+  toChain: string
+  toChainName: string
+  fromToken: string
+  toToken: string
+  /** Human units, full precision. */
+  fromAmount: string | null
+  toAmount: string | null
+  /** true when toAmount is what the quote promised, not what was seen to arrive. */
+  toAmountIsQuote: boolean
+  valueUsd: number | null
+  fromAmountUsd: number | null
+  toAmountUsd: number | null
+  realizedPnlUsd: number | null
+  realizedPnlPercent: number | null
+  pnlUnknownReason: SwapPnlUnknownReason | null
+  provider: string | null
+  txHash: string | null
+  txUrl: string | null
+  bridgeTxHash: string | null
+  destinationTxHash: string | null
+  destinationTxUrl: string | null
+  createdAt: string | null
+  completedAt: string | null
+  durationSeconds: number | null
+  failureReason: string | null
+}
+
+export interface SwapHistoryPage {
+  items: SwapHistoryItem[]
+  total: number
+  nextOffset: number | null
+}
+
+/** Totals for every swap matching the filters (GET /webapp/swaps/summary). */
+export interface SwapHistorySummary {
+  swapCount: number
+  completedCount: number
+  volumeUsd: number | null
+  volumeUnknownCount: number
+  realizedPnlUsd: number | null
+  realizedCostUsd: number | null
+  pnlCount: number
+  pnlUnknownCount: number
+  unverifiedCount: number
+  topPair: { fromToken: string; toToken: string; count: number } | null
+  topChain: { id: string; name: string; count: number } | null
+  /** true when the totals cover only the most recent matching swaps. */
+  truncated: boolean
+  /** Every chain the user has swapped on, whatever the filters. */
+  chains: { id: string; name: string }[]
+}
+
+/** Server-side filters shared by the history page and its summary. */
+export interface SwapHistoryQuery {
+  chain?: string
+  status?: SwapHistoryStatus
+  /** ISO timestamp, inclusive. */
+  from?: string
+  /** ISO timestamp, exclusive. */
+  before?: string
+  token?: string
+}
+
+/** One swap from GET /webapp/swaps/{id}. Amounts are human-scaled. */
+export interface TerminalSwapDetail {
   id: string
   fromChain: string
   toChain: string
   fromToken: string
   toToken: string
-  fromAmount: string
-  toAmount?: string
-  fromAmountUsd?: number
-  toAmountUsd?: number
+  /** Null when the server can't scale the token's amount. */
+  fromAmount: string | null
+  /** Quoted output, not what arrived. */
+  toAmount: string | null
+  /** What arrived, when a provider reported it. Null means not observed. */
+  receivedAmount: string | null
+  /** False when `completed` proves only the source leg of a cross-chain route. */
+  arrivalTracked: boolean
   status: string
-  txHash?: string
-  bridgeTxHash?: string
-  destinationTxHash?: string
+  txHash: string | null
+  destinationTxHash: string | null
   createdAt: string
-  completedAt?: string
-  errorMessage?: string
+  completedAt: string | null
+  errorMessage: string | null
+  errorCategory: string | null
 }
 
 export interface CopilotResponse {
@@ -314,7 +421,40 @@ export interface WhaleSnapshot {
 export interface WalletBalance {
   chain: string
   token: string
+  /** For display and sorting only. */
   amount: number
+  /** Exact sendable amount as a plain decimal string. Use this for money math. */
+  amountText?: string
+  /** Null when this balance can't be sent from the terminal. */
+  decimals?: number | null
+  tokenAddress?: string | null
+  sendable?: boolean
+  priceUsd?: number | null
+}
+
+/** One of the user's own custodial sends from the last 24 hours. */
+export interface RecentSend {
+  chain: string
+  token: string
+  amount: string
+  toAddress: string | null
+  txHash: string | null
+  status: 'pending' | 'confirming' | 'completed' | 'failed' | 'cancelled'
+  idempotencyKey: string | null
+  createdAt: string | null
+}
+
+export interface WalletSendStatus {
+  enabled: boolean
+  reason: 'off' | 'paused' | 'unavailable' | null
+  recent: RecentSend[]
+  perSendLimitUsd?: number
+  dailyLimitUsd?: number
+  dailyRemainingUsd?: number
+  /** Sends from this USD value need 2FA, which only the Telegram bot can ask for. */
+  twoFactorFromUsd?: number | null
+  /** An earlier withdrawal is still pending, so a new one is refused. */
+  unresolved?: boolean
 }
 
 // Custodial wallet overview: this user's OWN deposit address + their balances.
@@ -328,6 +468,8 @@ export interface WalletSummary {
   balances: WalletBalance[]
   // Server-side kill-switch — when false the UI pauses the withdraw form.
   withdrawEnabled?: boolean
+  // Whether THIS form may send, plus limits and recent sends. Missing means off.
+  send?: WalletSendStatus
   // What the watcher actually books. Only these tokens are credited; native
   // transfers emit no log and are not detected at all.
   creditableTokens?: string[]
@@ -339,8 +481,10 @@ export interface WalletSummary {
 
 export interface WalletWithdrawResult {
   ok: boolean
-  txHash: string
-  status: string
+  txHash: string | null
+  // `checking` (HTTP 202): the outcome is unknown, not failed.
+  status: 'submitted' | 'checking'
+  message?: string
 }
 
 // Always-on macro context for the terminal header. Any field may be null when
@@ -496,6 +640,8 @@ export interface TerminalPerpsOrder {
   reduceOnly: boolean
   isTrigger: boolean
   triggerPrice: number | null
+  tpsl: 'tp' | 'sl' | null // set for a trigger that closes a position
+  wholePosition: boolean // the trigger follows the position's size
 }
 
 // A live open perp position as returned by /terminal/perps/positions. `id` is
@@ -508,9 +654,18 @@ export interface TerminalPerpsPosition {
   size: number
   leverage: number
   entryPrice: number
-  markPrice: number
+  markPrice: number | null
   unrealizedPnl: number
-  liquidationPrice: number
+  liquidationPrice: number // 0 when HyperLiquid reports none
+}
+
+// A level left out is not touched.
+export interface PerpsTpSlParams {
+  positionId: number
+  takeProfit?: number
+  stopLoss?: number
+  removeTakeProfit?: boolean
+  removeStopLoss?: boolean
 }
 
 export type PerpsOrderType = 'market' | 'limit'
@@ -538,6 +693,9 @@ export interface PerpsExecuteResult {
     size: number
     entryPrice: number
     leverage: number
+    // Null when the level was not requested or HyperLiquid did not confirm it.
+    takeProfit?: number | null
+    stopLoss?: number | null
   }
   // Present for a resting limit order.
   order?: {
@@ -600,20 +758,57 @@ export interface FollowSettings {
   percentageAmount?: number
   maxPerTrade?: number
   dailyLimit?: number
-  autoSellEnabled?: boolean
-  stopLossPercent?: number
-  takeProfitPercent?: number
+  /** Most the follow may copy in total since it started (USD). */
+  totalLimit?: number
+  /** Copying pauses once the follow has lost this much (USD). */
+  stopLoss?: number
   chainFilter?: string[]
   maxSlippage?: number
+  /** Restart a paused follow. Saving settings alone never does. */
+  resume?: boolean
+}
+
+/** Saved settings as the server returns them; null means never set. */
+export interface SavedFollowSettings {
+  copyMode: CopyMode | 'paper'
+  fixedAmount: number | null
+  percentageAmount: number | null
+  maxPerTrade: number | null
+  dailyLimit: number | null
+  totalLimit: number | null
+  stopLoss: number | null
+  chainFilter: string[] | null
+  maxSlippage: number | null
+}
+
+export type CopyLimitName =
+  | 'fixedAmount'
+  | 'percentageAmount'
+  | 'maxPerTrade'
+  | 'dailyLimit'
+  | 'totalLimit'
+  | 'stopLoss'
+  | 'maxSlippage'
+
+export interface CopyAccess {
+  /** Server flag for starting or enlarging automatic copying. */
+  enabled: boolean
+  /** null when signed out. */
+  hasPro: boolean | null
+  /** Wallet families the server can sign with for this user. */
+  signableChains: ('evm' | 'solana')[]
+  maxFollows: number
+  limits: Record<CopyLimitName, { min: number; max: number; default: number }>
 }
 
 export interface TopTrader {
   id: string
   address: string
   name?: string
-  pnl7d: number
-  pnl30d: number
-  winRate: number
+  // null = no realized result to base it on yet, which is not the same as 0
+  pnl7d: number | null
+  pnl30d: number | null
+  winRate: number | null
   followers: number
   copiers?: number
   totalTrades: number
@@ -642,7 +837,7 @@ export interface TraderFeedItem extends TraderActivity {
   traderId: string
   traderName?: string | null
   traderAddress: string
-  winRate: number
+  winRate: number | null
   jellyLinked: boolean
   jellyUsername?: string | null
   jellyWatchUrl?: string | null
@@ -653,14 +848,14 @@ export interface TraderProfile {
   address: string
   name?: string
   bio?: string | null
-  pnl7d: number
-  pnl30d: number
-  winRate: number
+  pnl7d: number | null
+  pnl30d: number | null
+  winRate: number | null
   followers: number
   totalTrades: number
-  bestTrade: number
-  worstTrade: number
-  avgTradeSize: number
+  bestTrade: number | null
+  worstTrade: number | null
+  avgTradeSize: number | null
   isFollowing: boolean
   trackRecordDays: number
   jellyLinked: boolean
@@ -673,25 +868,35 @@ export interface FollowedTrader {
   traderId: string
   address: string
   name?: string
-  copyMode: CopyMode
-  dailyPnl: number
-  totalPnl: number
-  settings: FollowSettings
+  copyMode: CopyMode | 'paper'
+  isPublic: boolean
+  paused: boolean
+  pauseReason: 'user' | 'loss_limit' | null
+  /** USD copied since the follow started; null when not automatic. */
+  totalUsed: number | null
+  totalLimitReached: boolean
+  dailyPnl: number | null
+  totalPnl: number | null
+  settings: SavedFollowSettings
 }
 
 export interface CopyTrade {
   id: string
   traderAddress: string
+  traderName?: string | null
   action: 'buy' | 'sell'
   tokenPair: string
   amount: number
-  pnl: number
+  pnl: number | null
+  reason?: string | null
   status?:
     | 'pending'
     | 'auto_pending'
     | 'notified'
     | 'executing'
     | 'copied'
+    | 'completed'
+    | 'paper'
     | 'outcome_unknown'
     | 'skipped'
     | 'failed'
@@ -765,7 +970,9 @@ export interface LeaderboardEntry {
 
 // === Alerts ===
 
-export type AlertType = 'price_above' | 'price_below' | 'volume_spike'
+// The form offers only what GET /webapp/alerts/config lists; percent_change
+// alerts can still appear in the list when they were made in the bot.
+export type AlertType = 'price_above' | 'price_below' | 'percent_change'
 export type AlertStatus = 'active' | 'inactive' | 'triggered'
 
 export interface Alert {
@@ -775,15 +982,28 @@ export interface Alert {
   chain?: string
   alertType: AlertType
   targetValue: number
-  currentPrice?: number
+  triggeredPrice?: number | null
   status: AlertStatus
+  // False when the price checker cannot fire this alert.
+  monitored?: boolean
   createdAt: string
-  triggeredAt?: string
+  triggeredAt?: string | null
+}
+
+export interface AlertToken {
+  symbol: string
+  price: number | null
+}
+
+export interface AlertsConfig {
+  alertTypes: AlertType[]
+  tokens: AlertToken[]
+  maxActive: number
+  telegramLinked: boolean
 }
 
 export interface CreateAlertParams {
   tokenSymbol: string
-  tokenAddress?: string
   chain?: string
   alertType: AlertType
   targetValue: number
@@ -794,27 +1014,61 @@ export interface CreateAlertParams {
 export type DCAFrequency = 'hourly' | 'daily' | 'weekly' | 'monthly'
 export type DCAStatus = 'active' | 'paused' | 'completed' | 'cancelled'
 
+// Token amounts are decimal text, so they never pass through a float. Null means
+// the server does not know the value.
 export interface DCAOrder {
   id: string
+  chain: string
+  toChain: string
   fromToken: string
   toToken: string
-  amountPerOrder: number
-  totalAmount: number
-  totalInvested: number
-  frequency: DCAFrequency
-  totalOrders: number
+  amountPerOrder: string | null
+  totalAmount: string | null
+  totalInvested: string | null
+  frequency: DCAFrequency | null
+  intervalHours: number
+  // Null for plans made in the bot, which run until they are stopped.
+  totalOrders: number | null
   completedOrders: number
   status: DCAStatus
-  nextExecution?: string
+  nextExecution: string | null
+  lastError: string | null
+  lastErrorAt: string | null
   createdAt: string
 }
 
+export interface DCAChainOption {
+  id: string
+  name: string
+  nativeToken: string | null
+  fundingTokens: string[]
+  tokens: { symbol: string; name: string }[]
+}
+
+export interface DCAConfig {
+  enabled: boolean
+  // The wallet the server can sign for; null when the account has none.
+  walletAddress: string | null
+  chains: DCAChainOption[]
+  frequencies: { id: DCAFrequency; intervalHours: number }[]
+  limits: {
+    minPerBuy: string
+    maxPerBuy: string
+    minBuys: number
+    maxBuys: number
+    maxTotal: string
+    maxOpenPlans: number
+  }
+}
+
 export interface CreateDCAParams {
+  chain: string
   fromToken: string
   toToken: string
-  totalAmount: number
+  amountPerOrder: string
   frequency: DCAFrequency
   numberOfOrders: number
+  idempotencyKey: string
 }
 
 // === Limit Orders ===
@@ -1011,6 +1265,34 @@ export interface ReferralStats {
   code_times_used: number
   tier: 'standard' | 'power' | 'elite'
   reward_rate_pct: number
+  // Web claims. Optional: an older API that omits them reads as "claiming is off".
+  claim_enabled?: boolean
+  min_claim_usd?: number
+  claim_review_threshold_usd?: number
+  claim_token?: string
+  claim_chain?: string
+  held_for_review_usd?: number
+  last_claim?: {
+    status: string // processing | completed | failed | pending_review | approving | rejected
+    amount_usd: string
+    created_at: string | null
+  } | null
+}
+
+// POST /webapp/referrals/claim. `unknown` also covers a response that never arrived.
+export interface ReferralClaimResult {
+  status:
+    | 'credited'
+    | 'held_for_review'
+    | 'nothing_to_claim'
+    | 'below_minimum'
+    | 'error'
+    | 'disabled'
+    | 'unknown'
+  amount_usd?: string
+  token?: string
+  chain?: string
+  message?: string
 }
 
 export interface ReferralEntry {
@@ -1098,6 +1380,101 @@ export interface DevWatchHit {
   chain: string
   detected_at: string
   label: string | null
+}
+
+// Sniping (Solana instant buys). Mirrors bot/services/sniping/terminal_snipe.py.
+export interface SnipeLimits {
+  minSolPerOrder: number
+  maxSolPerOrder: number
+  maxSolPerDay: number
+  minSlippageBps: number
+  maxSlippageBps: number
+  minTipLamports: number
+  maxTipLamports: number
+}
+
+export interface SnipeConfig {
+  enabled: boolean
+  eligibility: {
+    eligible: boolean
+    code: string | null
+    message: string | null
+    walletAddress: string | null
+  }
+  limits: SnipeLimits
+  usedTodaySol: number
+  settings: { quickAmounts: number[]; slippageBps: number; tipLamports: number }
+  autoSnipe: { available: boolean; active: boolean; activeRules: number }
+}
+
+export interface SnipeConfigUpdate {
+  quickAmounts?: number[]
+  slippageBps?: number
+  tipLamports?: number
+  autoSnipeEnabled?: false // the server never accepts true
+}
+
+export interface SnipeLaunch {
+  mint: string
+  platform: string
+  name: string | null
+  symbol: string | null
+  detectedAt: string
+  liquiditySol: number | null
+  hasSocials: boolean
+}
+
+export interface SnipePreviewParams {
+  mint: string
+  solAmount: string
+  slippageBps: number
+  tipLamports: number
+}
+
+export interface SnipePreview {
+  previewId: string | null // null when the buy is blocked or the balance is too low
+  expiresInSeconds: number
+  mint: string
+  name: string | null
+  symbol: string | null
+  safety: {
+    blocked: boolean
+    blockers: string[]
+    warnings: string[]
+    score: number
+    riskLevel: string
+    roundTripLossPct: number | null
+    top10Pct: number | null
+  }
+  walletAddress: string
+  walletBalanceSol: number
+  enoughBalance: boolean
+  slippageBps: number
+  expectedTokens: number
+  minTokens: number
+  cost: {
+    buySol: number
+    tipSol: number
+    maxNetworkFeeSol: number
+    maxAccountRentSol: number
+    maxTotalSol: number
+    platformFeeBps: number
+  }
+}
+
+export interface SnipeOrder {
+  id: number
+  mint: string | null
+  name: string | null
+  symbol: string | null
+  solAmount: number
+  tipLamports: number
+  slippageBps: number | null
+  status: string
+  message: string | null
+  txSignature: string | null
+  cancellable: boolean
+  createdAt: string | null
 }
 
 export interface RewardsClaimPayload {

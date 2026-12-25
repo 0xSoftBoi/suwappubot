@@ -55,6 +55,8 @@ terminal/
         SwapPanel.tsx           # Main trade panel with OrderTabs (Swap|Limit|DCA)
         LimitOrderPanel.tsx     # Price target + expiry
         DCAPanel.tsx            # Dollar-cost averaging scheduler
+      swap/
+        SwapTracker.tsx         # Live progress of the submitted swap, with a reopen chip
       discover/
         DiscoveryPanel.tsx      # 3 tabs: Pulse | New Pairs | Trending
         PulseTab.tsx            # Axiom-style pulse feed with insider metrics
@@ -66,7 +68,7 @@ terminal/
       portfolio/
         PortfolioPanel.tsx      # Holdings | History tabs
         HoldingsTable.tsx       # Multi-chain token balances
-        TradeHistory.tsx        # Past swaps with status
+        TradeHistory.tsx        # Past swaps: filters (in the URL), totals, realized PnL, details
       watchlist/
         WatchlistPanel.tsx      # Token watchlist with add/remove, localStorage
         WatchlistItem.tsx       # Compact row with chain badge
@@ -87,7 +89,8 @@ terminal/
       alerts/
         AlertsPanel.tsx         # Price/volume/whale alerts
       dca/
-        DCAManager.tsx          # DCA order management
+        DCAManager.tsx          # DCA order management (DeFi Center)
+        DCAPlans.tsx            # Create form + plan list, shared with DCAPanel
       lending/
         LendingPanel.tsx        # DeFi lending markets
       perps/
@@ -104,13 +107,14 @@ terminal/
       useRecentTrades.ts        # Mock trade feed
       useSwapQuote.ts           # Multi-provider quote aggregation
       useSwapExecute.ts         # Swap execution
+      useSwapTracker.ts         # Polls GET /webapp/swaps/{id} while a swap is pending
       usePortfolio.ts           # Multi-chain holdings
       useDiscovery.ts           # GeckoTerminal API integration
       usePulse.ts               # Pulse feed with 3 stages + filters
       useWatchlist.ts           # localStorage-backed watchlist
       useWalletTracker.ts       # Tracked wallets + mock activity
       useTweetMonitor.ts        # Mock tweet generation + sentiment
-      useCopyTrading.ts         # Trader leaderboard data
+      useCopyTrading.ts         # Traders, follows, copies and copy access (server data)
       useAlerts.ts, useDCA.ts, useLending.ts, usePoints.ts, useCopilot.ts
       useLayoutSizes.ts         # Persisted panel sizes
       useSelectedPair.ts        # Current trading pair state
@@ -224,7 +228,6 @@ All hooks generate realistic mock data for development:
 - `usePulse.ts` — Token discovery feed, 5s refresh
 - `useTweetMonitor.ts` — Tweet generation every 10-20s
 - `useWalletTracker.ts` — Wallet activity every 5-10s
-- `useCopyTrading.ts` — Trader leaderboard with mock PnL
 
 ## Future Roadmap
 
@@ -242,7 +245,6 @@ All hooks generate realistic mock data for development:
 - [ ] **Real wallet auth flow** — SIWE challenge/verify (API routes exist, needs frontend flow)
 - [ ] **Portfolio PnL chart** — Historical portfolio value
 - [ ] **Advanced chart indicators** — MA, RSI, MACD overlays
-- [ ] **Copy trading execution** — Actually follow/copy traders (mock only now)
 - [ ] **Alert notifications** — Browser push + sound alerts
 
 ### Low Priority

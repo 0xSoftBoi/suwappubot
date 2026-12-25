@@ -5,6 +5,7 @@ This module handles Telegram Mini App initData validation
 per https://core.telegram.org/bots/webapps#validating-data
 """
 
+import asyncio
 import hmac
 import hashlib
 import json
@@ -13,22 +14,38 @@ import math
 import re
 import time
 import uuid
+from dataclasses import asdict
 from urllib.parse import parse_qs, unquote
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional, Dict, List, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Header, Depends, Request, Cookie, Query
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 import jwt
 import httpx
 
 from api.authz import require_proof_of_possession
-from bot.config.chains import CHAINS, ChainType
-from bot.config.tokens import TOKENS, NATIVE_TOKEN_ADDRESS, get_token_by_symbol, get_token_decimals
+from bot.config.chains import CHAINS, ChainType, resolve_chain_name
+from bot.config.tokens import (
+    TOKENS,
+    NATIVE_TOKEN_ADDRESS,
+    get_token_address,
+    get_token_by_symbol,
+    get_token_decimals,
+)
 from bot.config.settings import settings
+from bot.utils.copy_limits import (
+    COPY_SETTING_RANGES,
+    MIN_COPY_USD,
+    PAUSED_BY_LOSS_LIMIT,
+    PAUSED_BY_USER,
+    CopyRules,
+    adds_risk,
+    parse_chains,
+)
 from bot.utils.tx_hash import canonical_tx_hash, tx_hash_variants
 from bot.models.user import User, Wallet
 from bot.models.swap import SwapTransaction
@@ -40,6 +57,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/webapp", tags=["WebApp"])
 _terminal_quote_cache: Dict[str, Dict[str, Any]] = {}
 _QUOTE_TTL_SECONDS = 45
+# A build for an external wallet is only ever read back by /swap/record, after
+# the user has signed (often an approval first). Dropping it with the quotes
+# lost the record of a swap that was already broadcast. It cannot be executed:
+# /swap/execute refuses an entry with no wallet binding.
+_EXTERNAL_RECORD_TTL_SECONDS = 30 * 60
 # user_id -> (expires_at_monotonic, activities list)
 _terminal_activity_cache: Dict[int, tuple] = {}
 _ACTIVITY_TTL_SECONDS = 30
@@ -372,6 +394,24 @@ class WebAppSwap(BaseModel):
     errorMessage: Optional[str] = None
 
 
+class WebAppSwapDetail(WebAppSwap):
+    """One swap, as the terminal's progress tracker reads it.
+
+    Amounts are human-scaled, and null when the token's decimals are unknown.
+    Timestamps carry an explicit UTC marker so elapsed time is right in every
+    browser time zone.
+    """
+
+    fromAmount: Optional[str] = None
+    # What actually landed, when a provider reported it. Null means "not
+    # observed", never zero; `toAmount` is the quoted output.
+    receivedAmount: Optional[str] = None
+    # False when `completed` on a cross-chain route only proves the source leg
+    # (tx_poller has no destination check for that provider).
+    arrivalTracked: bool = True
+    errorCategory: Optional[str] = None
+
+
 class WebAppBridgeRoutesRequest(BaseModel):
     fromChain: str
     toChain: str
@@ -492,6 +532,22 @@ class WebAppSwapToken(BaseModel):
     decimals: int
 
 
+class WebAppRouteStep(BaseModel):
+    """One leg of the quoted route. Any field the provider didn't state is null."""
+
+    kind: Literal["swap", "bridge"]
+    provider: Optional[str] = None
+    fromToken: Optional[str] = None
+    toToken: Optional[str] = None
+    fromChain: Optional[str] = None
+    toChain: Optional[str] = None
+    fromAmount: Optional[str] = None
+    toAmount: Optional[str] = None
+    estimatedSeconds: Optional[int] = None
+    feeUsd: Optional[float] = None
+    percent: Optional[float] = None
+
+
 class WebAppSwapQuoteResponse(BaseModel):
     id: str
     fromToken: WebAppSwapToken
@@ -515,6 +571,11 @@ class WebAppSwapQuoteResponse(BaseModel):
     # single-quote race, or ranking had no trusted USD price.
     priceImprovementUsd: Optional[float] = None
     runnerUpProvider: Optional[str] = None
+    # Display-only route breakdown (bot/services/route_steps.py). Null when the
+    # provider returned no usable detail; the client then shows `route` alone.
+    routeSteps: Optional[List[WebAppRouteStep]] = None
+    # All provider-listed route fees, null unless every one is known in USD.
+    routeFeeUsd: Optional[float] = None
 
 
 class WebAppSwapExecuteRequest(BaseModel):
@@ -617,15 +678,23 @@ class WebAppSwapRecordResponse(BaseModel):
     explorerUrl: Optional[str] = None
 
 
+def _copy_setting(name: str):
+    minimum, maximum, _default = COPY_SETTING_RANGES[name]
+    return Field(default=None, ge=minimum, le=maximum, allow_inf_nan=False)
+
+
 class WebAppFollowSettings(BaseModel):
+    # An unknown field could be a limit someone believes is protecting them.
+    # Reject it instead of dropping it silently.
+    model_config = ConfigDict(extra="forbid")
+
     copyMode: Literal["notify", "fixed", "percentage"] = "notify"
-    fixedAmount: Optional[float] = Field(default=None, gt=0, le=1_000_000)
-    percentageAmount: Optional[float] = Field(default=None, gt=0, le=100)
-    maxPerTrade: Optional[float] = Field(default=None, gt=0, le=1_000_000)
-    dailyLimit: Optional[float] = Field(default=None, gt=0, le=10_000_000)
-    autoSellEnabled: Optional[bool] = None
-    stopLossPercent: Optional[float] = None
-    takeProfitPercent: Optional[float] = None
+    fixedAmount: Optional[float] = _copy_setting("fixedAmount")
+    percentageAmount: Optional[float] = _copy_setting("percentageAmount")
+    maxPerTrade: Optional[float] = _copy_setting("maxPerTrade")
+    dailyLimit: Optional[float] = _copy_setting("dailyLimit")
+    totalLimit: Optional[float] = _copy_setting("totalLimit")
+    stopLoss: Optional[float] = _copy_setting("stopLoss")
     chainFilter: Optional[
         List[
             Literal[
@@ -640,7 +709,9 @@ class WebAppFollowSettings(BaseModel):
             ]
         ]
     ] = Field(default=None, max_length=8)
-    maxSlippage: Optional[float] = Field(default=None, gt=0, le=10)
+    maxSlippage: Optional[float] = _copy_setting("maxSlippage")
+    # Restart a paused follow. Saving settings alone never does.
+    resume: bool = False
 
     @model_validator(mode="after")
     def validate_automatic_copy_settings(self):
@@ -652,23 +723,44 @@ class WebAppFollowSettings(BaseModel):
             raise ValueError("Fixed auto-copy requires a fixed amount")
         if self.copyMode == "percentage" and self.percentageAmount is None:
             raise ValueError("Percentage auto-copy requires a percentage amount")
+        if (
+            self.maxPerTrade is None
+            or self.dailyLimit is None
+            or self.totalLimit is None
+            or self.stopLoss is None
+            or self.maxSlippage is None
+        ):
+            raise ValueError(
+                "Automatic copy requires a per-trade, daily, total, loss and slippage limit"
+            )
+        if self.copyMode == "fixed" and self.fixedAmount > self.maxPerTrade:
+            raise ValueError("The fixed amount can't be above the per-trade limit")
+        if self.maxPerTrade > self.dailyLimit:
+            raise ValueError("The per-trade limit can't be above the daily limit")
+        if self.dailyLimit > self.totalLimit:
+            raise ValueError("The daily limit can't be above the total limit")
+        if self.stopLoss > self.totalLimit:
+            raise ValueError("The loss limit can't be above the total limit")
         return self
 
 
 class WebAppCreateAlertRequest(BaseModel):
     tokenSymbol: str
     tokenAddress: Optional[str] = None
-    chain: Optional[str] = "ethereum"
-    alertType: str
+    chain: Optional[str] = None
+    alertType: Literal["price_above", "price_below"]
     targetValue: float
 
 
 class WebAppCreateDCARequest(BaseModel):
+    chain: str
     fromToken: str
     toToken: str
-    totalAmount: float
+    # Text, so the amount never passes through a float.
+    amountPerOrder: str
     frequency: str
     numberOfOrders: int
+    idempotencyKey: str
 
 
 class WebAppCreateLimitOrderRequest(BaseModel):
@@ -770,7 +862,8 @@ def _cleanup_terminal_quote_cache() -> None:
     expired = [
         quote_id
         for quote_id, entry in _terminal_quote_cache.items()
-        if now - entry["created_at"] > _QUOTE_TTL_SECONDS
+        if now - entry["created_at"]
+        > (_EXTERNAL_RECORD_TTL_SECONDS if entry.get("external") else _QUOTE_TTL_SECONDS)
     ]
     for quote_id in expired:
         _terminal_quote_cache.pop(quote_id, None)
@@ -795,6 +888,128 @@ def _token_symbol_for_address(chain: str, address_or_symbol: str) -> str:
         status_code=400,
         detail=f"Unsupported token {address_or_symbol} on {chain}",
     )
+
+
+def _human_swap_amount(raw: Optional[str], token: str, chain: str) -> Optional[str]:
+    """Scale a base-unit amount stored on a swap row, or None when unknowable.
+
+    ``get_token_decimals`` falls back to 18 for a token it does not know, which
+    would print a wrong amount, so an unrecognised token returns None instead.
+    """
+    value = str(raw or "").strip()
+    if not value:
+        return None
+    if "." in value:
+        return value  # already human-scaled by the provider
+    try:
+        symbol = _token_symbol_for_address(chain, token)
+        decimals = get_token_decimals(symbol, chain)
+        # String constructor: exact, where division would round to 28 digits.
+        scaled = format(Decimal(f"{int(value)}e-{decimals}"), "f")
+    except (HTTPException, ArithmeticError, ValueError):
+        return None
+    return scaled.rstrip("0").rstrip(".") if "." in scaled else scaled
+
+
+def _plain_decimal(value: Optional[str]) -> Optional[str]:
+    """A stored amount without an exponent: ``str(3e-05)`` is what /swap/record saves."""
+    try:
+        return format(Decimal(str(value)), "f") if value is not None else None
+    except ArithmeticError:
+        return None
+
+
+def _utc_iso(value: Optional[datetime]) -> Optional[str]:
+    """ISO timestamp with an explicit zone. Swap rows store naive UTC."""
+    if value is None:
+        return None
+    return value.isoformat() if value.tzinfo else f"{value.isoformat()}Z"
+
+
+# Plain words per failure category. The UI matches on some of these phrases, so
+# keep them free of its "timed out" and "slippage" needles where retrying at
+# once could be wrong.
+_SWAP_ERROR_COPY = {
+    "insufficient_gas": "Not enough of the native token for the network fee. Top it up and retry.",
+    "insufficient_balance": "Insufficient balance for this swap.",
+    "slippage_exceeded": "The price moved past your limit. Get a fresh quote and try again.",
+    "allowance_missing": "This token needs an approval before it can be swapped.",
+    "simulation_revert": "The swap would have failed on-chain, so it was stopped.",
+    "no_route": "No route could complete this swap. Try again shortly.",
+    "unsupported": "This token or route is not supported.",
+}
+_SWAP_ERROR_FALLBACK = "The swap could not be confirmed. Check its status before you try again."
+
+
+def _public_swap_error(exc: Exception) -> str:
+    """Text for a failed execution that is safe to return to the browser.
+
+    A SwapError raised on purpose already carries a message written for the
+    user. Anything that wraps another exception (an RPC client, a provider)
+    may quote endpoints or payloads, so only its category is reported; the raw
+    text stays in the server log.
+    """
+    from bot.services import error_guidance
+    from bot.services.swap_engine import SwapError
+    from bot.utils.exceptions import SwapBroadcastUnknown
+
+    chain: List[BaseException] = []
+    link: Optional[BaseException] = exc
+    while link is not None and link not in chain:
+        chain.append(link)
+        link = link.__cause__ or link.__context__
+    if any(isinstance(item, SwapBroadcastUnknown) for item in chain):
+        return _SWAP_ERROR_FALLBACK
+    # The engine wraps whatever stopped it, so the first cause is the last link.
+    root = chain[-1]
+    if isinstance(root, SwapError):
+        return str(root)
+    # Not classify_swap_failure(): the engine already logged this failure.
+    category = error_guidance._classify_category(root, str(root))
+    return _SWAP_ERROR_COPY.get(category, _SWAP_ERROR_FALLBACK)
+
+
+def _public_stored_error(swap: SwapTransaction) -> Optional[str]:
+    """Why a stored swap didn't finish, without the raw exception text."""
+    from bot.services import error_guidance
+    from bot.services.tx_poller import TransactionPoller
+
+    message = swap.error_message
+    if not message or message in (
+        TransactionPoller.LIFI_REFUNDED_REASON,
+        TransactionPoller.BRIDGE_UNSETTLED_TIMEOUT_REASON,
+        TransactionPoller.NONCE_UNSPENT_REASON,
+    ):
+        return message
+    category = swap.error_category or error_guidance._classify_category(message, message)
+    return _SWAP_ERROR_COPY.get(category, "The swap did not complete.")
+
+
+def _terminal_swap_error(
+    db: Session, user_id: int, quote_id: str, status_code: int, exc: Exception
+) -> JSONResponse:
+    """Execution error that also names the swap row, when one was created.
+
+    An error does not prove nothing was sent: the engine keeps such a row as
+    UNKNOWN. With the id, the client can follow the recorded outcome instead of
+    guessing from the message.
+    """
+    logger.warning(f"Terminal swap execution failed: {exc!r}")
+    content: Dict[str, Any] = {"detail": _public_swap_error(exc)}
+    try:
+        row = (
+            db.query(SwapTransaction.id)
+            .filter(
+                SwapTransaction.idempotency_key == quote_id,
+                SwapTransaction.user_id == user_id,
+            )
+            .first()
+        )
+        if row:
+            content["swapId"] = row[0]
+    except Exception as exc:  # the lookup must not replace the real error
+        logger.warning(f"Swap id lookup after execution error failed: {exc}")
+    return JSONResponse(status_code=status_code, content=content)
 
 
 def _human_min_received(quote) -> str:
@@ -1183,90 +1398,186 @@ def _twitter_account_response(account) -> Dict[str, Any]:
 
 
 def _copy_mode_for_response(follow) -> str:
-    if follow.copy_mode == "notify":
-        return "notify"
+    if follow.copy_mode in ("notify", "paper"):
+        return follow.copy_mode
     return follow.copy_type or "fixed"
 
 
-def _apply_copy_settings(follow, settings: WebAppFollowSettings) -> None:
+def _current_copy_rules(follow) -> CopyRules:
+    return CopyRules(
+        automatic=follow.copy_mode == "auto",
+        paused=follow.paused_at is not None,
+        copy_type=follow.copy_type or "fixed",
+        copy_amount_usd=follow.copy_amount_usd,
+        copy_percentage=follow.copy_percentage,
+        max_trade_usd=follow.max_trade_usd,
+        daily_limit_usd=follow.daily_limit_usd,
+        total_limit_usd=follow.total_limit_usd,
+        stop_loss_usd=follow.stop_loss_usd,
+        max_slippage_percent=follow.max_slippage_percent,
+        chains=parse_chains(follow.chains_filter),
+    )
+
+
+def _requested_copy_rules(
+    settings: WebAppFollowSettings, current: Optional[CopyRules]
+) -> CopyRules:
+    return CopyRules(
+        automatic=settings.copyMode != "notify",
+        paused=bool(current and current.automatic and current.paused and not settings.resume),
+        copy_type="percentage" if settings.copyMode == "percentage" else "fixed",
+        copy_amount_usd=settings.fixedAmount,
+        copy_percentage=settings.percentageAmount,
+        max_trade_usd=settings.maxPerTrade,
+        daily_limit_usd=settings.dailyLimit,
+        total_limit_usd=settings.totalLimit,
+        stop_loss_usd=settings.stopLoss,
+        max_slippage_percent=settings.maxSlippage,
+        chains=frozenset(settings.chainFilter or ()),
+    )
+
+
+def _is_same_copy_request(follow, settings: WebAppFollowSettings) -> bool:
+    """Whether a repeated follow asks for exactly what is already saved."""
+    current = _current_copy_rules(follow)
+    if settings.copyMode == "notify":
+        return follow.copy_mode == "notify"
+    requested = _requested_copy_rules(settings, None)
+    return not adds_risk(current, requested) and not adds_risk(requested, current)
+
+
+def _apply_copy_settings(follow, settings: WebAppFollowSettings, *, starting: bool) -> None:
+    """Write one validated request onto a follow row.
+
+    ``starting`` is True for a new or reactivated follow. The total and loss
+    limits count from ``copy_started_at``, so it moves only when copying starts
+    or restarts after a loss-limit stop, never on an ordinary edit. A follow that
+    had no limits (made in the bot) starts counting when it gets its first ones,
+    so its older copies don't use them up.
+    """
+    if settings.chainFilter is not None:
+        follow.chains_filter = ",".join(sorted(set(settings.chainFilter)))
+
     if settings.copyMode == "notify":
         follow.copy_mode = "notify"
-        follow.copy_type = "fixed"
-    elif settings.copyMode == "percentage":
-        follow.copy_mode = "auto"
-        follow.copy_type = "percentage"
-    else:
-        follow.copy_mode = "auto"
-        follow.copy_type = "fixed"
+        follow.paused_at = None
+        follow.pause_reason = None
+        return
 
+    was_automatic = not starting and follow.copy_mode == "auto"
+    stopped_by_loss = follow.pause_reason == PAUSED_BY_LOSS_LIMIT
+    if not was_automatic or follow.total_limit_usd is None or (settings.resume and stopped_by_loss):
+        follow.copy_started_at = datetime.utcnow()
+    if not was_automatic or settings.resume:
+        follow.paused_at = None
+        follow.pause_reason = None
+
+    follow.copy_mode = "auto"
+    follow.copy_type = settings.copyMode
     if settings.fixedAmount is not None:
         follow.copy_amount_usd = settings.fixedAmount
     if settings.percentageAmount is not None:
         follow.copy_percentage = settings.percentageAmount
-    if settings.maxPerTrade is not None:
-        follow.max_trade_usd = settings.maxPerTrade
-    if settings.dailyLimit is not None:
-        follow.daily_limit_usd = settings.dailyLimit
-    if settings.maxSlippage is not None:
-        follow.max_slippage_percent = settings.maxSlippage
-    if settings.chainFilter is not None and hasattr(follow, "chains_filter"):
-        follow.chains_filter = ",".join(settings.chainFilter)
-    if settings.autoSellEnabled is not None and hasattr(follow, "auto_sell_enabled"):
-        follow.auto_sell_enabled = settings.autoSellEnabled
+    follow.max_trade_usd = settings.maxPerTrade
+    follow.daily_limit_usd = settings.dailyLimit
+    follow.total_limit_usd = settings.totalLimit
+    follow.stop_loss_usd = settings.stopLoss
+    follow.max_slippage_percent = settings.maxSlippage
 
 
 def _copy_settings_response(follow) -> Dict[str, Any]:
-    chains_filter = getattr(follow, "chains_filter", None)
     return {
         "copyMode": _copy_mode_for_response(follow),
         "fixedAmount": follow.copy_amount_usd,
         "percentageAmount": follow.copy_percentage,
         "maxPerTrade": follow.max_trade_usd,
         "dailyLimit": follow.daily_limit_usd,
-        "autoSellEnabled": getattr(follow, "auto_sell_enabled", True),
-        "chainFilter": chains_filter.split(",") if chains_filter else None,
+        "totalLimit": follow.total_limit_usd,
+        "stopLoss": follow.stop_loss_usd,
+        "chainFilter": sorted(parse_chains(follow.chains_filter)) or None,
         "maxSlippage": follow.max_slippage_percent,
     }
 
 
-async def _require_automatic_copy_access(
-    db: Session, auth_payload: Optional[Dict], user_id: int
-) -> None:
-    """Fail closed before persisting settings that can move funds later.
-
-    Notify-only follows are social state and may use any authenticated session.
-    Automatic copy is different: it authorizes a future server-side swap without
-    another browser signature, so it requires both a possession-backed session,
-    a wallet the server can actually sign with, and the existing Pro entitlement.
-    """
-    proven_user_id = require_proof_of_possession(auth_payload)
-    if proven_user_id != user_id:
-        raise HTTPException(status_code=403, detail="Copy-trading session mismatch")
-
-    wallet = _default_terminal_wallet(db, user_id)
-    if not wallet:
-        raise HTTPException(status_code=409, detail="Create a Suwappu signing wallet first")
-    try:
-        _require_server_signing_wallet(wallet)
-    except HTTPException as exc:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "Automatic copy needs a Suwappu signing wallet. External wallets can "
-                "follow signals and review each trade before signing."
-            ),
-        ) from exc
-
+async def _has_copy_tier(user_id: int) -> bool:
     from bot.models.subscription import SubscriptionTier
     from bot.services.x402_service import x402_service
 
     tier = await x402_service.get_tier(user_id)
-    if tier not in {
+    return tier in {
         SubscriptionTier.PRO,
         SubscriptionTier.PREMIUM,
         SubscriptionTier.ENTERPRISE,
-    }:
+    }
+
+
+async def _require_automatic_copy_access(
+    db: Session, auth_payload: Optional[Dict], user_id: int, chains: List[str]
+) -> None:
+    """Fail closed before persisting settings that can move more money later.
+
+    Notify-only follows are social state and may use any authenticated session.
+    Automatic copy is different: it authorizes future server-side swaps without
+    another browser signature. Starting or enlarging it needs the server flag, a
+    possession-backed session, a wallet the server can sign with on every chosen
+    chain, and the existing Pro entitlement.
+    """
+    if not settings.terminal_copy_trading_enabled:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Automatic copying is turned off right now. You can still follow traders, "
+                "and stop, pause or lower limits on copying you already have."
+            ),
+        )
+    proven_user_id = require_proof_of_possession(auth_payload)
+    if proven_user_id != user_id:
+        raise HTTPException(status_code=403, detail="Copy-trading session mismatch")
+
+    # One check per wallet family, using the same wallet the copy engine picks.
+    for family_chain in {_terminal_chain_type(chain): chain for chain in chains}.values():
+        wallet = _terminal_wallet_for_chain(db, user_id, family_chain)
+        if not wallet or not wallet.can_server_sign:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Automatic copy on {family_chain} needs a Suwappu signing wallet. "
+                    "External wallets can follow signals and review each trade before signing."
+                ),
+            )
+
+    if not await _has_copy_tier(user_id):
         raise HTTPException(status_code=403, detail="Automatic copy trading requires Pro")
+
+
+_COPY_REASON_PREFIXES = (
+    "Automatic copy ",
+    "Copied token has no price",
+    "Copy amount ",
+    "Copy chain ",
+    "Copy execution requires",
+    "Copy signing wallet",
+    "Copy slippage",
+    "Copying was paused",
+    "Cross-wallet-family",
+    "Current source-token USD price",
+    "Loss limit ",
+    "No active ",
+    "Trader follow is no longer active",
+    "Unsupported ",
+)
+
+
+def _public_copy_reason(trade) -> Optional[str]:
+    """Reason a copy did not go through, never raw provider or RPC text."""
+    reason = trade.failure_reason or ""
+    if trade.status != "failed" or not reason:
+        return None
+    if reason.startswith(_COPY_REASON_PREFIXES):
+        return reason
+    if "insufficient" in reason.lower():
+        return "Not enough balance in your wallet"
+    return "The swap could not be completed"
 
 
 def _trader_address(db: Session, user_id: int) -> str:
@@ -1352,7 +1663,7 @@ def _trader_track_record_days_by_user(db: Session, user_ids: List[int]) -> Dict[
     }
 
 
-def _public_trader_trade(trade) -> Dict[str, Any]:
+def _public_trader_trade_side(trade) -> str:
     stablecoins = {"USDC", "USDT", "DAI", "USDS", "USDG"}
     funding_assets = {
         "ETH",
@@ -1381,11 +1692,17 @@ def _public_trader_trade(trade) -> Dict[str, Any]:
         is_buy = True
     else:
         is_buy = False
+    return "buy" if is_buy else "sell"
+
+
+def _public_trader_trade(trade) -> Dict[str, Any]:
+    action = _public_trader_trade_side(trade)
+    is_buy = action == "buy"
     token = trade.to_token if is_buy else trade.from_token
     chain = trade.to_chain if is_buy else trade.from_chain
     return {
         "id": str(trade.id),
-        "action": "buy" if is_buy else "sell",
+        "action": action,
         "token": token,
         "tokenPair": f"{trade.from_token}/{trade.to_token}",
         "chain": chain,
@@ -1399,7 +1716,61 @@ def _public_trader_trade(trade) -> Dict[str, Any]:
     }
 
 
+# Open alerts one user may have. The evaluator reads every open alert each minute.
+_MAX_ACTIVE_ALERTS = 25
+
+# Where the "Review & Sign" link in a triggered alert opens the swap when the
+# client names no chain. Alerts themselves use one USD price for all chains.
+_ALERT_HOME_CHAINS = {
+    "SOL": "solana",
+    "BNB": "bsc",
+    "WBNB": "bsc",
+    "MATIC": "polygon",
+    "WMATIC": "polygon",
+    "ARB": "arbitrum",
+    "OP": "optimism",
+}
+
+
+def _alert_chain(symbol: str, requested: Optional[str]) -> str:
+    """The chain to store on an alert; 400 when the client named a wrong one."""
+    if not (requested or "").strip():
+        return _ALERT_HOME_CHAINS.get(symbol, "ethereum")
+    chain = resolve_chain_name(requested)
+    if not chain:
+        raise HTTPException(status_code=400, detail="Unknown chain")
+    if not get_token_address(symbol, chain):
+        raise HTTPException(status_code=400, detail=f"{symbol} is not available on {chain}")
+    return chain
+
+
+def _usd_price_text(price: float) -> str:
+    if price >= 1:
+        return f"${price:,.2f}"
+    return "$" + f"{price:.10f}".rstrip("0").rstrip(".")
+
+
+async def _alert_prices(symbols: List[str]) -> Dict[str, Optional[float]]:
+    """Prices from the feed the evaluator uses; empty when it does not answer."""
+    from bot.services.price_service import price_service
+
+    try:
+        return await asyncio.wait_for(price_service.get_prices(symbols), timeout=5)
+    except Exception as exc:  # noqa: BLE001 - a price is a nicety on these screens
+        logger.warning("Alert price lookup failed: %s", type(exc).__name__)
+        return {}
+
+
+def _utc_iso(value: Optional[datetime]) -> Optional[str]:
+    """ISO time with an explicit UTC offset; browsers read a bare one as local time."""
+    if value is None:
+        return None
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
+
+
 def _alert_response(alert) -> Dict[str, Any]:
+    from bot.services.alerts import EVALUATED_ALERT_TYPES, alertable_tokens
+
     status = "triggered" if alert.is_triggered else ("active" if alert.is_active else "inactive")
     return {
         "id": str(alert.id),
@@ -1407,55 +1778,14 @@ def _alert_response(alert) -> Dict[str, Any]:
         "chain": alert.chain,
         "alertType": alert.alert_type,
         "targetValue": float(alert.target_price or alert.percent_threshold or 0),
-        "currentPrice": alert.triggered_price,
+        "triggeredPrice": alert.triggered_price,
         "status": status,
-        "createdAt": alert.created_at.isoformat() if alert.created_at else "",
-        "triggeredAt": alert.triggered_at.isoformat() if alert.triggered_at else None,
-    }
-
-
-_DCA_FREQUENCY_TO_HOURS = {
-    "hourly": 1,
-    "daily": 24,
-    "weekly": 168,
-    "monthly": 720,
-}
-
-
-def _dca_frequency_from_hours(hours: Optional[int]) -> str:
-    for frequency, interval_hours in _DCA_FREQUENCY_TO_HOURS.items():
-        if hours == interval_hours:
-            return frequency
-    return "daily"
-
-
-def _float_value(value: Any, default: float = 0.0) -> float:
-    if value is None:
-        return default
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def _dca_order_response(order) -> Dict[str, Any]:
-    amount_per_order = _float_value(order.amount_per_execution)
-    total_amount = _float_value(
-        order.max_total_amount, amount_per_order * float(order.max_executions or 0)
-    )
-    return {
-        "id": str(order.id),
-        "fromToken": order.from_token,
-        "toToken": order.to_token,
-        "amountPerOrder": amount_per_order,
-        "totalAmount": total_amount,
-        "totalInvested": _float_value(order.total_spent),
-        "frequency": _dca_frequency_from_hours(order.interval_hours),
-        "totalOrders": int(order.max_executions or 0),
-        "completedOrders": int(order.executions_completed or 0),
-        "status": order.status,
-        "nextExecution": order.next_execution_at.isoformat() if order.next_execution_at else None,
-        "createdAt": order.created_at.isoformat() if order.created_at else "",
+        # False for alerts made elsewhere that the evaluator can never fire.
+        "monitored": (
+            alert.alert_type in EVALUATED_ALERT_TYPES and alert.token_symbol in alertable_tokens()
+        ),
+        "createdAt": _utc_iso(alert.created_at) or "",
+        "triggeredAt": _utc_iso(alert.triggered_at),
     }
 
 
@@ -2344,30 +2674,42 @@ def _windowed_trader_pnl(db, trader_user_ids):
     """Real realized 7d/30d PnL per trader, summed from TraderTrade.pnl_usd (now
     populated by the copy-trade settlement pipeline). One grouped query, no N+1."""
     from bot.models.copy_trading import TraderTrade
-    from sqlalchemy import func, case
+    from sqlalchemy import case, func, or_
 
     if not trader_user_ids:
         return {}
     now = datetime.utcnow()
     d7, d30 = now - timedelta(days=7), now - timedelta(days=30)
+    # No ``else_``: a window without a realized result sums to NULL (unknown),
+    # which is different from a trader who came out at exactly zero.
     rows = (
         db.query(
             TraderTrade.trader_id,
-            func.sum(case((TraderTrade.created_at >= d7, TraderTrade.pnl_usd), else_=0.0)).label(
-                "p7"
-            ),
-            func.sum(case((TraderTrade.created_at >= d30, TraderTrade.pnl_usd), else_=0.0)).label(
-                "p30"
-            ),
+            func.sum(case((TraderTrade.created_at >= d7, TraderTrade.pnl_usd))).label("p7"),
+            func.sum(TraderTrade.pnl_usd).label("p30"),
         )
         .filter(
             TraderTrade.trader_id.in_(trader_user_ids),
             TraderTrade.created_at >= d30,
+            or_(TraderTrade.is_closed == True, TraderTrade.pnl_usd != 0),  # noqa: E712
         )
         .group_by(TraderTrade.trader_id)
         .all()
     )
-    return {r.trader_id: (float(r.p7 or 0), float(r.p30 or 0)) for r in rows}
+    return {
+        r.trader_id: (
+            None if r.p7 is None else float(r.p7),
+            None if r.p30 is None else float(r.p30),
+        )
+        for r in rows
+    }
+
+
+def _trader_stat(profile, value) -> Optional[float]:
+    """A performance number, or None while the trader has no trades to base it on."""
+    if not profile.total_trades or value is None:
+        return None
+    return float(value)
 
 
 @router.get("/copy-trading/top-traders")
@@ -2462,9 +2804,9 @@ async def get_terminal_top_traders(
             "id": str(profile.id),
             "address": trader_addresses[profile.user_id],
             "name": _trader_name(profile, user),
-            "pnl7d": pnl_windows.get(profile.user_id, (0.0, 0.0))[0],
-            "pnl30d": pnl_windows.get(profile.user_id, (0.0, 0.0))[1],
-            "winRate": float(profile.win_rate or 0),
+            "pnl7d": pnl_windows.get(profile.user_id, (None, None))[0],
+            "pnl30d": pnl_windows.get(profile.user_id, (None, None))[1],
+            "winRate": _trader_stat(profile, profile.win_rate),
             "followers": int(profile.follower_count or 0),
             "copiers": int(profile.times_copied or 0),
             "totalTrades": int(profile.total_trades or 0),
@@ -2522,7 +2864,7 @@ async def get_terminal_trader_profile(
         profile.user_id, 0
     )
 
-    _pw = _windowed_trader_pnl(db, [profile.user_id]).get(profile.user_id, (0.0, 0.0))
+    _pw = _windowed_trader_pnl(db, [profile.user_id]).get(profile.user_id, (None, None))
     return {
         "id": str(profile.id),
         "address": _trader_address(db, profile.user_id),
@@ -2530,12 +2872,12 @@ async def get_terminal_trader_profile(
         "bio": profile.bio,
         "pnl7d": _pw[0],
         "pnl30d": _pw[1],
-        "winRate": float(profile.win_rate or 0),
+        "winRate": _trader_stat(profile, profile.win_rate),
         "followers": int(profile.follower_count or 0),
         "totalTrades": int(profile.total_trades or 0),
-        "bestTrade": float(profile.best_trade_pnl_usd or 0),
-        "worstTrade": float(profile.worst_trade_pnl_usd or 0),
-        "avgTradeSize": float(profile.avg_trade_size_usd or 0),
+        "bestTrade": _trader_stat(profile, profile.best_trade_pnl_usd),
+        "worstTrade": _trader_stat(profile, profile.worst_trade_pnl_usd),
+        "avgTradeSize": _trader_stat(profile, profile.avg_trade_size_usd),
         "isFollowing": bool(follow),
         "trackRecordDays": track_record_days,
         "recentTrades": [_public_trader_trade(trade) for trade in recent_trades],
@@ -2575,11 +2917,75 @@ async def get_terminal_trader_feed(
             "traderId": str(profile.id),
             "traderName": _trader_name(profile, user),
             "traderAddress": trader_addresses[profile.user_id],
-            "winRate": float(profile.win_rate or 0),
+            "winRate": _trader_stat(profile, profile.win_rate),
             **_jelly_claim_response(jelly_claims.get(profile.user_id)),
         }
         for trade, profile, user in rows
     ]
+
+
+@router.get("/copy-trading/access")
+async def get_terminal_copy_access(
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    """What this session may do with automatic copying, and the allowed limits.
+
+    Advisory: every write re-checks the same conditions.
+    """
+    from bot.services.copy_service import MAX_FOLLOWS
+
+    access: Dict[str, Any] = {
+        "enabled": settings.terminal_copy_trading_enabled,
+        "hasPro": None,
+        "signableChains": [],
+        "maxFollows": MAX_FOLLOWS,
+        "limits": {
+            name: {"min": minimum, "max": maximum, "default": default}
+            for name, (minimum, maximum, default) in COPY_SETTING_RANGES.items()
+        },
+    }
+    if not auth_payload or not auth_payload.get("user_id"):
+        return access
+
+    user_id = int(auth_payload["user_id"])
+    access["hasPro"] = await _has_copy_tier(user_id)
+    for chain_type in ("evm", "solana"):
+        wallet = _terminal_wallet_for_chain(
+            db, user_id, "solana" if chain_type == "solana" else "ethereum"
+        )
+        if wallet and wallet.can_server_sign:
+            access["signableChains"].append(chain_type)
+    return access
+
+
+def _copy_follow_for_update(db: Session, user_id: int, trader_user_id: int):
+    """The newest committed follow row, locked until this request commits.
+
+    The copy engine locks the same row before it reserves or spends, so a stop
+    or a lowered limit can never interleave with a copy being authorized.
+    """
+    from bot.models.copy_trading import CopyFollow
+
+    return (
+        db.query(CopyFollow)
+        .filter(CopyFollow.follower_id == user_id, CopyFollow.trader_id == trader_user_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+
+
+def _change_follower_count(db: Session, profile_id: int, change: int) -> None:
+    from sqlalchemy import case, func
+
+    from bot.models.copy_trading import TraderProfile
+
+    updated = func.coalesce(TraderProfile.follower_count, 0) + change
+    db.query(TraderProfile).filter(TraderProfile.id == profile_id).update(
+        {TraderProfile.follower_count: case((updated < 0, 0), else_=updated)},
+        synchronize_session=False,
+    )
 
 
 @router.post("/copy-trading/follow/{trader_id}")
@@ -2591,6 +2997,7 @@ async def follow_terminal_trader(
 ):
     user_id = _require_terminal_user(auth_payload)
     from bot.models.copy_trading import CopyFollow, TraderProfile
+    from bot.services.copy_service import MAX_FOLLOWS
 
     profile = (
         db.query(TraderProfile)
@@ -2602,30 +3009,56 @@ async def follow_terminal_trader(
     )
     if not profile:
         raise HTTPException(status_code=404, detail="Trader not found")
-    if profile.user_id == user_id:
+    trader_user_id = profile.user_id
+    if trader_user_id == user_id:
         raise HTTPException(status_code=400, detail="You cannot follow yourself")
     if settings.copyMode != "notify":
-        await _require_automatic_copy_access(db, auth_payload, user_id)
+        await _require_automatic_copy_access(db, auth_payload, user_id, settings.chainFilter or [])
 
-    follow = (
+    # Serialize this person's follows so a double tap or two tabs can neither
+    # create a second row nor slip past the follow limit. ``key_share`` keeps the
+    # copy engine free to insert this person's copy trades meanwhile; it holds the
+    # follow row at that point, so a full lock here could deadlock with it.
+    db.query(User.id).filter(User.id == user_id).with_for_update(key_share=True).first()
+    follow = _copy_follow_for_update(db, user_id, trader_user_id)
+    if follow and follow.is_active:
+        if _is_same_copy_request(follow, settings):
+            return {"success": True, "alreadyFollowing": True}
+        raise HTTPException(
+            status_code=409,
+            detail="Already following this trader. Change the settings from your Following list.",
+        )
+
+    active_follows = (
         db.query(CopyFollow)
         .filter(
             CopyFollow.follower_id == user_id,
-            CopyFollow.trader_id == profile.user_id,
+            CopyFollow.is_active == True,  # noqa: E712
         )
-        .first()
+        .count()
     )
-    if follow and follow.is_active:
-        raise HTTPException(status_code=409, detail="Already following this trader")
-    if not follow:
-        follow = CopyFollow(follower_id=user_id, trader_id=profile.user_id)
-        db.add(follow)
+    if active_follows >= MAX_FOLLOWS:
+        raise HTTPException(
+            status_code=409, detail=f"You can follow up to {MAX_FOLLOWS} traders at a time"
+        )
 
+    if not follow:
+        follow = CopyFollow(follower_id=user_id, trader_id=trader_user_id)
+        db.add(follow)
     follow.is_active = True
-    _apply_copy_settings(follow, settings)
-    profile.follower_count = int(profile.follower_count or 0) + 1
+    _apply_copy_settings(follow, settings, starting=True)
+    _change_follower_count(db, trader_id, 1)
     db.commit()
     return {"success": True}
+
+
+def _trader_user_id(db: Session, trader_id: int) -> int:
+    from bot.models.copy_trading import TraderProfile
+
+    row = db.query(TraderProfile.user_id).filter(TraderProfile.id == trader_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Trader not found")
+    return int(row.user_id)
 
 
 @router.post("/copy-trading/unfollow/{trader_id}")
@@ -2634,98 +3067,35 @@ async def unfollow_terminal_trader(
     auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
     db: Session = Depends(get_db),
 ):
+    """Stop following. Never depends on the feature flag, tier or wallet."""
     user_id = _require_terminal_user(auth_payload)
-    from bot.models.copy_trading import CopyFollow, TraderProfile
-
-    profile = db.query(TraderProfile).filter(TraderProfile.id == trader_id).first()
-    if not profile:
-        raise HTTPException(status_code=404, detail="Trader not found")
-
-    follow = (
-        db.query(CopyFollow)
-        .filter(
-            CopyFollow.follower_id == user_id,
-            CopyFollow.trader_id == profile.user_id,
-            CopyFollow.is_active == True,  # noqa: E712
-        )
-        .first()
-    )
-    if not follow:
-        raise HTTPException(status_code=404, detail="Not following this trader")
+    follow = _copy_follow_for_update(db, user_id, _trader_user_id(db, trader_id))
+    if not follow or not follow.is_active:
+        return {"success": True, "alreadyStopped": True}
 
     follow.is_active = False
-    profile.follower_count = max(0, int(profile.follower_count or 0) - 1)
+    _change_follower_count(db, trader_id, -1)
     db.commit()
     return {"success": True}
 
 
-@router.get("/copy-trading/following")
-async def get_terminal_following(
+@router.post("/copy-trading/follow/{trader_id}/pause")
+async def pause_terminal_copy(
+    trader_id: int,
     auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
     db: Session = Depends(get_db),
 ):
+    """Pause copying. Never depends on the feature flag, tier or wallet."""
     user_id = _require_terminal_user(auth_payload)
-    from bot.models.copy_trading import CopyFollow, TraderProfile
+    follow = _copy_follow_for_update(db, user_id, _trader_user_id(db, trader_id))
+    if not follow or not follow.is_active:
+        raise HTTPException(status_code=404, detail="Not following this trader")
 
-    rows = (
-        db.query(CopyFollow, TraderProfile)
-        .join(
-            TraderProfile,
-            CopyFollow.trader_id == TraderProfile.user_id,
-        )
-        .filter(
-            CopyFollow.follower_id == user_id,
-            CopyFollow.is_active == True,  # noqa: E712
-        )
-        .all()
-    )
-
-    return [
-        {
-            "traderId": str(profile.id),
-            "address": _trader_address(db, profile.user_id),
-            "name": _trader_name(profile),
-            "copyMode": _copy_mode_for_response(follow),
-            "dailyPnl": 0,
-            "totalPnl": float(follow.total_copy_pnl or 0),
-            "settings": _copy_settings_response(follow),
-        }
-        for follow, profile in rows
-    ]
-
-
-@router.get("/copy-trading/trades")
-async def get_terminal_copy_trades(
-    limit: int = Query(default=50, ge=1, le=200),
-    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
-    db: Session = Depends(get_db),
-):
-    user_id = _require_terminal_user(auth_payload)
-    from bot.models.copy_trading import CopyTrade
-
-    trades = (
-        db.query(CopyTrade)
-        .filter(
-            CopyTrade.copier_id == user_id,
-        )
-        .order_by(CopyTrade.created_at.desc())
-        .limit(limit)
-        .all()
-    )
-
-    return [
-        {
-            "id": str(trade.id),
-            "traderAddress": _trader_address(db, trade.trader_id),
-            "action": "buy" if trade.from_token.upper() in {"USDC", "USDT", "DAI"} else "sell",
-            "tokenPair": f"{trade.from_token}/{trade.to_token}",
-            "amount": float(trade.copy_amount_usd or 0),
-            "pnl": float(trade.pnl_usd or 0),
-            "status": trade.status,
-            "timestamp": trade.created_at.isoformat() if trade.created_at else "",
-        }
-        for trade in trades
-    ]
+    if follow.paused_at is None:
+        follow.paused_at = datetime.utcnow()
+        follow.pause_reason = PAUSED_BY_USER
+        db.commit()
+    return {"success": True}
 
 
 @router.put("/copy-trading/follow/{trader_id}/settings")
@@ -2738,27 +3108,177 @@ async def update_terminal_follow_settings(
     user_id = _require_terminal_user(auth_payload)
     from bot.models.copy_trading import CopyFollow, TraderProfile
 
-    profile = db.query(TraderProfile).filter(TraderProfile.id == trader_id).first()
-    if not profile:
-        raise HTTPException(status_code=404, detail="Trader not found")
-    if settings.copyMode != "notify":
-        await _require_automatic_copy_access(db, auth_payload, user_id)
-
-    follow = (
-        db.query(CopyFollow)
-        .filter(
-            CopyFollow.follower_id == user_id,
-            CopyFollow.trader_id == profile.user_id,
-            CopyFollow.is_active == True,  # noqa: E712
-        )
+    profile = (
+        db.query(TraderProfile.user_id, TraderProfile.is_public)
+        .filter(TraderProfile.id == trader_id)
         .first()
     )
-    if not follow:
-        raise HTTPException(status_code=404, detail="Not following this trader")
+    if not profile:
+        raise HTTPException(status_code=404, detail="Trader not found")
 
-    _apply_copy_settings(follow, settings)
+    def is_added_risk(follow) -> bool:
+        if not follow or not follow.is_active:
+            raise HTTPException(status_code=404, detail="Not following this trader")
+        current = _current_copy_rules(follow)
+        return adds_risk(current, _requested_copy_rules(settings, current))
+
+    # Lowering limits must stay possible with the flag off or Pro lapsed, so the
+    # access check runs only for a change that adds risk. It awaits other
+    # services, so decide without a lock first and re-check under the lock.
+    access_checked = is_added_risk(
+        db.query(CopyFollow)
+        .filter(CopyFollow.follower_id == user_id, CopyFollow.trader_id == profile.user_id)
+        .first()
+    )
+    if access_checked:
+        if not profile.is_public:
+            raise HTTPException(status_code=409, detail="This trader's profile is now private")
+        await _require_automatic_copy_access(db, auth_payload, user_id, settings.chainFilter or [])
+
+    follow = _copy_follow_for_update(db, user_id, profile.user_id)
+    if is_added_risk(follow) and not access_checked:
+        raise HTTPException(
+            status_code=409, detail="These settings changed elsewhere. Reload and try again."
+        )
+    _apply_copy_settings(follow, settings, starting=False)
     db.commit()
     return {"success": True}
+
+
+def _copy_pnl_by_follow(db: Session, follow_ids: List[int]) -> Dict[int, tuple]:
+    """(today, all time) realized result per follow; None where nothing was realized."""
+    from sqlalchemy import case, func
+
+    from bot.models.copy_trading import CopyTrade
+
+    if not follow_ids:
+        return {}
+    day_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    rows = (
+        db.query(
+            CopyTrade.follow_id,
+            func.sum(case((CopyTrade.copied_at >= day_start, CopyTrade.pnl_usd))).label("today"),
+            func.sum(CopyTrade.pnl_usd).label("total"),
+        )
+        .join(SwapTransaction, CopyTrade.copy_swap_id == SwapTransaction.id)
+        .filter(
+            CopyTrade.follow_id.in_(follow_ids),
+            CopyTrade.pnl_usd.isnot(None),
+            SwapTransaction.status.notin_(["failed", "cancelled"]),
+        )
+        .group_by(CopyTrade.follow_id)
+        .all()
+    )
+    return {
+        row.follow_id: (None if row.today is None else float(row.today), float(row.total))
+        for row in rows
+    }
+
+
+@router.get("/copy-trading/following")
+async def get_terminal_following(
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    user_id = _require_terminal_user(auth_payload)
+    from bot.models.copy_trading import CopyFollow, TraderProfile
+    from bot.services.copy_service import copy_service
+
+    rows = (
+        db.query(CopyFollow, TraderProfile)
+        .join(
+            TraderProfile,
+            CopyFollow.trader_id == TraderProfile.user_id,
+        )
+        .filter(
+            CopyFollow.follower_id == user_id,
+            CopyFollow.is_active == True,  # noqa: E712
+        )
+        .order_by(CopyFollow.id.asc())
+        .all()
+    )
+    pnl = _copy_pnl_by_follow(db, [follow.id for follow, _profile in rows])
+    addresses = _trader_addresses_by_user(db, [profile.user_id for _follow, profile in rows])
+
+    following = []
+    for follow, profile in rows:
+        total_used = None
+        limit_reached = False
+        if follow.copy_mode == "auto":
+            total_used = copy_service.committed_total_usd(db, follow)
+            if follow.total_limit_usd is not None:
+                next_copy = (
+                    follow.get_copy_amount(0) if follow.copy_type == "fixed" else MIN_COPY_USD
+                )
+                limit_reached = total_used + next_copy > follow.total_limit_usd
+        today_pnl, total_pnl = pnl.get(follow.id, (None, None))
+        following.append(
+            {
+                "traderId": str(profile.id),
+                "address": addresses[profile.user_id],
+                "name": _trader_name(profile),
+                "copyMode": _copy_mode_for_response(follow),
+                "isPublic": bool(profile.is_public),
+                "paused": follow.paused_at is not None,
+                "pauseReason": follow.pause_reason if follow.paused_at is not None else None,
+                "totalUsed": total_used,
+                "totalLimitReached": limit_reached,
+                "dailyPnl": today_pnl,
+                "totalPnl": total_pnl,
+                "settings": _copy_settings_response(follow),
+            }
+        )
+    return following
+
+
+@router.get("/copy-trading/trades")
+async def get_terminal_copy_trades(
+    limit: int = Query(default=50, ge=1, le=200),
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    user_id = _require_terminal_user(auth_payload)
+    from bot.models.copy_trading import CopyTrade, TraderProfile
+
+    rows = (
+        db.query(CopyTrade, SwapTransaction.status, TraderProfile.display_name)
+        .outerjoin(SwapTransaction, CopyTrade.copy_swap_id == SwapTransaction.id)
+        .outerjoin(TraderProfile, CopyTrade.trader_id == TraderProfile.user_id)
+        .filter(
+            CopyTrade.copier_id == user_id,
+        )
+        .order_by(CopyTrade.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+    addresses = _trader_addresses_by_user(db, [trade.trader_id for trade, _s, _n in rows])
+
+    trades = []
+    for trade, swap_status, trader_name in rows:
+        status = trade.status
+        if status == "copied":
+            if trade.copy_swap_id is None:
+                status = "paper"  # simulated: no swap was ever made
+            elif swap_status in ("failed", "cancelled"):
+                status = "failed"
+            elif swap_status == "completed":
+                status = "completed"
+        has_result = trade.pnl_usd is not None and status in ("copied", "completed")
+        trades.append(
+            {
+                "id": str(trade.id),
+                "traderAddress": addresses[trade.trader_id],
+                "traderName": trader_name,
+                "action": _public_trader_trade_side(trade),
+                "tokenPair": f"{trade.from_token}/{trade.to_token}",
+                "amount": float(trade.copy_amount_usd or 0),
+                "pnl": float(trade.pnl_usd) if has_result else None,
+                "status": status,
+                "reason": _public_copy_reason(trade),
+                "timestamp": trade.created_at.isoformat() if trade.created_at else "",
+            }
+        )
+    return trades
 
 
 @router.get("/alerts")
@@ -2781,6 +3301,26 @@ async def get_terminal_alerts(
     return [_alert_response(alert) for alert in alerts]
 
 
+@router.get("/alerts/config")
+async def get_terminal_alerts_config(
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    """What the alert form may offer, and where a triggered alert is delivered."""
+    user_id = _require_terminal_user(auth_payload)
+    from bot.services.alerts import EVALUATED_ALERT_TYPES, alertable_tokens
+
+    telegram_id = db.query(User.telegram_id).filter(User.id == user_id).scalar()
+    symbols = alertable_tokens()
+    prices = await _alert_prices(symbols)
+    return {
+        "alertTypes": list(EVALUATED_ALERT_TYPES),
+        "tokens": [{"symbol": symbol, "price": prices.get(symbol)} for symbol in symbols],
+        "maxActive": _MAX_ACTIVE_ALERTS,
+        "telegramLinked": telegram_id is not None,
+    }
+
+
 @router.post("/alerts")
 async def create_terminal_alert(
     body: WebAppCreateAlertRequest,
@@ -2788,15 +3328,57 @@ async def create_terminal_alert(
     db: Session = Depends(get_db),
 ):
     user_id = _require_terminal_user(auth_payload)
-    if body.targetValue <= 0:
-        raise HTTPException(status_code=400, detail="Target value must be greater than zero")
+    # NaN and infinity both parse as floats and slip past a plain comparison.
+    if not math.isfinite(body.targetValue) or not 0 < body.targetValue <= 1e9:
+        raise HTTPException(status_code=400, detail="Enter a target price above $0")
 
     from bot.models.advanced import AdvancedPriceAlert
+    from bot.services.alerts import alertable_tokens
+
+    symbol = body.tokenSymbol.strip().upper()
+    if symbol not in alertable_tokens():
+        raise HTTPException(status_code=400, detail="Price alerts do not cover this token yet")
+    chain = _alert_chain(symbol, body.chain)
+
+    above = body.alertType == "price_above"
+    price = (await _alert_prices([symbol])).get(symbol)
+    if price and (price >= body.targetValue if above else price <= body.targetValue):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{symbol} is already {'above' if above else 'below'} that price "
+                f"(now {_usd_price_text(price)}). Pick a target it has not reached."
+            ),
+        )
+
+    # Serialize one user's creates, so parallel requests cannot pass the cap.
+    db.query(User.id).filter(User.id == user_id).with_for_update().first()
+    active = (
+        db.query(AdvancedPriceAlert)
+        .filter(
+            AdvancedPriceAlert.user_id == user_id,
+            AdvancedPriceAlert.is_active == True,  # noqa: E712
+            AdvancedPriceAlert.is_triggered == False,  # noqa: E712
+        )
+        .all()
+    )
+    for existing in active:
+        if (
+            existing.token_symbol == symbol
+            and existing.alert_type == body.alertType
+            and existing.target_price == body.targetValue
+        ):
+            return _alert_response(existing)
+    if len(active) >= _MAX_ACTIVE_ALERTS:
+        raise HTTPException(
+            status_code=409,
+            detail=f"You have {_MAX_ACTIVE_ALERTS} active alerts. Delete one to add another.",
+        )
 
     alert = AdvancedPriceAlert(
         user_id=user_id,
-        token_symbol=body.tokenSymbol.strip().upper(),
-        chain=(body.chain or "ethereum").strip().lower(),
+        token_symbol=symbol,
+        chain=chain,
         alert_type=body.alertType,
         target_price=body.targetValue,
         is_active=True,
@@ -3266,6 +3848,16 @@ async def cancel_terminal_limit_order(
     return {"success": True}
 
 
+@router.get("/dca/config")
+async def get_terminal_dca_config(
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    from bot.services import terminal_dca
+
+    return terminal_dca.config(db, _require_terminal_user(auth_payload))
+
+
 @router.get("/dca/orders")
 async def get_terminal_dca_orders(
     auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
@@ -3273,6 +3865,7 @@ async def get_terminal_dca_orders(
 ):
     user_id = _require_terminal_user(auth_payload)
     from bot.models.advanced import DCAOrder
+    from bot.services import terminal_dca
 
     orders = (
         db.query(DCAOrder)
@@ -3282,8 +3875,8 @@ async def get_terminal_dca_orders(
         .order_by(DCAOrder.created_at.desc())
         .all()
     )
-
-    return [_dca_order_response(order) for order in orders]
+    details = terminal_dca.details_for(db, orders)
+    return [terminal_dca.plan_response(order, details.get(order.id)) for order in orders]
 
 
 @router.post("/dca/orders")
@@ -3292,43 +3885,60 @@ async def create_terminal_dca_order(
     auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
     db: Session = Depends(get_db),
 ):
-    user_id = _require_terminal_user(auth_payload)
-    if body.totalAmount <= 0:
-        raise HTTPException(status_code=400, detail="Total amount must be greater than zero")
-    if body.numberOfOrders <= 0:
-        raise HTTPException(status_code=400, detail="Number of orders must be greater than zero")
+    """Start a plan that spends by itself, so it needs the same proof as a swap."""
+    user_id = require_proof_of_possession(auth_payload)
+    from bot.services import terminal_dca
 
-    interval_hours = _DCA_FREQUENCY_TO_HOURS.get(body.frequency)
-    if interval_hours is None:
-        raise HTTPException(status_code=400, detail="Unsupported DCA frequency")
+    try:
+        order = terminal_dca.create_plan(
+            db,
+            user_id,
+            chain=body.chain,
+            from_token=body.fromToken,
+            to_token=body.toToken,
+            amount_per_buy=body.amountPerOrder,
+            buys=body.numberOfOrders,
+            frequency=body.frequency,
+            idempotency_key=body.idempotencyKey,
+        )
+    except terminal_dca.DCAPlanError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message)
+    return terminal_dca.plan_response(order)
 
-    wallet = _default_terminal_wallet(db, user_id)
-    if not wallet:
-        raise HTTPException(status_code=400, detail="Connect Turnkey first to create a DCA order")
 
-    from bot.models.advanced import DCAOrder
+@router.post("/dca/orders/{order_id}/resume")
+async def resume_terminal_dca_order(
+    order_id: int,
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    user_id = require_proof_of_possession(auth_payload)
+    from bot.services import terminal_dca
 
-    amount_per_order = body.totalAmount / body.numberOfOrders
-    order = DCAOrder(
-        user_id=user_id,
-        wallet_id=wallet.id,
-        status="active",
-        from_chain="ethereum",
-        from_token=body.fromToken.strip().upper(),
-        to_chain="ethereum",
-        to_token=body.toToken.strip().upper(),
-        amount_per_execution=str(amount_per_order),
-        interval_hours=interval_hours,
-        next_execution_at=datetime.utcnow() + timedelta(hours=interval_hours),
-        max_executions=body.numberOfOrders,
-        max_total_amount=str(body.totalAmount),
-        executions_completed=0,
-        total_spent="0",
-    )
-    db.add(order)
-    db.commit()
-    db.refresh(order)
-    return _dca_order_response(order)
+    try:
+        order = terminal_dca.resume_plan(db, user_id, order_id)
+    except terminal_dca.DCAPlanError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message)
+    return terminal_dca.plan_response(order)
+
+
+def _stop_terminal_dca(db: Session, user_id: int, order_id: int, action: str) -> Dict[str, Any]:
+    """Pause or cancel. Repeating a request that already took effect succeeds."""
+    from bot.services import terminal_dca
+    from bot.services.orders import order_service
+
+    stop, wanted = {
+        "pause": (order_service.pause_dca, "paused"),
+        "cancel": (order_service.cancel_dca, "cancelled"),
+    }[action]
+    if not stop(order_id, user_id):
+        try:
+            order = terminal_dca.get_plan(db, user_id, order_id)
+        except terminal_dca.DCAPlanError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.message)
+        if order.status != wanted:
+            raise HTTPException(status_code=409, detail=f"This plan is already {order.status}")
+    return {"success": True}
 
 
 @router.post("/dca/orders/{order_id}/pause")
@@ -3337,25 +3947,7 @@ async def pause_terminal_dca_order(
     auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
     db: Session = Depends(get_db),
 ):
-    user_id = _require_terminal_user(auth_payload)
-    from bot.models.advanced import DCAOrder
-
-    order = (
-        db.query(DCAOrder)
-        .filter(
-            DCAOrder.id == order_id,
-            DCAOrder.user_id == user_id,
-        )
-        .first()
-    )
-    if not order:
-        raise HTTPException(status_code=404, detail="DCA order not found")
-    if order.status == "cancelled":
-        raise HTTPException(status_code=400, detail="Cancelled DCA orders cannot be paused")
-
-    order.status = "paused"
-    db.commit()
-    return {"success": True}
+    return _stop_terminal_dca(db, _require_terminal_user(auth_payload), order_id, "pause")
 
 
 @router.post("/dca/orders/{order_id}/cancel")
@@ -3364,23 +3956,7 @@ async def cancel_terminal_dca_order(
     auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
     db: Session = Depends(get_db),
 ):
-    user_id = _require_terminal_user(auth_payload)
-    from bot.models.advanced import DCAOrder
-
-    order = (
-        db.query(DCAOrder)
-        .filter(
-            DCAOrder.id == order_id,
-            DCAOrder.user_id == user_id,
-        )
-        .first()
-    )
-    if not order:
-        raise HTTPException(status_code=404, detail="DCA order not found")
-
-    order.status = "cancelled"
-    db.commit()
-    return {"success": True}
+    return _stop_terminal_dca(db, _require_terminal_user(auth_payload), order_id, "cancel")
 
 
 @router.get("/lending/markets", response_model=List[WebAppLendingMarket])
@@ -3639,7 +4215,7 @@ async def terminal_copilot_command(
     if any(word in lowered for word in ["alert", "notify", "watch"]):
         raise HTTPException(
             status_code=501,
-            detail="Price alert creation is not wired to the terminal backend yet.",
+            detail="I can't set alerts from chat yet. Open DeFi, then Alerts, to create one.",
         )
 
     return WebAppCopilotResponse(
@@ -4072,6 +4648,7 @@ async def create_terminal_swap_quote(
     """
     Create a live swap quote for the terminal.
     """
+    from bot.services.route_steps import build_route_steps
     from bot.services.swap_engine import SwapEngine, SwapError
 
     try:
@@ -4155,6 +4732,8 @@ async def create_terminal_swap_quote(
     except Exception as exc:
         logger.debug(f"Terminal quote USD pricing unavailable (non-fatal): {exc}")
 
+    route = build_route_steps(quote)
+
     return WebAppSwapQuoteResponse(
         id=quote_id,
         fromToken=from_token,
@@ -4170,6 +4749,8 @@ async def create_terminal_swap_quote(
         route=quote.provider,
         priceImprovementUsd=getattr(quote, "price_improvement_usd", None),
         runnerUpProvider=getattr(quote, "runner_up_provider", None),
+        routeSteps=[asdict(step) for step in route.steps] if route.steps else None,
+        routeFeeUsd=route.fee_usd,
         expiresAt=expires_at.isoformat(),
         minReceived=_human_min_received(quote),
         slippage=body.slippage or 0.5,
@@ -4230,9 +4811,9 @@ async def execute_terminal_swap(
             idempotency_key=body.quoteId,
         )
     except SwapError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        return _terminal_swap_error(db, user_id, body.quoteId, 400, exc)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Swap execution failed: {exc}")
+        return _terminal_swap_error(db, user_id, body.quoteId, 502, exc)
 
     return WebAppSwapExecuteResponse(
         success=True,
@@ -4521,6 +5102,64 @@ async def record_terminal_swap(
     )
 
 
+def _swap_history_filters(
+    chain: Optional[str] = Query(None, max_length=50),
+    status: Optional[Literal["completed", "pending", "failed", "cancelled", "unverified"]] = None,
+    created_from: Optional[datetime] = Query(None, alias="from"),
+    created_before: Optional[datetime] = Query(None, alias="before"),
+    token: Optional[str] = Query(None, max_length=64),
+):
+    from bot.services.swap_history import SwapFilters
+
+    if "\x00" in f"{chain}{token}" or any(
+        d and not 1 < d.year < 9999 for d in (created_from, created_before)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid filter")
+    if created_from and created_before:
+        if bool(created_from.tzinfo) != bool(created_before.tzinfo):
+            raise HTTPException(status_code=400, detail="Use the same time zone for both dates")
+        if created_from >= created_before:
+            raise HTTPException(status_code=400, detail="The start date is after the end date")
+    return SwapFilters(
+        chain=(chain or "").strip() or None,
+        status=status,
+        created_from=created_from,
+        created_before=created_before,
+        token=(token or "").strip() or None,
+    )
+
+
+# Static /swaps/* paths stay above any /swaps/{id} route, which would match them.
+# Plain `def`: these read a user's whole ledger, so FastAPI runs them in its
+# threadpool instead of on the event loop.
+@router.get("/swaps/history")
+def get_terminal_swap_history(
+    filters=Depends(_swap_history_filters),
+    sort: Literal["newest", "oldest", "largest", "best_pnl"] = "newest",
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=100_000),
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    """One page of the session user's swaps, filtered and sorted, with realized PnL."""
+    from bot.services.swap_history import get_history_page
+
+    user_id = _require_terminal_user(auth_payload)
+    return get_history_page(db, user_id, filters, sort, limit, offset)
+
+
+@router.get("/swaps/summary")
+def get_terminal_swap_summary(
+    filters=Depends(_swap_history_filters),
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    """Totals over every swap matching the same filters as /swaps/history."""
+    from bot.services.swap_history import get_summary
+
+    return get_summary(db, _require_terminal_user(auth_payload), filters)
+
+
 @router.get("/swaps", response_model=List[WebAppSwap])
 async def get_terminal_swaps(
     limit: int = 20,
@@ -4544,8 +5183,8 @@ async def get_terminal_swaps(
         db.query(SwapTransaction)
         .filter(SwapTransaction.user_id == int(auth_payload["user_id"]))
         .order_by(SwapTransaction.created_at.desc())
-        .offset(offset)
-        .limit(limit)
+        .offset(max(offset, 0))
+        .limit(min(max(limit, 1), 100))
         .all()
     )
 
@@ -4566,10 +5205,70 @@ async def get_terminal_swaps(
             destinationTxHash=swap.destination_tx_hash,
             createdAt=swap.created_at.isoformat() if swap.created_at else "",
             completedAt=swap.completed_at.isoformat() if swap.completed_at else None,
-            errorMessage=swap.error_message,
+            errorMessage=_public_stored_error(swap),
         )
         for swap in swaps
     ]
+
+
+@router.get("/swaps/{swap_id}", response_model=WebAppSwapDetail)
+async def get_terminal_swap(
+    swap_id: str,
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    """
+    One swap of the authenticated terminal/web user, for live progress.
+
+    Read-only: tx_poller owns status changes, this only reports them. A swap
+    that belongs to someone else is a 404, the same as one that does not exist.
+    """
+    user_id = _require_terminal_user(auth_payload)
+
+    # Column is a 32-bit integer; a longer id cannot exist.
+    if not re.fullmatch(r"[0-9]{1,10}", swap_id) or int(swap_id) > 2_147_483_647:
+        raise HTTPException(status_code=404, detail="Swap not found")
+
+    swap = (
+        db.query(SwapTransaction)
+        .filter(SwapTransaction.id == int(swap_id), SwapTransaction.user_id == user_id)
+        .first()
+    )
+    if not swap:
+        raise HTTPException(status_code=404, detail="Swap not found")
+
+    # /swap/record stores human amounts; SwapEngine.execute_swap stores base units.
+    client_recorded = (swap.idempotency_key or "").startswith("ext:")
+    from_amount, to_amount = (_plain_decimal(a) for a in (swap.from_amount, swap.to_amount))
+    if not client_recorded:
+        from_amount = _human_swap_amount(from_amount, swap.from_token, swap.from_chain)
+        to_amount = _human_swap_amount(to_amount, swap.to_token, swap.to_chain)
+
+    return WebAppSwapDetail(
+        id=str(swap.id),
+        fromChain=swap.from_chain,
+        toChain=swap.to_chain,
+        fromToken=swap.from_token,
+        toToken=swap.to_token,
+        fromAmount=from_amount,
+        toAmount=to_amount,
+        fromAmountUsd=swap.from_amount_usd,
+        toAmountUsd=swap.to_amount_usd,
+        receivedAmount=_human_swap_amount(swap.realized_to_amount, swap.to_token, swap.to_chain),
+        # Mirrors the routing in tx_poller._check_tx_status_dict: only these
+        # providers are checked through to the destination chain.
+        arrivalTracked=(
+            swap.from_chain == swap.to_chain or swap.route_provider in ("lifi", "0x_crosschain")
+        ),
+        status=swap.status,
+        txHash=swap.tx_hash,
+        bridgeTxHash=swap.bridge_tx_hash,
+        destinationTxHash=swap.destination_tx_hash,
+        createdAt=_utc_iso(swap.created_at) or "",
+        completedAt=_utc_iso(swap.completed_at),
+        errorMessage=_public_stored_error(swap),
+        errorCategory=swap.error_category,
+    )
 
 
 @router.get("/users/me/swaps", response_model=List[WebAppSwap])
@@ -4614,7 +5313,7 @@ async def get_my_swaps(
             destinationTxHash=swap.destination_tx_hash,
             createdAt=swap.created_at.isoformat() if swap.created_at else "",
             completedAt=swap.completed_at.isoformat() if swap.completed_at else None,
-            errorMessage=swap.error_message,
+            errorMessage=_public_stored_error(swap),
         )
         for swap in swaps
     ]
@@ -4666,7 +5365,7 @@ async def get_my_swap_detail(
         destinationTxHash=swap.destination_tx_hash,
         createdAt=swap.created_at.isoformat() if swap.created_at else "",
         completedAt=swap.completed_at.isoformat() if swap.completed_at else None,
-        errorMessage=swap.error_message,
+        errorMessage=_public_stored_error(swap),
     )
 
 
@@ -5145,7 +5844,8 @@ async def get_stocks(
 
 
 # ---------------------------------------------------------------------------
-# Referral endpoints (read-only display; writes/claims stay in the Telegram bot)
+# Referral endpoints. Claiming from the web is off unless WEB_REFERRAL_CLAIM_ENABLED
+# is set; the Telegram bot's /ref claim works either way.
 # ---------------------------------------------------------------------------
 
 
@@ -5153,7 +5853,13 @@ async def get_stocks(
 async def webapp_referral_stats(
     auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
 ):
-    from bot.services.referral_service import referral_service
+    from bot.services.referral_service import (
+        CLAIM_PAYOUT_CHAIN,
+        CLAIM_PAYOUT_TOKEN,
+        CLAIM_REVIEW_THRESHOLD_USD,
+        MIN_CLAIM_USD,
+        referral_service,
+    )
     from bot.config.settings import settings
 
     user_id = _require_terminal_user(auth_payload)
@@ -5177,7 +5883,72 @@ async def webapp_referral_stats(
         "code_times_used": stats.get("code_times_used", 0),
         "tier": tier,
         "reward_rate_pct": reward_rate_pct,
+        "claim_enabled": settings.web_referral_claim_enabled,
+        "min_claim_usd": MIN_CLAIM_USD,
+        "claim_review_threshold_usd": CLAIM_REVIEW_THRESHOLD_USD,
+        "claim_token": CLAIM_PAYOUT_TOKEN,
+        "claim_chain": CLAIM_PAYOUT_CHAIN,
+        "held_for_review_usd": stats.get("held_for_review_usd", 0.0),
+        "last_claim": stats.get("last_claim"),
     }
+
+
+# Statuses that moved (or parked) money answer 200. The refusals change nothing
+# and answer 409, so a double click or a retry after a lost response is safe: the
+# rewards were already marked paid, and the second call finds none left.
+_REFERRAL_CLAIM_REFUSALS = {
+    "nothing_to_claim": (409, "There are no pending rewards to claim."),
+    "below_minimum": (409, "Your pending rewards are below the minimum claim."),
+    "error": (503, "Your balance could not be credited. Your rewards are still pending."),
+}
+
+
+@router.post("/referrals/claim")
+async def webapp_referral_claim(
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+):
+    """Claim every pending referral reward into the caller's custodial balance.
+
+    Takes no body on purpose: the user comes from the session and the amount from
+    the ledger, so nothing the client sends can influence either.
+    """
+    from bot.config.settings import settings
+    from bot.services.referral_service import (
+        CLAIM_PAYOUT_CHAIN,
+        CLAIM_PAYOUT_TOKEN,
+        referral_service,
+    )
+    from database.db import run_in_db
+
+    user_id = require_proof_of_possession(auth_payload)
+    if not settings.web_referral_claim_enabled:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "disabled",
+                "message": "Claiming here is turned off. Use /ref in the Telegram bot.",
+            },
+        )
+
+    try:
+        result = await run_in_db(referral_service.claim_rewards_result, user_id)
+    except Exception:
+        # The claim may have stopped part-way, so don't say the rewards are safe.
+        logger.exception("web referral claim failed for user %s", user_id)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "unknown",
+                "message": "We could not confirm this claim. Check your balance before retrying.",
+            },
+        )
+
+    payload = {**result, "token": CLAIM_PAYOUT_TOKEN, "chain": CLAIM_PAYOUT_CHAIN}
+    refusal = _REFERRAL_CLAIM_REFUSALS.get(result["status"])
+    if refusal:
+        status_code, message = refusal
+        raise HTTPException(status_code=status_code, detail={**payload, "message": message})
+    return payload
 
 
 @router.get("/referrals")

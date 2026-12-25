@@ -1,5 +1,6 @@
 import type { SwapQuote } from "../../types/api";
-import { formatSavings, venueLabel } from "../../lib/venueLabels";
+import { formatSavings } from "../../lib/venueLabels";
+import { RouteDiagram } from "./RouteDiagram";
 
 interface Props {
   quote: SwapQuote;
@@ -51,12 +52,13 @@ export function QuoteComparison({ quote }: Props) {
         <span className="tnum font-mono">${quote.gasUsd.toFixed(2)}</span>
       </div>
 
-      <div className="flex justify-between">
-        <span className="text-terminal-text-secondary">Route</span>
-        <span className="ml-2 truncate font-mono text-terminal-text">
-          {venueLabel(quote.route)}
-        </span>
-      </div>
+      <RouteDiagram
+        fromToken={quote.fromToken}
+        toToken={quote.toToken}
+        route={quote.route}
+        steps={quote.routeSteps}
+        totalFeeUsd={quote.routeFeeUsd}
+      />
 
       {savings && (
         <div className="flex justify-between">

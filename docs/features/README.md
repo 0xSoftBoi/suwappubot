@@ -28,7 +28,8 @@ instead of copying a number into an integration.
   eligible routing integrations are raced for quotes and the best eligible result is
   selected. The Agent API intentionally serves a smaller discovered chain set.
 - **Limit orders** — buy/sell orders at a target price (`/o`).
-- **DCA** — scheduled recurring execution (`/dca`).
+- **DCA** — scheduled recurring execution (`/dca`). The terminal lists, pauses and cancels
+  the same plans; creating and resuming there needs `TERMINAL_DCA_ENABLED=true` (off by default).
 - **MEV-aware execution paths** — provider-specific protection where supported by the
   selected route.
 - **Transaction simulation** — pre-execution simulation is available to supported flows.
@@ -37,7 +38,11 @@ instead of copying a number into an integration.
 
 - **Perpetuals** — HyperLiquid perps and position workflows. See
   [HyperLiquid](hyperliquid.md).
-- **Copy trading** — follow and mirror traders (`/traders`, `/following`).
+- **Copy trading** — follow and mirror traders (`/traders`, `/following`, and the
+  terminal's Copy Trading tab). In the terminal, starting or enlarging automatic
+  copying needs `TERMINAL_COPY_TRADING_ENABLED=true` on the Python API (off by
+  default), Pro and a Suwappu signing wallet. Pausing, stopping and lowering
+  limits always work. Limits live in `bot/utils/copy_limits.py`.
 - **Sniping** — launch/token-sniping workflows (`/snipe`).
 - **Prediction markets** — event-market discovery and trading (`/predict`).
 

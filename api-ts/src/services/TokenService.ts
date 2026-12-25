@@ -6,13 +6,15 @@ import {
 	ROBINHOOD_TOKEN_DECIMALS,
 	SOLANA_TOKENS,
 	TEMPO_TOKEN_DECIMALS,
+	TRON_TOKENS,
 } from '../config/tokenRegistry'
+import { isTronChain, TRON_LIFI_CHAIN_ID, TRON_NATIVE_TOKEN_ADDRESS } from '../lib/tron'
 
 // Re-exported for downstream consumers (agent.ts, mcp.ts, etc.) that import
 // these names from '../services' — the token registry itself now lives in
 // config/tokenRegistry.ts (see docs/plans/market-data-parity.md Phase 3), the
 // single source of truth shared with routes/data.ts's reference API.
-export { COMMON_TOKENS, commonTokenDecimals, ROBINHOOD_TOKEN_DECIMALS, TEMPO_TOKEN_DECIMALS }
+export { COMMON_TOKENS, commonTokenDecimals, ROBINHOOD_TOKEN_DECIMALS, TEMPO_TOKEN_DECIMALS, TRON_TOKENS }
 
 /**
  * Li.Fi's chain id for Solana. Solana stays out of the shared CHAINS registry
@@ -236,6 +238,16 @@ export const SOLANA_CHAIN_INFO: ChainInfo = {
 	nativeTokenAddress: 'So11111111111111111111111111111111111111112',
 }
 
+// ChainInfo-shaped descriptor for Tron. Kept out of CHAINS for the same reason as
+// Solana: consumers iterate CHAINS assuming EVM addresses and RPCs.
+export const TRON_CHAIN_INFO: ChainInfo = {
+	id: TRON_LIFI_CHAIN_ID,
+	key: 'tron',
+	name: 'Tron',
+	nativeToken: 'TRX',
+	nativeTokenAddress: TRON_NATIVE_TOKEN_ADDRESS,
+}
+
 function isSolanaKey(normalized: string): boolean {
 	return normalized === 'solana' || normalized === 'sol'
 }
@@ -281,6 +293,7 @@ export const TokenServiceLive = Layer.succeed(TokenService, {
 		if (isSolanaKey(normalized)) {
 			return SOLANA_CHAIN_INFO
 		}
+		if (isTronChain(normalized)) return TRON_CHAIN_INFO
 
 		// Try direct lookup
 		if (CHAINS[normalized]) {
@@ -305,6 +318,7 @@ export const TokenServiceLive = Layer.succeed(TokenService, {
 		if (isSolanaKey(normalized)) {
 			return SOLANA_LIFI_CHAIN_ID
 		}
+		if (isTronChain(normalized)) return TRON_LIFI_CHAIN_ID
 		if (CHAINS[normalized]) {
 			return CHAINS[normalized].id
 		}
@@ -331,8 +345,9 @@ export const TokenServiceLive = Layer.succeed(TokenService, {
 			// and Solana mints are cheap to spoof upstream — registry-only keeps
 			// the cross-chain quote path at the same trust level as the Jupiter
 			// path. Extend here (not via Li.Fi) when new Solana tokens are needed.
-			if (chainId === SOLANA_LIFI_CHAIN_ID) {
-				const entry = SOLANA_TOKENS[normalized]
+			// Tron follows the same registry-only rule.
+			if (chainId === SOLANA_LIFI_CHAIN_ID || chainId === TRON_LIFI_CHAIN_ID) {
+				const entry = (chainId === TRON_LIFI_CHAIN_ID ? TRON_TOKENS : SOLANA_TOKENS)[normalized]
 				if (!entry) return null
 				return {
 					address: entry.address,

@@ -6,10 +6,27 @@ from typing import List, Optional
 from datetime import datetime, timezone
 
 from bot.models.advanced import AdvancedPriceAlert as PriceAlert, AlertType
-from bot.services.price_service import price_service
+from bot.services.price_service import (
+    TOKEN_TO_COINGECKO,
+    USD_PINNED_TOKENS,
+    price_service,
+)
 from database.db import get_session, run_in_db
 
 logger = logging.getLogger(__name__)
+
+# Alert types check_alerts() can really fire. PERCENT_CHANGE is left out: it
+# compares against base_price, which nothing fills in, so it never triggers.
+EVALUATED_ALERT_TYPES = (AlertType.PRICE_ABOVE.value, AlertType.PRICE_BELOW.value)
+
+
+def alertable_tokens() -> List[str]:
+    """Symbols whose price moves in the feed check_alerts() reads.
+
+    The feed is looked up by upper-case symbol, so mixed-case keys never match,
+    and tokens pinned to $1 would never cross a target.
+    """
+    return sorted(s for s in TOKEN_TO_COINGECKO if s.isupper() and s not in USD_PINNED_TOKENS)
 
 
 class AlertService:

@@ -8,6 +8,7 @@ import { PerpsPositions } from '../perps/PositionsTable'
 import { WalletModal } from '../wallet/WalletModal'
 import { useAuth } from '../../contexts/AuthContext'
 import { TerminalEmptyState } from '../foundation'
+import { hasFilterParams } from '../../lib/swapHistoryFilters'
 
 type Tab = 'holdings' | 'orders' | 'history' | 'positions'
 
@@ -19,13 +20,16 @@ const TABS: { id: Tab; label: string }[] = [
 ]
 
 export function PortfolioPanel() {
-  const [activeTab, setActiveTab] = useState<Tab>('holdings')
+  const [activeTab, setActiveTab] = useState<Tab>(() =>
+    // A link that carries history filters is a link to the history.
+    hasFilterParams(new URLSearchParams(window.location.search)) ? 'history' : 'holdings',
+  )
   const [wallet, setWallet] = useState<null | 'deposit' | 'withdraw'>(null)
   const { isAuthenticated } = useAuth()
 
   const openWallet = (tab: 'deposit' | 'withdraw') => {
     if (!isAuthenticated) {
-      toast('Sign in to deposit or withdraw')
+      toast('Sign in to deposit or send')
       return
     }
     setWallet(tab)
@@ -50,7 +54,7 @@ export function PortfolioPanel() {
             Deposit
           </button>
           <button className="terminal-button-secondary text-xs" onClick={() => openWallet('withdraw')}>
-            Withdraw
+            Send
           </button>
         </div>
       </div>

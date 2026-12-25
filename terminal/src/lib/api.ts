@@ -16,7 +16,11 @@ import type {
   SwapBuildResult,
   SwapRecordRequest,
   SwapRecordResult,
-  TerminalSwap,
+  TerminalSwapDetail,
+  SwapHistoryPage,
+  SwapHistoryQuery,
+  SwapHistorySort,
+  SwapHistorySummary,
   CopilotResponse,
   PasskeyAuthInitResponse,
   PasskeyAuthCompleteResponse,
@@ -43,6 +47,7 @@ import type {
   PerpsAccountStatus,
   TerminalPerpsPosition,
   TerminalPerpsOrder,
+  PerpsTpSlParams,
   PerpsExecuteParams,
   PerpsExecuteResult,
   PredictionPositionRow,
@@ -53,6 +58,7 @@ import type {
   TraderFeedItem,
   TraderProfile,
   FollowedTrader,
+  CopyAccess,
   CopyTrade,
   FollowSettings,
   PointsProfile,
@@ -63,11 +69,14 @@ import type {
   RedeemRewardResponse,
   LeaderboardEntry,
   Alert,
+  AlertsConfig,
   CreateAlertParams,
+  DCAConfig,
   DCAOrder,
   CreateDCAParams,
   LimitOrder,
   ReferralStats,
+  ReferralClaimResult,
   ReferralEntry,
   ReferralLeaderboardEntry,
   RewardsSummary,
@@ -82,6 +91,12 @@ import type {
   TokenIntel,
   DevWatchEntry,
   DevWatchHit,
+  SnipeConfig,
+  SnipeConfigUpdate,
+  SnipeLaunch,
+  SnipeOrder,
+  SnipePreview,
+  SnipePreviewParams,
 } from '../types/api'
 import type {
   MarketDataStatus,
@@ -94,6 +109,11 @@ import type {
 } from '../types/marketData'
 
 const BASE_URL = import.meta.env.VITE_API_URL || ''
+
+/** Signal for calls that may use the whole 60s gateway window. */
+function slowRequestSignal(): AbortSignal | null {
+  return typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(58_000) : null
+}
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getAuthToken()
@@ -161,9 +181,17 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
       detail: (res.status === 401 && friendly) || body.detail || body.message || friendly || res.statusText,
       status: res.status,
       ...(Number.isFinite(retryAfter) ? { retryAfter } : {}),
+      // A failed /swap/execute names the swap row it created, if any.
+      ...(typeof body.swapId === 'number' ? { swapId: body.swapId } : {}),
     }
   }
   return res.json()
+}
+
+function swapHistoryParams(query: SwapHistoryQuery): URLSearchParams {
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(query)) if (value) params.set(key, value)
+  return params
 }
 
 const LEND_CHAIN_NAMES: Record<number, string> = {
@@ -434,8 +462,21 @@ export const api = {
 
   // Swap history for the current session (JWT auth) — terminal/external-wallet
   // users can't reach the Telegram-only /users/me/swaps, so this is the parallel.
-  getSwaps(limit = 25) {
-    return request<TerminalSwap[]>(`/webapp/swaps?limit=${limit}`)
+  getSwapHistory(query: SwapHistoryQuery, sort: SwapHistorySort, offset: number, limit = 25) {
+    const params = swapHistoryParams(query)
+    params.set('sort', sort)
+    params.set('offset', String(offset))
+    params.set('limit', String(limit))
+    return request<SwapHistoryPage>(`/webapp/swaps/history?${params}`)
+  },
+
+  getSwapSummary(query: SwapHistoryQuery) {
+    return request<SwapHistorySummary>(`/webapp/swaps/summary?${swapHistoryParams(query)}`)
+  },
+
+  // Live status of one of the session user's swaps; 404 for anyone else's.
+  getSwap(swapId: string) {
+    return request<TerminalSwapDetail>(`/webapp/swaps/${encodeURIComponent(swapId)}`)
   },
 
   // Submit a Phantom-signed Solana tx to the Jito block engine (MEV-protected
@@ -489,11 +530,15 @@ export const api = {
     return request<WalletSummary>('/terminal/wallet/summary')
   },
 
-  // Withdraw a custodial balance to an external address (authed, money path).
-  withdrawFunds(params: { chain: string; token: string; amount: number; toAddress: string; memo?: string }) {
+  // Send a custodial balance to an external address (authed, money path).
+  // `amount` is the exact decimal string; the server rejects JSON numbers.
+  withdrawFunds(params: { chain: string; token: string; amount: string; toAddress: string; idempotency_key: string }) {
     return request<WalletWithdrawResult>('/terminal/wallet/withdraw', {
       method: 'POST',
       body: JSON.stringify(params),
+      // Longer than the default 20s (and the 60s proxy limit): giving up early
+      // here would only turn a clear answer into an unknown one.
+      signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(70_000) : undefined,
     })
   },
 
@@ -554,6 +599,12 @@ export const api = {
   // Referrals
   getReferralStats() {
     return request<ReferralStats>('/webapp/referrals/stats')
+  },
+
+  // Claims every pending reward (authed, money path). No body: the server takes
+  // the user from the session and the amount from its own ledger.
+  claimReferralRewards() {
+    return request<ReferralClaimResult>('/webapp/referrals/claim', { method: 'POST' })
   },
 
   getReferralsList(limit = 50) {
@@ -646,17 +697,17 @@ export const api = {
   },
 
   closePerps(positionId: number, percent = 100) {
-    return request<{ ok: boolean; result: unknown }>('/terminal/perps/close', {
+    return request<{ ok: boolean; result?: { percent_closed?: number } }>('/terminal/perps/close', {
       method: 'POST',
       body: JSON.stringify({ positionId, percent }),
     })
   },
 
-  setPerpsTpSl(params: { positionId: number; takeProfit?: number; stopLoss?: number }) {
-    return request<{ ok: boolean; takeProfit: number | null; stopLoss: number | null }>(
-      '/terminal/perps/tpsl',
-      { method: 'POST', body: JSON.stringify(params) },
-    )
+  setPerpsTpSl(params: PerpsTpSlParams) {
+    return request<{ ok: boolean; warnings?: string[] }>('/terminal/perps/tpsl', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    })
   },
 
   getTerminalPerpsOrders() {
@@ -720,6 +771,54 @@ export const api = {
     return request<DevWatchHit[]>(`/terminal/intel/devwatch/hits?limit=${limit}`)
   },
 
+  // Sniping — instant buys of new Solana launches, signed server-side.
+  getSnipeConfig() {
+    return request<SnipeConfig>('/terminal/snipe/config')
+  },
+
+  updateSnipeConfig(params: SnipeConfigUpdate) {
+    return request<SnipeConfig>('/terminal/snipe/config', {
+      method: 'PUT',
+      body: JSON.stringify(params),
+    })
+  },
+
+  getSnipeLaunches() {
+    return request<{ detectorRunning: boolean; launches: SnipeLaunch[] }>(
+      '/terminal/snipe/launches'
+    )
+  },
+
+  // Both calls below wait on Solana RPC and Jupiter, so they get the full
+  // gateway window (60s) instead of the default 20s.
+  previewSnipe(params: SnipePreviewParams) {
+    return request<SnipePreview>('/terminal/snipe/preview', {
+      method: 'POST',
+      body: JSON.stringify(params),
+      signal: slowRequestSignal(),
+    })
+  },
+
+  createSnipeOrder(params: {
+    previewId: string
+    idempotencyKey: string
+    acknowledgedRisk: boolean
+  }) {
+    return request<SnipeOrder>('/terminal/snipe/orders', {
+      method: 'POST',
+      body: JSON.stringify(params),
+      signal: slowRequestSignal(),
+    })
+  },
+
+  getSnipeOrders() {
+    return request<{ orders: SnipeOrder[] }>('/terminal/snipe/orders').then((r) => r.orders ?? [])
+  },
+
+  cancelSnipeOrder(orderId: number) {
+    return request<SnipeOrder>(`/terminal/snipe/orders/${orderId}`, { method: 'DELETE' })
+  },
+
   // Copy Trading — Terminal-aware routes accept the same browser session used
   // everywhere else in Terminal. Trader discovery/profile reads are public;
   // follow/copy state stays authenticated server-side.
@@ -751,6 +850,14 @@ export const api = {
     return request<void>(`/webapp/copy-trading/unfollow/${traderId}`, { method: 'POST' })
   },
 
+  pauseCopying(traderId: string) {
+    return request<void>(`/webapp/copy-trading/follow/${traderId}/pause`, { method: 'POST' })
+  },
+
+  getCopyAccess() {
+    return request<CopyAccess>('/webapp/copy-trading/access')
+  },
+
   getFollowing() {
     return request<FollowedTrader[]>('/webapp/copy-trading/following')
   },
@@ -772,6 +879,10 @@ export const api = {
     return request<Alert[]>('/webapp/alerts')
   },
 
+  getAlertsConfig() {
+    return request<AlertsConfig>('/webapp/alerts/config')
+  },
+
   createAlert(params: CreateAlertParams) {
     return request<Alert>('/webapp/alerts', {
       method: 'POST',
@@ -788,6 +899,10 @@ export const api = {
     return request<DCAOrder[]>('/webapp/dca/orders')
   },
 
+  getDCAConfig() {
+    return request<DCAConfig>('/webapp/dca/config')
+  },
+
   createDCAOrder(params: CreateDCAParams) {
     return request<DCAOrder>('/webapp/dca/orders', {
       method: 'POST',
@@ -801,6 +916,10 @@ export const api = {
 
   pauseDCAOrder(orderId: string) {
     return request<void>(`/webapp/dca/orders/${orderId}/pause`, { method: 'POST' })
+  },
+
+  resumeDCAOrder(orderId: string) {
+    return request<DCAOrder>(`/webapp/dca/orders/${orderId}/resume`, { method: 'POST' })
   },
 
   // Limit Orders — real routes: GET/POST /webapp/me/limit-orders, DELETE /webapp/me/limit-orders/:id

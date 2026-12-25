@@ -319,6 +319,7 @@ def test_external_wallet_cannot_enable_unattended_copy_execution(tmp_path, monke
     assert init_db(f"sqlite:///{tmp_path / 'copy-external-auto.db'}")
     _seed_traders()
     _patch_jwt_secret(monkeypatch)
+    monkeypatch.setattr("api.webapp.settings.terminal_copy_trading_enabled", True)
 
     response = _client().post(
         "/webapp/copy-trading/follow/11",
@@ -328,6 +329,8 @@ def test_external_wallet_cannot_enable_unattended_copy_execution(tmp_path, monke
             "fixedAmount": 25,
             "maxPerTrade": 50,
             "dailyLimit": 100,
+            "totalLimit": 200,
+            "stopLoss": 50,
             "maxSlippage": 1,
             "chainFilter": ["ethereum"],
         },

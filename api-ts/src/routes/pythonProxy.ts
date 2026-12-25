@@ -63,6 +63,12 @@ const TERMINAL_SESSION_ROUTES = new Set([
 	'POST /terminal/perps/cancel',
 	'GET /terminal/predict/positions',
 	'POST /terminal/intel/devwatch',
+	'GET /terminal/snipe/config',
+	'PUT /terminal/snipe/config',
+	'GET /terminal/snipe/launches',
+	'POST /terminal/snipe/preview',
+	'GET /terminal/snipe/orders',
+	'POST /terminal/snipe/orders',
 ])
 
 const TERMINAL_BRIDGE_ROUTES = new Set([
@@ -74,14 +80,17 @@ const TERMINAL_BRIDGE_ROUTES = new Set([
 const TERMINAL_WEBAPP_EXACT_ROUTES = new Set([
 	'GET /webapp/referrals',
 	'GET /webapp/referrals/stats',
+	'POST /webapp/referrals/claim',
 	'GET /webapp/referrals/code',
 	'GET /webapp/referrals/leaderboard',
 	'GET /webapp/copy-trading/top-traders',
 	'GET /webapp/copy-trading/feed',
 	'GET /webapp/copy-trading/following',
 	'GET /webapp/copy-trading/trades',
+	'GET /webapp/copy-trading/access',
 	'GET /webapp/alerts',
 	'POST /webapp/alerts',
+	'GET /webapp/alerts/config',
 	'GET /webapp/wallet-tracker/wallets',
 	'POST /webapp/wallet-tracker/wallets',
 	'GET /webapp/wallet-tracker/activities',
@@ -91,7 +100,12 @@ const TERMINAL_WEBAPP_EXACT_ROUTES = new Set([
 	'GET /webapp/limit-orders',
 	'GET /webapp/me/limit-orders',
 	'GET /webapp/me/portfolio',
+	'GET /webapp/swaps',
+	'GET /webapp/swaps/history',
+	'GET /webapp/swaps/summary',
+	'GET /webapp/dca/config',
 	'GET /webapp/dca/orders',
+	'POST /webapp/dca/orders',
 	'GET /webapp/discovery/new',
 	'GET /webapp/discovery/trending',
 	'POST /webapp/solana/rpc',
@@ -101,13 +115,23 @@ const TERMINAL_WEBAPP_EXACT_ROUTES = new Set([
 const OAUTH_ROUTE = /^\/auth\/oauth\/(google|twitter)\/(authorize|callback)$/
 const TERMINAL_TOKEN_INTEL_ROUTE = /^\/terminal\/intel\/[^/]+\/[^/]+$/
 const TERMINAL_DEVWATCH_DELETE_ROUTE = /^\/terminal\/intel\/devwatch\/\d+$/
+const TERMINAL_SNIPE_CANCEL_ROUTE = /^\/terminal\/snipe\/orders\/\d+$/
 const TERMINAL_BRIDGE_TRANSFER_ROUTE = /^\/webapp\/bridge\/transfers\/\d+$/
 const TERMINAL_COPY_TRADER_ROUTE = /^\/webapp\/copy-trading\/traders\/\d+$/
+// Following can authorize future automatic trades, so starting one and changing
+// its settings need trading proof. Python decides whether a change adds risk.
+const TERMINAL_COPY_FOLLOW_ROUTE = /^\/webapp\/copy-trading\/follow\/\d+$/
+const TERMINAL_COPY_SETTINGS_ROUTE = /^\/webapp\/copy-trading\/follow\/\d+\/settings$/
+// Stopping and pausing only ever reduce risk, so any first-party session may.
+const TERMINAL_COPY_STOP_ROUTE = /^\/webapp\/copy-trading\/(unfollow\/\d+|follow\/\d+\/pause)$/
 const TERMINAL_ALERT_DELETE_ROUTE = /^\/webapp\/alerts\/\d+$/
 const TERMINAL_WALLET_TRACKER_DELETE_ROUTE = /^\/webapp\/wallet-tracker\/wallets\/[^/]+$/
 const TERMINAL_TWEET_DELETE_ROUTE = /^\/webapp\/tweets\/accounts\/[^/]+$/
 const TERMINAL_LIMIT_ORDER_CANCEL_ROUTE = /^\/webapp\/me\/limit-orders\/(\d+)$/
+const TERMINAL_SWAP_STATUS_ROUTE = /^\/webapp\/swaps\/\d+$/
 const TERMINAL_DCA_CONTROL_ROUTE = /^\/webapp\/dca\/orders\/(\d+)\/(pause|cancel)$/
+// Resuming restarts automatic spending, unlike the two stop controls above.
+const TERMINAL_DCA_RESUME_ROUTE = /^\/webapp\/dca\/orders\/\d+\/resume$/
 const TERMINAL_SWAP_POST_ROUTES = new Set([
 	'/webapp/swap/quote',
 	'/webapp/swap/build',
@@ -127,8 +151,11 @@ const TRUSTED_SPEND_EXACT_ROUTES = new Set([
 	'POST /terminal/perps/close',
 	'POST /terminal/perps/tpsl',
 	'POST /terminal/perps/cancel',
+	'POST /webapp/referrals/claim',
+	'POST /terminal/snipe/orders',
 	'POST /webapp/swap/submit-jito',
 	'POST /webapp/swap/execute',
+	'POST /webapp/dca/orders',
 ])
 
 export function isPythonProxyAllowed(method: string, path: string): boolean {
@@ -140,6 +167,7 @@ export function isPythonProxyAllowed(method: string, path: string): boolean {
 	if (normalizedMethod === 'GET' && OAUTH_ROUTE.test(path)) return true
 	if (normalizedMethod === 'GET' && TERMINAL_BRIDGE_TRANSFER_ROUTE.test(path)) return true
 	if (normalizedMethod === 'DELETE' && TERMINAL_DEVWATCH_DELETE_ROUTE.test(path)) return true
+	if (normalizedMethod === 'DELETE' && TERMINAL_SNIPE_CANCEL_ROUTE.test(path)) return true
 	if (
 		normalizedMethod === 'GET' &&
 		(TERMINAL_COPY_READ_ROUTES.has(path) || TERMINAL_COPY_TRADER_ROUTE.test(path))
@@ -150,16 +178,27 @@ export function isPythonProxyAllowed(method: string, path: string): boolean {
 	)
 }
 
+function isCopyFollowChange(normalizedMethod: string, path: string): boolean {
+	return (
+		(normalizedMethod === 'POST' && TERMINAL_COPY_FOLLOW_ROUTE.test(path)) ||
+		(normalizedMethod === 'PUT' && TERMINAL_COPY_SETTINGS_ROUTE.test(path))
+	)
+}
+
 export function isTerminalWebappProxyAllowed(method: string, path: string): boolean {
 	const normalizedMethod = method.toUpperCase()
 	const methodPath = `${normalizedMethod} ${path}`
 	if (TERMINAL_WEBAPP_EXACT_ROUTES.has(methodPath)) return true
 	if (normalizedMethod === 'GET' && TERMINAL_COPY_TRADER_ROUTE.test(path)) return true
+	if (normalizedMethod === 'GET' && TERMINAL_SWAP_STATUS_ROUTE.test(path)) return true
+	if (isCopyFollowChange(normalizedMethod, path)) return true
+	if (normalizedMethod === 'POST' && TERMINAL_COPY_STOP_ROUTE.test(path)) return true
 	if (normalizedMethod === 'DELETE' && TERMINAL_ALERT_DELETE_ROUTE.test(path)) return true
 	if (normalizedMethod === 'DELETE' && TERMINAL_WALLET_TRACKER_DELETE_ROUTE.test(path)) return true
 	if (normalizedMethod === 'DELETE' && TERMINAL_TWEET_DELETE_ROUTE.test(path)) return true
 	if (normalizedMethod === 'DELETE' && TERMINAL_LIMIT_ORDER_CANCEL_ROUTE.test(path)) return true
 	if (normalizedMethod === 'POST' && TERMINAL_DCA_CONTROL_ROUTE.test(path)) return true
+	if (normalizedMethod === 'POST' && TERMINAL_DCA_RESUME_ROUTE.test(path)) return true
 	return false
 }
 
@@ -181,14 +220,21 @@ function terminalWebappTarget(path: string, method: string): ProxyTarget {
 }
 
 function requiresTrustedSpend(method: string, path: string): boolean {
-	return TRUSTED_SPEND_EXACT_ROUTES.has(`${method.toUpperCase()} ${path}`)
+	const normalizedMethod = method.toUpperCase()
+	if (normalizedMethod === 'POST' && TERMINAL_DCA_RESUME_ROUTE.test(path)) return true
+	return (
+		TRUSTED_SPEND_EXACT_ROUTES.has(`${normalizedMethod} ${path}`) ||
+		isCopyFollowChange(normalizedMethod, path)
+	)
 }
 
 function isRiskReducingControl(method: string, path: string): boolean {
 	const normalizedMethod = method.toUpperCase()
 	return (
 		(normalizedMethod === 'DELETE' && TERMINAL_LIMIT_ORDER_CANCEL_ROUTE.test(path)) ||
-		(normalizedMethod === 'POST' && TERMINAL_DCA_CONTROL_ROUTE.test(path))
+		(normalizedMethod === 'DELETE' && TERMINAL_SNIPE_CANCEL_ROUTE.test(path)) ||
+		(normalizedMethod === 'POST' && TERMINAL_DCA_CONTROL_ROUTE.test(path)) ||
+		(normalizedMethod === 'POST' && TERMINAL_COPY_STOP_ROUTE.test(path))
 	)
 }
 
@@ -221,7 +267,7 @@ function rejectUntrustedMutation(c: Context): Response | null {
 			{
 				error: 'Authenticated session required',
 				code: 'CONTROL_AUTH_REQUIRED',
-				message: 'Sign in to pause or cancel this order.',
+				message: 'Sign in to pause or stop this.',
 			},
 			403,
 		)
