@@ -2270,6 +2270,7 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
     )
     from bot.models.custodial import TransactionType
     from bot.config.tokens import TOKENS, get_token_address
+    from bot.utils.exceptions import WithdrawalRejected
 
     try:
         amount = _D(body.amount)
@@ -2414,6 +2415,13 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
             status_code=403,
             detail="This withdrawal cannot be completed due to compliance restrictions.",
         )
+    except WithdrawalRejected as exc:
+        # Refused by one of our own checks, before anything was sent: fully undo.
+        hot_wallet_service.update_custodial_balance(
+            user_id=uid, chain=chain, token_symbol=token, amount=amount, operation="add"
+        )
+        hot_wallet_service.release_claimed_transaction(claimed_tx_id)
+        raise HTTPException(status_code=400, detail=str(exc))
     except Exception:
         # Anything else here (RPC URL missing, gas estimate failure, nonce
         # fetch, signing) happens strictly BEFORE the broadcast call — the
@@ -2431,7 +2439,8 @@ async def terminal_wallet_withdraw(request: Request, body: WalletWithdrawBody):
         )
 
     # Balance was already debited by the reserve step above. Finalize the
-    # claimed idempotency placeholder.
+    # claimed idempotency placeholder (a Solana one stays pending until the
+    # withdraw reconciler has seen its result on-chain).
     hot_wallet_service.finalize_claimed_transaction(
         tx_id=claimed_tx_id, tx_hash=tx_hash, from_address=hot_wallet.address
     )

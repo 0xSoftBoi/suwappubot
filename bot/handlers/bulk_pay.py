@@ -132,7 +132,8 @@ NATIVE_SYMBOL = "NATIVE"
 class Recipient:
     address: str
     amount: Decimal
-    status: str = "pending"  # pending | ok | failed
+    # pending | ok | failed (nothing was sent) | unknown (may have been sent)
+    status: str = "pending"
     tx_hash: Optional[str] = None
     error: Optional[str] = None
 
@@ -353,6 +354,51 @@ async def _execute_evm_token_sequential(
     return recipients
 
 
+def _mark_unknown(r: Recipient, tx_hash: Optional[str]) -> None:
+    """The payment was handed to the network but the answer was lost."""
+    r.status = "unknown"
+    r.tx_hash = tx_hash
+    r.error = "Could not confirm whether this payment was sent"
+    logger.error("bulk_pay: outcome unknown for %s, tx %s", r.address, tx_hash)
+
+
+async def _send_solana_payment(
+    client, keypair, instructions: list, r: Recipient, signatures: set[str]
+) -> None:
+    """Sign and send one payment and record its outcome on ``r``. [MONEY-PATH]
+
+    Raises only when nothing was sent. ``signatures`` holds those of this batch.
+    """
+    from solders.message import Message
+    from solders.transaction import Transaction
+
+    from bot.utils.solana_send import solana_refusal_reason
+
+    blockhash = (await client.get_latest_blockhash()).value.blockhash
+    message = Message.new_with_blockhash(instructions, keypair.pubkey(), blockhash)
+    tx = Transaction([keypair], message, blockhash)
+
+    # Known before sending, so a lost reply still leaves something to look up.
+    signature = str(tx.signatures[0])
+    if signature in signatures:
+        # Same address, amount and blockhash: the network would pay it only once.
+        raise ValueError("Identical to an earlier line, not sent")
+    signatures.add(signature)
+    # Unknown until the node answers, so that being interrupted during the send
+    # never leaves the line looking unsent.
+    r.status, r.tx_hash = "unknown", signature
+    try:
+        await client.send_transaction(tx)
+    except Exception as exc:
+        reason = solana_refusal_reason(exc)
+        if reason is not None:
+            r.tx_hash = None
+            raise ValueError(f"Refused: {reason}") from None
+        _mark_unknown(r, signature)
+        return
+    r.status = "ok"
+
+
 async def _execute_solana_sequential(
     wallet: Wallet,
     token: str,
@@ -362,11 +408,13 @@ async def _execute_solana_sequential(
     import base58 as _base58
     from solders.keypair import Keypair
     from solders.pubkey import Pubkey
-    from solders.system_program import TransferParams, transfer as sol_transfer
-    from solders.transaction import Transaction
-    from solders.message import Message
 
-    rpc_url = rpc_manager.get_rpc_url("solana")
+    from bot.utils.solana_send import (
+        sol_transfer_instructions,
+        solana_client,
+        spl_transfer_instructions,
+    )
+
     private_key_str = wallet_service.get_private_key(wallet)
     try:
         key_bytes = _base58.b58decode(private_key_str)
@@ -375,42 +423,25 @@ async def _execute_solana_sequential(
         _zeroize_str(private_key_str)
 
     is_native = token.upper() in ("SOL", NATIVE_SYMBOL)
+    signatures: set[str] = set()
 
     if is_native:
-        from solana.rpc.async_api import AsyncClient
-
-        async with AsyncClient(rpc_url) as client:
+        async with solana_client() as client:
             for r in recipients:
                 try:
-                    lamports = int(r.amount * Decimal(10**9))
-                    ix = sol_transfer(
-                        TransferParams(
-                            from_pubkey=keypair.pubkey(),
-                            to_pubkey=Pubkey.from_string(r.address),
-                            lamports=lamports,
-                        )
+                    instructions = await sol_transfer_instructions(
+                        client,
+                        sender=keypair.pubkey(),
+                        recipient=Pubkey.from_string(r.address),
+                        lamports=int(r.amount * Decimal(10**9)),
                     )
-                    bh_resp = await client.get_latest_blockhash()
-                    recent_bh = bh_resp.value.blockhash
-                    msg = Message.new_with_blockhash([ix], keypair.pubkey(), recent_bh)
-                    tx = Transaction.new_unsigned(msg)
-                    tx.sign([keypair], recent_bh)
-                    result = await client.send_transaction(tx)
-                    r.tx_hash = str(result.value)
-                    r.status = "ok"
+                    await _send_solana_payment(client, keypair, instructions, r, signatures)
                 except Exception as exc:
                     r.status = "failed"
                     r.error = str(exc)[:120]
                     logger.warning("bulk_pay: SOL send failed for %s: %s", r.address, exc)
     else:
         # SPL token — build transfer_checked per recipient
-        from solana.rpc.async_api import AsyncClient
-        from spl.token.instructions import (
-            TransferCheckedParams,
-            get_associated_token_address,
-            transfer_checked,
-        )
-
         token_mint_str = get_token_address(token, "solana")
         if not token_mint_str:
             for r in recipients:
@@ -420,34 +451,19 @@ async def _execute_solana_sequential(
 
         decimals = get_token_decimals(token, "solana")
         mint_pubkey = Pubkey.from_string(token_mint_str)
-        spl_program = Pubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
-        source_ata = get_associated_token_address(keypair.pubkey(), mint_pubkey)
 
-        async with AsyncClient(rpc_url) as client:
+        async with solana_client() as client:
             for r in recipients:
                 try:
-                    dest_pubkey = Pubkey.from_string(r.address)
-                    dest_ata = get_associated_token_address(dest_pubkey, mint_pubkey)
-                    amount_raw = int(r.amount * Decimal(10**decimals))
-                    ix = transfer_checked(
-                        TransferCheckedParams(
-                            program_id=spl_program,
-                            source=source_ata,
-                            mint=mint_pubkey,
-                            dest=dest_ata,
-                            owner=keypair.pubkey(),
-                            amount=amount_raw,
-                            decimals=decimals,
-                        )
+                    instructions, _ = await spl_transfer_instructions(
+                        client,
+                        sender=keypair.pubkey(),
+                        mint=mint_pubkey,
+                        recipient=Pubkey.from_string(r.address),
+                        amount_raw=int(r.amount * Decimal(10**decimals)),
+                        decimals=decimals,
                     )
-                    bh_resp = await client.get_latest_blockhash()
-                    recent_bh = bh_resp.value.blockhash
-                    msg = Message.new_with_blockhash([ix], keypair.pubkey(), recent_bh)
-                    tx = Transaction.new_unsigned(msg)
-                    tx.sign([keypair], recent_bh)
-                    result = await client.send_transaction(tx)
-                    r.tx_hash = str(result.value)
-                    r.status = "ok"
+                    await _send_solana_payment(client, keypair, instructions, r, signatures)
                 except Exception as exc:
                     r.status = "failed"
                     r.error = str(exc)[:120]
@@ -929,6 +945,8 @@ async def _pay_enter_list(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     chain_display = getattr(chain_label, "display_name", chain_name) if chain_label else chain_name
 
     usd_line = f"\nEst. value: ~${total_usd:,.2f}" if total_usd else ""
+    if chain_type == "solana" and not is_native:
+        usd_line += "\nNew recipients of this token cost you about 0.002 SOL each."
 
     await checking_msg.edit_text(
         f"Bulk Payment Summary\n\n"
@@ -1093,10 +1111,11 @@ async def _run_bulk_pay(
         )
         for r in raw_recipients
     ]
-    pending = [r for r in all_recipients if r.status != "ok"]
+    # "unknown" is never re-sent: that payment may already be on-chain.
+    pending = [r for r in all_recipients if r.status not in ("ok", "unknown")]
 
     if not pending:
-        await edit("All recipients already sent in a previous attempt.")
+        await edit("All recipients were already processed in a previous attempt.")
         context.user_data.clear()
         return ConversationHandler.END
 
@@ -1114,15 +1133,15 @@ async def _run_bulk_pay(
             )
             if is_native:
                 # FIX CRITICAL #3: only sequential sends; Multicall3 native batch disabled.
-                pending = await _execute_evm_native_sequential(wallet, chain_name, pending)
+                await _execute_evm_native_sequential(wallet, chain_name, pending)
             else:
-                pending = await _execute_evm_token_sequential(wallet, chain_name, token, pending)
+                await _execute_evm_token_sequential(wallet, chain_name, token, pending)
 
         elif chain_type == "solana":
-            pending = await _execute_solana_sequential(wallet, token, pending)
+            await _execute_solana_sequential(wallet, token, pending)
 
         elif chain_type == "tron":
-            pending = await _execute_tron_sequential(wallet, token, pending)
+            await _execute_tron_sequential(wallet, token, pending)
 
         else:
             for r in pending:
@@ -1133,35 +1152,24 @@ async def _run_bulk_pay(
         logger.error("bulk_pay: unexpected execution error: %s", exc, exc_info=True)
         await edit(f"Bulk payment encountered an unexpected error: {str(exc)[:200]}")
         return ConversationHandler.END
-
-    # Merge pending results back into all_recipients for the report.
-    # (already-ok ones from a prior run keep their status)
-    #
-    # FIX P1: key the merge by POSITION (index into all_recipients), not by
-    # address.  Keying by address collapses duplicate recipient addresses —
-    # if two lines in the batch send to the same address, an address-keyed
-    # dict would only retain one Recipient object and both would be reported
-    # (and re-attempted on retry) with the same status, corrupting per-line
-    # success/failure tracking.  `pending` preserves the relative order of
-    # the entries it was given (all non-"ok" entries from all_recipients, in
-    # order), so we can walk both lists in lockstep by position.
-    pending_iter = iter(pending)
-    for r in all_recipients:
-        if r.status != "ok":
-            updated = next(pending_iter)
-            r.status = updated.status
-            r.tx_hash = updated.tx_hash
-            r.error = updated.error
-
-    # Persist updated statuses so a second confirm tap is idempotent
-    context.user_data[_UD_RECIPIENTS] = [
-        {"address": r.address, "amount": str(r.amount), "status": r.status, "tx_hash": r.tx_hash}
-        for r in all_recipients
-    ]
+    finally:
+        # The executors update these same Recipient objects in place, line by line.
+        # Save them however the batch ended, a cancelled task included, so that a
+        # second confirm tap never pays a line again.
+        context.user_data[_UD_RECIPIENTS] = [
+            {
+                "address": r.address,
+                "amount": str(r.amount),
+                "status": r.status,
+                "tx_hash": r.tx_hash,
+            }
+            for r in all_recipients
+        ]
 
     # Build result report
     ok = [r for r in all_recipients if r.status == "ok"]
-    failed = [r for r in all_recipients if r.status != "ok"]
+    unknown = [r for r in all_recipients if r.status == "unknown"]
+    failed = [r for r in all_recipients if r.status not in ("ok", "unknown")]
 
     lines = [f"Bulk Payment Complete — {len(ok)}/{len(all_recipients)} sent\n"]
 
@@ -1175,6 +1183,12 @@ async def _run_bulk_pay(
                 seen_hashes.add(r.tx_hash)
             else:
                 lines.append(f"  {addr_short}  {r.amount} {token}")
+
+    if unknown:
+        lines.append("\nResult unknown (may have been sent, check before paying again):")
+        for r in unknown:
+            addr_short = r.address[:8] + "…" + r.address[-6:]
+            lines.append(f"  {addr_short}  {r.amount} {token}  tx: {r.tx_hash}")
 
     if failed:
         lines.append("\nFailed (funds NOT sent to these addresses):")
