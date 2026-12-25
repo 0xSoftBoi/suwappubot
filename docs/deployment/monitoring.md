@@ -72,6 +72,12 @@ is exactly the case layer 2 alerts on, from outside.
 can post heartbeats to keep the switch quiet. Treat it accordingly; it is not a
 low-sensitivity monitoring secret.
 
+### Social feed alerts
+
+`bot/services/social_feed/metrics_monitor.py` in python-worker reports a stale
+feed, a conversion drop or a safety spike through the same admin channel. Off with
+`SOCIAL_FEED_ENABLED`. See `docs/architecture/SOCIAL_METRICS.md`.
+
 ## Layer 4: `scripts/status.py`
 
 The rich manual check. **This is the only tool that reads Railway's control
