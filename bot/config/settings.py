@@ -98,6 +98,30 @@ class Settings(BaseSettings):
 
     # Database
     database_url: str = Field(default="sqlite:///bot.db", description="Database connection URL")
+    # Per-process Postgres limits, applied by database/db.py (which reads the env vars
+    # directly). Budget: docs/deployment/railway.md, "Postgres connection budget".
+    db_pool_size: int = Field(default=15, ge=1, description="Connections kept open")
+    db_max_overflow: int = Field(default=25, ge=0, description="Extra connections under load")
+    db_pool_timeout_seconds: int = Field(
+        default=10, ge=1, description="Wait for a free connection before failing"
+    )
+    db_executor_workers: int = Field(
+        default=24, ge=1, description="run_in_db threads; keep below pool size + overflow"
+    )
+
+    @field_validator(
+        "db_pool_size",
+        "db_max_overflow",
+        "db_pool_timeout_seconds",
+        "db_executor_workers",
+        mode="before",
+    )
+    @classmethod
+    def _blank_db_limit_is_unset(cls, v, info):
+        """Read a blank variable as unset, like database/db.py does."""
+        if isinstance(v, str) and not v.strip():
+            return cls.model_fields[info.field_name].default
+        return v
 
     # Encryption
     encryption_key: str = Field(

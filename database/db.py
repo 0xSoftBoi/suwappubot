@@ -8,6 +8,7 @@ import asyncio
 import importlib.util
 import json
 import logging
+import os
 import time
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,39 @@ def normalize_database_url(database_url: str) -> str:
             return "postgresql://" + rest
     return database_url
 
+
+def _env_int(name: str, default: int, minimum: int) -> int:
+    """Read an integer setting, keeping the default when it is unset or unusable.
+
+    The minimum matters: SQLAlchemy reads pool_size=0 and max_overflow=-1 as
+    "no limit", which would let one process take every Postgres connection.
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = None
+    if value is None or value < minimum:
+        logger.warning(f"Ignoring {name}: need an integer >= {minimum}, using {default}")
+        return default
+    return value
+
+
+# Postgres pool limits, per process. Read from the process environment rather than
+# Settings: scripts import this module without the bot's required secrets. The same
+# names and defaults are declared in bot/config/settings.py (the env contract).
+# Budget across services: docs/deployment/railway.md, "Postgres connection budget".
+DB_POOL_SIZE = _env_int("DB_POOL_SIZE", 15, minimum=1)
+DB_MAX_OVERFLOW = _env_int("DB_MAX_OVERFLOW", 25, minimum=0)
+if DB_POOL_SIZE + DB_MAX_OVERFLOW < 2:
+    # init_db can hold one connection for a lock while it migrates on another, so a
+    # single connection would fail every boot on the pool timeout.
+    logger.warning("DB_POOL_SIZE + DB_MAX_OVERFLOW must allow 2 connections; using overflow 1")
+    DB_MAX_OVERFLOW = 1
+DB_POOL_TIMEOUT_SECONDS = _env_int("DB_POOL_TIMEOUT_SECONDS", 10, minimum=1)
+DB_EXECUTOR_WORKERS = _env_int("DB_EXECUTOR_WORKERS", 24, minimum=1)
 
 # These will be initialized when init_db is called
 engine = None
@@ -100,10 +134,11 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
                 connect_args=connect_args,
                 echo=False,
                 pool_pre_ping=True,  # Check connections before use
-                pool_size=15 if not is_sqlite else 5,  # 15 base connections per instance
-                max_overflow=(25 if not is_sqlite else 5),  # 40 max per instance
+                pool_size=DB_POOL_SIZE if not is_sqlite else 5,
+                max_overflow=DB_MAX_OVERFLOW if not is_sqlite else 5,
                 pool_recycle=3600,  # Recycle connections hourly
-                pool_timeout=10,  # Fail fast instead of hanging when pool exhausted
+                # Fail fast instead of hanging when pool exhausted
+                pool_timeout=DB_POOL_TIMEOUT_SECONDS,
             )
 
             # Test the connection
@@ -127,6 +162,20 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
                 )
                 engine = None
                 return False
+
+    if not is_sqlite:
+        max_connections = DB_POOL_SIZE + DB_MAX_OVERFLOW
+        logger.info(
+            f"DB pool: size={DB_POOL_SIZE} overflow={DB_MAX_OVERFLOW} "
+            f"timeout={DB_POOL_TIMEOUT_SECONDS}s executor={DB_EXECUTOR_WORKERS}"
+        )
+        if DB_EXECUTOR_WORKERS >= max_connections:
+            # Handlers also open sessions outside the executor, so it must not be
+            # able to hold the whole pool by itself.
+            logger.warning(
+                f"DB_EXECUTOR_WORKERS={DB_EXECUTOR_WORKERS} can use all {max_connections} "
+                "pooled connections; other callers will hit the pool timeout"
+            )
 
     # SQLite optimizations
     if is_sqlite and engine:
@@ -3640,7 +3689,7 @@ def get_session() -> Generator[Session, None, None]:
 T = TypeVar("T")
 
 # Dedicated thread pool for DB operations — avoids starving the default executor
-_db_executor = ThreadPoolExecutor(max_workers=24, thread_name_prefix="db")
+_db_executor = ThreadPoolExecutor(max_workers=DB_EXECUTOR_WORKERS, thread_name_prefix="db")
 
 
 async def run_in_db(fn: Callable[..., T], *args, **kwargs) -> T:

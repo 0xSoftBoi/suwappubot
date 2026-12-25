@@ -63,6 +63,43 @@ domain). Default in the Dockerfile is `https://api.suwappu.bot`.
 - **Redis**: add the Railway Redis plugin. Reference `REDIS_URL=${{Redis.REDIS_URL}}` on
   python-api and api-ts.
 
+### Postgres connection budget
+
+All services share one Postgres. Production runs with `max_connections = 500`, 3 of them
+reserved for superusers (read on 2026-12-25 from the database's Stats tab, when 23 were in
+use). A freshly provisioned Postgres usually allows 100, so check this number again after
+any restore, migration or major-version upgrade.
+
+| Process | Most it can open | Settings (default) |
+|---|---|---|
+| `python-api` | 40 | `DB_POOL_SIZE` (15) + `DB_MAX_OVERFLOW` (25) |
+| `python-worker` | 41 | Same two settings, plus 1 while the ledger reconciler runs |
+| `api-ts` | 81 | `DB_POOL_SIZE` (20) for each of up to 4 pools (main, route capture, World ID, agent passport), plus 1 for the boot-time wallet check |
+| `pump-onchain-ingest-prod`, `signal-lab-prod`, migrations, scripts, admin sessions | about 20 (allowance, not enforced) | Set outside this repo's pools |
+| **Total** | **about 182 of 497** | |
+
+These are ceilings for one replica of each service. Each extra replica adds its row again.
+
+- `DB_POOL_TIMEOUT_SECONDS` (10) is how long a Python caller waits for a free connection.
+  Keep it short: many handlers open a session on the event loop, so a long wait blocks the
+  whole process.
+- `DB_EXECUTOR_WORKERS` (24) is the number of `run_in_db` threads. Keep it below
+  `DB_POOL_SIZE + DB_MAX_OVERFLOW`, because other code opens sessions outside that executor.
+  At the defaults it leaves 16 connections for them. Python logs a warning at boot if it
+  does not.
+- If the server only allows 100 connections, the defaults do not fit. Use
+  `DB_POOL_SIZE=8`, `DB_MAX_OVERFLOW=12` and `DB_EXECUTOR_WORKERS=12` on both Python
+  services and `DB_POOL_SIZE=8` on `api-ts`: 20 + 21 + 33 = 74, which leaves 23 of the 97
+  usable connections for everything else.
+- `DB_POOL_SIZE + DB_MAX_OVERFLOW` must allow at least 2 connections, because startup can hold
+  one for a lock while it migrates on another. Below that, Python logs a warning and uses an
+  overflow of 1.
+- To go back to a default, delete the variable. Python reads a blank value as unset, but
+  `api-ts` refuses to load a blank `DB_POOL_SIZE`, like its other numeric settings.
+
+Set these per service, not as shared variables: `DB_POOL_SIZE` means a base size in Python
+and a hard limit per pool in `api-ts`. They take effect on the next deploy.
+
 ## Required environment variables
 
 ### python-api (FastAPI + bot)

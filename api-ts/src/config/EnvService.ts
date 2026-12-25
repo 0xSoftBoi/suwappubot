@@ -14,6 +14,9 @@ export const EnvSchema = Schema.Struct({
 
 	// Database
 	DATABASE_URL: Schema.optional(Schema.String),
+	// Max connections per postgres.js pool. Applied in src/db/client.ts, which reads
+	// process.env because some callers open a pool outside Effect.
+	DB_POOL_SIZE: Schema.optionalWith(Schema.NumberFromString, { default: () => 20 }),
 
 	// Telegram
 	TELEGRAM_BOT_TOKEN: Schema.optional(Schema.String),
