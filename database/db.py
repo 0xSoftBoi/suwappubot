@@ -227,6 +227,9 @@ def init_db(database_url: str, max_retries: int = 3, retry_delay: float = 2.0) -
         # canonical source ID are stored; source media remains at JellyJelly.
         from bot.models.social import JellyAccountClaim
 
+        # Social trading feed: sharing consent and the append-only event stream.
+        from bot.models.social_feed import SocialPreference, SocialTradeEvent
+
         # Agent registration models
         from bot.models.agent import RegisteredAgent
 
