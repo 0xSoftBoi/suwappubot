@@ -103,7 +103,7 @@ ACROSS_TOKENS = {
         "polygon": "0x1BFD67037B42Cf73acF2047067bd4F2C47D9BfD6",
     },
     "DAI": {
-        "ethereum": "0x6B175474E89094C44Da98b954EescdeCB5f6d00",
+        "ethereum": "0x6B175474E89094C44Da98b954EedeAC495271d0F",
         "optimism": "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
         "arbitrum": "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
         "polygon": "0x8f3Cf7ad23Cd3CaDbD9735AFf958023239c6A063",
@@ -274,7 +274,8 @@ class AcrossAPI:
 
         from_chain_id = self.get_chain_id(from_chain)
         to_chain_id = self.get_chain_id(to_chain)
-        token_address = self.get_token_address(token, from_chain)
+        input_token = self.get_token_address(token, from_chain)
+        output_token = self.get_token_address(token, to_chain)
 
         await api_limiter.wait_and_acquire("across")
 
@@ -282,7 +283,8 @@ class AcrossAPI:
 
         # Get suggested fees from Across API
         params = {
-            "token": token_address,
+            "inputToken": input_token,
+            "outputToken": output_token,
             "originChainId": from_chain_id,
             "destinationChainId": to_chain_id,
             "amount": amount,
@@ -290,20 +292,45 @@ class AcrossAPI:
             "message": "0x",  # No message
         }
 
-        async with session.get(f"{self.api_url}/suggested-fees", params=params) as response:
+        headers = {}
+        api_key = getattr(settings, "across_api_key", None)
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        async with session.get(
+            f"{self.api_url}/suggested-fees", params=params, headers=headers
+        ) as response:
             if response.status != 200:
                 error_text = await response.text()
                 raise AcrossError(f"Across API error: {error_text}")
 
             data = await response.json()
 
+        if data.get("isAmountTooLow"):
+            raise AcrossError(f"Amount too low for Across: {token} {from_chain}->{to_chain}")
+
         # Parse the response
-        total_relay_fee = int(data.get("totalRelayFee", {}).get("total", "0"))
-        relay_fee_pct = float(data.get("totalRelayFee", {}).get("pct", "0"))
+        # (a missing fee must fail the quote, not read as a free bridge)
+        total_relay_fee = int(data["totalRelayFee"]["total"])
+        relay_fee_pct = float(data["totalRelayFee"].get("pct", "0"))
 
         # Calculate output amount
         input_amount = int(amount)
         output_amount = input_amount - total_relay_fee
+
+        # The deposit is built from our own token and SpokePool tables, so a fee
+        # quoted for anything else must not price it.
+        spoke_pool = self.get_spoke_pool(from_chain)
+        quoted_token = data.get("outputToken")
+        if isinstance(quoted_token, dict):
+            quoted_token = quoted_token.get("address")
+        for field, quoted, ours in (
+            ("outputToken", quoted_token, output_token),
+            ("outputAmount", data.get("outputAmount"), output_amount),
+            ("spokePoolAddress", data.get("spokePoolAddress"), spoke_pool),
+        ):
+            if quoted is not None and str(quoted).lower() != str(ours).lower():
+                raise AcrossError(f"Across quote mismatch: {field} is {quoted}, expected {ours}")
 
         # Get decimals for human-readable amounts
         decimals = get_token_decimals(token, from_chain) or 18
@@ -351,7 +378,7 @@ class AcrossAPI:
             gas_cost_usd=gas_cost,
             total_cost_usd=relay_fee_usd + gas_cost,
             estimated_fill_time=data.get("estimatedFillTimeSec", 120),
-            spoke_pool=self.get_spoke_pool(from_chain),
+            spoke_pool=spoke_pool,
             deposit_id=None,  # Assigned after deposit
             raw_quote=data,
         )
@@ -573,10 +600,11 @@ class AcrossAPI:
         output_token = self.get_token_address(quote.to_token, quote.to_chain)
         dest_chain_id = self.get_chain_id(quote.to_chain)
 
-        # Get timestamps from quote
-        quote_timestamp = quote.raw_quote.get("timestamp", 0)
-        fill_deadline = quote.raw_quote.get("fillDeadline", 0)
-        exclusivity_deadline = quote.raw_quote.get("exclusivityDeadline", 0)
+        # Get timestamps from quote. The API returns timestamp and fillDeadline
+        # as decimal strings, which the uint32 ABI encoder rejects.
+        quote_timestamp = int(quote.raw_quote["timestamp"])
+        fill_deadline = int(quote.raw_quote["fillDeadline"])
+        exclusivity_deadline = int(quote.raw_quote.get("exclusivityDeadline") or 0)
         exclusive_relayer = quote.raw_quote.get(
             "exclusiveRelayer", "0x0000000000000000000000000000000000000000"
         )

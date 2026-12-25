@@ -555,6 +555,15 @@ class Settings(BaseSettings):
         "fee_collector_address; with neither set, Relay swaps carry no platform fee.",
     )
 
+    across_bridge_enabled: bool = Field(
+        default=False,
+        description="Offer Across as a same-token bridge in swaps. OFF by default: no Across "
+        "quote is requested and execute_swap refuses one while it is off. Turn it on only once "
+        "destination-fill tracking for Across is deployed (tx_poller) and a $1 test transfer "
+        "has arrived. Does not affect HyperLiquid funding, which uses the Across Swap API, or "
+        "the tracking of transfers already sent.",
+    )
+
     # CCTP V2 native-USDC deposit relayer (completes burns on HyperEVM). The
     # relayer wallet pays HYPE gas for the destination mint + a small gas-drop so
     # the user's custodial wallet can credit HyperCore. DISABLED by default —

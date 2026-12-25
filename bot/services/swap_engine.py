@@ -158,6 +158,27 @@ EXECUTABLE_PROVIDERS = frozenset(
     }
 )
 
+# Providers that have a quote path and a dispatch branch, but whose executor
+# cannot complete a swap yet. They are never offered as a route, and
+# execute_swap refuses them before any lock, DB row or signature (the provider
+# name on the internal/webapp execute paths is caller-supplied). Remove a name
+# only together with the fix for the gap listed against it and a small live test.
+#
+# - wormhole: the executor locks tokens in the Token Bridge, but nothing here
+#   fetches the VAA and calls completeTransfer on the destination, and the
+#   transfer delivers a Wormhole-wrapped asset rather than the quoted token.
+#   Same class of gap as the CCTP guard on _is_cctp_route.
+# - ccip: the approval tx carries value "0" (a string eth_account rejects), the
+#   recipient on the quote is dropped, the native fee has no buffer against a
+#   move between quote and send, and pool support per token is not checked.
+# - cow: never approves the Vault Relayer, signs the quote's non-zero feeAmount
+#   and an unslipped buyAmount, and returns an order UID that check_status
+#   reads as an EVM tx hash.
+# - socket: build_tx reads txData as an object, while the v2 API returns
+#   calldata there and the target in txTarget; multi-tx routes and post-bridge
+#   status are not handled either.
+INCOMPLETE_EXECUTION_PROVIDERS = frozenset({"wormhole", "ccip", "cow", "socket"})
+
 # Try to import C++ core for performance
 try:
     import suwappu_core
@@ -949,6 +970,11 @@ class SwapEngine:
         chains = (from_chain.lower(), to_chain.lower())
         return "citrea" in chains and chains[0] != chains[1]
 
+    @staticmethod
+    def _can_execute(provider: str) -> bool:
+        """False while the provider's executor is incomplete — do not offer it."""
+        return provider not in INCOMPLETE_EXECUTION_PROVIDERS
+
     def _is_ccip_route(
         self, from_chain: str, to_chain: str, from_token: str, to_token: str
     ) -> bool:
@@ -1010,8 +1036,23 @@ class SwapEngine:
     def _is_across_route(
         self, from_chain: str, to_chain: str, from_token: str, to_token: str
     ) -> bool:
-        """Across: fast intent-based same-token cross-chain on supported EVM chains."""
+        """Across: fast intent-based same-token cross-chain on supported EVM chains.
+
+        Gated behind `settings.across_bridge_enabled` (default False): the deposit
+        path has never completed a live transfer. execute_swap applies this same
+        check, so the switch covers execution as well as quoting. Tracking of
+        transfers already sent must not depend on it.
+
+        WETH to a chain whose native token is ETH reaches an ordinary wallet as
+        native ETH, because the SpokePool unwraps it; the quote still says WETH.
+        """
+        if not settings.across_bridge_enabled:
+            return False
         if from_token != to_token:
+            return False
+        # Native ETH: depositV3 wants the wrapped token as inputToken with
+        # msg.value set, which build_deposit_calldata does not do. WETH is fine.
+        if from_token.upper() == "ETH":
             return False
         return self.across.is_supported_route(from_chain, to_chain, from_token)
 
@@ -1912,7 +1953,9 @@ class SwapEngine:
                     )
                 )
             # CCIP: same-token cross-chain EVM (#257 — was only in get_all_quotes).
-            if self._is_ccip_route(from_chain, to_chain, from_token, to_token):
+            if self._can_execute("ccip") and self._is_ccip_route(
+                from_chain, to_chain, from_token, to_token
+            ):
                 tasks.append(
                     self._get_ccip_quote(
                         from_chain, to_chain, from_token, amount, from_address, to_address
@@ -1929,6 +1972,7 @@ class SwapEngine:
                         amount_raw,
                         from_address,
                         to_address,
+                        slippage,
                     )
                 )
             # Relay: solver-network cross-chain, not limited to same-token routes.
@@ -1948,7 +1992,9 @@ class SwapEngine:
                     )
                 )
             # Wormhole: cross-chain incl. EVM->Solana (Solana->EVM gated, see #250).
-            if self._is_wormhole_route(from_chain, to_chain, from_token, to_token):
+            if self._can_execute("wormhole") and self._is_wormhole_route(
+                from_chain, to_chain, from_token, to_token
+            ):
                 tasks.append(
                     self._get_wormhole_quote(from_chain, to_chain, from_token, amount, amount_raw)
                 )
@@ -1960,25 +2006,15 @@ class SwapEngine:
             charge_platform_fee = bool(platform_fee_bps and settings.fee_collector_address)
 
             # CoW: gasless, MEV-protected same-chain EVM swaps.
-            if self._is_cow_route(from_chain, to_chain) and not charge_platform_fee:
-                tasks.append(
-                    self._get_cow_quote(
-                        from_chain,
-                        from_token,
-                        to_token,
-                        amount,
-                        amount_raw,
-                        from_address,
-                        to_address,
-                    )
-                )
-            elif self._is_cow_route(from_chain, to_chain) and charge_platform_fee:
-                # CoW can't carry our fee, so it's excluded from selection —
-                # but we still fetch it comparison-only, to see whether the
-                # intent-based route would have beaten our fee-charging
-                # route and by how much (telemetry below deducts the fee
-                # from its output for a fair, apples-to-apples comparison).
-                counterfactual_tasks.append(
+            if self._is_cow_route(from_chain, to_chain):
+                # CoW can't carry our fee and its executor is incomplete, so
+                # it's excluded from selection in either case — but we still
+                # fetch it comparison-only, to see whether the intent-based
+                # route would have beaten ours and by how much (telemetry
+                # below deducts any fee we charge from its output for a
+                # fair, apples-to-apples comparison).
+                cow_selectable = self._can_execute("cow") and not charge_platform_fee
+                (tasks if cow_selectable else counterfactual_tasks).append(
                     self._get_cow_quote(
                         from_chain,
                         from_token,
@@ -1990,7 +2026,11 @@ class SwapEngine:
                     )
                 )
             # Socket: super-aggregator fallback across many EVM chains.
-            if self._is_socket_route(from_chain, to_chain) and not charge_platform_fee:
+            if (
+                self._can_execute("socket")
+                and self._is_socket_route(from_chain, to_chain)
+                and not charge_platform_fee
+            ):
                 tasks.append(
                     self._get_socket_quote(
                         from_chain,
@@ -2196,7 +2236,7 @@ class SwapEngine:
             # Deduct our platform fee from CoW's output for a fair,
             # apples-to-apples comparison — CoW can't carry the fee param,
             # so its raw quote is otherwise an unfair (fee-free) baseline.
-            fee_frac = (platform_fee_bps or 0) / 10_000.0
+            fee_frac = (platform_fee_bps or 0) / 10_000.0 if settings.fee_collector_address else 0.0
             cf_quotes = [
                 replace(q, to_amount_human=q.to_amount_human * (1 - fee_frac)) for q in cf_quotes
             ]
@@ -3789,6 +3829,7 @@ class SwapEngine:
         amount_raw: str,
         from_address: str,
         to_address: Optional[str],
+        slippage: float = 0.5,
     ) -> SwapQuote:
         """Across Protocol quote (intent-based cross-chain)."""
         quote = await self.across.get_quote(
@@ -3805,6 +3846,11 @@ class SwapEngine:
         raw_quote = dict(quote.raw_quote or {})
         if to_address:
             raw_quote["recipient"] = to_address
+        # Execution re-quotes, and relayer fees move, so the floor the user
+        # approves is the quoted output less their slippage. The executor
+        # refuses to deposit below it.
+        slippage_bps = min(10_000, max(0, round(slippage * 100)))
+        to_amount_min = int(quote.to_amount) * (10_000 - slippage_bps) // 10_000
         return SwapQuote(
             provider="across",
             from_chain=from_chain,
@@ -3815,7 +3861,7 @@ class SwapEngine:
             from_amount_human=quote.from_amount_human,
             to_amount=quote.to_amount,
             to_amount_human=quote.to_amount_human,
-            to_amount_min=quote.to_amount,
+            to_amount_min=str(to_amount_min),
             gas_cost_usd=quote.gas_cost_usd,
             fee_cost_usd=quote.relay_fee_usd,
             total_cost_usd=quote.total_cost_usd,
@@ -4127,7 +4173,9 @@ class SwapEngine:
             )
 
         # CCIP for same-token cross-chain EVM
-        if self._is_ccip_route(from_chain, to_chain, from_token, to_token):
+        if self._can_execute("ccip") and self._is_ccip_route(
+            from_chain, to_chain, from_token, to_token
+        ):
             tasks.append(
                 self._get_ccip_quote(
                     from_chain, to_chain, from_token, amount, from_address, to_address
@@ -4144,7 +4192,14 @@ class SwapEngine:
         if self._is_across_route(from_chain, to_chain, from_token, to_token):
             tasks.append(
                 self._get_across_quote(
-                    from_chain, to_chain, from_token, amount, amount_raw, from_address, to_address
+                    from_chain,
+                    to_chain,
+                    from_token,
+                    amount,
+                    amount_raw,
+                    from_address,
+                    to_address,
+                    slippage,
                 )
             )
 
@@ -4165,13 +4220,15 @@ class SwapEngine:
             )
 
         # Wormhole — cross-chain incl. EVM->Solana (Solana->EVM gated, #250)
-        if self._is_wormhole_route(from_chain, to_chain, from_token, to_token):
+        if self._can_execute("wormhole") and self._is_wormhole_route(
+            from_chain, to_chain, from_token, to_token
+        ):
             tasks.append(
                 self._get_wormhole_quote(from_chain, to_chain, from_token, amount, amount_raw)
             )
 
         # CoW — gasless, MEV-protected same-chain EVM
-        if self._is_cow_route(from_chain, to_chain):
+        if self._can_execute("cow") and self._is_cow_route(from_chain, to_chain):
             tasks.append(
                 self._get_cow_quote(
                     from_chain, from_token, to_token, amount, amount_raw, from_address, to_address
@@ -4179,7 +4236,7 @@ class SwapEngine:
             )
 
         # Socket — super-aggregator across many EVM chains
-        if self._is_socket_route(from_chain, to_chain):
+        if self._can_execute("socket") and self._is_socket_route(from_chain, to_chain):
             tasks.append(
                 self._get_socket_quote(
                     from_chain,
@@ -4350,6 +4407,19 @@ class SwapEngine:
                 f"No executor is wired for provider '{quote.provider}' -- refusing to execute. "
                 "Executing it through another provider's executor would sign a transaction "
                 "that does not match this quote."
+            )
+        if quote.provider in INCOMPLETE_EXECUTION_PROVIDERS:
+            raise SwapError(
+                f"Execution through '{quote.provider}' is not available yet. "
+                "Please request a fresh quote."
+            )
+        # Same rules as quoting (switch on, same token, not native ETH, known
+        # chains), because the quote may be caller-supplied.
+        if quote.provider == "across" and not self._is_across_route(
+            quote.from_chain, quote.to_chain, quote.from_token, quote.to_token
+        ):
+            raise SwapError(
+                "This route is not available through Across. Please request a fresh quote."
             )
 
         # Hard backstop BEFORE any provider dispatch: allowlist-gated tokens
@@ -7339,48 +7409,74 @@ class SwapEngine:
             from_address=wallet_data["address"],
             to_address=recipient,
         )
+        self._assert_fresh_min_out_acceptable(quote, across_quote.to_amount, "Across")
 
-        # Check if token needs approval (not ETH)
-        if (
-            quote.from_token.upper() not in ["ETH", "WETH"]
-            or self.across.get_token_address(quote.from_token, quote.from_chain)
-            != "0x0000000000000000000000000000000000000000"
-        ):
-            # Approve token for SpokePool
-            token_address = self.across.get_token_address(quote.from_token, quote.from_chain)
+        # Build the deposit (to the intended recipient) before approving, so a
+        # malformed quote fails here rather than after gas is spent.
+        deposit_tx = self.across.build_deposit_calldata(
+            across_quote,
+            wallet_data["address"],
+            to_address=recipient,
+        )
 
-            erc20_approve_abi = [
-                {
-                    "inputs": [
-                        {"name": "spender", "type": "address"},
-                        {"name": "amount", "type": "uint256"},
-                    ],
-                    "name": "approve",
-                    "outputs": [{"name": "", "type": "bool"}],
-                    "stateMutability": "nonpayable",
-                    "type": "function",
-                }
-            ]
+        # Approve the SpokePool. Always an ERC-20: native ETH never gets here.
+        sender = Web3.to_checksum_address(wallet_data["address"])
+        spender = Web3.to_checksum_address(across_quote.spoke_pool)
+        token_addr = Web3.to_checksum_address(
+            self.across.get_token_address(quote.from_token, quote.from_chain)
+        )
+        amount_needed = int(quote.from_amount)
+        erc20_abi = [
+            {
+                "inputs": [
+                    {"name": "owner", "type": "address"},
+                    {"name": "spender", "type": "address"},
+                ],
+                "name": "allowance",
+                "outputs": [{"name": "", "type": "uint256"}],
+                "stateMutability": "view",
+                "type": "function",
+            },
+            {
+                "inputs": [
+                    {"name": "spender", "type": "address"},
+                    {"name": "amount", "type": "uint256"},
+                ],
+                "name": "approve",
+                "outputs": [{"name": "", "type": "bool"}],
+                "stateMutability": "nonpayable",
+                "type": "function",
+            },
+        ]
+        token_contract = web3.eth.contract(address=token_addr, abi=erc20_abi)
+        current_allowance = await asyncio.to_thread(
+            lambda: token_contract.functions.allowance(sender, spender).call()
+        )
 
-            token_contract = web3.eth.contract(
-                address=Web3.to_checksum_address(token_address), abi=erc20_approve_abi
+        if current_allowance < amount_needed:
+            nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+            gas_price = await asyncio.to_thread(lambda: web3.eth.gas_price)
+            # USDT mainnet: approve() reverts non-zero -> non-zero.
+            nonce = await self._send_reset_approval_if_needed(
+                web3=web3,
+                token_contract=token_contract,
+                token_addr=token_addr,
+                spender=spender,
+                current_allowance=current_allowance,
+                sender=sender,
+                chain_id=chain.chain_id,
+                gas_price=gas_price,
+                nonce=nonce,
+                wallet=wallet,
+                always_exact=True,
             )
-
-            approve_data = token_contract.encode_abi(
-                "approve",
-                args=[Web3.to_checksum_address(across_quote.spoke_pool), int(quote.from_amount)],
-            )
-
-            nonce = await asyncio.to_thread(
-                lambda: web3.eth.get_transaction_count(wallet_data["address"])
-            )
-            await record_intended_nonce(nonce, wallet_data["address"])
+            await record_intended_nonce(nonce, sender)
             approve_tx = {
-                "to": Web3.to_checksum_address(token_address),
-                "data": approve_data,
+                "to": token_addr,
+                "data": token_contract.encode_abi("approve", args=[spender, amount_needed]),
                 "value": 0,
                 "gas": 60000,
-                "gasPrice": await asyncio.to_thread(lambda: web3.eth.gas_price),
+                "gasPrice": gas_price,
                 "nonce": nonce,
                 "chainId": chain.chain_id,
             }
@@ -7394,22 +7490,15 @@ class SwapEngine:
             )
             logger.info(f"Across approval tx: {approve_hash.hex()}")
 
-            # Wait for approval
-            await asyncio.to_thread(
+            receipt = await asyncio.to_thread(
                 lambda: web3.eth.wait_for_transaction_receipt(approve_hash, timeout=120)
             )
+            if receipt["status"] != 1:
+                # Abort before the deposit, which would only revert and burn gas.
+                raise SwapError(f"Across ERC20 approval failed (tx: {approve_hash.hex()})")
 
-        # Build deposit transaction — deposit to the intended recipient.
-        deposit_tx = self.across.build_deposit_calldata(
-            across_quote,
-            wallet_data["address"],
-            to_address=recipient,
-        )
-
-        nonce = await asyncio.to_thread(
-            lambda: web3.eth.get_transaction_count(wallet_data["address"])
-        )
-        await record_intended_nonce(nonce, wallet_data["address"])
+        nonce = await asyncio.to_thread(lambda: web3.eth.get_transaction_count(sender))
+        await record_intended_nonce(nonce, sender)
         deposit_tx["gas"] = 300000
         deposit_tx["gasPrice"] = await asyncio.to_thread(lambda: web3.eth.gas_price)
         deposit_tx["nonce"] = nonce
