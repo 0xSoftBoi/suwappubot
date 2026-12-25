@@ -50,6 +50,11 @@ _STARKNET_FAILURE_COOLDOWN_SECONDS = 30.0
 # in flight at least this long (the balance path's per-call budget is 4 s).
 _STARKNET_SLOW_CANCEL_SECONDS = 2.0
 
+# Never-activated TRON addresses whose TRC20 contracts all answered zero. Most users
+# have one, and asking every contract again on each refresh would use up TronGrid's quota.
+_TRON_EMPTY_UNTIL: dict[str, float] = {}
+_TRON_EMPTY_TTL_SECONDS = 300.0
+
 # Solana token program ids — one getTokenAccountsByOwner per program returns
 # every token account the owner has, so a portfolio fetch is 3 RPC calls
 # (getBalance + classic SPL + Token-2022) instead of one call per mint.
@@ -1085,7 +1090,9 @@ class WalletService:
                 f"fetching SOL for {address[:8]}...",
             )
             lamports = (native.get("result") or {}).get("value")
-            if isinstance(lamports, int) and lamports > 0:
+            if not isinstance(lamports, int):
+                raise ConnectionError("Solana RPC answered without a balance")
+            if lamports > 0:
                 balances["SOL"] = lamports / 1e9
 
             for program_id in SOLANA_TOKEN_PROGRAM_IDS:
@@ -1099,7 +1106,10 @@ class WalletService:
                     },
                     f"fetching token accounts for {address[:8]}...",
                 )
-                for account in (result.get("result") or {}).get("value") or []:
+                accounts = (result.get("result") or {}).get("value")
+                if not isinstance(accounts, list):
+                    raise ConnectionError("Solana RPC answered without token accounts")
+                for account in accounts:
                     try:
                         info = account["account"]["data"]["parsed"]["info"]
                         symbol = mint_to_symbol.get(info.get("mint"))
@@ -1233,21 +1243,69 @@ class WalletService:
             async with session.get(f"{rpc_url}/v1/accounts/{address}") as resp:
                 if resp.status != 200:
                     raise ConnectionError(f"TronGrid HTTP {resp.status}")
-                accounts = (await resp.json()).get("data")
-        if not isinstance(accounts, list):
+                result = await resp.json()
+        accounts = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(accounts, list) or result.get("success") is False:
             raise ConnectionError("TronGrid answered without account data")
-        if not accounts:
-            return {}  # never activated
 
-        raw_by_contract = {"native": int(accounts[0].get("balance") or 0)}
-        for entry in accounts[0].get("trc20") or []:
-            raw_by_contract.update({contract: int(raw) for contract, raw in entry.items()})
+        if accounts:
+            raw_by_contract = {"native": int(accounts[0].get("balance") or 0)}
+            for entry in accounts[0].get("trc20") or []:
+                raw_by_contract.update({contract: int(raw) for contract, raw in entry.items()})
+        else:
+            # Not activated: it has no TRX, but it can hold TRC20 tokens, because
+            # receiving them does not activate an address. Only the contracts know.
+            if _TRON_EMPTY_UNTIL.get(address, 0.0) > time.monotonic():
+                return {}
+            contracts = [
+                token.addresses["tron"]
+                for token in TOKENS.values()
+                if token.addresses.get("tron", "native") != "native"
+            ]
+            raws = await asyncio.gather(
+                *(self._get_trc20_balance_raw(rpc_url, c, address) for c in contracts)
+            )
+            raw_by_contract = dict(zip(contracts, raws))
+            if any(raws):
+                _TRON_EMPTY_UNTIL.pop(address, None)
+            else:
+                _TRON_EMPTY_UNTIL[address] = time.monotonic() + _TRON_EMPTY_TTL_SECONDS
         balances: dict[str, float] = {}
         for symbol, token in TOKENS.items():
             raw = raw_by_contract.get(token.addresses.get("tron", ""), 0)
             if raw > 0:
                 balances[symbol] = raw / 10 ** get_token_decimals(symbol, "tron")
         return balances
+
+    async def _get_trc20_balance_raw(self, rpc_url: str, contract: str, address: str) -> int:
+        """balanceOf(address) on a TRC20 contract, in base units.
+
+        Works for addresses that were never activated. Raises ConnectionError
+        unless the contract answered with a number.
+        """
+        from bot.services.sunswap_api import _tron_address_to_hex
+
+        payload = {
+            "owner_address": "T9yD14Nj9j7xAB4dbGeiX9h8unkKHxuWwb",  # zero address: a view call
+            "contract_address": contract,
+            "function_selector": "balanceOf(address)",
+            "parameter": _tron_address_to_hex(address),
+            "visible": True,
+        }
+        async with self._http_session() as session:
+            async with session.post(
+                f"{rpc_url}/wallet/triggerconstantcontract", json=payload
+            ) as resp:
+                if resp.status != 200:
+                    raise ConnectionError(f"TronGrid balanceOf HTTP {resp.status}")
+                data = await resp.json()
+        try:
+            outcome, word = data["result"], data["constant_result"][0]
+            if outcome.get("result") is True and "message" not in outcome and len(word) == 64:
+                return int(word, 16)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+            pass
+        raise ConnectionError("TronGrid balanceOf gave no balance")
 
     # === Starknet ===
 
@@ -1340,10 +1398,15 @@ class WalletService:
             )
         raise ConnectionError(f"All Starknet RPCs failed for {method}: {last_error}")
 
-    async def get_starknet_token_balance_raw(self, token_symbol: str, address: str) -> int:
+    async def get_starknet_token_balance_raw(
+        self, token_symbol: str, address: str, *, strict: bool = False
+    ) -> int:
         """Get an ERC-20 token balance on Starknet as the integer u256 base units.
 
         Exact (no float round-trip) — use this for any on-chain amount math.
+
+        strict raises ConnectionError for every answer that is not a balance (an
+        RPC error, a malformed result), so it can't be taken for an empty wallet.
         """
         token_address = get_token_address(token_symbol, "starknet")
         if not token_address:
@@ -1361,6 +1424,8 @@ class WalletService:
                     "latest",
                 ],
             )
+            if strict and not (isinstance(result, list) and len(result) == 2):
+                raise ConnectionError(f"Starknet gave no {token_symbol} balance")
             if isinstance(result, dict) and "error" in result:
                 return 0
             if not isinstance(result, list) or not result:
@@ -1372,12 +1437,16 @@ class WalletService:
         except ConnectionError:
             raise  # Let RPC errors propagate to _safe_call
         except Exception as e:
+            if strict:
+                raise ConnectionError(f"Starknet {token_symbol} balance unreadable: {e}") from e
             logger.warning(f"Failed to fetch Starknet {token_symbol} balance: {e}")
             return 0
 
-    async def get_starknet_token_balance(self, token_symbol: str, address: str) -> float:
+    async def get_starknet_token_balance(
+        self, token_symbol: str, address: str, *, strict: bool = False
+    ) -> float:
         """Get an ERC-20 token balance on Starknet via starknet_call balanceOf (float, display)."""
-        raw = await self.get_starknet_token_balance_raw(token_symbol, address)
+        raw = await self.get_starknet_token_balance_raw(token_symbol, address, strict=strict)
         decimals = get_token_decimals(token_symbol, "starknet")
         return raw / (10**decimals)
 
@@ -1952,7 +2021,11 @@ class WalletService:
                     for token_symbol, token in TOKENS.items():
                         if "starknet" in token.addresses:
                             tasks.append(
-                                _safe_call(self.get_starknet_token_balance(token_symbol, address))
+                                _safe_call(
+                                    self.get_starknet_token_balance(
+                                        token_symbol, address, strict=True
+                                    )
+                                )
                             )
                             task_keys.append(token_symbol)
 
@@ -1964,6 +2037,8 @@ class WalletService:
 
                     if chain_balances:
                         balances["starknet"] = chain_balances
+                    if None in results:
+                        balances["_rpc_failed"] = True  # partial: don't cache as truth
                     _note_reading("starknet", chain_balances, dict(zip(task_keys, results)))
 
         except asyncio.TimeoutError:
