@@ -16,8 +16,11 @@ import type {
   SwapBuildResult,
   SwapRecordRequest,
   SwapRecordResult,
-  TerminalSwap,
   TerminalSwapDetail,
+  SwapHistoryPage,
+  SwapHistoryQuery,
+  SwapHistorySort,
+  SwapHistorySummary,
   CopilotResponse,
   PasskeyAuthInitResponse,
   PasskeyAuthCompleteResponse,
@@ -168,6 +171,12 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     }
   }
   return res.json()
+}
+
+function swapHistoryParams(query: SwapHistoryQuery): URLSearchParams {
+  const params = new URLSearchParams()
+  for (const [key, value] of Object.entries(query)) if (value) params.set(key, value)
+  return params
 }
 
 const LEND_CHAIN_NAMES: Record<number, string> = {
@@ -438,8 +447,16 @@ export const api = {
 
   // Swap history for the current session (JWT auth) — terminal/external-wallet
   // users can't reach the Telegram-only /users/me/swaps, so this is the parallel.
-  getSwaps(limit = 25) {
-    return request<TerminalSwap[]>(`/webapp/swaps?limit=${limit}`)
+  getSwapHistory(query: SwapHistoryQuery, sort: SwapHistorySort, offset: number, limit = 25) {
+    const params = swapHistoryParams(query)
+    params.set('sort', sort)
+    params.set('offset', String(offset))
+    params.set('limit', String(limit))
+    return request<SwapHistoryPage>(`/webapp/swaps/history?${params}`)
+  },
+
+  getSwapSummary(query: SwapHistoryQuery) {
+    return request<SwapHistorySummary>(`/webapp/swaps/summary?${swapHistoryParams(query)}`)
   },
 
   // Live status of one of the session user's swaps; 404 for anyone else's.

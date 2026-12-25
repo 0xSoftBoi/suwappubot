@@ -172,23 +172,86 @@ export interface SwapRecordResult {
   explorerUrl?: string
 }
 
-export interface TerminalSwap {
+export type SwapHistoryStatus = 'completed' | 'pending' | 'failed' | 'cancelled' | 'unverified'
+export type SwapHistorySort = 'newest' | 'oldest' | 'largest' | 'best_pnl'
+
+/** Why a swap has no realized PnL figure. */
+export type SwapPnlUnknownReason =
+  | 'not_completed'
+  | 'purchase'
+  | 'no_cost_basis'
+  | 'partial_cost_basis'
+  | 'unpriced_cost_basis'
+  | 'no_usd_value'
+  | 'history_too_long'
+
+/** One swap from GET /webapp/swaps/history. null always means "not known". */
+export interface SwapHistoryItem {
   id: string
+  status: string
   fromChain: string
+  fromChainName: string
   toChain: string
+  toChainName: string
   fromToken: string
   toToken: string
-  fromAmount: string
-  toAmount?: string
-  fromAmountUsd?: number
-  toAmountUsd?: number
-  status: string
-  txHash?: string
-  bridgeTxHash?: string
-  destinationTxHash?: string
-  createdAt: string
-  completedAt?: string
-  errorMessage?: string
+  /** Human units, full precision. */
+  fromAmount: string | null
+  toAmount: string | null
+  /** true when toAmount is what the quote promised, not what was seen to arrive. */
+  toAmountIsQuote: boolean
+  valueUsd: number | null
+  fromAmountUsd: number | null
+  toAmountUsd: number | null
+  realizedPnlUsd: number | null
+  realizedPnlPercent: number | null
+  pnlUnknownReason: SwapPnlUnknownReason | null
+  provider: string | null
+  txHash: string | null
+  txUrl: string | null
+  bridgeTxHash: string | null
+  destinationTxHash: string | null
+  destinationTxUrl: string | null
+  createdAt: string | null
+  completedAt: string | null
+  durationSeconds: number | null
+  failureReason: string | null
+}
+
+export interface SwapHistoryPage {
+  items: SwapHistoryItem[]
+  total: number
+  nextOffset: number | null
+}
+
+/** Totals for every swap matching the filters (GET /webapp/swaps/summary). */
+export interface SwapHistorySummary {
+  swapCount: number
+  completedCount: number
+  volumeUsd: number | null
+  volumeUnknownCount: number
+  realizedPnlUsd: number | null
+  realizedCostUsd: number | null
+  pnlCount: number
+  pnlUnknownCount: number
+  unverifiedCount: number
+  topPair: { fromToken: string; toToken: string; count: number } | null
+  topChain: { id: string; name: string; count: number } | null
+  /** true when the totals cover only the most recent matching swaps. */
+  truncated: boolean
+  /** Every chain the user has swapped on, whatever the filters. */
+  chains: { id: string; name: string }[]
+}
+
+/** Server-side filters shared by the history page and its summary. */
+export interface SwapHistoryQuery {
+  chain?: string
+  status?: SwapHistoryStatus
+  /** ISO timestamp, inclusive. */
+  from?: string
+  /** ISO timestamp, exclusive. */
+  before?: string
+  token?: string
 }
 
 /** One swap from GET /webapp/swaps/{id}. Amounts are human-scaled. */
