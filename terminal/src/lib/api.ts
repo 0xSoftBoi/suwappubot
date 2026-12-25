@@ -65,6 +65,7 @@ import type {
   Alert,
   AlertsConfig,
   CreateAlertParams,
+  DCAConfig,
   DCAOrder,
   CreateDCAParams,
   LimitOrder,
@@ -793,6 +794,10 @@ export const api = {
     return request<DCAOrder[]>('/webapp/dca/orders')
   },
 
+  getDCAConfig() {
+    return request<DCAConfig>('/webapp/dca/config')
+  },
+
   createDCAOrder(params: CreateDCAParams) {
     return request<DCAOrder>('/webapp/dca/orders', {
       method: 'POST',
@@ -806,6 +811,10 @@ export const api = {
 
   pauseDCAOrder(orderId: string) {
     return request<void>(`/webapp/dca/orders/${orderId}/pause`, { method: 'POST' })
+  },
+
+  resumeDCAOrder(orderId: string) {
+    return request<DCAOrder>(`/webapp/dca/orders/${orderId}/resume`, { method: 'POST' })
   },
 
   // Limit Orders — real routes: GET/POST /webapp/me/limit-orders, DELETE /webapp/me/limit-orders/:id

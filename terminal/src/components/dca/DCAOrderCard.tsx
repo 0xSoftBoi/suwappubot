@@ -1,92 +1,184 @@
+import { useState } from 'react'
 import type { DCAOrder } from '../../types/api'
+import { describeInterval, formatPlanAmount, formatPlanDate } from '../../lib/dcaPlan'
+import { TerminalButton, TerminalStatusPill } from '../foundation'
+
+type Action = 'pause' | 'resume' | 'cancel'
 
 interface Props {
   order: DCAOrder
+  chainName?: string
+  pending: Action | null
+  // Why resuming is not possible right now; null when it is.
+  resumeBlocked: string | null
   onPause: (id: string) => void
+  onResume: (id: string) => void
   onCancel: (id: string) => void
 }
 
-const frequencyLabels: Record<string, string> = {
-  hourly: 'Hourly',
-  daily: 'Daily',
-  weekly: 'Weekly',
-  monthly: 'Monthly',
+const statusLabels: Record<DCAOrder['status'], string> = {
+  active: 'Active',
+  paused: 'Paused',
+  completed: 'Completed',
+  cancelled: 'Cancelled',
 }
 
-function formatCountdown(nextExecution?: string): string {
-  if (!nextExecution) return '--'
-  const diff = new Date(nextExecution).getTime() - Date.now()
-  if (diff <= 0) return 'Now'
-  const hours = Math.floor(diff / 3_600_000)
-  const mins = Math.floor((diff % 3_600_000) / 60_000)
-  if (hours > 24) return `${Math.floor(hours / 24)}d ${hours % 24}h`
-  if (hours > 0) return `${hours}h ${mins}m`
-  return `${mins}m`
-}
-
-export function DCAOrderCard({ order, onPause, onCancel }: Props) {
-  const progress = order.totalOrders > 0 ? (order.completedOrders / order.totalOrders) * 100 : 0
+export function DCAOrderCard({
+  order,
+  chainName,
+  pending,
+  resumeBlocked,
+  onPause,
+  onResume,
+  onCancel,
+}: Props) {
+  const [confirming, setConfirming] = useState<'resume' | 'cancel' | null>(null)
+  const isOpen = order.status === 'active' || order.status === 'paused'
+  const pair = `${order.fromToken} → ${order.toToken}`
+  const progress = order.totalOrders
+    ? Math.min(100, (order.completedOrders / order.totalOrders) * 100)
+    : null
+  const nextIsAhead = !!order.nextExecution && new Date(order.nextExecution).getTime() > Date.now()
+  const nextText = nextIsAhead ? formatPlanDate(order.nextExecution) : 'Within a minute'
+  const buttonClass = 'min-h-[36px] flex-1'
 
   return (
-    <div className="bg-terminal-bg rounded-lg p-3 border border-terminal-border hover:border-terminal-border-active transition-colors">
-      <div className="flex items-center justify-between mb-2">
-        <div className="flex items-center gap-2">
-          <span className="text-sm font-semibold text-terminal-text">
-            {order.fromToken} → {order.toToken}
-          </span>
-          <span className="px-1.5 py-0.5 text-[10px] rounded-full bg-terminal-accent/15 text-terminal-accent border border-terminal-accent/30">
-            {frequencyLabels[order.frequency] || order.frequency}
-          </span>
+    <article
+      aria-label={`${pair} plan, ${statusLabels[order.status]}`}
+      className="terminal-theme-card grid gap-2 p-[var(--terminal-space-card)]"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="text-sm font-semibold text-terminal-text">{pair}</div>
+          <div className="tnum text-[12px] text-terminal-text-muted">
+            {formatPlanAmount(order.amountPerOrder, order.fromToken)} ·{' '}
+            {describeInterval(order.intervalHours)} · {chainName ?? order.chain}
+          </div>
         </div>
-        <span className="text-xs text-terminal-text-muted">
-          Next: {formatCountdown(order.nextExecution)}
-        </span>
+        <TerminalStatusPill tone={order.status === 'active' ? 'accent' : 'neutral'}>
+          {statusLabels[order.status]}
+        </TerminalStatusPill>
       </div>
 
-      <div className="mb-2">
-        <div className="flex justify-between text-[10px] text-terminal-text-muted mb-1">
-          <span>{order.completedOrders}/{order.totalOrders} orders</span>
-          <span>{progress.toFixed(0)}%</span>
-        </div>
-        <div className="h-1.5 bg-terminal-border rounded-full overflow-hidden">
-          <div
-            className="h-full rounded-full bg-terminal-accent transition-all"
-            style={{ width: `${progress}%` }}
-          />
-        </div>
-      </div>
-
-      <div className="flex justify-between text-xs mb-2">
-        <div>
-          <span className="text-terminal-text-muted">Per order: </span>
-          <span className="font-mono text-terminal-text">${order.amountPerOrder.toLocaleString()}</span>
-        </div>
-        <div>
-          <span className="text-terminal-text-muted">Invested: </span>
-          <span className="font-mono text-terminal-text">${order.totalInvested.toLocaleString()}</span>
-        </div>
-      </div>
-
-      {order.status === 'active' && (
-        <div className="flex gap-2">
-          <button
-            onClick={() => onPause(order.id)}
-            className="flex-1 text-[11px] py-1 rounded border border-terminal-border text-terminal-text-muted hover:text-terminal-text hover:border-terminal-border-active transition-colors"
-          >
-            Pause
-          </button>
-          <button
-            onClick={() => onCancel(order.id)}
-            className="flex-1 text-[11px] py-1 rounded border border-bear/30 text-bear/70 hover:text-bear hover:border-bear transition-colors"
-          >
-            Cancel
-          </button>
+      {progress !== null && (
+        <div
+          role="progressbar"
+          aria-label="Buys done"
+          aria-valuemin={0}
+          aria-valuemax={order.totalOrders ?? undefined}
+          aria-valuenow={order.completedOrders}
+          className="h-1.5 overflow-hidden rounded-full bg-terminal-border"
+        >
+          <div className="h-full rounded-full bg-terminal-accent" style={{ width: `${progress}%` }} />
         </div>
       )}
 
-      {order.status === 'paused' && (
-        <div className="text-center text-[11px] text-terminal-text-muted py-1">Paused</div>
+      <dl className="tnum grid grid-cols-2 gap-x-3 gap-y-1 text-[12px]">
+        <div>
+          <dt className="text-terminal-text-muted">Buys done</dt>
+          <dd className="text-terminal-text">
+            {order.totalOrders
+              ? `${order.completedOrders} of ${order.totalOrders}`
+              : `${order.completedOrders}, no end set`}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-terminal-text-muted">Spent</dt>
+          <dd className="text-terminal-text">
+            {formatPlanAmount(order.totalInvested, order.fromToken)}
+            {order.totalAmount && ` of ${formatPlanAmount(order.totalAmount, order.fromToken)}`}
+          </dd>
+        </div>
+        {isOpen && (
+          <div className="col-span-2">
+            <dt className="text-terminal-text-muted">Next buy</dt>
+            <dd className="text-terminal-text">
+              {order.status === 'active' ? nextText : 'None while paused'}
+            </dd>
+          </div>
+        )}
+      </dl>
+
+      {order.lastError && (
+        <p className="break-words rounded-[var(--terminal-radius-card)] border border-terminal-warn/40 bg-terminal-warn/10 px-2.5 py-1.5 text-[12px] leading-[1.5] text-terminal-text">
+          Problem{order.lastErrorAt ? ` on ${formatPlanDate(order.lastErrorAt)}` : ''}: {order.lastError}
+          {order.status === 'active' && ` Next try: ${nextIsAhead ? nextText : 'within a minute'}.`}
+        </p>
       )}
-    </div>
+
+      {isOpen &&
+        (confirming ? (
+          <div role="group" aria-label="Confirm" className="grid gap-2">
+            <p className="text-[12px] leading-[1.5] text-terminal-text">
+              {confirming === 'cancel'
+                ? 'Cancel this plan? It can’t be restarted. A buy that is already being sent will still finish.'
+                : `Resume automatic buys? The next one, ${formatPlanAmount(order.amountPerOrder, order.fromToken)}, runs ${
+                    nextIsAhead ? `on ${nextText}` : 'within a minute'
+                  }.`}
+            </p>
+            <div className="flex gap-2">
+              <TerminalButton
+                type="button"
+                variant="secondary"
+                autoFocus
+                className={buttonClass}
+                onClick={() => setConfirming(null)}
+              >
+                Go back
+              </TerminalButton>
+              <TerminalButton
+                type="button"
+                className={buttonClass}
+                disabled={pending !== null}
+                onClick={() => {
+                  setConfirming(null)
+                  if (confirming === 'cancel') onCancel(order.id)
+                  else onResume(order.id)
+                }}
+              >
+                {confirming === 'cancel' ? 'Cancel plan' : 'Resume'}
+              </TerminalButton>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="flex gap-2">
+              {order.status === 'active' ? (
+                <TerminalButton
+                  type="button"
+                  variant="secondary"
+                  className={buttonClass}
+                  disabled={pending !== null}
+                  onClick={() => onPause(order.id)}
+                >
+                  {pending === 'pause' ? 'Pausing…' : 'Pause'}
+                </TerminalButton>
+              ) : (
+                <TerminalButton
+                  type="button"
+                  variant="secondary"
+                  className={buttonClass}
+                  disabled={pending !== null || resumeBlocked !== null}
+                  onClick={() => setConfirming('resume')}
+                >
+                  {pending === 'resume' ? 'Resuming…' : 'Resume'}
+                </TerminalButton>
+              )}
+              <TerminalButton
+                type="button"
+                variant="secondary"
+                className={buttonClass}
+                disabled={pending !== null}
+                onClick={() => setConfirming('cancel')}
+              >
+                {pending === 'cancel' ? 'Cancelling…' : 'Cancel'}
+              </TerminalButton>
+            </div>
+            {order.status === 'paused' && resumeBlocked && (
+              <p className="text-[11px] text-terminal-text-muted">{resumeBlocked}</p>
+            )}
+          </>
+        ))}
+    </article>
   )
 }

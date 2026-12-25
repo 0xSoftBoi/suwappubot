@@ -6,6 +6,7 @@ import {
 	serial,
 	text,
 	timestamp,
+	uniqueIndex,
 	varchar,
 } from 'drizzle-orm/pg-core'
 import { users } from './users'
@@ -64,6 +65,26 @@ export const dcaExecutions = pgTable('dca_executions', {
 	txHash: varchar('tx_hash', { length: 100 }),
 	executedAt: timestamp('executed_at').defaultNow(),
 })
+
+// Mirrors the Python DCAPlanDetail (bot/models/advanced.py); Python create_all
+// owns the DDL.
+export const dcaPlanDetails = pgTable(
+	'dca_plan_details',
+	{
+		id: serial('id').primaryKey(),
+		dcaOrderId: integer('dca_order_id').notNull().unique(),
+		userId: integer('user_id')
+			.notNull()
+			.references(() => users.id),
+		idempotencyKey: varchar('idempotency_key', { length: 128 }),
+		lastError: varchar('last_error', { length: 300 }),
+		lastErrorAt: timestamp('last_error_at'),
+		createdAt: timestamp('created_at').defaultNow(),
+	},
+	(table) => ({
+		userKeyIdx: uniqueIndex('ux_dca_plan_details_user_key').on(table.userId, table.idempotencyKey),
+	}),
+)
 
 export type DCAOrder = typeof dcaOrders.$inferSelect
 export type NewDCAOrder = typeof dcaOrders.$inferInsert

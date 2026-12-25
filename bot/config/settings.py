@@ -141,6 +141,14 @@ class Settings(BaseSettings):
         description="Enable session-key (EIP-7702 delegation) execution of agent swaps",
     )
 
+    # Lets signed-in terminal users create and resume recurring buys, which spend
+    # from their Suwappu wallet without a confirmation per buy. When False
+    # (default) existing plans keep running and can still be paused or cancelled.
+    terminal_dca_enabled: bool = Field(
+        default=False,
+        description="Allow creating and resuming DCA plans from the terminal",
+    )
+
     turnkey_base_url: str = Field(
         default="https://api.turnkey.com", description="Turnkey API base URL"
     )

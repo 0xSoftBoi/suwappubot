@@ -1,139 +1,311 @@
-import { useState, useMemo } from 'react'
-import type { DCAFrequency } from '../../types/api'
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
+import type { CreateDCAParams, DCAConfig, DCAFrequency } from '../../types/api'
+import {
+  describeInterval,
+  formatPlanAmount,
+  formatPlanDate,
+  isPlanAmount,
+  newPlanKey,
+  planDate,
+  planTotal,
+} from '../../lib/dcaPlan'
+import { TerminalButton, TerminalInset, TerminalKeyValueRow } from '../foundation'
 
 interface Props {
-  onSubmit: (data: {
-    fromToken: string
-    toToken: string
-    totalAmount: number
-    frequency: DCAFrequency
-    numberOfOrders: number
-  }) => void
+  config: DCAConfig
+  // Rejects when the plan was not created; the review step then stays open.
+  onSubmit: (data: CreateDCAParams) => Promise<unknown>
+  // Called when a review opens, so an old error does not show on a new plan.
+  onReview?: () => void
   isLoading: boolean
+  error?: string | null
 }
 
-const frequencies: { value: DCAFrequency; label: string }[] = [
-  { value: 'hourly', label: 'Hourly' },
-  { value: 'daily', label: 'Daily' },
-  { value: 'weekly', label: 'Weekly' },
-  { value: 'monthly', label: 'Monthly' },
-]
+const frequencyLabels: Record<DCAFrequency, string> = {
+  hourly: 'Hourly',
+  daily: 'Daily',
+  weekly: 'Weekly',
+  monthly: '30 days',
+}
 
-export function CreateDCAForm({ onSubmit, isLoading }: Props) {
-  const [fromToken, setFromToken] = useState('USDC')
-  const [toToken, setToToken] = useState('ETH')
-  const [totalAmount, setTotalAmount] = useState('')
+const labelClass = 'terminal-theme-caption text-[10px] uppercase text-terminal-text-muted'
+const fieldClass = 'terminal-input mt-0.5 min-h-[36px] w-full text-sm'
+
+function shortAddress(address: string): string {
+  return address.length > 12 ? `${address.slice(0, 6)}…${address.slice(-4)}` : address
+}
+
+export function CreateDCAForm({ config, onSubmit, onReview, isLoading, error }: Props) {
+  const id = useId()
+  const { chains, frequencies, limits, walletAddress } = config
+  const [chainId, setChainId] = useState(chains[0]?.id ?? '')
+  const [fromChoice, setFromChoice] = useState('USDC')
+  const [toChoice, setToChoice] = useState('ETH')
+  const [amount, setAmount] = useState('')
+  const [count, setCount] = useState('7')
   const [frequency, setFrequency] = useState<DCAFrequency>('daily')
-  const [numberOfOrders, setNumberOfOrders] = useState('7')
+  // Set while reviewing.
+  const [review, setReview] = useState<{ params: CreateDCAParams; startedAt: number } | null>(null)
+  // A request that timed out may have started the plan. The same plan therefore
+  // keeps its key until it succeeds, even if the review was closed in between.
+  const lastKey = useRef<{ plan: string; key: string } | null>(null)
+  const reviewRef = useRef<HTMLHeadingElement>(null)
 
-  const perOrder = useMemo(() => {
-    const total = parseFloat(totalAmount)
-    const orders = parseInt(numberOfOrders)
-    if (!total || !orders || orders <= 0) return 0
-    return total / orders
-  }, [totalAmount, numberOfOrders])
+  useEffect(() => {
+    if (review) reviewRef.current?.focus()
+  }, [review])
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const chain = chains.find((c) => c.id === chainId) ?? chains[0]
+  if (!chain) return null
+  // Keep the choice when the new chain has the token; otherwise use its first.
+  const fromToken = chain.fundingTokens.includes(fromChoice) ? fromChoice : (chain.fundingTokens[0] ?? '')
+  const toToken = chain.tokens.some((t) => t.symbol === toChoice)
+    ? toChoice
+    : (chain.tokens[0]?.symbol ?? '')
+
+  const buys = /^\d+$/.test(count.trim()) ? Number(count) : NaN
+  const intervalHours = frequencies.find((f) => f.id === frequency)?.intervalHours ?? 24
+  const total = planTotal(amount, buys)
+
+  let problem: string | null = null
+  if (amount.trim() && !isPlanAmount(amount)) {
+    problem = 'Enter the amount as a number, like 25 or 25.50.'
+  } else if (
+    amount.trim() &&
+    (Number(amount) < Number(limits.minPerBuy) || Number(amount) > Number(limits.maxPerBuy))
+  ) {
+    problem = `Each buy must be between ${limits.minPerBuy} and ${formatPlanAmount(limits.maxPerBuy, fromToken)}.`
+  } else if (!(buys >= limits.minBuys && buys <= limits.maxBuys)) {
+    problem = `Choose between ${limits.minBuys} and ${limits.maxBuys} buys.`
+  } else if (total !== null && Number(total) > Number(limits.maxTotal)) {
+    problem = `One plan can spend at most ${formatPlanAmount(limits.maxTotal, fromToken)}.`
+  }
+  const ready = !problem && total !== null && isPlanAmount(amount) && !!fromToken && !!toToken
+
+  const openReview = (e: FormEvent) => {
     e.preventDefault()
-    const totalNum = parseFloat(totalAmount)
-    const ordersInt = parseInt(numberOfOrders, 10)
-    if (!fromToken || !toToken || isNaN(totalNum) || totalNum <= 0 || isNaN(ordersInt) || ordersInt < 1) return
-    onSubmit({
-      fromToken: fromToken.toUpperCase(),
-      toToken: toToken.toUpperCase(),
-      totalAmount: totalNum,
+    if (!ready) return
+    const plan = {
+      chain: chain.id,
+      fromToken,
+      toToken,
+      amountPerOrder: amount.trim(),
       frequency,
-      numberOfOrders: ordersInt,
+      numberOfOrders: buys,
+    }
+    const fingerprint = JSON.stringify(plan)
+    if (lastKey.current?.plan !== fingerprint) {
+      lastKey.current = { plan: fingerprint, key: newPlanKey() }
+    }
+    onReview?.()
+    setReview({
+      startedAt: Date.now(),
+      params: { ...plan, idempotencyKey: lastKey.current.key },
     })
-    setTotalAmount('')
-    setNumberOfOrders('7')
+  }
+
+  const confirm = async () => {
+    if (!review || isLoading) return
+    try {
+      await onSubmit(review.params)
+      lastKey.current = null
+      setReview(null)
+      setAmount('')
+    } catch {
+      // The parent shows the error; the review stays open for a retry.
+    }
+  }
+
+  if (review) {
+    const { params, startedAt } = review
+    const spend = formatPlanAmount(params.amountPerOrder, params.fromToken)
+    const planned = formatPlanAmount(
+      planTotal(params.amountPerOrder, params.numberOfOrders),
+      params.fromToken,
+    )
+    return (
+      <TerminalInset className="grid gap-3">
+        <h4
+          ref={reviewRef}
+          tabIndex={-1}
+          className="text-sm font-semibold text-terminal-text outline-none"
+        >
+          Review your plan
+        </h4>
+        <div>
+          <TerminalKeyValueRow label="Buy" value={`${params.toToken} on ${chain.name}`} />
+          <TerminalKeyValueRow label="Each buy" value={spend} />
+          <TerminalKeyValueRow label="How often" value={describeInterval(intervalHours)} />
+          <TerminalKeyValueRow label="First buy" value="Right after you start" />
+          <TerminalKeyValueRow
+            label="Last buy"
+            value={`About ${formatPlanDate(planDate(startedAt, intervalHours, params.numberOfOrders - 1))}`}
+          />
+          <TerminalKeyValueRow label="Total" value={`${planned} in ${params.numberOfOrders} buys`} />
+          {walletAddress && (
+            <TerminalKeyValueRow label="Paid from" value={shortAddress(walletAddress)} />
+          )}
+        </div>
+        <p className="rounded-[var(--terminal-radius-card)] border border-terminal-warn/40 bg-terminal-warn/10 px-3 py-2 text-[12px] leading-[1.5] text-terminal-text">
+          This plan spends automatically. Suwappu will take {spend} from your Suwappu wallet for each
+          buy without asking you again, up to {planned}, plus network fees
+          {chain.nativeToken ? ` in ${chain.nativeToken}` : ''}. You can pause or cancel at any time.
+        </p>
+        {error && (
+          <p role="alert" className="text-[12px] text-bear">
+            {error}
+          </p>
+        )}
+        <div className="flex flex-wrap gap-2">
+          <TerminalButton
+            type="button"
+            variant="secondary"
+            onClick={() => setReview(null)}
+            disabled={isLoading}
+            className="min-h-[40px] flex-1"
+          >
+            Back
+          </TerminalButton>
+          <TerminalButton
+            type="button"
+            onClick={() => void confirm()}
+            disabled={isLoading}
+            className="min-h-[40px] flex-1"
+          >
+            {isLoading ? 'Starting…' : 'Start automatic buys'}
+          </TerminalButton>
+        </div>
+      </TerminalInset>
+    )
   }
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-3">
-      <div className="flex gap-2">
-        <div className="flex-1">
-          <label className="text-[10px] text-terminal-text-muted uppercase tracking-wider">From</label>
-          <input
-            type="text"
+    <form onSubmit={openReview} className="grid gap-3">
+      <div className="flex flex-wrap gap-2">
+        <div className="min-w-[110px] flex-1">
+          <label htmlFor={`${id}-chain`} className={labelClass}>Chain</label>
+          <select
+            id={`${id}-chain`}
+            value={chain.id}
+            onChange={(e) => setChainId(e.target.value)}
+            className={fieldClass}
+          >
+            {chains.map((c) => (
+              <option key={c.id} value={c.id}>{c.name}</option>
+            ))}
+          </select>
+        </div>
+        <div className="min-w-[90px] flex-1">
+          <label htmlFor={`${id}-from`} className={labelClass}>Pay with</label>
+          <select
+            id={`${id}-from`}
             value={fromToken}
-            onChange={e => setFromToken(e.target.value)}
-            placeholder="USDC"
-            className="terminal-input text-sm w-full mt-0.5"
-          />
+            onChange={(e) => setFromChoice(e.target.value)}
+            className={fieldClass}
+          >
+            {chain.fundingTokens.map((symbol) => (
+              <option key={symbol} value={symbol}>{symbol}</option>
+            ))}
+          </select>
         </div>
-        <div className="flex items-end pb-1.5 text-terminal-text-muted text-sm">→</div>
-        <div className="flex-1">
-          <label className="text-[10px] text-terminal-text-muted uppercase tracking-wider">To</label>
-          <input
-            type="text"
+        <div className="min-w-[90px] flex-1">
+          <label htmlFor={`${id}-to`} className={labelClass}>Buy</label>
+          <select
+            id={`${id}-to`}
             value={toToken}
-            onChange={e => setToToken(e.target.value)}
-            placeholder="ETH"
-            className="terminal-input text-sm w-full mt-0.5"
+            onChange={(e) => setToChoice(e.target.value)}
+            className={fieldClass}
+          >
+            {chain.tokens.map((t) => (
+              <option key={t.symbol} value={t.symbol}>{t.symbol}</option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap gap-2">
+        <div className="min-w-[120px] flex-[2]">
+          <label htmlFor={`${id}-amount`} className={labelClass}>Amount per buy ({fromToken})</label>
+          <input
+            id={`${id}-amount`}
+            type="text"
+            inputMode="decimal"
+            autoComplete="off"
+            value={amount}
+            onChange={(e) => setAmount(e.target.value)}
+            placeholder="25"
+            aria-describedby={`${id}-preview`}
+            className={fieldClass}
+          />
+        </div>
+        <div className="min-w-[80px] flex-1">
+          <label htmlFor={`${id}-count`} className={labelClass}>Number of buys</label>
+          <input
+            id={`${id}-count`}
+            type="text"
+            inputMode="numeric"
+            autoComplete="off"
+            value={count}
+            onChange={(e) => setCount(e.target.value)}
+            aria-describedby={`${id}-preview`}
+            className={fieldClass}
           />
         </div>
       </div>
 
-      <div className="flex gap-2">
-        <div className="flex-1">
-          <label className="text-[10px] text-terminal-text-muted uppercase tracking-wider">Total Amount ($)</label>
-          <input
-            type="number"
-            value={totalAmount}
-            onChange={e => setTotalAmount(e.target.value)}
-            placeholder="1000"
-            step="any"
-            className="terminal-input text-sm w-full mt-0.5"
-          />
-        </div>
-        <div className="w-20">
-          <label className="text-[10px] text-terminal-text-muted uppercase tracking-wider">Orders</label>
-          <input
-            type="number"
-            value={numberOfOrders}
-            onChange={e => setNumberOfOrders(e.target.value)}
-            min="1"
-            className="terminal-input text-sm w-full mt-0.5"
-          />
-        </div>
-      </div>
-
-      <div>
-        <label className="text-[10px] text-terminal-text-muted uppercase tracking-wider">Frequency</label>
-        <div className="flex gap-1 mt-0.5" role="radiogroup" aria-label="DCA frequency">
-          {frequencies.map(f => (
-            <button
-              key={f.value}
-              type="button"
-              role="radio"
-              aria-checked={frequency === f.value}
-              onClick={() => setFrequency(f.value)}
-              className={`flex-1 px-2 py-1.5 text-[11px] rounded transition-colors ${
-                frequency === f.value
-                  ? 'bg-terminal-accent/20 text-terminal-accent border border-terminal-accent/40'
-                  : 'bg-terminal-bg text-terminal-text-muted border border-terminal-border hover:border-terminal-border-active'
+      <fieldset>
+        <legend className={labelClass}>Frequency</legend>
+        <div className="mt-0.5 grid grid-cols-4 gap-1">
+          {frequencies.map((f) => (
+            <label
+              key={f.id}
+              className={`terminal-theme-control flex min-h-[36px] cursor-pointer items-center justify-center px-1 py-1.5 text-center text-[12px] transition-colors focus-within:outline focus-within:outline-2 focus-within:outline-terminal-accent ${
+                frequency === f.id
+                  ? 'terminal-theme-control-active text-terminal-text'
+                  : 'text-terminal-text-muted hover:text-terminal-text'
               }`}
             >
-              {f.label}
-            </button>
+              <input
+                type="radio"
+                name={`${id}-frequency`}
+                value={f.id}
+                checked={frequency === f.id}
+                onChange={() => setFrequency(f.id)}
+                className="sr-only"
+              />
+              {frequencyLabels[f.id]}
+            </label>
           ))}
         </div>
+      </fieldset>
+
+      <div id={`${id}-preview`} aria-live="polite" className="text-[12px] leading-[1.6]">
+        {problem ? (
+          <p className="text-terminal-warn">{problem}</p>
+        ) : ready ? (
+          <>
+            <p className="tnum text-terminal-text">
+              {buys} buys of {formatPlanAmount(amount.trim(), fromToken)} ={' '}
+              {formatPlanAmount(total, fromToken)} in total
+            </p>
+            <p className="tnum text-terminal-text-muted">
+              First now, second about {formatPlanDate(planDate(Date.now(), intervalHours, 1))}
+              {buys > 2 &&
+                `, last about ${formatPlanDate(planDate(Date.now(), intervalHours, buys - 1))}`}
+            </p>
+          </>
+        ) : (
+          <p className="text-terminal-text-muted">Enter an amount to see the schedule.</p>
+        )}
       </div>
 
-      {perOrder > 0 && (
-        <div className="text-xs text-terminal-text-muted">
-          Per order: <span className="font-mono text-terminal-text">${perOrder.toFixed(2)}</span>
-        </div>
-      )}
-
-      <button
-        type="submit"
-        disabled={isLoading || !fromToken || !toToken || !totalAmount || !numberOfOrders}
-        className="terminal-button text-sm w-full py-2 disabled:opacity-50"
-      >
-        {isLoading ? 'Creating...' : 'Start DCA'}
-      </button>
+      <TerminalButton type="submit" disabled={!ready} className="min-h-[40px] w-full">
+        Review plan
+      </TerminalButton>
+      <p className="text-[11px] leading-[1.5] text-terminal-text-muted">
+        Each buy uses the market price at that moment. If one fails, for example because the balance
+        is too low, it is tried again until it goes through or you stop the plan.
+      </p>
     </form>
   )
 }

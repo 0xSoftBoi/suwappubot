@@ -28,7 +28,8 @@ instead of copying a number into an integration.
   eligible routing integrations are raced for quotes and the best eligible result is
   selected. The Agent API intentionally serves a smaller discovered chain set.
 - **Limit orders** — buy/sell orders at a target price (`/o`).
-- **DCA** — scheduled recurring execution (`/dca`).
+- **DCA** — scheduled recurring execution (`/dca`). The terminal lists, pauses and cancels
+  the same plans; creating and resuming there needs `TERMINAL_DCA_ENABLED=true` (off by default).
 - **MEV-aware execution paths** — provider-specific protection where supported by the
   selected route.
 - **Transaction simulation** — pre-execution simulation is available to supported flows.

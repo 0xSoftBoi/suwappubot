@@ -92,7 +92,9 @@ const TERMINAL_WEBAPP_EXACT_ROUTES = new Set([
 	'GET /webapp/limit-orders',
 	'GET /webapp/me/limit-orders',
 	'GET /webapp/me/portfolio',
+	'GET /webapp/dca/config',
 	'GET /webapp/dca/orders',
+	'POST /webapp/dca/orders',
 	'GET /webapp/discovery/new',
 	'GET /webapp/discovery/trending',
 	'POST /webapp/solana/rpc',
@@ -109,6 +111,8 @@ const TERMINAL_WALLET_TRACKER_DELETE_ROUTE = /^\/webapp\/wallet-tracker\/wallets
 const TERMINAL_TWEET_DELETE_ROUTE = /^\/webapp\/tweets\/accounts\/[^/]+$/
 const TERMINAL_LIMIT_ORDER_CANCEL_ROUTE = /^\/webapp\/me\/limit-orders\/(\d+)$/
 const TERMINAL_DCA_CONTROL_ROUTE = /^\/webapp\/dca\/orders\/(\d+)\/(pause|cancel)$/
+// Resuming restarts automatic spending, unlike the two stop controls above.
+const TERMINAL_DCA_RESUME_ROUTE = /^\/webapp\/dca\/orders\/\d+\/resume$/
 const TERMINAL_SWAP_POST_ROUTES = new Set([
 	'/webapp/swap/quote',
 	'/webapp/swap/build',
@@ -130,6 +134,7 @@ const TRUSTED_SPEND_EXACT_ROUTES = new Set([
 	'POST /terminal/perps/cancel',
 	'POST /webapp/swap/submit-jito',
 	'POST /webapp/swap/execute',
+	'POST /webapp/dca/orders',
 ])
 
 export function isPythonProxyAllowed(method: string, path: string): boolean {
@@ -161,6 +166,7 @@ export function isTerminalWebappProxyAllowed(method: string, path: string): bool
 	if (normalizedMethod === 'DELETE' && TERMINAL_TWEET_DELETE_ROUTE.test(path)) return true
 	if (normalizedMethod === 'DELETE' && TERMINAL_LIMIT_ORDER_CANCEL_ROUTE.test(path)) return true
 	if (normalizedMethod === 'POST' && TERMINAL_DCA_CONTROL_ROUTE.test(path)) return true
+	if (normalizedMethod === 'POST' && TERMINAL_DCA_RESUME_ROUTE.test(path)) return true
 	return false
 }
 
@@ -182,7 +188,9 @@ function terminalWebappTarget(path: string, method: string): ProxyTarget {
 }
 
 function requiresTrustedSpend(method: string, path: string): boolean {
-	return TRUSTED_SPEND_EXACT_ROUTES.has(`${method.toUpperCase()} ${path}`)
+	const normalizedMethod = method.toUpperCase()
+	if (normalizedMethod === 'POST' && TERMINAL_DCA_RESUME_ROUTE.test(path)) return true
+	return TRUSTED_SPEND_EXACT_ROUTES.has(`${normalizedMethod} ${path}`)
 }
 
 function isRiskReducingControl(method: string, path: string): boolean {

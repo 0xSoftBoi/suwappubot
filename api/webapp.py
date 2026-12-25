@@ -671,11 +671,14 @@ class WebAppCreateAlertRequest(BaseModel):
 
 
 class WebAppCreateDCARequest(BaseModel):
+    chain: str
     fromToken: str
     toToken: str
-    totalAmount: float
+    # Text, so the amount never passes through a float.
+    amountPerOrder: str
     frequency: str
     numberOfOrders: int
+    idempotencyKey: str
 
 
 class WebAppCreateLimitOrderRequest(BaseModel):
@@ -1476,51 +1479,6 @@ def _alert_response(alert) -> Dict[str, Any]:
         ),
         "createdAt": _utc_iso(alert.created_at) or "",
         "triggeredAt": _utc_iso(alert.triggered_at),
-    }
-
-
-_DCA_FREQUENCY_TO_HOURS = {
-    "hourly": 1,
-    "daily": 24,
-    "weekly": 168,
-    "monthly": 720,
-}
-
-
-def _dca_frequency_from_hours(hours: Optional[int]) -> str:
-    for frequency, interval_hours in _DCA_FREQUENCY_TO_HOURS.items():
-        if hours == interval_hours:
-            return frequency
-    return "daily"
-
-
-def _float_value(value: Any, default: float = 0.0) -> float:
-    if value is None:
-        return default
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def _dca_order_response(order) -> Dict[str, Any]:
-    amount_per_order = _float_value(order.amount_per_execution)
-    total_amount = _float_value(
-        order.max_total_amount, amount_per_order * float(order.max_executions or 0)
-    )
-    return {
-        "id": str(order.id),
-        "fromToken": order.from_token,
-        "toToken": order.to_token,
-        "amountPerOrder": amount_per_order,
-        "totalAmount": total_amount,
-        "totalInvested": _float_value(order.total_spent),
-        "frequency": _dca_frequency_from_hours(order.interval_hours),
-        "totalOrders": int(order.max_executions or 0),
-        "completedOrders": int(order.executions_completed or 0),
-        "status": order.status,
-        "nextExecution": order.next_execution_at.isoformat() if order.next_execution_at else None,
-        "createdAt": order.created_at.isoformat() if order.created_at else "",
     }
 
 
@@ -3393,6 +3351,16 @@ async def cancel_terminal_limit_order(
     return {"success": True}
 
 
+@router.get("/dca/config")
+async def get_terminal_dca_config(
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    from bot.services import terminal_dca
+
+    return terminal_dca.config(db, _require_terminal_user(auth_payload))
+
+
 @router.get("/dca/orders")
 async def get_terminal_dca_orders(
     auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
@@ -3400,6 +3368,7 @@ async def get_terminal_dca_orders(
 ):
     user_id = _require_terminal_user(auth_payload)
     from bot.models.advanced import DCAOrder
+    from bot.services import terminal_dca
 
     orders = (
         db.query(DCAOrder)
@@ -3409,8 +3378,8 @@ async def get_terminal_dca_orders(
         .order_by(DCAOrder.created_at.desc())
         .all()
     )
-
-    return [_dca_order_response(order) for order in orders]
+    details = terminal_dca.details_for(db, orders)
+    return [terminal_dca.plan_response(order, details.get(order.id)) for order in orders]
 
 
 @router.post("/dca/orders")
@@ -3419,43 +3388,60 @@ async def create_terminal_dca_order(
     auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
     db: Session = Depends(get_db),
 ):
-    user_id = _require_terminal_user(auth_payload)
-    if body.totalAmount <= 0:
-        raise HTTPException(status_code=400, detail="Total amount must be greater than zero")
-    if body.numberOfOrders <= 0:
-        raise HTTPException(status_code=400, detail="Number of orders must be greater than zero")
+    """Start a plan that spends by itself, so it needs the same proof as a swap."""
+    user_id = require_proof_of_possession(auth_payload)
+    from bot.services import terminal_dca
 
-    interval_hours = _DCA_FREQUENCY_TO_HOURS.get(body.frequency)
-    if interval_hours is None:
-        raise HTTPException(status_code=400, detail="Unsupported DCA frequency")
+    try:
+        order = terminal_dca.create_plan(
+            db,
+            user_id,
+            chain=body.chain,
+            from_token=body.fromToken,
+            to_token=body.toToken,
+            amount_per_buy=body.amountPerOrder,
+            buys=body.numberOfOrders,
+            frequency=body.frequency,
+            idempotency_key=body.idempotencyKey,
+        )
+    except terminal_dca.DCAPlanError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message)
+    return terminal_dca.plan_response(order)
 
-    wallet = _default_terminal_wallet(db, user_id)
-    if not wallet:
-        raise HTTPException(status_code=400, detail="Connect Turnkey first to create a DCA order")
 
-    from bot.models.advanced import DCAOrder
+@router.post("/dca/orders/{order_id}/resume")
+async def resume_terminal_dca_order(
+    order_id: int,
+    auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
+    db: Session = Depends(get_db),
+):
+    user_id = require_proof_of_possession(auth_payload)
+    from bot.services import terminal_dca
 
-    amount_per_order = body.totalAmount / body.numberOfOrders
-    order = DCAOrder(
-        user_id=user_id,
-        wallet_id=wallet.id,
-        status="active",
-        from_chain="ethereum",
-        from_token=body.fromToken.strip().upper(),
-        to_chain="ethereum",
-        to_token=body.toToken.strip().upper(),
-        amount_per_execution=str(amount_per_order),
-        interval_hours=interval_hours,
-        next_execution_at=datetime.utcnow() + timedelta(hours=interval_hours),
-        max_executions=body.numberOfOrders,
-        max_total_amount=str(body.totalAmount),
-        executions_completed=0,
-        total_spent="0",
-    )
-    db.add(order)
-    db.commit()
-    db.refresh(order)
-    return _dca_order_response(order)
+    try:
+        order = terminal_dca.resume_plan(db, user_id, order_id)
+    except terminal_dca.DCAPlanError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message)
+    return terminal_dca.plan_response(order)
+
+
+def _stop_terminal_dca(db: Session, user_id: int, order_id: int, action: str) -> Dict[str, Any]:
+    """Pause or cancel. Repeating a request that already took effect succeeds."""
+    from bot.services import terminal_dca
+    from bot.services.orders import order_service
+
+    stop, wanted = {
+        "pause": (order_service.pause_dca, "paused"),
+        "cancel": (order_service.cancel_dca, "cancelled"),
+    }[action]
+    if not stop(order_id, user_id):
+        try:
+            order = terminal_dca.get_plan(db, user_id, order_id)
+        except terminal_dca.DCAPlanError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.message)
+        if order.status != wanted:
+            raise HTTPException(status_code=409, detail=f"This plan is already {order.status}")
+    return {"success": True}
 
 
 @router.post("/dca/orders/{order_id}/pause")
@@ -3464,25 +3450,7 @@ async def pause_terminal_dca_order(
     auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
     db: Session = Depends(get_db),
 ):
-    user_id = _require_terminal_user(auth_payload)
-    from bot.models.advanced import DCAOrder
-
-    order = (
-        db.query(DCAOrder)
-        .filter(
-            DCAOrder.id == order_id,
-            DCAOrder.user_id == user_id,
-        )
-        .first()
-    )
-    if not order:
-        raise HTTPException(status_code=404, detail="DCA order not found")
-    if order.status == "cancelled":
-        raise HTTPException(status_code=400, detail="Cancelled DCA orders cannot be paused")
-
-    order.status = "paused"
-    db.commit()
-    return {"success": True}
+    return _stop_terminal_dca(db, _require_terminal_user(auth_payload), order_id, "pause")
 
 
 @router.post("/dca/orders/{order_id}/cancel")
@@ -3491,23 +3459,7 @@ async def cancel_terminal_dca_order(
     auth_payload: Optional[Dict] = Depends(get_terminal_auth_payload),
     db: Session = Depends(get_db),
 ):
-    user_id = _require_terminal_user(auth_payload)
-    from bot.models.advanced import DCAOrder
-
-    order = (
-        db.query(DCAOrder)
-        .filter(
-            DCAOrder.id == order_id,
-            DCAOrder.user_id == user_id,
-        )
-        .first()
-    )
-    if not order:
-        raise HTTPException(status_code=404, detail="DCA order not found")
-
-    order.status = "cancelled"
-    db.commit()
-    return {"success": True}
+    return _stop_terminal_dca(db, _require_terminal_user(auth_payload), order_id, "cancel")
 
 
 @router.get("/lending/markets", response_model=List[WebAppLendingMarket])
