@@ -98,6 +98,7 @@ import {
 	TopupSchema,
 	UpdateAgentSchema,
 	WebhookEventsQuerySchema,
+	RESERVED_METADATA_KEYS as SERVER_MANAGED_METADATA_KEYS,
 } from './validators'
 
 // Extend Hono's context to include our agent
@@ -131,7 +132,12 @@ export function stopAgentCleanup() {}
 // (POST /v1/agent/wallets). They must NEVER be settable via PATCH /v1/agent/me,
 // otherwise any agent can claim ownership of an arbitrary address and bypass
 // checkEvmWalletOwnership. See sanitizeUserMetadata below.
-const RESERVED_METADATA_KEYS = new Set([
+//
+// PATCH /me keeps the stored value of every key in this set, so it must include
+// the validator's list too: worldId, ensName and intercepta are server-written
+// and a profile edit used to delete them.
+const RESERVED_METADATA_KEYS = new Set<string>([
+	...SERVER_MANAGED_METADATA_KEYS,
 	// Legacy camelCase aliases once read by routes/predict.ts for signing. Never
 	// user-settable, so a stale value can't be planted or trusted again.
 	'walletAddress',
