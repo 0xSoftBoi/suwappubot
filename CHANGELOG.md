@@ -6,6 +6,9 @@ History before this file was introduced is tracked in git and merged PRs.
 ## [Unreleased]
 
 ### Added
+- Copy trading in the terminal: follow, edit, pause and stop, with per-trade, daily,
+  total, loss and slippage limits. Starting or enlarging automatic copying is behind
+  `TERMINAL_COPY_TRADING_ENABLED` (off by default).
 - Engineering-foundation parity pass (inspired by domain-neutral foundation repos,
   adapted first-principles to this stack):
   - Root governance docs: `ARCHITECTURE.md`, `CONVENTIONS.md`, `AGENTS.md`,

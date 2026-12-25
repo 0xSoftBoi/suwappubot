@@ -30,6 +30,14 @@ from bot.models.copy_trading import (
 )
 from bot.services.points_service import points_service, POINT_ACTIONS
 from bot.services.spending_limits import spending_limit_service
+from bot.utils.copy_limits import (
+    PAUSED_BY_LOSS_LIMIT,
+    STABLECOINS,
+    CopyFill,
+    CopyLedger,
+    build_ledger,
+    ledger_loss_usd,
+)
 from database.db import get_session
 
 logger = logging.getLogger(__name__)
@@ -226,8 +234,11 @@ class CopyService:
             if existing:
                 if existing.is_active:
                     return False, "You're already following this trader."
-                # Reactivate
+                # Reactivate. Lifetime limits start counting again from here.
                 existing.is_active = True
+                existing.paused_at = None
+                existing.pause_reason = None
+                existing.copy_started_at = datetime.utcnow()
                 existing.copy_mode = copy_mode
                 existing.copy_amount_usd = copy_amount_usd
             else:
@@ -236,6 +247,7 @@ class CopyService:
                     trader_id=trader_id,
                     copy_mode=copy_mode,
                     copy_amount_usd=copy_amount_usd,
+                    copy_started_at=datetime.utcnow(),
                 )
                 session.add(follow)
 
@@ -726,6 +738,9 @@ class CopyService:
             wallet_pnl_pct = self.get_wallet_pnl_pct(trader_id, session=session)
 
             for follow in followers:
+                if follow.paused_at is not None:
+                    continue
+
                 chains_filter = getattr(follow, "chains_filter", None)
                 if chains_filter:
                     allowed_chains = {
@@ -813,6 +828,13 @@ class CopyService:
                         .scalar()
                     )
                     if float(reserved_usd or 0) + copy_amount > follow.daily_limit_usd:
+                        continue
+                    if (
+                        follow.total_limit_usd is not None
+                        and self.committed_total_usd(session, follow) + copy_amount
+                        > follow.total_limit_usd
+                    ):
+                        logger.info("Copy skipped: follow %s total limit reached", follow.id)
                         continue
                 elif not follow.check_daily_limit(copy_amount):
                     continue
@@ -1092,6 +1114,13 @@ class CopyService:
             reason = "Current source-token USD price is unavailable"
             self._mark_copy_failed(copy_trade_id, reason)
             return False, reason, None
+
+        if automatic:
+            stop_reason = await self._check_loss_limit(copy_trade.follow_id, copy_trade.to_token)
+            if stop_reason:
+                self._mark_copy_failed(copy_trade_id, stop_reason)
+                return False, stop_reason, None
+
         source_amount = target_copy_amount / float(source_unit_usd)
         if source_amount <= 0:
             reason = "Unable to derive a safe source-token copy amount"
@@ -1189,6 +1218,14 @@ class CopyService:
                 copy_trade.copy_swap_id = swap_tx.id
                 copy_trade.status = "copied"
                 copy_trade.copied_at = datetime.now(timezone.utc)
+                # USD per token on each leg, from the quote this copy executed.
+                # They size the copy for the follow's profit and loss below.
+                copy_trade.exit_price = self._unit_price(
+                    copy_amount, getattr(quote, "from_amount_human", None)
+                )
+                copy_trade.entry_price = self._unit_price(
+                    copy_amount, getattr(quote, "to_amount_human", None)
+                )
 
                 follow = (
                     session.query(CopyFollow).filter(CopyFollow.id == copy_trade.follow_id).first()
@@ -1205,6 +1242,13 @@ class CopyService:
                 if trader_profile:
                     trader_profile.times_copied += 1
                     trader_profile.total_copy_volume_usd += copy_amount
+
+            # The swap has already been submitted, so bookkeeping trouble here
+            # must never turn its outcome into "unknown".
+            try:
+                self._settle_copy_pnl(copy_trade_id)
+            except Exception as e:
+                logger.error("Copy PnL settlement failed for copy %s: %s", copy_trade_id, e)
 
             # Whole-product points: reward BOTH legs of a successful copy trade —
             # the copier (copy_trade) and the leader being copied (get_copied).
@@ -1262,6 +1306,131 @@ class CopyService:
                 )
             return False, f"Copy failed: {str(e)}", None
 
+    # ==================== Lifetime limits & copy PnL ====================
+
+    @staticmethod
+    def committed_total_usd(
+        session: Session, follow: CopyFollow, exclude_copy_trade_id: Optional[int] = None
+    ) -> float:
+        """USD this follow has copied, or may still be copying, since it started.
+
+        Unknown outcomes count as spent. Signals that never reached execution
+        stop counting after a day.
+        """
+        query = session.query(func.coalesce(func.sum(CopyTrade.copy_amount_usd), 0.0)).filter(
+            CopyTrade.follow_id == follow.id,
+            or_(
+                CopyTrade.status.in_(["copied", "executing", "outcome_unknown"]),
+                and_(
+                    CopyTrade.status.in_(["pending", "auto_pending"]),
+                    CopyTrade.created_at >= datetime.utcnow() - timedelta(days=1),
+                ),
+            ),
+        )
+        if follow.copy_started_at is not None:
+            query = query.filter(CopyTrade.created_at >= follow.copy_started_at)
+        if exclude_copy_trade_id is not None:
+            query = query.filter(CopyTrade.id != exclude_copy_trade_id)
+        return float(query.scalar() or 0)
+
+    @staticmethod
+    def follow_ledger(session: Session, follow: CopyFollow) -> CopyLedger:
+        """Average-cost ledger of the real swaps this follow has copied."""
+        query = (
+            session.query(CopyTrade)
+            .join(SwapTransaction, CopyTrade.copy_swap_id == SwapTransaction.id)
+            .filter(
+                CopyTrade.follow_id == follow.id,
+                CopyTrade.status == "copied",
+                SwapTransaction.status.notin_(
+                    [SwapStatus.FAILED.value, SwapStatus.CANCELLED.value]
+                ),
+            )
+        )
+        if follow.copy_started_at is not None:
+            query = query.filter(CopyTrade.created_at >= follow.copy_started_at)
+        return build_ledger(
+            CopyFill(
+                trade_id=trade.id,
+                amount_usd=float(trade.copy_amount_usd or 0),
+                from_key=(trade.from_token, trade.from_chain),
+                to_key=(trade.to_token, trade.to_chain),
+                from_price=trade.exit_price,
+                to_price=trade.entry_price,
+            )
+            for trade in query.order_by(CopyTrade.copied_at.asc(), CopyTrade.id.asc()).all()
+        )
+
+    @staticmethod
+    def _unit_price(amount_usd: float, quantity) -> Optional[float]:
+        try:
+            tokens = float(quantity)
+        except (TypeError, ValueError):
+            return None
+        return amount_usd / tokens if tokens > 0 else None
+
+    def _settle_copy_pnl(self, copy_trade_id: int) -> None:
+        """Store the realized result of a copy that sold previously copied tokens."""
+        with get_session() as session:
+            copy_trade = session.query(CopyTrade).filter(CopyTrade.id == copy_trade_id).first()
+            if not copy_trade or copy_trade.pnl_usd is not None:
+                return
+            follow = (
+                session.query(CopyFollow)
+                .filter(CopyFollow.id == copy_trade.follow_id)
+                .with_for_update()
+                .first()
+            )
+            if not follow:
+                return
+            realized = self.follow_ledger(session, follow).realized_by_trade.get(copy_trade.id)
+            if realized is None:
+                return
+            copy_trade.pnl_usd = realized
+            follow.total_copy_pnl = float(follow.total_copy_pnl or 0) + realized
+
+    async def _check_loss_limit(self, follow_id: int, to_token: str) -> Optional[str]:
+        """Reason not to make this automatic copy because of the loss limit, or None.
+
+        Reaching the limit pauses the follow. When the loss cannot be worked
+        out, the copy is skipped instead of assumed safe.
+        """
+        with get_session() as session:
+            follow = session.query(CopyFollow).filter(CopyFollow.id == follow_id).first()
+            if not follow or follow.stop_loss_usd is None:
+                return None
+            stop_loss = float(follow.stop_loss_usd)
+            ledger = self.follow_ledger(session, follow)
+
+        # A token without a price could never be sold by a copy or counted
+        # toward the limit, so don't start holding one.
+        if to_token.upper() not in STABLECOINS and not await spending_limit_service.usd_value(
+            to_token, 1.0
+        ):
+            return "Copied token has no price, so the loss limit could not cover it"
+
+        prices = {
+            key: await spending_limit_service.usd_value(key[0], 1.0) for key in ledger.positions
+        }
+        loss = ledger_loss_usd(ledger, prices)
+        if loss is None:
+            return "Loss limit could not be checked because a price is unavailable"
+        if loss < stop_loss:
+            return None
+
+        with get_session() as session:
+            follow = (
+                session.query(CopyFollow)
+                .filter(CopyFollow.id == follow_id)
+                .with_for_update()
+                .first()
+            )
+            if follow and follow.paused_at is None:
+                follow.paused_at = datetime.utcnow()
+                follow.pause_reason = PAUSED_BY_LOSS_LIMIT
+        logger.info("Follow %s paused: loss limit reached", follow_id)
+        return "Loss limit reached, copying is paused"
+
     @staticmethod
     def _mark_copy_failed(copy_trade_id: int, reason: str) -> None:
         """Persist a fail-closed pre-execution outcome for an auto-copy attempt."""
@@ -1316,6 +1485,8 @@ class CopyService:
             if automatic:
                 if follow.copy_mode != "auto" or copy_trade.status != "auto_pending":
                     return reject("Automatic copy was disabled before execution")
+                if follow.paused_at is not None:
+                    return reject("Copying was paused before execution")
             elif follow.copy_mode == "auto" or copy_trade.status != "notified":
                 return reject("Copy mode changed before manual execution")
 
@@ -1379,6 +1550,12 @@ class CopyService:
             )
             if float(reserved_other or 0) + copy_amount > float(follow.daily_limit_usd or 0):
                 return reject("Copy amount exceeds the current daily limit")
+            if automatic and follow.total_limit_usd is not None:
+                committed = CopyService.committed_total_usd(
+                    session, follow, exclude_copy_trade_id=copy_trade.id
+                )
+                if committed + copy_amount > float(follow.total_limit_usd):
+                    return reject("Copy amount exceeds the current total limit")
 
             copy_trade.copy_amount_usd = copy_amount
             copy_trade.status = "executing"

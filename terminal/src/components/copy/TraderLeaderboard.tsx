@@ -1,16 +1,7 @@
 import { useState, useMemo, useEffect } from 'react'
 import { useTopTraders } from '../../hooks/useCopyTrading'
 import type { TopTrader } from '../../types/api'
-
-function truncateAddress(addr: string): string {
-  if (addr.length <= 12) return addr
-  return `${addr.slice(0, 6)}...${addr.slice(-4)}`
-}
-
-function formatPnl(value: number): string {
-  const prefix = value >= 0 ? '+' : '-'
-  return `${prefix}$${Math.abs(value).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-}
+import { formatPnl, formatRate, pnlClass, truncateAddress } from './format'
 
 type SortKey = 'pnl7d' | 'pnl30d' | 'winRate' | 'followers'
 type SortDir = 'asc' | 'desc'
@@ -79,7 +70,13 @@ export function TraderLeaderboard({ onSelectTrader, onFollow }: TraderLeaderboar
     }
     if (jellyOnly) list = list.filter(t => t.jellyLinked)
     const mul = sortDir === 'desc' ? -1 : 1
-    list.sort((a, b) => mul * (a[sortKey] - b[sortKey]))
+    // Traders without a known value go last in either direction.
+    list.sort((a, b) => {
+      const left = a[sortKey]
+      const right = b[sortKey]
+      if (left == null || right == null) return Number(left == null) - Number(right == null)
+      return mul * (left - right)
+    })
     return list
   }, [traders, search, jellyOnly, sortKey, sortDir])
 
@@ -162,7 +159,7 @@ export function TraderLeaderboard({ onSelectTrader, onFollow }: TraderLeaderboar
               >
                 Followers{sortArrow('followers')}
               </th>
-              <th className="text-right py-2 px-3 font-medium">Copiers</th>
+              <th className="text-right py-2 px-3 font-medium">Times copied</th>
               <th className="text-right py-2 px-3 font-medium">Action</th>
             </tr>
           </thead>
@@ -221,10 +218,10 @@ export function TraderLeaderboard({ onSelectTrader, onFollow }: TraderLeaderboar
                     <span>{trader.totalTrades.toLocaleString()} trades</span>
                   </div>
                 </td>
-                <td className={`py-2.5 px-3 text-right font-mono tnum text-xs ${trader.pnl7d >= 0 ? 'text-bull' : 'text-bear'}`}>
+                <td className={`py-2.5 px-3 text-right font-mono tnum text-xs ${pnlClass(trader.pnl7d)}`}>
                   {formatPnl(trader.pnl7d)}
                 </td>
-                <td className={`py-2.5 px-3 text-right font-mono tnum text-xs ${trader.pnl30d >= 0 ? 'text-bull' : 'text-bear'}`}>
+                <td className={`py-2.5 px-3 text-right font-mono tnum text-xs ${pnlClass(trader.pnl30d)}`}>
                   {formatPnl(trader.pnl30d)}
                 </td>
                 <td className="py-2.5 px-3 text-right">
@@ -232,10 +229,10 @@ export function TraderLeaderboard({ onSelectTrader, onFollow }: TraderLeaderboar
                     <div className="w-12 h-1.5 bg-terminal-bg-tertiary rounded-full overflow-hidden">
                       <div
                         className="h-full bg-bull rounded-full"
-                        style={{ width: `${Math.min(trader.winRate, 100)}%` }}
+                        style={{ width: `${Math.min(trader.winRate ?? 0, 100)}%` }}
                       />
                     </div>
-                    <span className="font-mono tnum text-xs text-terminal-text">{trader.winRate.toFixed(1)}%</span>
+                    <span className="font-mono tnum text-xs text-terminal-text">{formatRate(trader.winRate)}</span>
                   </div>
                 </td>
                 <td className="py-2.5 px-3 text-right font-mono tnum text-xs text-terminal-text-secondary">

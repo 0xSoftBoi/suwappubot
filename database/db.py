@@ -3350,6 +3350,11 @@ def _add_copy_trading_columns(db_engine, inspector, is_sqlite: bool) -> None:
         ("min_trade_usd", "FLOAT", "NULL"),
         ("min_wallet_pnl_pct", "FLOAT", "NULL"),
         ("min_token_age_hours", "FLOAT", "NULL"),
+        ("total_limit_usd", "FLOAT", "NULL"),
+        ("stop_loss_usd", "FLOAT", "NULL"),
+        ("copy_started_at", "TIMESTAMP", "NULL"),
+        ("paused_at", "TIMESTAMP", "NULL"),
+        ("pause_reason", "VARCHAR(20)", "NULL"),
     ]
 
     for col_name, col_type, default in new_columns:

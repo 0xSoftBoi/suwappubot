@@ -1,5 +1,6 @@
 import {
 	boolean,
+	doublePrecision,
 	index,
 	integer,
 	pgTable,
@@ -82,12 +83,18 @@ export const copyFollows = pgTable(
 		dailyLimitUsd: real('daily_limit_usd').default(500),
 		dailyCopiedUsd: real('daily_copied_usd').default(0),
 		lastDailyReset: timestamp('last_daily_reset'),
+		// Lifetime caps for automatic copies, counted from copyStartedAt. NULL = no cap.
+		totalLimitUsd: doublePrecision('total_limit_usd'),
+		stopLossUsd: doublePrecision('stop_loss_usd'),
+		copyStartedAt: timestamp('copy_started_at'),
 
 		// Slippage
 		maxSlippagePercent: real('max_slippage_percent').default(1),
 
 		// Status
 		isActive: boolean('is_active').default(true),
+		pausedAt: timestamp('paused_at'),
+		pauseReason: varchar('pause_reason', { length: 20 }),
 
 		// Enhanced copy settings
 		autoSellEnabled: boolean('auto_sell_enabled').default(true),

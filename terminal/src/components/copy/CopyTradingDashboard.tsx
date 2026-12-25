@@ -6,6 +6,7 @@ import { FollowingList } from './FollowingList'
 import { CopyFeed } from './CopyFeed'
 import { TraderFeed } from './TraderFeed'
 import { CopySettingsModal } from './CopySettingsModal'
+import { copyErrorMessage } from './format'
 import { useTraderProfile, useFollowTrader, useUnfollowTrader } from '../../hooks/useCopyTrading'
 import { useAuth } from '../../contexts/AuthContext'
 import { usePair } from '../../contexts/PairContext'
@@ -31,38 +32,32 @@ export function CopyTradingDashboard() {
   const [showAuthPrompt, setShowAuthPrompt] = useState(false)
 
   const { data: selectedTrader } = useTraderProfile(selectedTraderId)
-  const { mutate: followTrader } = useFollowTrader()
+  const { data: followModalTrader } = useTraderProfile(followModalTraderId)
+  const { mutateAsync: followTrader } = useFollowTrader()
   const { mutate: unfollowTrader } = useUnfollowTrader()
-  const { isAuthenticated, needsTradingProof, isExternalWallet } = useAuth()
+  const { isAuthenticated, needsTradingProof } = useAuth()
+  const needsSignIn = !isAuthenticated || needsTradingProof
   const { setSelectedPair } = usePair()
   const { setTradingMode, setSide } = useTrading()
-  const autoCopyAvailable = isAuthenticated && !needsTradingProof && !isExternalWallet
 
   const handleFollow = (traderId: string) => {
     captureTerminalEvent('copy_follow_intent', { trader_id: traderId, signed_in: isAuthenticated })
-    if (!isAuthenticated) {
+    if (needsSignIn) {
       setShowAuthPrompt(true)
       return
     }
     setFollowModalTraderId(traderId)
   }
 
-  const handleConfirmFollow = (settings: FollowSettings) => {
+  // Rejections are shown inside the dialog, which stays open to retry.
+  const handleConfirmFollow = async (settings: FollowSettings) => {
     if (!followModalTraderId) return
-    followTrader(
-      { traderId: followModalTraderId, settings },
-      {
-        onSuccess: () => {
-          captureTerminalEvent('copy_follow_saved', {
-            trader_id: followModalTraderId,
-            copy_mode: settings.copyMode,
-          })
-          toast.success(settings.copyMode === 'notify' ? 'Trader followed' : 'Copy rules saved')
-        },
-        onError: (error) => toast.error(copyErrorMessage(error)),
-      },
-    )
-    setFollowModalTraderId(null)
+    await followTrader({ traderId: followModalTraderId, settings })
+    captureTerminalEvent('copy_follow_saved', {
+      trader_id: followModalTraderId,
+      copy_mode: settings.copyMode,
+    })
+    toast.success(settings.copyMode === 'notify' ? 'Trader followed' : 'Automatic copying started')
   }
 
   const handleUnfollow = (traderId: string) => {
@@ -143,7 +138,7 @@ export function CopyTradingDashboard() {
   return (
     <div className="h-full flex flex-col">
       {/* Tab bar */}
-      <div className="flex items-center border-b border-terminal-border px-2 shrink-0">
+      <div className="flex items-center overflow-x-auto border-b border-terminal-border px-2 shrink-0">
         {TABS.map(tab => (
           <button
             key={tab.id}
@@ -152,7 +147,7 @@ export function CopyTradingDashboard() {
               setActiveTab(tab.id)
               setSelectedTraderId(null)
             }}
-            className={`terminal-tab ${activeTab === tab.id ? 'terminal-tab-active' : ''}`}
+            className={`terminal-tab min-h-11 shrink-0 whitespace-nowrap sm:min-h-0 ${activeTab === tab.id ? 'terminal-tab-active' : ''}`}
           >
             {tab.label}
           </button>
@@ -195,14 +190,16 @@ export function CopyTradingDashboard() {
       </div>
 
       {/* Follow settings modal */}
-      <CopySettingsModal
-        isOpen={!!followModalTraderId}
-        onClose={() => setFollowModalTraderId(null)}
-        onSave={handleConfirmFollow}
-        autoCopyAvailable={autoCopyAvailable}
-      />
+      {followModalTraderId && (
+        <CopySettingsModal
+          key={followModalTraderId}
+          onClose={() => setFollowModalTraderId(null)}
+          onSave={handleConfirmFollow}
+          traderName={followModalTrader?.name || undefined}
+        />
+      )}
 
-      {showAuthPrompt && !isAuthenticated && (
+      {showAuthPrompt && needsSignIn && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 px-4" onClick={() => setShowAuthPrompt(false)}>
           <div
             role="dialog"
@@ -215,7 +212,9 @@ export function CopyTradingDashboard() {
               <div>
                 <h3 id="copy-signin-title" className="text-sm font-semibold text-terminal-text">Sign in to follow traders</h3>
                 <p className="mt-1 text-xs leading-relaxed text-terminal-text-muted">
-                  Browse performance without an account. Sign in only when you want alerts or copy settings.
+                  {isAuthenticated
+                    ? 'Following can place trades later, so it needs a wallet, passkey or Telegram sign-in.'
+                    : 'Browse performance without an account. Sign in only when you want to follow or copy someone.'}
                 </p>
               </div>
               <button
@@ -227,17 +226,10 @@ export function CopyTradingDashboard() {
                 &times;
               </button>
             </div>
-            <WalletConnect showGoogle />
+            <WalletConnect showGoogle={!isAuthenticated} />
           </div>
         </div>
       )}
     </div>
   )
-}
-
-function copyErrorMessage(error: unknown): string {
-  if (error && typeof error === 'object' && 'detail' in error) {
-    return String((error as { detail?: unknown }).detail || 'Copy trading request failed')
-  }
-  return error instanceof Error ? error.message : 'Copy trading request failed'
 }

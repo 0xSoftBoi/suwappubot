@@ -1,14 +1,5 @@
 import type { TraderActivity, TraderProfile } from '../../types/api'
-
-function truncateAddress(addr: string): string {
-  if (addr.length <= 12) return addr
-  return `${addr.slice(0, 6)}...${addr.slice(-4)}`
-}
-
-function formatPnl(value: number): string {
-  const prefix = value >= 0 ? '+' : '-'
-  return `${prefix}$${Math.abs(value).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-}
+import { formatPnl, formatRate, formatUsd, pnlClass, truncateAddress } from './format'
 
 interface TraderCardProps {
   trader: TraderProfile
@@ -66,24 +57,24 @@ export function TraderCard({ trader, onFollow, onUnfollow, onTrade }: TraderCard
       <div className="grid grid-cols-2 gap-3">
         <div className="bg-terminal-bg rounded-lg p-2.5">
           <div className="text-[10px] text-terminal-text-muted uppercase tracking-wider mb-0.5">7d PnL</div>
-          <div className={`text-sm font-mono tnum font-semibold ${trader.pnl7d >= 0 ? 'text-bull' : 'text-bear'}`}>
+          <div className={`text-sm font-mono tnum font-semibold ${pnlClass(trader.pnl7d)}`}>
             {formatPnl(trader.pnl7d)}
           </div>
         </div>
         <div className="bg-terminal-bg rounded-lg p-2.5">
           <div className="text-[10px] text-terminal-text-muted uppercase tracking-wider mb-0.5">30d PnL</div>
-          <div className={`text-sm font-mono tnum font-semibold ${trader.pnl30d >= 0 ? 'text-bull' : 'text-bear'}`}>
+          <div className={`text-sm font-mono tnum font-semibold ${pnlClass(trader.pnl30d)}`}>
             {formatPnl(trader.pnl30d)}
           </div>
         </div>
         <div className="bg-terminal-bg rounded-lg p-2.5">
           <div className="text-[10px] text-terminal-text-muted uppercase tracking-wider mb-0.5">Win Rate</div>
           <div className="flex items-center gap-2">
-            <span className="text-sm font-mono tnum text-terminal-text">{trader.winRate.toFixed(1)}%</span>
+            <span className="text-sm font-mono tnum text-terminal-text">{formatRate(trader.winRate)}</span>
             <div className="flex-1 h-1.5 bg-terminal-bg-tertiary rounded-full overflow-hidden">
               <div
                 className="h-full bg-bull rounded-full transition-all"
-                style={{ width: `${Math.min(trader.winRate, 100)}%` }}
+                style={{ width: `${Math.min(trader.winRate ?? 0, 100)}%` }}
               />
             </div>
           </div>
@@ -94,11 +85,11 @@ export function TraderCard({ trader, onFollow, onUnfollow, onTrade }: TraderCard
         </div>
         <div className="bg-terminal-bg rounded-lg p-2.5">
           <div className="text-[10px] text-terminal-text-muted uppercase tracking-wider mb-0.5">Best Trade</div>
-          <div className="text-sm font-mono tnum text-bull">{formatPnl(trader.bestTrade)}</div>
+          <div className="text-sm font-mono tnum text-terminal-text">{formatPnl(trader.bestTrade)}</div>
         </div>
         <div className="bg-terminal-bg rounded-lg p-2.5">
           <div className="text-[10px] text-terminal-text-muted uppercase tracking-wider mb-0.5">Worst Trade</div>
-          <div className="text-sm font-mono tnum text-bear">{formatPnl(trader.worstTrade)}</div>
+          <div className="text-sm font-mono tnum text-terminal-text">{formatPnl(trader.worstTrade)}</div>
         </div>
       </div>
 
@@ -145,7 +136,7 @@ export function TraderCard({ trader, onFollow, onUnfollow, onTrade }: TraderCard
       {/* Footer */}
       <div className="flex items-center justify-between text-xs text-terminal-text-muted pt-1 border-t border-terminal-border">
         <span>{trader.followers} followers</span>
-        <span>Avg trade: ${trader.avgTradeSize.toLocaleString()}</span>
+        <span>Avg trade: {formatUsd(trader.avgTradeSize)}</span>
       </div>
     </div>
   )

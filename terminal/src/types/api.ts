@@ -600,20 +600,57 @@ export interface FollowSettings {
   percentageAmount?: number
   maxPerTrade?: number
   dailyLimit?: number
-  autoSellEnabled?: boolean
-  stopLossPercent?: number
-  takeProfitPercent?: number
+  /** Most the follow may copy in total since it started (USD). */
+  totalLimit?: number
+  /** Copying pauses once the follow has lost this much (USD). */
+  stopLoss?: number
   chainFilter?: string[]
   maxSlippage?: number
+  /** Restart a paused follow. Saving settings alone never does. */
+  resume?: boolean
+}
+
+/** Saved settings as the server returns them; null means never set. */
+export interface SavedFollowSettings {
+  copyMode: CopyMode | 'paper'
+  fixedAmount: number | null
+  percentageAmount: number | null
+  maxPerTrade: number | null
+  dailyLimit: number | null
+  totalLimit: number | null
+  stopLoss: number | null
+  chainFilter: string[] | null
+  maxSlippage: number | null
+}
+
+export type CopyLimitName =
+  | 'fixedAmount'
+  | 'percentageAmount'
+  | 'maxPerTrade'
+  | 'dailyLimit'
+  | 'totalLimit'
+  | 'stopLoss'
+  | 'maxSlippage'
+
+export interface CopyAccess {
+  /** Server flag for starting or enlarging automatic copying. */
+  enabled: boolean
+  /** null when signed out. */
+  hasPro: boolean | null
+  /** Wallet families the server can sign with for this user. */
+  signableChains: ('evm' | 'solana')[]
+  maxFollows: number
+  limits: Record<CopyLimitName, { min: number; max: number; default: number }>
 }
 
 export interface TopTrader {
   id: string
   address: string
   name?: string
-  pnl7d: number
-  pnl30d: number
-  winRate: number
+  // null = no realized result to base it on yet, which is not the same as 0
+  pnl7d: number | null
+  pnl30d: number | null
+  winRate: number | null
   followers: number
   copiers?: number
   totalTrades: number
@@ -642,7 +679,7 @@ export interface TraderFeedItem extends TraderActivity {
   traderId: string
   traderName?: string | null
   traderAddress: string
-  winRate: number
+  winRate: number | null
   jellyLinked: boolean
   jellyUsername?: string | null
   jellyWatchUrl?: string | null
@@ -653,14 +690,14 @@ export interface TraderProfile {
   address: string
   name?: string
   bio?: string | null
-  pnl7d: number
-  pnl30d: number
-  winRate: number
+  pnl7d: number | null
+  pnl30d: number | null
+  winRate: number | null
   followers: number
   totalTrades: number
-  bestTrade: number
-  worstTrade: number
-  avgTradeSize: number
+  bestTrade: number | null
+  worstTrade: number | null
+  avgTradeSize: number | null
   isFollowing: boolean
   trackRecordDays: number
   jellyLinked: boolean
@@ -673,25 +710,35 @@ export interface FollowedTrader {
   traderId: string
   address: string
   name?: string
-  copyMode: CopyMode
-  dailyPnl: number
-  totalPnl: number
-  settings: FollowSettings
+  copyMode: CopyMode | 'paper'
+  isPublic: boolean
+  paused: boolean
+  pauseReason: 'user' | 'loss_limit' | null
+  /** USD copied since the follow started; null when not automatic. */
+  totalUsed: number | null
+  totalLimitReached: boolean
+  dailyPnl: number | null
+  totalPnl: number | null
+  settings: SavedFollowSettings
 }
 
 export interface CopyTrade {
   id: string
   traderAddress: string
+  traderName?: string | null
   action: 'buy' | 'sell'
   tokenPair: string
   amount: number
-  pnl: number
+  pnl: number | null
+  reason?: string | null
   status?:
     | 'pending'
     | 'auto_pending'
     | 'notified'
     | 'executing'
     | 'copied'
+    | 'completed'
+    | 'paper'
     | 'outcome_unknown'
     | 'skipped'
     | 'failed'

@@ -125,6 +125,11 @@ class CopyFollow(Base):
     # Limits
     max_trade_usd = Column(Float, default=100.0)  # Max per trade
     daily_limit_usd = Column(Float, default=500.0)  # Daily copy limit
+    # Lifetime caps for automatic copies, both counted from copy_started_at.
+    # NULL means no cap (follows created before these existed).
+    total_limit_usd = Column(Float, nullable=True)
+    stop_loss_usd = Column(Float, nullable=True)
+    copy_started_at = Column(DateTime, nullable=True)
     daily_copied_usd = Column(Float, default=0.0)  # Tracked daily
     last_daily_reset = Column(DateTime, nullable=True)
 
@@ -138,6 +143,9 @@ class CopyFollow(Base):
 
     # Status
     is_active = Column(Boolean, default=True)
+    # A paused follow stays in the list but creates no signals and no trades.
+    paused_at = Column(DateTime, nullable=True)
+    pause_reason = Column(String(20), nullable=True)  # "user", "loss_limit"
 
     # Enhanced copy settings are already present in the shared Postgres schema
     # (and in api-ts Drizzle).  Keep SQLAlchemy in sync so Terminal settings are
