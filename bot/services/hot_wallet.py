@@ -1043,11 +1043,7 @@ class HotWalletService:
         amount: Decimal,
         operation: str,
     ) -> Decimal:
-        """The balance move itself, against a caller-supplied session.
-
-        The row is locked for the rest of the transaction (a no-op on SQLite) so
-        this read-then-write always starts from the latest committed balance.
-        """
+        """The balance move itself, against a caller-supplied session."""
         balance = (
             session.query(CustodialBalance)
             .filter(
@@ -1055,7 +1051,8 @@ class HotWalletService:
                 CustodialBalance.chain == chain,
                 CustodialBalance.token_symbol == token_symbol,
             )
-            .populate_existing()
+            # Row lock (no-op on SQLite): this is a read-modify-write, so
+            # without it a concurrent debit of the same row could be overwritten.
             .with_for_update()
             .first()
         )
