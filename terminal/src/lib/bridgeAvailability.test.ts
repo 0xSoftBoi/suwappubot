@@ -56,6 +56,34 @@ describe("bridge route availability", () => {
     expect(externalUsdcReview(request, zero, false, false)).toBeNull();
   });
 
+  it("rejects a quote for a different input amount on the same pair", () => {
+    const stale = quoted();
+    for (const amount of ["249.999999", "250.000001", "251", "0.000001"]) {
+      expect(externalUsdcReview({ ...request, amount }, stale, false, false)).toBeNull();
+    }
+    expect(externalUsdcReview({ ...request, amount: "0250.000000" }, stale, false, false)).not.toBeNull();
+  });
+
+  it("matches input in exact USDC base units without floating-point rounding", () => {
+    const large = quoted();
+    large.routes[0].fromAmount = "9007199254740992000001";
+    expect(externalUsdcReview({ ...request, amount: "9007199254740992.000001" }, large, false, false)).not.toBeNull();
+    expect(externalUsdcReview({ ...request, amount: "9007199254740992.000002" }, large, false, false)).toBeNull();
+    const atomic = quoted();
+    atomic.routes[0].fromAmount = "1";
+    atomic.routes[0].toAmount = "1";
+    atomic.routes[0].toAmountMin = "1";
+    expect(externalUsdcReview({ ...request, amount: ".000001" }, atomic, false, false)).not.toBeNull();
+  });
+
+  it("rejects a malformed or contradictory quote minimum", () => {
+    for (const toAmount of ["0", "NaN", "247999999", "249000000.0"]) {
+      const inconsistent = quoted();
+      inconsistent.routes[0].toAmount = toAmount;
+      expect(externalUsdcReview(request, inconsistent, false, false)).toBeNull();
+    }
+  });
+
   it("hides comparisons on pending, failed or unavailable results with cached quotes", () => {
     expect(externalUsdcReview(request, quoted(), true, false)).toBeNull();
     expect(externalUsdcReview(request, quoted(), false, true)).toBeNull();

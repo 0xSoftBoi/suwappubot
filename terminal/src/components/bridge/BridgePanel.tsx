@@ -198,7 +198,8 @@ export function BridgePanel({
               <a className="underline" href={review} target="_blank" rel="noopener noreferrer">
                 Review USDC from {chainLabel(fromChain)} to {chainLabel(toChain)} on Bitpont
               </a>
-              . Enter the amount there and check fees, gas and the minimum received.
+              . Bitpont may charge a fee in addition to network costs.
+              Enter the amount there and check a fresh quote, gas and the minimum received.
               Suwappu cannot track transfers started on another site.
             </p>
           </details>

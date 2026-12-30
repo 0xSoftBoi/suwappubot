@@ -14,21 +14,32 @@ const usdcMarkets = new Set([
   "base/usdc/polygon",
 ]);
 
+function exactUsdcInput(value: string): string | null {
+  if (!isBridgeAmount(value)) return null;
+  const [whole, fraction = ""] = value.split(".");
+  if (fraction.length > 6) return null;
+  return `${whole}${fraction.padEnd(6, "0")}`.replace(/^0+/, "") || null;
+}
+
 export function externalUsdcReview(
   request: BridgeRoutesRequest,
   response: BridgeRoutesResponse | undefined,
   pending: boolean,
   failed: boolean,
 ): string | null {
+  // The six reviewed native USDC markets all use six decimals. Never round
+  // the request or compare it as a JavaScript number.
+  const input = exactUsdcInput(request.amount);
   if (
-    pending || failed || !Array.isArray(response?.routes) ||
+    pending || failed || request.token !== "USDC" || input === null ||
+    !Array.isArray(response?.routes) ||
     response.unavailable?.length ||
     !response.routes.some((route) =>
       route.fromChain === request.fromChain && route.toChain === request.toChain &&
-      route.token === request.token && /^[1-9]\d*$/.test(route.toAmountMin)
-    ) ||
-    request.token !== "USDC" || !isBridgeAmount(request.amount) ||
-    (request.amount.split(".")[1]?.length ?? 0) > 6
+      route.token === request.token && route.fromAmount === input &&
+      /^[1-9]\d*$/.test(route.toAmountMin) && /^[1-9]\d*$/.test(route.toAmount) &&
+      BigInt(route.toAmountMin) <= BigInt(route.toAmount)
+    )
   ) return null;
 
   const market = `${request.fromChain}/usdc/${request.toChain}`;
