@@ -164,16 +164,16 @@ export function BridgePanel({
           </p>
         ) : null}
 
-        {error ? (
+        {error && !isFetching ? (
           <p className="text-[11px] leading-[1.45] text-terminal-text">
             Could not load routes. Check your connection and try again.
           </p>
         ) : null}
 
-        {!sameChain && validAmount && (routes.length > 0 || (!error && (isFetching || data))) ? (
+        {!sameChain && validAmount && (isFetching || routes.length > 0 || (data && !error)) ? (
           <section aria-label="Available routes" className="space-y-2">
             <h3 className="terminal-theme-caption text-[9px] uppercase text-terminal-text-muted">
-              Routes
+              {isFetching ? "Finding routes…" : "Routes"}
             </h3>
             <BridgeRouteList
               routes={routes}
@@ -189,19 +189,19 @@ export function BridgePanel({
             <TerminalButton variant="ghost" size="sm" onClick={() => void refetch()}>
               Retry quotes
             </TerminalButton>
-            {review ? (
-              <details key={review}>
-                <summary className="cursor-pointer">Check this pair outside Suwappu</summary>
-                <p className="mt-1">
-                  <a className="underline" href={review} target="_blank" rel="noopener noreferrer">
-                    Review USDC from {chainLabel(fromChain)} to {chainLabel(toChain)} on Bitpont
-                  </a>
-                  . Enter the amount there and check fees, gas and the minimum received.
-                  Suwappu cannot track transfers started on another site.
-                </p>
-              </details>
-            ) : null}
           </div>
+        ) : null}
+        {review && !selected && !isSubmitting ? (
+          <details key={review} className="text-[11px] leading-[1.45] text-terminal-text-secondary">
+            <summary className="cursor-pointer">Compare this pair outside Suwappu</summary>
+            <p className="mt-1">
+              <a className="underline" href={review} target="_blank" rel="noopener noreferrer">
+                Review USDC from {chainLabel(fromChain)} to {chainLabel(toChain)} on Bitpont
+              </a>
+              . Enter the amount there and check fees, gas and the minimum received.
+              Suwappu cannot track transfers started on another site.
+            </p>
+          </details>
         ) : null}
       </div>
 

@@ -22,7 +22,11 @@ export function externalUsdcReview(
 ): string | null {
   if (
     pending || failed || !Array.isArray(response?.routes) ||
-    response.routes.length !== 0 || response.unavailable?.length ||
+    response.unavailable?.length ||
+    !response.routes.some((route) =>
+      route.fromChain === request.fromChain && route.toChain === request.toChain &&
+      route.token === request.token && /^[1-9]\d*$/.test(route.toAmountMin)
+    ) ||
     request.token !== "USDC" || !isBridgeAmount(request.amount) ||
     (request.amount.split(".")[1]?.length ?? 0) > 6
   ) return null;

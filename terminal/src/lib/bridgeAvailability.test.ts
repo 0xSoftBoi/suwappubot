@@ -23,30 +23,44 @@ describe("bridge route availability", () => {
     }
   });
 
-  it("keeps sender, recipient and amount out of the external link", () => {
-    expect(externalUsdcReview(request, empty, false, false)).toBe(
-      "https://www.bitpont.com/bridge/arbitrum/usdc/base/usdc/",
-    );
-  });
-
-  it("never offers a second path while pending, failed or unavailable", () => {
-    expect(externalUsdcReview(request, undefined, false, false)).toBeNull();
-    expect(externalUsdcReview(request, empty, true, false)).toBeNull();
-    expect(externalUsdcReview(request, empty, false, true)).toBeNull();
-    const unavailable = [{ provider: "test", reason: "timeout" }];
-    expect(externalUsdcReview(request, { routes: [], unavailable }, false, false)).toBeNull();
-  });
-
-  it("leaves an existing quote alone", () => {
-    const response: BridgeRoutesResponse = {
+  function quoted(pair = request): BridgeRoutesResponse {
+    return {
       routes: [{
-        ...request, provider: "test", fromAmount: "250000000", toAmount: "249000000",
+        ...pair, provider: "test", fromAmount: "250000000", toAmount: "249000000",
         toAmountMin: "248000000", toAmountHuman: 249, feeCostUsd: 1, gasCostUsd: 0,
         totalCostUsd: 1, estimatedTime: 30, settlement: "tx", trustModel: "solver",
         zeroSlippage: false,
       }],
     };
-    expect(externalUsdcReview(request, response, false, false)).toBeNull();
+  }
+
+  for (const [fromChain, toChain] of [
+    ["arbitrum", "base"], ["arbitrum", "ethereum"], ["ethereum", "base"],
+    ["base", "ethereum"], ["polygon", "base"], ["base", "polygon"],
+  ]) {
+    it(`only includes the ${fromChain} to ${toChain} market in the URL`, () => {
+      const pair = { ...request, fromChain, toChain };
+      expect(externalUsdcReview(pair, quoted(pair), false, false)).toBe(
+        `https://www.bitpont.com/bridge/${fromChain}/usdc/${toChain}/usdc/`,
+      );
+    });
+  }
+
+  it("requires a matching positive quote even when the response is successful", () => {
+    expect(externalUsdcReview(request, undefined, false, false)).toBeNull();
+    expect(externalUsdcReview(request, empty, false, false)).toBeNull();
+    const wrongChain = quoted({ ...request, toChain: "ethereum" });
+    expect(externalUsdcReview(request, wrongChain, false, false)).toBeNull();
+    const zero = quoted();
+    zero.routes[0].toAmountMin = "0";
+    expect(externalUsdcReview(request, zero, false, false)).toBeNull();
+  });
+
+  it("hides comparisons on pending, failed or unavailable results with cached quotes", () => {
+    expect(externalUsdcReview(request, quoted(), true, false)).toBeNull();
+    expect(externalUsdcReview(request, quoted(), false, true)).toBeNull();
+    const unavailable = [{ provider: "test", reason: "timeout" }];
+    expect(externalUsdcReview(request, { ...quoted(), unavailable }, false, false)).toBeNull();
   });
 
   it("checks direction, token, amount and network before providing a link", () => {
@@ -54,7 +68,8 @@ describe("bridge route availability", () => {
       { token: "USDT" }, { fromChain: "base" }, { fromChain: "base", toChain: "arbitrum" },
       { toChain: "avalanche" }, { amount: "0" }, { amount: "0.0000001" },
     ]) {
-      expect(externalUsdcReview({ ...request, ...change }, empty, false, false)).toBeNull();
+      const pair = { ...request, ...change };
+      expect(externalUsdcReview(pair, quoted(pair), false, false)).toBeNull();
     }
   });
 });
