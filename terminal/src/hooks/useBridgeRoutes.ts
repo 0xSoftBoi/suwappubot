@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { api } from "../lib/api";
 import { waitForIntent } from "../lib/intentDelay";
+import { isBridgeAmount } from "../lib/bridgeAvailability";
 import type { BridgeRoutesRequest, BridgeTransfer } from "../types/bridge";
 import { STATE_COPY } from "../components/bridge/custody";
 
@@ -21,8 +22,7 @@ export function useBridgeRoutes(
     if (!fromChain || !toChain || !token || !amount) return false;
     // Same chain is a swap, not a bridge.
     if (fromChain === toChain) return false;
-    const amountNum = parseFloat(amount);
-    return Number.isFinite(amountNum) && amountNum > 0;
+    return isBridgeAmount(amount);
   }, [request]);
 
   const queryKey = useMemo(() => {

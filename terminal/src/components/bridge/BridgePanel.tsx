@@ -8,6 +8,7 @@ import {
 } from "../foundation";
 import { useAuth } from "../../contexts/AuthContext";
 import { useBridgeRoutes } from "../../hooks/useBridgeRoutes";
+import { externalUsdcReview, isBridgeAmount } from "../../lib/bridgeAvailability";
 import type { BridgeRoute } from "../../types/bridge";
 import { BridgeRouteList } from "./BridgeRouteList";
 import {
@@ -77,8 +78,10 @@ export function BridgePanel({
     [fromChain, toChain, token, amount, address],
   );
 
-  const { data, isFetching, error } = useBridgeRoutes(request);
+  const { data, isFetching, error, refetch } = useBridgeRoutes(request);
   const routes = data?.routes ?? [];
+  const validAmount = isBridgeAmount(amount);
+  const review = externalUsdcReview(request, data, isFetching, Boolean(error));
 
   const selected = routes.find((route) => route.provider === selectedProvider) ?? null;
 
@@ -155,13 +158,19 @@ export function BridgePanel({
           </p>
         ) : null}
 
+        {!sameChain && amount && !validAmount ? (
+          <p role="status" className="text-[11px] text-terminal-text-secondary">
+            Enter a positive decimal amount.
+          </p>
+        ) : null}
+
         {error ? (
           <p className="text-[11px] leading-[1.45] text-terminal-text">
             Could not load routes. Check your connection and try again.
           </p>
         ) : null}
 
-        {!sameChain && amount ? (
+        {!sameChain && validAmount && (routes.length > 0 || (!error && (isFetching || data))) ? (
           <section aria-label="Available routes" className="space-y-2">
             <h3 className="terminal-theme-caption text-[9px] uppercase text-terminal-text-muted">
               Routes
@@ -174,6 +183,25 @@ export function BridgePanel({
               isLoading={isFetching && routes.length === 0}
             />
           </section>
+        ) : null}
+        {!sameChain && validAmount && !isFetching && (error || data?.routes?.length === 0) ? (
+          <div className="space-y-2 text-[11px] leading-[1.45] text-terminal-text-secondary">
+            <TerminalButton variant="ghost" size="sm" onClick={() => void refetch()}>
+              Retry quotes
+            </TerminalButton>
+            {review ? (
+              <details key={review}>
+                <summary className="cursor-pointer">Check this pair outside Suwappu</summary>
+                <p className="mt-1">
+                  <a className="underline" href={review} target="_blank" rel="noopener noreferrer">
+                    Review USDC from {chainLabel(fromChain)} to {chainLabel(toChain)} on Bitpont
+                  </a>
+                  . Enter the amount there and check fees, gas and the minimum received.
+                  Suwappu cannot track transfers started on another site.
+                </p>
+              </details>
+            ) : null}
+          </div>
         ) : null}
       </div>
 
