@@ -52,8 +52,8 @@ export function BridgeRouteList({
   if (routes.length === 0) {
     return (
       <TerminalEmptyState
-        title="No route for this pair"
-        description="Try a different amount, or a chain with a direct rail. Not every token can move between every pair of chains."
+        title="No quote returned"
+        description="A provider may be unavailable. Retry or try a different amount or chain."
       />
     );
   }
