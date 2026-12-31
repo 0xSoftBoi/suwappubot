@@ -1,5 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
-import { useMemo } from "react";
+import { queryOptions, useQuery } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { waitForIntent } from "../lib/intentDelay";
 import { isBridgeAmount } from "../lib/bridgeAvailability";
@@ -12,46 +11,58 @@ import { STATE_COPY } from "../components/bridge/custody";
  * Mirrors useSwapQuote's intent/stale behaviour so route refreshes feel the
  * same as quote refreshes elsewhere in the terminal.
  */
-export function useBridgeRoutes(
+export function bridgeRoutesOptions(
   request: Partial<BridgeRoutesRequest> | null,
   enabled = true,
 ) {
-  const isValidRequest = useMemo(() => {
-    if (!request) return false;
-    const { fromChain, toChain, token, amount } = request;
-    if (!fromChain || !toChain || !token || !amount) return false;
-    // Same chain is a swap, not a bridge.
-    if (fromChain === toChain) return false;
-    return isBridgeAmount(amount);
-  }, [request]);
-
-  const queryKey = useMemo(() => {
-    if (!request) return ["bridge-routes", null];
-    return [
+  const activeRequest = enabled && validBridgeRequest(request) ? request : null;
+  const queryKey = request
+    ? [
       "bridge-routes",
       request.fromChain,
       request.toChain,
       request.token,
       request.amount,
       request.slippageBps,
-      // Quotes are per-sender (gas estimates, provider allowances), so a
-      // wallet connect/disconnect must refetch rather than serve stale routes.
+      // Quotes can depend on both wallets. A changed sender or recipient must
+      // not reuse routes (including deposit addresses) from the previous request.
       request.fromAddress,
-    ];
-  }, [request]);
+      request.toAddress,
+    ]
+    : ["bridge-routes", null];
 
-  return useQuery({
+  return queryOptions({
     queryKey,
     queryFn: async ({ signal }) => {
+      // React Query's explicit refetch can run even when enabled is false.
+      // Validate here too so an invalid or disabled request never reaches the API.
+      if (!activeRequest) throw new Error("Bridge quote request is disabled or invalid");
       await waitForIntent(signal);
-      return api.getBridgeRoutes(request as BridgeRoutesRequest, signal);
+      return api.getBridgeRoutes(activeRequest, signal);
     },
-    enabled: enabled && isValidRequest,
+    enabled: activeRequest !== null,
     staleTime: 10_000,
     gcTime: 30_000,
-    retry: 1,
+    retry: activeRequest ? 1 : false,
     refetchOnWindowFocus: false,
   });
+}
+
+function validBridgeRequest(
+  request: Partial<BridgeRoutesRequest> | null,
+): request is BridgeRoutesRequest {
+  if (!request) return false;
+  const { fromChain, toChain, token, amount } = request;
+  // Same chain is a swap, not a bridge.
+  return Boolean(fromChain && toChain && token && amount &&
+    fromChain !== toChain && isBridgeAmount(amount));
+}
+
+export function useBridgeRoutes(
+  request: Partial<BridgeRoutesRequest> | null,
+  enabled = true,
+) {
+  return useQuery(bridgeRoutesOptions(request, enabled));
 }
 
 /**
